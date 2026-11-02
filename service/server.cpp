@@ -41,6 +41,7 @@
 #include "service/features/messaging/rpc/rpc.runtime.h"
 #include "service/features/observability/observability.runtime.h"
 #include "service/features/packet_log/packet_log.transport.h"
+#include "service/features/sync/sync.runtime.h"
 #include "service/features/telemetry/telemetry.runtime.h"
 #include "service/features/telemetry/telemetry.service.h"
 #include "service/features/vpn/vpn.config.h"
@@ -54,6 +55,7 @@
 #include "service/modules/link/link.controller.h"
 #include "service/modules/open_access/open_access.controller.h"
 #include "service/modules/protocol/protocol.controller.h"
+#include "service/modules/sync/sync.controller.h"
 #include "service/modules/system/auth/auth.controller.h"
 #include "service/modules/system/dept/dept.controller.h"
 #include "service/modules/system/operations/operations.controller.h"
@@ -125,6 +127,7 @@ struct ServiceWorkerComponents {
     std::shared_ptr<service::vpn::VpnHubRuntime> vpnHubRuntime;
     std::shared_ptr<service::gb28181::GbProjectionRuntime> gbProjection;
     std::shared_ptr<service::alert::AlertRuntime> alerts;
+    std::shared_ptr<service::sync::SyncRuntime> dataSync;
     std::shared_ptr<service::messaging::outbox::OutboxRuntime> outboxRuntime;
 };
 
@@ -302,12 +305,13 @@ void registerRpcHandlers(
     rpcConsumer->add("telemetry", service::telemetry::TelemetryService::executeProjection);
     rpcConsumer->add("alert", service::alert::metadata::executeRefreshOperation);
     rpcConsumer->add("access", service::access::AccessOperationService::executeOperation);
-    rpcConsumer->add("command", service::command::PreparationService::executeOperation);
+    rpcConsumer->add("command", service::command::SubmissionService::executeOperation);
     rpcConsumer->add("gb28181", service::gb28181::GbControlService::executeOperation);
     rpcConsumer->add("edge", service::edge::EdgeControlService::executeOperation);
     rpcConsumer->add("edge-serial", service::edge::serial_debug::Service::executeBrowserOperation);
     rpcConsumer->add("edge-terminal", service::edge::terminal_state::TerminalService::executeBrowserOperation);
     rpcConsumer->add(std::string(service::message::edge::firmware::kRpcComponent), service::edge::gateway::GatewayService::scheduleFirmwareCleanup);
+    rpcConsumer->add(std::string(service::message::sync::kRpcComponent), service::sync::projection::executeRefreshOperation);
 }
 
 ApplicationComponents createComponents(
@@ -375,6 +379,7 @@ ApplicationComponents createComponents(
               )
             : nullptr;
         workerComponents.alerts = std::make_shared<service::alert::AlertRuntime>();
+        workerComponents.dataSync = std::make_shared<service::sync::SyncRuntime>();
         workerComponents.outboxRuntime = std::make_shared<service::messaging::outbox::OutboxRuntime>(
             *workerComponents.observability,
             budget.collector,
@@ -450,6 +455,7 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
     lifecycle.addRuntime("edge-projector", components.edgeProjection, worker);
     lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker);
     lifecycle.addRuntime("alerts", components.alerts, worker);
+    lifecycle.addRuntime("data-sync", components.dataSync, worker);
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker);
     lifecycle.addRuntime("config-reconciler", components.configReconciler, worker);
     lifecycle.addRuntime("control", components.rpcConsumer, worker);
@@ -584,7 +590,7 @@ void configureServer(
         .alias_ = "startup",
         .config_ = components.database,
     });
-    for (const auto alias : { "acquisition-fence", "edge-configuration-read", "edge-history", "telemetry-alert", "vpn-address-allocation" }) {
+    for (const auto alias : { "acquisition-fence", "data-sync", "edge-configuration-read", "edge-history", "telemetry-alert", "vpn-address-allocation" }) {
         app.database(ruvia::db_registration_config{
             .alias_ = alias,
             .config_ = components.database,

@@ -183,8 +183,8 @@ try {
 
     const source = await Bun.file('service/features/telemetry/telemetry.service.h').text();
     const lua = source.match(/kFanoutScript = R"lua\(([\s\S]*?)\)lua"/)![1];
-    // KEYS: five actual streams, their five input channels, then one receipt per entry.
-    const streams = Array.from({ length: 5 }, (_, i) => `test:fanout:${event}:${i}`);
+    // KEYS: six actual streams (five consumers and the wake stream), their six input channels, then one receipt per entry.
+    const streams = Array.from({ length: 6 }, (_, i) => `test:fanout:${event}:${i}`);
     const channels = streams.map(stream => sharedChannel(redisUrl, `consumer:input:${stream}`));
     const keys = [...streams, ...channels, `test:fanout:${event}:receipt`];
     const subscriber = new Bun.RedisClient(redisUrl);
@@ -235,7 +235,7 @@ try {
         for (const channel of channels) await subscribe(channel);
         await redis.send('SET', [keys[2], 'wrong-type']);
         await assert.rejects(fanout());
-        assert.equal(await redis.send('EXISTS', [keys[0], keys[1], keys[3], keys[4], keys[10]]), 0);
+        assert.equal(await redis.send('EXISTS', [keys[0], keys[1], keys[3], keys[4], keys[5], keys[12]]), 0);
         assert.deepEqual(await received(), [], 'failed append must not notify');
         await redis.send('DEL', [keys[2]]);
         assert.equal(await fanout(), 1);

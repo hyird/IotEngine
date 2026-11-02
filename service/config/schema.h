@@ -2366,6 +2366,44 @@ BEGIN
     );
 END $migration$;
 )sql" }));
+    migrations.emplace_back(ruvia::db_migration({ .id_ = "0067_data_sync", .sql_ = R"sql(
+DO $schema$
+BEGIN
+CREATE TABLE data_sync_rule (
+    id               UUID PRIMARY KEY,
+    name             VARCHAR(128) NOT NULL,
+    source_device_id UUID NOT NULL REFERENCES device(id) ON DELETE CASCADE,
+    source_point_id  VARCHAR(64) NOT NULL,
+    target_device_id UUID NOT NULL REFERENCES device(id) ON DELETE CASCADE,
+    target_point_id  VARCHAR(64) NOT NULL,
+    expression       VARCHAR(512) NOT NULL DEFAULT 'x',
+    deadband         DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (deadband >= 0 AND deadband < 'Infinity'::double precision),
+    status           status_enum NOT NULL DEFAULT 'enabled',
+    created_by       UUID NOT NULL REFERENCES sys_user(id) ON DELETE RESTRICT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at       TIMESTAMPTZ,
+    CONSTRAINT ck_data_sync_rule_distinct_point
+        CHECK (source_device_id <> target_device_id OR source_point_id <> target_point_id)
+);
+CREATE UNIQUE INDEX idx_data_sync_rule_name_active
+    ON data_sync_rule(name) WHERE deleted_at IS NULL;
+CREATE INDEX idx_data_sync_rule_enabled_source
+    ON data_sync_rule(source_device_id) WHERE deleted_at IS NULL AND status = 'enabled';
+CREATE TABLE data_sync_state (
+    rule_id        UUID PRIMARY KEY REFERENCES data_sync_rule(id) ON DELETE CASCADE,
+    observed_at_ms BIGINT NOT NULL DEFAULT 0,
+    message_id     UUID,
+    source_value   TEXT,
+    target_value   TEXT,
+    command_id     UUID,
+    status         VARCHAR(16) NOT NULL DEFAULT 'IDLE' CHECK (status IN ('IDLE', 'SUBMITTED', 'FAILED')),
+    error          TEXT NOT NULL DEFAULT '',
+    synced_at      TIMESTAMPTZ,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+END $schema$;
+)sql" }));
     // Only audited original digests may transition to their equivalent ORM definitions.
     // This transaction runs before normal checksum validation; all other drift still fails.
     ruvia::db_schema adoption({ .driver_ = ruvia::db_driver::postgresql });

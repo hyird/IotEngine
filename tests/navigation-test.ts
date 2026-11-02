@@ -21,6 +21,7 @@ const expectedPermissions: Record<string, string> = {
     '/iot/external-io': 'iot:protocol:query',
     '/device': 'iot:device:query',
     '/iot/alert': 'iot:alert:query',
+    '/iot/sync': 'iot:sync:query',
     '/iot/gb28181': 'iot:gb28181:query',
     '/iot/open-access': 'iot:open-access:query',
     '/system/role': 'system:role:query',

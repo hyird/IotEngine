@@ -13,6 +13,7 @@ import {
     MenuUnfoldOutlined,
     SafetyCertificateOutlined,
     SettingOutlined,
+    SyncOutlined,
     UserOutlined,
     VideoCameraOutlined,
 } from '@ant-design/icons';
@@ -49,6 +50,7 @@ const navigationIcons: Record<NavigationIcon, ReactNode> = {
     protocol: <ClusterOutlined />,
     device: <HddOutlined />,
     alert: <AlertOutlined />,
+    sync: <SyncOutlined />,
     gb28181: <VideoCameraOutlined />,
     open_access: <ApiOutlined />,
     system: <SettingOutlined />,

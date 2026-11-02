@@ -359,11 +359,13 @@ function openRedisMonitor() {
     };
 }
 
-async function callPrepareRpc(stream: string) {
+async function callSubmitRpc(stream: string) {
     const requestId = id();
     const replyKey = `iot:rpc:reply:${requestId}`;
     const subscriber = new Bun.RedisClient(redisUrl);
-    const payload = JSON.stringify({ deviceId: device, elements: [[point, '1']] });
+    const idempotencyKey = id();
+    idempotencyKeys.push(idempotencyKey);
+    const payload = JSON.stringify({ actor: admin, idempotencyKey, deviceId: device, elements: [[point, '1']] });
     const deadline = String(Date.now() + 30000);
     let notify!: (message: string) => void;
     const notified = new Promise<string>(resolve => { notify = resolve; });
@@ -383,22 +385,23 @@ async function callPrepareRpc(stream: string) {
             'component',
             'command',
             'operation',
-            'prepare',
+            'submit',
             'payload',
             payload,
             'deadline',
             deadline,
         ]);
         assert.equal(typeof entry, 'string', 'RPC request was not appended to its stream');
-        assert.equal(await waitFor(notified, 'RPC prepare did not publish a wakeup'), '');
+        assert.equal(await waitFor(notified, 'RPC submit did not publish a wakeup'), '');
         const response = await redis.send('GET', [replyKey]);
         assert(typeof response === 'string', 'RPC wakeup preceded durable result persistence');
-        assert(response.startsWith('OK\n'), `RPC prepare failed: ${response}`);
-        const prepared = JSON.parse(response.slice(3));
-        assert.equal(prepared.kind, 'stream');
-        assert.equal(prepared.commands.length, 1);
-        assert.equal(prepared.commands[0].deviceId, device);
-        return prepared;
+        assert(response.startsWith('OK\n'), `RPC submit failed: ${response}`);
+        const submitted = JSON.parse(response.slice(3));
+        assert(Array.isArray(submitted.commandIds) && submitted.commandIds.length === 1);
+        operationIds.push(...submitted.commandIds);
+        const [operation] = await db`SELECT device_id::text AS device_id FROM command_operation WHERE id=${submitted.commandIds[0]}`;
+        assert.equal(operation?.device_id, device, 'RPC submit did not persist its operation');
+        return submitted;
     } finally {
         await subscriber.unsubscribe().catch(() => {});
         subscriber.close();
@@ -571,7 +574,7 @@ try {
     const firstIds = first.body?.data?.command_ids;
     assert(
         Array.isArray(firstIds) && firstIds.length === 1,
-        'prepare command response has no command id'
+        'submitted command response has no command id'
     );
     operationIds.push(...firstIds);
 
@@ -585,7 +588,7 @@ try {
     const operationRows = await db`SELECT id::text AS id, request_id::text AS request_id,
         device_id::text AS device_id, protocol, elements
         FROM command_operation WHERE request_id=${requestId}`;
-    assert.equal(operationRows.length, 1, 'prepare did not atomically persist one operation');
+    assert.equal(operationRows.length, 1, 'submit did not atomically persist one operation');
     assert.equal(operationRows[0].id, firstIds[0]);
     assert.equal(operationRows[0].device_id, device);
     assert.equal(operationRows[0].protocol, 'Modbus');
@@ -593,7 +596,7 @@ try {
     const attemptRows = await db`SELECT operation_id::text AS operation_id, queue_kind,
         queue_key, submitted_by, max_length, payload
         FROM command_attempt WHERE operation_id=${firstIds[0]}`;
-    assert.equal(attemptRows.length, 1, 'prepare did not atomically persist one attempt');
+    assert.equal(attemptRows.length, 1, 'submit did not atomically persist one attempt');
     assert.equal(attemptRows[0].operation_id, firstIds[0]);
     assert.equal(attemptRows[0].queue_kind, 'stream');
     assert.equal(attemptRows[0].submitted_by, admin);
@@ -602,8 +605,8 @@ try {
     const acceptedEvents = await db`SELECT id FROM outbox_event
         WHERE event_type='device.command.accepted'
           AND payload->'data'->>'commandId'=${firstIds[0]}`;
-    assert.equal(acceptedEvents.length, 1, 'prepare did not atomically persist its accepted event');
-    console.log('PASS command prepare RPC persists request/operation/attempt/event records');
+    assert.equal(acceptedEvents.length, 1, 'submit did not atomically persist its accepted event');
+    console.log('PASS command submit RPC persists request/operation/attempt/event records');
 
     rpcStreams = await findRpcStreams(serviceWorkerCount);
     rpcStream = rpcStreams[0];
@@ -614,9 +617,9 @@ try {
     );
     for (const stream of rpcStreams)
         assert(await hasControlGroup(stream), `RPC consumer group was not ready for ${stream}`);
-    const perWorkerPrepared = await Promise.all(rpcStreams.map((stream) => callPrepareRpc(stream)));
+    const perWorkerSubmitted = await Promise.all(rpcStreams.map((stream) => callSubmitRpc(stream)));
     assert(
-        perWorkerPrepared.every((prepared) => prepared.commands[0].deviceId === device),
+        perWorkerSubmitted.every((submitted) => submitted.commandIds.length === 1),
         'a request sent to each worker stream did not receive its local RPC reply'
     );
     console.log('PASS each worker-local RPC stream is consumed and replies independently');
@@ -822,8 +825,8 @@ try {
 
     for (const stream of rpcStreams) {
         await redis.send('DEL', [stream]);
-        const recovered = await callPrepareRpc(stream);
-        assert.equal(recovered.commands[0].deviceId, device);
+        const recovered = await callSubmitRpc(stream);
+        assert.equal(recovered.commandIds.length, 1);
         await until(
             () => hasControlGroup(stream),
             `RPC consumer group was not recreated after deleting ${stream}`
@@ -947,17 +950,17 @@ try {
     assert.equal(updateDone, false, 'device UPDATE completed while the shared lock was held');
 
     const rpcStarted = Date.now();
-    const preparedWhileLocked = await callPrepareRpc(rpcStream);
+    const submittedWhileLocked = await callSubmitRpc(rpcStream);
     const rpcElapsed = Date.now() - rpcStarted;
-    assert.equal(preparedWhileLocked.commands[0].deviceId, device);
-    assert(rpcElapsed < 5000, `background MVCC prepare took ${rpcElapsed}ms behind a device lock`);
-    assert.equal(updateDone, false, 'device UPDATE was not still queued during MVCC prepare');
+    assert.equal(submittedWhileLocked.commandIds.length, 1);
+    assert(rpcElapsed < 5000, `command submission took ${rpcElapsed}ms behind a concurrent device share lock`);
+    assert.equal(updateDone, false, 'device UPDATE was not still queued during command submission');
     releaseShared();
     await moduleTransaction;
     await updateTransaction;
     assert.equal(updateDone, true, 'queued device UPDATE did not complete after lock release');
     console.log(
-        'PASS three-connection lock isolation: module FOR SHARE queues UPDATE while RPC MVCC read completes'
+        'PASS three-connection lock isolation: concurrent FOR SHARE queues UPDATE while RPC submission shares the device lock'
     );
 } finally {
     try {

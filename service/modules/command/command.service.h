@@ -31,7 +31,6 @@
 #include "service/modules/device/device.types.h"
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/protocol/protocol.entity.h"
-#include "service/modules/system/outbox/outbox.entity.h"
 #include "service/utils/json.h"
 #include "service/utils/payload.h"
 #include "service/utils/rpc_client.h"
@@ -733,6 +732,7 @@ class CommandService final {
         return queryBuilder;
     }
 
+    // HTTP 层只校验与归一化请求；幂等、持久化与编译由 command.submit 唯一实现完成。
     template <typename Context, typename Body>
     ruvia::task<service::device::DeviceCommandCreateDto>
     enqueueDevice(Context& context, std::string_view deviceId, const Body& body, std::string submittedBy) {
@@ -740,187 +740,34 @@ class CommandService final {
         if (!keyField || !service::common::isUuid(keyField->view())) {
             service::common::fail(18010, "idempotency_key 必须是 UUID", 400);
         }
-        const std::string key(keyField->view());
         const auto& mqttMessage = body.template get<"mqttMessageId">();
         if (mqttMessage && !service::common::isUuid(mqttMessage->view())) {
             service::common::fail(18010, "控制消息 ID 必须是 UUID", 400);
         }
-        const std::string mqttSelection = mqttMessage
-            ? ",\"mqttMessageId\":" + service::utils::jsonQuoted(mqttMessage->view())
-            : "";
         const auto elements = normalize(body);
-        std::string payload = "[";
-        for (const auto& [elementId, value] : elements) {
-            if (payload.size() > 1) {
-                payload += ',';
-            }
-            payload += "[" + service::utils::jsonQuoted(elementId) + "," +
-                service::utils::jsonQuoted(value) + "]";
-        }
-        payload += ']';
-        const auto requestPayload = mqttMessage
-            ? "{\"elements\":" + payload + mqttSelection + "}"
-            : payload;
-        auto transaction = co_await context.db().begin_transaction();
-        const std::string lockKey = submittedBy + ":" + key;
-        co_await transaction.advisory_lock(lockKey, service::message::lock::kCommandIdempotencySeed);
-
-        ruvia::db_query priorQuery(context.pool());
-        const auto priorDevice = priorQuery.binary(
-            priorQuery.column(service::command::entities::CommandRequestEntity::column_name<"device_id">()),
-            ruvia::db_binary_operator::equal,
-            priorQuery.cast(priorQuery.value(deviceId), ruvia::db_data_type::uuid)
-        );
-        const auto priorPayload = priorQuery.binary(
-            priorQuery.column(service::command::entities::CommandRequestEntity::column_name<"payload">()),
-            ruvia::db_binary_operator::equal,
-            priorQuery.cast(priorQuery.value(requestPayload), ruvia::db_data_type::jsonb)
-        );
-        auto priorQueryBuilder = transaction.template repository<service::command::entities::CommandRequestEntity>().query_builder();
-        priorQueryBuilder.select({ { "id", priorQuery.cast(priorQuery.column(service::command::entities::CommandRequestEntity::column_name<"id">()), ruvia::db_data_type::text) }, { "value1", priorQuery.binary(priorDevice, ruvia::db_binary_operator::and_value, priorPayload) } }).where(priorQuery.binary(priorQuery.binary(priorQuery.column(service::command::entities::CommandRequestEntity::column_name<"actor">()), ruvia::db_binary_operator::equal, priorQuery.value(submittedBy)), ruvia::db_binary_operator::and_value, priorQuery.binary(priorQuery.column(service::command::entities::CommandRequestEntity::column_name<"idempotency_key">()), ruvia::db_binary_operator::equal, priorQuery.cast(priorQuery.value(key), ruvia::db_data_type::uuid))));
-        const auto prior = co_await priorQueryBuilder.get_raw_many();
-        if (!prior.empty()) {
-            if (prior.front()[1].value().value_or(std::string_view{}) != "t") {
-                common::fail(18014, "幂等键已用于不同的指令请求", 409);
-            }
-            ruvia::db_query commandQuery(context.pool());
-            auto commandQueryBuilder = transaction.template repository<service::command::entities::CommandOperationEntity>().query_builder();
-            commandQueryBuilder.select({ { "id", commandQuery.cast(commandQuery.column(service::command::entities::CommandOperationEntity::column_name<"id">()), ruvia::db_data_type::text) } }).where(commandQuery.binary(commandQuery.column(service::command::entities::CommandOperationEntity::column_name<"request_id">()), ruvia::db_binary_operator::equal, commandQuery.cast(commandQuery.value(prior.front()[0].value().value_or(std::string_view{})), ruvia::db_data_type::uuid))).order_by(commandQuery.column(service::command::entities::CommandOperationEntity::column_name<"ordinal">()));
-            const auto commands = co_await commandQueryBuilder.get_raw_many();
-            ruvia::boxed_array<ruvia::string> ids(ruvia::model_options{ .resource_ = context.arena() });
-            for (const auto& row : commands) {
-                ids.emplace_back(row[0].value().value_or(std::string_view{}), ruvia::model_options{ .resource_ = context.arena() });
-            }
-            co_await transaction.commit();
-            service::device::DeviceCommandCreateDto result(ruvia::model_options{ .resource_ = context.arena() });
-            result.template set<"commandIds">(std::move(ids)).template set<"status">("ACCEPTED");
-            co_return result;
-        }
-        const auto requestId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
-        ruvia::db_query requestQuery(context.pool());
-        const std::array<std::string_view, 5> requestQueryColumns{ service::command::entities::CommandRequestEntity::column_name<"id">(), service::command::entities::CommandRequestEntity::column_name<"actor">(), service::command::entities::CommandRequestEntity::column_name<"idempotency_key">(), service::command::entities::CommandRequestEntity::column_name<"device_id">(), service::command::entities::CommandRequestEntity::column_name<"payload">() };
-        auto requestQueryBuilder = transaction.template repository<service::command::entities::CommandRequestEntity>().insert_builder();
-        ruvia::db_values_builder requestQueryValues(requestQueryColumns);
-        requestQueryValues.row({ requestQuery.cast(requestQuery.value(requestId), ruvia::db_data_type::uuid), requestQuery.value(submittedBy), requestQuery.cast(requestQuery.value(key), ruvia::db_data_type::uuid), requestQuery.cast(requestQuery.value(deviceId), ruvia::db_data_type::uuid), requestQuery.cast(requestQuery.value(requestPayload), ruvia::db_data_type::jsonb) });
-        requestQueryBuilder.insert_from(requestQueryColumns, requestQueryValues.query());
-        (void)co_await requestQueryBuilder.execute();
-
-        ruvia::db_query deviceLock(context.pool());
-        auto deviceLockBuilder = transaction.template repository<service::device::entities::DeviceEntity>().query_builder();
-        deviceLockBuilder.select({ { "id", deviceLock.column(service::device::entities::DeviceEntity::column_name<"id">()) } }).where(deviceLock.binary(deviceLock.column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, deviceLock.cast(deviceLock.value(deviceId), ruvia::db_data_type::uuid))).set_lock({ .mode_ = ruvia::db_row_lock::share });
-        (void)co_await deviceLockBuilder.get_raw_many();
-        service::message::command::PrepareRequest prepareRequest(ruvia::model_options{ .resource_ = context.arena() });
-        prepareRequest.template set<"deviceId">(deviceId);
+        service::message::command::SubmitRequest request(ruvia::model_options{ .resource_ = context.arena() });
+        request.template set<"actor">(submittedBy).template set<"idempotencyKey">(keyField->view()).template set<"deviceId">(deviceId);
         if (mqttMessage) {
-            prepareRequest.template set<"mqttMessageId">(mqttMessage->view());
+            request.template set<"mqttMessageId">(mqttMessage->view());
         }
-        ruvia::array<ruvia::array<ruvia::string>> preparedElements(ruvia::model_options{ .resource_ = context.arena() });
+        ruvia::array<ruvia::array<ruvia::string>> pairs(ruvia::model_options{ .resource_ = context.arena() });
         for (const auto& [elementId, value] : elements) {
-            auto& pair = preparedElements.emplace_back();
+            auto& pair = pairs.emplace_back();
             pair.emplace_back(std::string_view(elementId));
             pair.emplace_back(std::string_view(value));
         }
-        prepareRequest.template set<"elements">(std::move(preparedElements));
-        const auto prepared = co_await service::utils::callRpc(context, "command", "prepare", service::message::rpc::encode(prepareRequest, context.arena()));
-        auto result = co_await appendPrepared(context, transaction, requestId, deviceId, submittedBy, prepared);
-        co_await transaction.commit();
-        co_return result;
-    }
-
-    template <typename Context>
-    static ruvia::task<service::device::DeviceCommandCreateDto> appendPrepared(
-        Context& context,
-        ruvia::db_transaction& transaction,
-        std::string_view requestId,
-        std::string_view deviceId,
-        std::string_view submittedBy,
-        std::string_view preparedJson
-    ) {
-        const auto batch = ruvia::from_json<service::message::command::PreparedBatch>(preparedJson, { .resource_ = context.arena() });
-        if (batch.template get<"commands">().empty() || batch.template get<"commands">().size() > 256) {
-            common::fail(10004, "Invalid prepared command batch", 502);
+        request.template set<"elements">(std::move(pairs));
+        const auto reply = co_await service::utils::callRpc(context, "command", "submit", service::message::rpc::encode(request, context.arena()));
+        const auto submitted = ruvia::from_json<service::message::command::SubmitResult>(reply, { .resource_ = context.arena() });
+        if (submitted.template get<"commandIds">().empty()) {
+            common::fail(10004, "Invalid command submission result", 502);
         }
-        const auto kind = batch.template get<"kind">().view();
-        const auto maximum = static_cast<std::int64_t>(batch.template get<"maximum">());
-        if ((kind != "list" && kind != "stream") || maximum <= 0 || maximum > 10000) {
-            common::fail(10004, "Invalid prepared command queue", 502);
-        }
-        ruvia::boxed_array<ruvia::string> commandIds(ruvia::model_options{ .resource_ = context.arena() });
-        std::int64_t ordinal = 0;
-        for (const auto& command : batch.template get<"commands">()) {
-            if (!common::isUuid(command.template get<"id">().view()) ||
-                command.template get<"deviceId">().view() != deviceId) {
-                common::fail(10004, "Invalid prepared command", 502);
-            }
-            std::string elements = "[";
-            for (const auto& element : command.template get<"elements">()) {
-                if (elements.size() > 1) {
-                    elements += ',';
-                }
-                elements += "{\"elementId\":" + service::utils::jsonQuoted(element.template get<"elementId">().view()) +
-                    ",\"value\":" + service::utils::jsonQuoted(element.template get<"value">().view()) + "}";
-            }
-            elements += ']';
-            std::string payload = "[";
-            for (const auto& value : command.template get<"payload">()) {
-                if (payload.size() > 1) {
-                    payload += ',';
-                }
-                payload += service::utils::jsonQuoted(value.view());
-            }
-            payload += ']';
-            const auto id = command.template get<"id">().view();
-            const auto operationOrdinal = ordinal++;
-            ruvia::db_query operationSource(context.pool());
-            ruvia::db_query ioModel(context.pool());
-            using IoSource = service::device::entities::ExternalIoSourceEntity;
-            ioModel.select({ IoSource::column<"protocol_config_id">().expression(ioModel) })
-                .from(IoSource::table_name())
-                .where((IoSource::column<"device_id">() == deviceId).expression(ioModel));
-            const auto modelId = command.template get<"protocol">().view() == "ExternalIO"
-                ? operationSource.subquery(ioModel)
-                : operationSource.column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">());
-            operationSource
-                .select({ operationSource.cast(operationSource.value(id), ruvia::db_data_type::uuid), operationSource.cast(operationSource.value(requestId), ruvia::db_data_type::uuid), operationSource.value(static_cast<std::int32_t>(operationOrdinal)), operationSource.cast(operationSource.value(deviceId), ruvia::db_data_type::uuid), operationSource.value(command.template get<"deviceCode">().view()), operationSource.value(command.template get<"protocol">().view()), operationSource.value("ACCEPTED"), operationSource.cast(operationSource.value(elements), ruvia::db_data_type::jsonb), modelId })
-                .from(service::device::entities::DeviceEntity::table_name())
-                .where(operationSource.binary(
-                    operationSource.column(service::device::entities::DeviceEntity::column_name<"id">()),
-                    ruvia::db_binary_operator::equal,
-                    operationSource.cast(operationSource.value(deviceId), ruvia::db_data_type::uuid)
-                ));
-            const std::array<std::string_view, 9> operationQueryColumns{ service::command::entities::CommandOperationEntity::column_name<"id">(), service::command::entities::CommandOperationEntity::column_name<"request_id">(), service::command::entities::CommandOperationEntity::column_name<"ordinal">(), service::command::entities::CommandOperationEntity::column_name<"device_id">(), service::command::entities::CommandOperationEntity::column_name<"device_code">(), service::command::entities::CommandOperationEntity::column_name<"protocol">(), service::command::entities::CommandOperationEntity::column_name<"status">(), service::command::entities::CommandOperationEntity::column_name<"elements">(), service::command::entities::CommandOperationEntity::column_name<"model_id">() };
-            auto operationQueryBuilder = transaction.template repository<service::command::entities::CommandOperationEntity>().insert_builder();
-            operationQueryBuilder.insert_from(operationQueryColumns, operationSource);
-            (void)co_await operationQueryBuilder.execute();
-
-            ruvia::db_query attemptQuery(context.pool());
-            const std::array<std::string_view, 7> attemptQueryColumns{ service::command::entities::CommandAttemptEntity::column_name<"operation_id">(), service::command::entities::CommandAttemptEntity::column_name<"queue_key">(), service::command::entities::CommandAttemptEntity::column_name<"queue_kind">(), service::command::entities::CommandAttemptEntity::column_name<"payload">(), service::command::entities::CommandAttemptEntity::column_name<"submitted_by">(), service::command::entities::CommandAttemptEntity::column_name<"node_id">(), service::command::entities::CommandAttemptEntity::column_name<"max_length">() };
-            auto attemptQueryBuilder = transaction.template repository<service::command::entities::CommandAttemptEntity>().insert_builder();
-            ruvia::db_values_builder attemptQueryValues(attemptQueryColumns);
-            attemptQueryValues.row({ attemptQuery.cast(attemptQuery.value(id), ruvia::db_data_type::uuid), attemptQuery.value(batch.template get<"queue">().view()), attemptQuery.value(kind), attemptQuery.cast(attemptQuery.value(payload), ruvia::db_data_type::jsonb), attemptQuery.value(submittedBy), attemptQuery.value(batch.template get<"nodeId">().view()), attemptQuery.value(static_cast<std::int32_t>(maximum)) });
-            attemptQueryBuilder.insert_from(attemptQueryColumns, attemptQueryValues.query());
-            (void)co_await attemptQueryBuilder.execute();
-            const auto eventId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
-            ruvia::db_query eventSource(context.pool());
-            const auto jsonKey = [&](std::string_view key) {
-                return eventSource.cast(eventSource.value(key), ruvia::db_data_type::text);
-            };
-            eventSource
-                .select({ eventSource.cast(eventSource.value(eventId), ruvia::db_data_type::uuid), eventSource.value("device.command.accepted"), eventSource.value("command"), eventSource.cast(eventSource.column(service::command::entities::CommandOperationEntity::column_name<"device_id">()), ruvia::db_data_type::text), eventSource.value("updated"), eventSource.value(std::int32_t{ 2 }), eventSource.call("jsonb_build_object", { jsonKey("device_code"), eventSource.column(service::command::entities::CommandOperationEntity::column_name<"device_code">()), jsonKey("data"), eventSource.call("jsonb_build_object", { jsonKey("commandId"), eventSource.cast(eventSource.column(service::command::entities::CommandOperationEntity::column_name<"id">()), ruvia::db_data_type::text), jsonKey("status"), eventSource.column(service::command::entities::CommandOperationEntity::column_name<"status">()), jsonKey("reason"), eventSource.column(service::command::entities::CommandOperationEntity::column_name<"reason">()), jsonKey("elements"), eventSource.column(service::command::entities::CommandOperationEntity::column_name<"elements">()), jsonKey("actualValues"), eventSource.column(service::command::entities::CommandOperationEntity::column_name<"actual_values">()) }) }) })
-                .from(service::command::entities::CommandOperationEntity::table_name())
-                .where(eventSource.binary(
-                    eventSource.column(service::command::entities::CommandOperationEntity::column_name<"id">()),
-                    ruvia::db_binary_operator::equal,
-                    eventSource.cast(eventSource.value(id), ruvia::db_data_type::uuid)
-                ));
-            const std::array<std::string_view, 7> eventQueryColumns{ service::system::entities::OutboxEventEntity::column_name<"id">(), service::system::entities::OutboxEventEntity::column_name<"event_type">(), service::system::entities::OutboxEventEntity::column_name<"aggregate_type">(), service::system::entities::OutboxEventEntity::column_name<"aggregate_id">(), service::system::entities::OutboxEventEntity::column_name<"action">(), service::system::entities::OutboxEventEntity::column_name<"schema_version">(), service::system::entities::OutboxEventEntity::column_name<"payload">() };
-            auto eventQueryBuilder = transaction.template repository<service::system::entities::OutboxEventEntity>().insert_builder();
-            eventQueryBuilder.insert_from(eventQueryColumns, eventSource);
-            (void)co_await eventQueryBuilder.execute();
-            commandIds.emplace_back(id, ruvia::model_options{ .resource_ = context.arena() });
+        ruvia::boxed_array<ruvia::string> ids(ruvia::model_options{ .resource_ = context.arena() });
+        for (const auto& id : submitted.template get<"commandIds">()) {
+            ids.emplace_back(id.view(), ruvia::model_options{ .resource_ = context.arena() });
         }
         service::device::DeviceCommandCreateDto result(ruvia::model_options{ .resource_ = context.arena() });
-        result.template set<"commandIds">(std::move(commandIds)).template set<"status">("ACCEPTED");
+        result.template set<"commandIds">(std::move(ids)).template set<"status">("ACCEPTED");
         co_return result;
     }
 

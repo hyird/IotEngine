@@ -11,6 +11,7 @@ export type ManagementPageId =
     | 'external_io'
     | 'device'
     | 'alert'
+    | 'sync'
     | 'gb28181'
     | 'open_access'
     | 'role'
@@ -23,6 +24,7 @@ export type NavigationIcon =
     | 'protocol'
     | 'device'
     | 'alert'
+    | 'sync'
     | 'gb28181'
     | 'open_access'
     | 'system'
@@ -133,6 +135,13 @@ export const navigationGroups: readonly NavigationGroup[] = [
                 title: '告警中心',
                 permission: 'iot:alert:query',
                 icon: 'alert',
+            },
+            {
+                id: 'sync',
+                path: '/iot/sync',
+                title: '数据同步',
+                permission: 'iot:sync:query',
+                icon: 'sync',
             },
             {
                 id: 'gb28181',

@@ -958,6 +958,9 @@ inline constexpr std::int64_t kTelemetryDeviceSeed{ 734621 };
 inline constexpr std::int64_t kAcquisitionConfiguration{ 5282804697543808077 };
 inline constexpr std::int64_t kGb28181OwnerSeed{ 28181 };
 inline constexpr std::int64_t kCommandIdempotencySeed{ 0 };
+// 数据同步规则写入（名称唯一与成环校验串行化）与规则设备投影刷新。
+inline constexpr std::int64_t kDataSyncRuleWrite{ 734625 };
+inline constexpr std::int64_t kDataSyncProjection{ 734626 };
 
 } // namespace service::message::lock
 
@@ -1054,11 +1057,12 @@ inline std::string canonicalPointJson(std::string_view value, std::string_view d
     return std::string(value);
 }
 
-// Dispatch 把 parsedStream() 的每条规范化遥测复制到四个消费者流；各消费者独立 XACK+XDEL。
+// Dispatch 把 parsedStream() 的每条规范化遥测复制到五个消费者流；各消费者独立 XACK+XDEL。
 inline constexpr std::string_view kHistoryStream{ "iot:v3:telemetry:history" };
 inline constexpr std::string_view kLatestStream{ "iot:v3:telemetry:latest" };
 inline constexpr std::string_view kAlertsStream{ "iot:v3:telemetry:alerts" };
 inline constexpr std::string_view kDeliveryStream{ "iot:v3:telemetry:delivery" };
+inline constexpr std::string_view kSyncStream{ "iot:v3:telemetry:sync" };
 // 每条遥测 messageId 的复制回执：<prefix><messageId>，7 天过期。
 inline constexpr std::string_view kFanoutReceiptPrefix{ "iot:telemetry:fanout:" };
 
@@ -1070,6 +1074,14 @@ namespace service::message::alert {
 inline constexpr std::string_view kMetadataChangesStream{ "iot:alert:metadata-changes" };
 
 } // namespace service::message::alert
+
+namespace service::message::sync {
+
+// 数据同步规则保存/删除后由管理接口请求刷新规则源设备投影（无负载）。
+inline constexpr std::string_view kRpcComponent{ "sync" };
+inline constexpr std::string_view kRefreshOperation{ "refresh" };
+
+} // namespace service::message::sync
 
 namespace service::message::access::session {
 
@@ -1458,14 +1470,10 @@ inline constexpr std::string_view kScheduleCleanupOperation{ "schedule-cleanup" 
 
 namespace service::message::command {
 
-// command.prepare: Service module request and feature reply.
-RUVIA_MODEL(PrepareRequest, RUVIA_REQUIRED_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::string), RUVIA_REQUIRED_FIELD(elements, ruvia::array<ruvia::array<ruvia::string>>));
+// command.submit: 设备写指令提交（管理接口经 RPC 调用）；elements 为 [要素 ID, 写入值] 对，回执为按序的命令 ID。
+RUVIA_MODEL(SubmitRequest, RUVIA_REQUIRED_FIELD(actor, ruvia::string), RUVIA_REQUIRED_FIELD(idempotencyKey, ruvia::string), RUVIA_REQUIRED_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::string), RUVIA_REQUIRED_FIELD(elements, ruvia::array<ruvia::array<ruvia::string>>));
 
-RUVIA_MODEL(PreparedElement, RUVIA_REQUIRED_FIELD(elementId, ruvia::string), RUVIA_REQUIRED_FIELD(value, ruvia::string));
-
-RUVIA_MODEL(PreparedCommand, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(deviceId, ruvia::string), RUVIA_REQUIRED_FIELD(deviceCode, ruvia::string), RUVIA_REQUIRED_FIELD(protocol, ruvia::string), RUVIA_REQUIRED_FIELD(elements, ruvia::boxed_array<PreparedElement>), RUVIA_REQUIRED_FIELD(payload, ruvia::array<ruvia::string>));
-
-RUVIA_MODEL(PreparedBatch, RUVIA_REQUIRED_FIELD(queue, ruvia::string), RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD(maximum, ruvia::int64), RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(commands, ruvia::boxed_array<PreparedCommand>));
+RUVIA_MODEL(SubmitResult, RUVIA_REQUIRED_FIELD(commandIds, ruvia::array<ruvia::string>));
 
 // Collector 命令结果与 Service 命令投影共享的状态语义。
 inline constexpr std::array<std::string_view, 2> kResultAcceptingStatuses{ "DISPATCHING", "AWAITING_RESULT" };

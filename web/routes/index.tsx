@@ -41,6 +41,7 @@ const DevicePage = lazy(() => import('@/pages/device'));
 const AccessPage = lazy(() => import('@/pages/open_access'));
 const EdgeNodePage = lazy(() => import('@/pages/edge_node'));
 const AlertPage = lazy(() => import('@/pages/alert'));
+const SyncPage = lazy(() => import('@/pages/sync'));
 const Gb28181Page = lazy(() => import('@/pages/gb28181'));
 
 const pageElements = {
@@ -56,6 +57,7 @@ const pageElements = {
     external_io: <ExternalIoConfigPage />,
     device: <DevicePage />,
     alert: <AlertPage />,
+    sync: <SyncPage />,
     gb28181: <Gb28181Page />,
     open_access: <AccessPage />,
     role: <RolePage />,

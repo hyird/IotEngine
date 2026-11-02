@@ -484,6 +484,10 @@ iot_engine_add_test(alert-runtime LARGE
     LIBRARIES ruvia::web spdlog::spdlog
     DEFINITIONS IOT_ENGINE_TESTING)
 
+iot_engine_add_test(data-sync
+    SOURCES tests/data-sync-test.cpp
+    LIBRARIES ruvia::web OpenSSL::Crypto)
+
 iot_engine_add_test(access-service LARGE
     SOURCES tests/access-service-test.cpp
     LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto)
@@ -581,6 +585,7 @@ foreach(test_name
         channel-model-integration
         collector-publication-integration
         current-device-model-integration
+        data-sync-integration
         derived-points-integration
         device-endpoint-integration
         device-http-sse-integration
