@@ -22,7 +22,7 @@ async function request(path: string, body?: unknown, method = body === undefined
 const run = crypto.randomUUID();
 const baselineId = crypto.randomUUID();
 const configurations: string[] = [];
-const point = { name: '电压', unit: 'V', identifier: '02010100', dataType: 'BCD', length: 2, digits: 1, writable: false };
+const point = { name: '电压', group: '电表测量', unit: 'V', identifier: '02010100', dataType: 'BCD', length: 2, digits: 1, writable: false };
 try {
     const created = await request('/v1/protocol/configs', {
         protocol: 'DLT645', name: `point-qa-${run}`, config: {
@@ -57,6 +57,8 @@ try {
         assert.equal(Object.hasOwn(added, 'visible'), false);
     }
     assert.notEqual(voltage.id, current.id);
+    assert.equal(voltage.group, '电表测量', 'new DLT645 point lost its group');
+    assert.equal(current.group, '电表测量', 'concurrent DLT645 creation lost its group');
     assert.equal(detail.config.pointVisibility[voltage.id], false, 'new generated ID lost hidden visibility');
     const beforeInvalid = JSON.stringify(detail.config);
     for (const invalid of [{ ...point, name: '' }, { ...point, length: 9 }, { ...point, identifier: 'ZZZZZZZZ' }]) {
@@ -71,6 +73,7 @@ try {
     const edited = (await request(`/v1/protocol/configs/${id}`)).body.data;
     assert.equal(edited.config.points.find((value: any) => value.name === '电压编辑').id, voltage.id);
     assert.equal(edited.config.pointVisibility[voltage.id], false);
+    assert.equal(edited.config.points.find((value: { id: string; group?: string }) => value.id === voltage.id).group, '电表测量');
     console.log('PASS DL/T645 point HTTP: server UUIDv7, concurrent append, stable existing IDs, hidden visibility, permission order and validation rollback');
 } finally {
     for (const id of configurations) {

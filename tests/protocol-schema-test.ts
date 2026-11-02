@@ -6,7 +6,12 @@ import {
     getS7DeviceTypeFormValues,
     numberOrDefault,
 } from '../web/pages/protocol/protocol.service';
-import { protocolCreateSchema } from '../web/pages/protocol/protocol.schema';
+import {
+    dlt645PointCreateSchema,
+    industrialConfigSchema,
+    parseProtocolImport,
+    protocolCreateSchema,
+} from '../web/pages/protocol/protocol.schema';
 import { derivedPointSchema } from '../web/utils/derived_point';
 
 test('外部 IO 与采集协议平级，校验点位类型、单位和唯一标识', () => {
@@ -19,6 +24,51 @@ test('外部 IO 与采集协议平级，校验点位类型、单位和唯一标�
     expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, unit: 'mA' }] } }).success).toBe(true);
     expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, unit: 'A' }] } }).success).toBe(false);
     expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, kind: 'DO' }] } }).success).toBe(false);
+});
+
+test('工业协议解析、导入和电表新增点位保留可选分组', () => {
+    for (const protocol of ['MC', 'FINS', 'DLT645'] as const) {
+        for (const group of [undefined, '', '车间一']) {
+            const point = {
+                id: '00000000-0000-4000-8000-000000000001',
+                name: '读数',
+                ...(group === undefined ? {} : { group }),
+                ...(protocol === 'DLT645'
+                    ? { dataType: 'BCD', identifier: '00010000', length: 4 }
+                    : { dataType: 'UINT16', area: 'D', address: 0 }),
+            };
+            const config = { storagePolicy: 'report', connection: {}, points: [point] };
+            const parsed = industrialConfigSchema(protocol).parse(config);
+            expect(parsed.points).toEqual([point]);
+            const [imported] = parseProtocolImport(
+                JSON.stringify([{ name: '测试配置', protocol, config: parsed }]),
+                protocol
+            );
+            expect(imported.config.points).toEqual([point]);
+            if (protocol === 'DLT645') {
+                const { id, ...input } = point;
+                expect(dlt645PointCreateSchema.parse(input)).toEqual(input);
+            }
+        }
+    }
+});
+
+test('外部 IO 导入保留分组，缺省和空字符串兼容且拒绝非字符串', () => {
+    for (const group of [undefined, '', '车间一']) {
+        const point = {
+            id: '00000000-0000-4000-8000-000000000001',
+            name: '开关',
+            kind: 'DI',
+            channel: 'di0',
+            ...(group === undefined ? {} : { group }),
+        };
+        const input = { name: '外部 IO', protocol: 'ExternalIO', config: { points: [point] } };
+        expect(parseProtocolImport(JSON.stringify([input]), 'ExternalIO')[0].config.points)
+            .toEqual([point]);
+        expect(protocolCreateSchema.safeParse({
+            ...input, config: { points: [{ ...point, group: 42 }] },
+        }).success).toBe(false);
+    }
 });
 
 test('读取上报缺省为五分钟，显式间隔与命令快速读取保持不变', () => {
@@ -123,4 +173,46 @@ test('Modbus protocol schema rejects fractional register addresses', () => {
 test('Modbus helpers normalize legacy numeric strings before save', () => {
     expect(numberOrDefault('5', 1)).toBe(5);
     expect(numberOrDefault('bad', 1)).toBe(1);
+});
+
+test('派生值分组保存后重开和协议导入保留，清空返回未分组', () => {
+    const point = {
+        id: '00000000-0000-4000-8000-000000000001',
+        name: '压力',
+        kind: 'expression',
+        valueType: 'number',
+        unitMode: 'fixed',
+        expression: 'x / 1000',
+        inputs: [{ alias: 'x', pointId: '00000000-0000-4000-8000-000000000002' }],
+        maxAgeSeconds: 300,
+        visible: true,
+    };
+    for (const group of [undefined, '', ' \t ', '  车间一  ']) {
+        const saved = derivedPointSchema.parse({ ...point, group });
+        const expectedGroup = group?.trim() || undefined;
+        expect(saved.group).toBe(expectedGroup);
+        const reopened = derivedPointSchema.parse(JSON.parse(JSON.stringify(saved)));
+        expect(reopened.group).toBe(expectedGroup);
+        const [imported] = parseProtocolImport(
+            JSON.stringify([{
+                name: '派生值分组',
+                protocol: 'ExternalIO',
+                config: {
+                    points: [{
+                        id: point.inputs[0].pointId,
+                        name: '原始压力',
+                        kind: 'AI',
+                        channel: 'AI0',
+                    }],
+                    derivedPoints: [saved],
+                },
+            }]),
+            'ExternalIO'
+        );
+        expect(imported.config.derivedPoints).toEqual([JSON.parse(JSON.stringify(saved))]);
+        expect(derivedPointSchema.parse({ ...reopened, group: '' }).group).toBeUndefined();
+    }
+    const invalid = derivedPointSchema.safeParse({ ...point, group: 42 });
+    expect(invalid.success).toBe(false);
+    if (!invalid.success) expect(invalid.error.issues[0].path).toEqual(['group']);
 });

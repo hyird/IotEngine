@@ -830,7 +830,7 @@ class ProjectionService final {
                     const std::string deviceIds[]{ service::common::uuidText(envelope.command_result().device_id()) };
                     co_await ensureMetadata(context, catalog, nodeId, deviceIds);
                 }
-                co_await saveCommandResult(context, catalog, nodeId, receivedAtMs, envelope.command_result());
+                co_await saveCommandResult(context, catalog, nodeId, receivedAtMs, envelope.command_result(), envelope.message_id(), batch.telemetry);
                 break;
             case pb::Envelope::kDeviceStatusReport:
                 co_await saveDeviceStatus(context, nodeId, envelope.device_status_report());
@@ -2157,7 +2157,7 @@ class ProjectionService final {
         (void)changed;
     }
 
-    static ruvia::task<void> saveCommandResult(ruvia::web_worker_context& context, const metadata::Catalog& catalog, std::string_view nodeId, std::int64_t receivedAtMs, const pb::CommandResult& result) {
+    static ruvia::task<void> saveCommandResult(ruvia::web_worker_context& context, const metadata::Catalog& catalog, std::string_view nodeId, std::int64_t receivedAtMs, const pb::CommandResult& result, std::string_view readbackIdBytes, std::vector<message::ParsedDeviceMessage>& telemetry) {
         if (result.command_id().size() != 16 || result.device_id().size() != 16) {
             co_return;
         }
@@ -2178,7 +2178,9 @@ class ProjectionService final {
         using Attempt = service::command::persistence::CommandAttemptEntity;
         ruvia::db_query operationQuery(context.pool());
         auto operationBuilder = context.db().template repository<Operation>().query_builder("o");
-        operationBuilder.select({ { "protocol", Operation::column<"protocol">().expression(operationQuery, "o") } })
+        using Model = service::configuration::persistence::ProtocolConfigEntity;
+        operationBuilder.select({ { "protocol", Operation::column<"protocol">().expression(operationQuery, "o") }, { "elements", operationQuery.cast(Operation::column<"elements">().expression(operationQuery, "o"), ruvia::db_data_type::text) }, { "model_id", operationQuery.cast(Model::column<"id">().expression(operationQuery, "m"), ruvia::db_data_type::text) }, { "storage_policy", config::detail::textDefault(operationQuery, config::detail::jsonText(operationQuery, Model::column<"config">().expression(operationQuery, "m"), "storagePolicy"), "report") } })
+            .template join<Model>(ruvia::db_join_type::left, "m", operationQuery.binary(Model::column<"id">().expression(operationQuery, "m"), ruvia::db_binary_operator::equal, Operation::column<"model_id">().expression(operationQuery, "o")))
             .template join<Attempt>(ruvia::db_join_type::inner, "a", operationQuery.binary(Attempt::column<"operation_id">().expression(operationQuery, "a"), ruvia::db_binary_operator::equal, Operation::column<"id">().expression(operationQuery, "o")))
             .where(operationQuery.binary(operationQuery.binary(operationQuery.binary(Operation::column<"id">().expression(operationQuery, "o"), ruvia::db_binary_operator::equal, operationQuery.cast(operationQuery.value(commandId), ruvia::db_data_type::uuid)), ruvia::db_binary_operator::and_value, operationQuery.binary(Operation::column<"device_id">().expression(operationQuery, "o"), ruvia::db_binary_operator::equal, operationQuery.cast(operationQuery.value(deviceId), ruvia::db_data_type::uuid))), ruvia::db_binary_operator::and_value, operationQuery.binary(Attempt::column<"node_id">().expression(operationQuery, "a"), ruvia::db_binary_operator::equal, operationQuery.value(nodeId))));
         const auto operations = co_await operationBuilder.get_raw_many();
@@ -2204,6 +2206,55 @@ class ProjectionService final {
             result.completed_at_ms(),
             receivedAtMs
         );
+        // Command status and device state are separate projections. Publish only
+        // observed readback scalars through the normal telemetry consumers, also
+        // for UNKNOWN/FAILED/READBACK_MISMATCH and late terminal outcomes.
+        // Only readings for the submitted command may enter device telemetry.
+        // Envelope decoding bounds UUID bytes but does not require exactly 16.
+        pb::CommandResult verified;
+        if (readbackIdBytes.size() == 16) {
+            const auto submitted = ruvia::json_value::parse(operations.front()[1].value().value_or("[]"));
+            std::set<std::string, std::less<>> allowed;
+            (void)submitted.for_each_element([&](const ruvia::json_value& element) {
+                if (const auto id = element.get<ruvia::string>("elementId")) {
+                    allowed.emplace(id->view());
+                }
+                return true;
+            });
+            for (const auto& actual : result.actual_values()) {
+                if (!allowed.erase(actual.element_id()) || actual.derived() ||
+                    (actual.has_value() && actual.value().value_case() == pb::ScalarValue::kDoubleValue && !std::isfinite(actual.value().double_value())) ||
+                    (commandProtocol == "ExternalIO" && actual.has_value() && (actual.value().kind() != pb::VALUE_BOOL || actual.value().value_case() != pb::ScalarValue::kBoolValue))) {
+                    continue;
+                }
+                *verified.add_actual_values() = actual;
+            }
+        }
+        const auto modelId = operations.front()[2].value().value_or("");
+        const auto modelPolicy = operations.front()[3].value().value_or("");
+        auto readback = protocol::TelemetryValues::commandReadbackJson(verified, commandProtocol == "ExternalIO");
+        if (commandProtocol == "ExternalIO" && (modelId.empty() || (modelPolicy != "report" && modelPolicy != "change"))) {
+            readback.clear();
+        }
+        if (!readback.empty()) {
+            message::ParsedDeviceMessage parsed;
+            parsed.messageId = service::common::uuidText(readbackIdBytes);
+            parsed.acquisitionId = parsed.messageId;
+            parsed.causationId = commandId;
+            parsed.linkId = device->second.linkId;
+            parsed.modelId = modelId;
+            parsed.deviceId = deviceId;
+            parsed.deviceCode = device->second.deviceCode;
+            parsed.protocol = commandProtocol;
+            parsed.connectionId = nodeId;
+            parsed.occurredAtMs = receivedAtMs;
+            parsed.observedAtMs = completedAtMs;
+            parsed.storagePolicy = commandProtocol == "ExternalIO" ? modelPolicy : std::string_view(device->second.storagePolicy);
+            parsed.onlineWindowMs = device->second.onlineWindowMs;
+            parsed.source = "edge";
+            parsed.valuesJson = std::move(readback);
+            telemetry.push_back(std::move(parsed));
+        }
         std::vector<message::StreamField> fields{
             { "message_id", service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()) },
             { "causation_id", commandId },

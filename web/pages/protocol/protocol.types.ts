@@ -11,6 +11,8 @@ export type ProtocolType = (typeof CONFIG_PROTOCOL_TYPES)[number];
 export interface ExternalIoPoint {
     id: string;
     name: string;
+    /** 分组名称；支持组内混排与跨组拖动。 */
+    group?: string;
     kind: 'DI' | 'DO' | 'AI';
     channel: string;
     unit?: string;
@@ -34,6 +36,8 @@ export interface DeviceParameterDefinition {
 export interface MqttPoint {
     id: string;
     name: string;
+    /** 分组名称；支持组内混排与跨组拖动。 */
+    group?: string;
     field: string;
     dataType: 'BOOL' | 'STRING' | 'DOUBLE';
     unit?: string;
@@ -94,7 +98,10 @@ export interface MqttCommandResponse {
     timeoutMs?: number;
 }
 export interface MqttTemplateDraft
-    extends Pick<DeviceTypeTimingConfig, 'derivedPoints' | 'pointVisibility' | 'parameters'> {
+    extends Pick<
+        DeviceTypeTimingConfig,
+        'derivedPoints' | 'pointVisibility' | 'parameters' | 'pointOrder'
+    > {
     reports?: Pick<
         MqttReportMessage,
         'id' | 'name' | 'topic' | 'reportTemplate' | 'qos' | 'timeFormat' | 'timeSource'
@@ -130,6 +137,8 @@ export type IndustrialProtocol = 'MC' | 'FINS' | 'DLT645';
 export interface IndustrialPoint {
     id: string;
     name: string;
+    /** 分组名称；支持组内混排与跨组拖动。 */
+    group?: string;
     unit?: string;
     dataType: ModbusDataType | 'BCD' | 'BCD_SIGNED' | 'HEX';
     area?: string;
@@ -169,6 +178,7 @@ export type StoragePolicy = 'report' | 'change';
 export interface DerivedPoint {
     id: string;
     name: string;
+    group?: string;
     unit?: string;
     unitMode: 'fixed' | 'conditional';
     unitRules?: { condition: string; unit: string }[];
@@ -185,6 +195,8 @@ export interface DerivedPoint {
 export interface DeviceTypeTimingConfig {
     parameters?: DeviceParameterDefinition[];
     derivedPoints?: DerivedPoint[];
+    /** 分组卡片展开后的 UUID 顺序：原生点位（SL651 为功能码）与派生值混排。 */
+    pointOrder?: string[];
     pointVisibility?: Record<string, boolean>;
     /** 定时读取/边缘上报间隔（秒），默认 1 */
     readInterval?: number;
@@ -242,7 +254,7 @@ export interface SL651DictConfig {
 export interface SL651Element {
     id: string;
     name: string;
-    /** 分组名称（用于配置页按卡片分组展示） */
+    /** 要素分组名称；独立于功能码主卡片分组。 */
     group?: string;
     guideHex: string;
     positionMode?: 'GUIDE' | 'OFFSET';
@@ -315,7 +327,7 @@ export interface ModbusRegister {
     id: string;
     /** 寄存器名称 */
     name: string;
-    /** 分组名称（用于配置页按卡片分组展示） */
+    /** 分组名称；支持组内混排与跨组拖动。 */
     group?: string;
     /** 寄存器类型 */
     registerType: ModbusRegisterType;
@@ -380,7 +392,7 @@ export type S7AreaDataType =
 export interface S7Area {
     id: string;
     name: string;
-    /** 分组名称（用于配置页按卡片分组展示） */
+    /** 分组名称；支持组内混排与跨组拖动。 */
     group?: string;
     area: S7AreaType;
     dataType?: S7AreaDataType;

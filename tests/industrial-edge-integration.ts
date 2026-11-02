@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001', admin = '00000000-0000-7000-8000-000000000002';
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -63,6 +64,7 @@ async function enqueueDatabaseCommand(deviceId: string, protocol: string, nodeId
     return {commandId,deadlineMs,wire};
 }
 const node=crypto.randomUUID(),identity=imei();let socket:WebSocket|undefined;
+const subscriptions: SnapshotSubscription[] = [];
 try {
     await until(async () => (await fetch(apiBase + '/internal/health/ready')).status === 200,
         'fixture workers are not ready');
@@ -71,7 +73,7 @@ try {
     const helloDatabaseClockBefore=await databaseClockMilliseconds();
     let helloDatabaseTimeMs:bigint|undefined;
     let sequence=1n,epoch=0n;const received = new Map<number,Buffer[]>();
-    const envelope=(tag:number,payload:Buffer)=>Buffer.concat([field(1,6),field(2,bytes(crypto.randomUUID())),field(3,bytes(node)),field(4,bytes(platform)),field(5,epoch),field(6,Date.now()),field(8,sequence++),field(tag,payload)]);
+    const envelope=(tag:number,payload:Buffer,messageId=crypto.randomUUID())=>Buffer.concat([field(1,6),field(2,bytes(messageId)),field(3,bytes(node)),field(4,bytes(platform)),field(5,epoch),field(6,Date.now()),field(8,sequence++),field(tag,payload)]);
     let nextHeartbeatNonce=BigInt(Date.now())+17n;
     const sendHeartbeat=()=>socket!.send(envelope(24,field(26,nextHeartbeatNonce++)));
     socket=new WebSocket(apiBase.replace('http:','ws:')+'/edge/v1/connect');socket.binaryType='arraybuffer';
@@ -118,6 +120,9 @@ try {
         const endpoint={transport:'tcp',interface:'lo',mode:'TCP Client',ip:'127.0.0.1',port:5001+(number-4)};
         await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by) VALUES(${link},${name},${protocol},${endpoint}::jsonb,'enabled','edge',${node},${admin})`;
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${name},${link},${model.id},${{device_code:'000000123456',remote_control:true}}::jsonb,${admin})`;
+        // SQL fixtures bypass device APIs; a protocol save is the real latest-projection trigger
+        // for the device whose realtime SSE is asserted below.
+        if(protocol==='MC')await request(`/v1/protocol/configs/${model.id}`,{config},'PUT');
         await request(`/v1/device/${device}/debug`,{enabled:true},'PUT');
         let deviceConfig:Map<number,bigint|Buffer>|undefined,pointConfig:Map<number,bigint|Buffer>|undefined;
         let deviceRevision:bigint|undefined,pointRevision:bigint|undefined,commit:Map<number,bigint|Buffer>|undefined;
@@ -161,20 +166,85 @@ try {
             FROM command_attempt WHERE operation_id=${operationId}`;
         assert.equal(command.get(8),BigInt(persistedDeadline.deadline_ms),'wire deadline must equal the persisted attempt deadline');
         if(protocol==='MC'){
-            const commandResult=(state:number,ackMissing:boolean,message:string)=>Buffer.concat([
-                field(1,bytes(operationId)),field(2,state),field(3,message),
-                field(5,ackMissing?1:0),field(6,Date.now()),field(7,bytes(device)),
+            const stream = await openSnapshotSubscription(`/v1/device/events?commandIds=${operationId}`, token);
+            subscriptions.push(stream);
+            const nextRealtime = async (value: string) => {
+                for (;;) {
+                    const event = await stream.next();
+                    assert.notEqual(event.event, 'error', event.data);
+                    if (event.event !== 'realtime') continue;
+                    const payload = JSON.parse(event.data);
+                    const rows = payload.data?.list ?? payload.delta?.upsert ?? [];
+                    const row = rows.find((item: {id: string}) => item.id === device);
+                    if (row?.elements?.some((item: {id: string; value: string}) => item.id === point && item.value === value)) return;
+                }
+            };
+            await nextRealtime('42');
+            const commandResult=(state:number,ackMissing:boolean,message:string,actual?:number,completedAt=Date.now(),id=operationId)=>Buffer.concat([
+                field(1,bytes(id)),field(2,state),field(3,message),
+                ...(actual === undefined ? [] : [field(4,Buffer.concat([
+                    field(1,point),field(2,'edge point'),field(3,'kWh'),
+                    field(4,Buffer.concat([field(1,3),field(4,actual)])),
+                ]))]),
+                field(5,ackMissing?1:0),field(6,completedAt),field(7,bytes(device)),
             ]);
             socket.send(envelope(52,commandResult(5,true,'write response was lost')));
             await until(async()=> (await db`SELECT status FROM command_operation WHERE id=${operationId}`)[0]?.status==='UNKNOWN',
                 'lost write ACK was persisted as definite rejection instead of UNKNOWN');
-            socket.send(envelope(52,commandResult(3,false,'readback verified')));
+            socket.send(envelope(52,commandResult(3,false,'readback verified',13)));
             await until(async()=> (await db`SELECT status FROM command_operation WHERE id=${operationId}`)[0]?.status==='SUCCEEDED',
                 'late verified success failed to resolve UNKNOWN');
+            await nextRealtime('13');
+            await until(async()=> (await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${point}->>'value'='13'`).length>0,
+                'successful actual readback was not persisted as telemetry');
             socket.send(envelope(52,commandResult(5,true,'late ambiguous disconnect')));
             await Bun.sleep(100);
             assert.equal((await db`SELECT status FROM command_operation WHERE id=${operationId}`)[0]?.status,'SUCCEEDED',
                 'late ambiguous result overwrote verified success');
+            assert.equal(JSON.parse(await redis.send('HGET',[`iot:v2:device:${device}:latest`,point]) as string).value,'13',
+                'a result without an actual reading erased the last readback');
+            for (const [state,expectedStatus,actual] of [[4,'READBACK_MISMATCH',7],[8,'FAILED',9]] as const) {
+                const response = await request(`/v1/device/${device}/commands`,{
+                    idempotency_key:crypto.randomUUID(),elements:[{elementId:point,value:'13'}],
+                });
+                const id = response.data.command_ids[0];
+                await until(async()=> (received.get(50) ?? []).some(payload => (decode(payload).get(1) as Buffer)?.equals(bytes(id))),
+                    `${expectedStatus} command was not delivered`);
+                socket.send(envelope(52,commandResult(state,false,'device outcome',actual,Date.now(),id)));
+                await nextRealtime(String(actual));
+                await until(async()=> (await db`SELECT status FROM command_operation WHERE id=${id}`)[0]?.status===expectedStatus,
+                    `${expectedStatus} was not persisted`);
+                await until(async()=> (await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${point}->>'value'=${String(actual)}`).length>0,
+                    `${expectedStatus} actual readback did not reach history`);
+            }
+            // A replay carries its original observation time, not its later arrival time.
+            const oldResult = commandResult(3,false,'late readback',5,Number(helloDatabaseTimeMs));
+            const oldId = crypto.randomUUID();
+            socket.send(envelope(52,oldResult,oldId));
+            await until(async()=> (await db`SELECT 1 FROM device_data WHERE device_id=${device} AND id=${oldId}`).length>0,
+                'late actual readback was not retained in history');
+            await until(async()=> Number(await redis.send('XLEN',['iot:v3:telemetry:latest']))===0,
+                'late readback latest consumer did not finish');
+            assert.equal(JSON.parse(await redis.send('HGET',[`iot:v2:device:${device}:latest`,point]) as string).value,'9',
+                'late readback overwrote a newer actual value');
+            socket.send(envelope(52,oldResult,oldId));
+            await Bun.sleep(100);
+            assert.equal((await db`SELECT count(*)::int AS count FROM device_data WHERE device_id=${device} AND id=${oldId}`)[0].count,1,
+                'replayed command envelope duplicated readback history');
+            const unrelated=crypto.randomUUID(),filteredId=crypto.randomUUID();
+            socket.send(envelope(52,Buffer.concat([
+                commandResult(3,false,'verified command with an unrelated value',11),
+                field(4,Buffer.concat([field(1,unrelated),field(4,Buffer.concat([field(1,3),field(4,999)]))])),
+            ]),filteredId));
+            await nextRealtime('11');
+            await until(async()=> (await db`SELECT 1 FROM device_data WHERE id=${filteredId}`).length>0,
+                'filtered readback did not reach history');
+            assert.equal((await db`SELECT data->'values' ? ${unrelated} AS polluted FROM device_data WHERE id=${filteredId}`)[0].polluted,false,
+                'unrelated actual point polluted command readback history');
+            assert.equal(await redis.send('HGET',[`iot:v2:device:${device}:latest`,unrelated]),null,
+                'unrelated actual point polluted latest');
+            await stream.close();
+            console.log('PASS COMMAND_RESULT actual readings reach history and realtime SSE for success, mismatch and failure; absent/late/replayed results preserve latest');
             const persisted=await enqueueDatabaseCommand(device,protocol,node);
             received.clear();
             sendHeartbeat();
@@ -326,4 +396,10 @@ try {
     console.log('PASS persisted command deadline milliseconds, one-time send claim and 0.3.44-compatible wire behavior');
     socket.send(recoveryEnvelope(26,Buffer.alloc(0)));
     await until(async()=> (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->'protocols'='[]'::jsonb`).length>0,'legacy capability did not clear new protocols');
-} finally {socket?.close();await redis.send('DEL',[`iot:edge:auth:${identity}`]);redis.close();await db.close();}
+} finally {
+    for (const stream of subscriptions) await stream.close();
+    socket?.close();
+    await redis.send('DEL',[`iot:edge:auth:${identity}`]);
+    redis.close();
+    await db.close();
+}

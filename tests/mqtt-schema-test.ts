@@ -7,6 +7,7 @@ import {
     mqttCommandPoints,
     mqttConfigSchema,
     mqttTemplateDraft,
+    parseProtocolImport,
 } from '../web/pages/protocol/protocol.schema';
 import type { MqttTemplateDraft } from '../web/pages/protocol/protocol.types';
 import { saveLinkSchema } from '../web/pages/link/link.schema';
@@ -243,6 +244,35 @@ function templateDraft(overrides: Partial<MqttTemplateDraft> = {}): MqttTemplate
     };
 }
 
+test('MQTT point groups survive parsing, template editing and import for single and multiple reports', () => {
+    for (const group of [undefined, '', '   ', '  车间一  ']) {
+        const groupedPoint = { ...point, ...(group === undefined ? {} : { group }) };
+        expect(mqttConfigSchema.parse({ ...config, points: [groupedPoint] }).points)
+            .toEqual([groupedPoint]);
+        const draft = templateDraft({ points: [groupedPoint] });
+        const reports = [
+            { id: crypto.randomUUID(), name: '温度', topic: draft.topic, qos: draft.qos, reportTemplate: draft.reportTemplate },
+            { id: crypto.randomUUID(), name: '状态', topic: 'devices/{param:serial}/state', qos: draft.qos, reportTemplate: '{"value":"$point:温度"}' },
+        ];
+        for (const input of [draft, { ...draft, reports }]) {
+            const compiled = compileMqttTemplate(input);
+            expect(compiled.points[0].group).toBe(group?.trim() || undefined);
+            const edited = mqttTemplateDraft(compiled);
+            expect(edited.points).toEqual(compiled.points);
+            expect(compileMqttTemplate(edited)).toEqual(compiled);
+            const [imported] = parseProtocolImport(
+                JSON.stringify([{ name: 'MQTT 分组', protocol: 'MQTT', config: compiled }]),
+                'MQTT'
+            );
+            expect(imported.config.points).toEqual(compiled.points);
+            expect(compileMqttTemplate({
+                ...edited,
+                points: edited.points.map((point) => ({ ...point, group: '' })),
+            }).points[0].group).toBeUndefined();
+        }
+    }
+});
+
 test('MQTT template compilation escapes paths, preserves constants and supports fixed arrays', () => {
     const reportTemplate = JSON.stringify({
         'a/b': { 'x~y': ['$point:温度', 42, true, null, 'cost $5'] },
@@ -263,6 +293,7 @@ test('MQTT template compilation escapes paths, preserves constants and supports 
 test('MQTT properties retain their IDs and metadata when message bindings move or names change explicitly', () => {
     const metadata = {
         ...point,
+        group: '车间一',
         unit: '℃',
         enumValues: [{ input: 'on', output: '1' }],
     };
@@ -522,13 +553,36 @@ test('MQTT named commands validate user fields and reject built-in aggregate var
 test('MQTT editing retains shared derived calculations and visibility', () => {
     const derived = {
         id: crypto.randomUUID(), name: '换算温度', kind: 'expression' as const,
+        group: '温度统计',
         valueType: 'number' as const, expression: 'x * 0.1 - 1',
         inputs: [{alias:'x',pointId:point.id}], unitMode:'fixed' as const,
         unit:'℃',maxAgeSeconds:300,visible:true,
     };
-    const compiled = compileMqttTemplate({...templateDraft(),derivedPoints:[derived],pointVisibility:{[point.id]:false}});
+    const pointOrder = [derived.id, point.id];
+    const compiled = compileMqttTemplate({...templateDraft(),derivedPoints:[derived],pointVisibility:{[point.id]:false},pointOrder});
     expect(compiled.derivedPoints).toEqual([derived]);
+    expect(compiled.pointOrder).toEqual(pointOrder);
     expect(compileMqttTemplate(mqttTemplateDraft(compiled))).toEqual(compiled);
+    const [imported] = parseProtocolImport(JSON.stringify([{
+        name: '派生值分组', protocol: 'MQTT', config: compiled,
+    }]), 'MQTT');
+    expect(imported.config.derivedPoints).toEqual([derived]);
+    expect(imported.config.pointOrder).toEqual(pointOrder);
+    const multiple = compileMqttTemplate({
+        ...mqttTemplateDraft(compiled),
+        reports: [
+            { id: crypto.randomUUID(), name: '上报', topic: compiled.topic, qos: compiled.qos, reportTemplate: '{"temperature":"$point:温度"}' },
+        ],
+    });
+    expect(multiple.pointOrder).toEqual(pointOrder);
+    expect(compileMqttTemplate(mqttTemplateDraft(multiple))).toEqual(multiple);
+    const cleared = compileMqttTemplate({
+        ...mqttTemplateDraft(compiled),
+        derivedPoints: [{ ...derived, group: '  ' }],
+    });
+    expect(cleared.derivedPoints?.[0].group).toBeUndefined();
+    expect(compileMqttTemplate(mqttTemplateDraft(cleared)).derivedPoints?.[0].group)
+        .toBeUndefined();
     for (const conversion of [{scale:1},{offset:0},{scale:0.1,offset:-1}]) {
         expect(mqttConfigSchema.safeParse({...config,points:[{...point,...conversion}]}).success).toBe(false);
     }

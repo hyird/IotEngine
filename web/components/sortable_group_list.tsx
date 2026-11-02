@@ -1,267 +1,385 @@
 import { HolderOutlined } from '@ant-design/icons';
-import type { DragEndEvent } from '@dnd-kit/core';
-import { closestCenter, DndContext, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
 import {
-    arrayMove,
-    rectSortingStrategy,
-    SortableContext,
-    useSortable,
-    verticalListSortingStrategy,
-} from '@dnd-kit/sortable';
+    type Collision,
+    type CollisionDetection,
+    closestCenter,
+    DndContext,
+    type DraggableAttributes,
+    type DraggableSyntheticListeners,
+    type DragEndEvent,
+    type KeyboardCoordinateGetter,
+    KeyboardSensor,
+    PointerSensor,
+    pointerWithin,
+    type UniqueIdentifier,
+    useSensor,
+    useSensors,
+} from '@dnd-kit/core';
+import { arrayMove, SortableContext, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Button, Flex, Space } from 'antd';
-import type { CSSProperties, ReactNode } from 'react';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
-import { VirtualGrid, VirtualStack } from '@/components/virtual_grid';
+import { App, Button, Empty, Flex, Space, Tag } from 'antd';
+import type { ReactNode } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { orderPoints } from '@/utils/point_order';
 
-/** 数据变化后保留用户拖出的顺序：删除已不存在的键，新键追加到末尾。 */
-const reconcileOrder = (previousOrder: string[], currentKeys: string[]) => {
-    if (currentKeys.length === 0) return [];
-    if (previousOrder.length === 0) return currentKeys;
-    const currentKeySet = new Set(currentKeys);
-    const filtered = previousOrder.filter((key) => currentKeySet.has(key));
-    if (filtered.length === 0) return currentKeys;
-    const filteredSet = new Set(filtered);
-    const nextOrder = [...filtered, ...currentKeys.filter((key) => !filteredSet.has(key))];
-    const unchanged =
-        previousOrder.length === nextOrder.length &&
-        previousOrder.every((key, index) => key === nextOrder[index]);
-    return unchanged ? previousOrder : nextOrder;
-};
-
-/** 按给定键顺序排序；不在顺序中的条目保持原相对位置排在后面。 */
-const sortByOrder = <T,>(items: T[], orderedKeys: string[], getKey: (item: T) => string): T[] => {
-    const orderIndex = new Map(orderedKeys.map((key, index) => [key, index]));
-    const originalIndex = new Map(items.map((item, index) => [getKey(item), index]));
-    return [...items].sort((left, right) => {
-        const leftOrder = orderIndex.get(getKey(left));
-        const rightOrder = orderIndex.get(getKey(right));
-        if (leftOrder !== undefined && rightOrder !== undefined) return leftOrder - rightOrder;
-        if (leftOrder !== undefined) return -1;
-        if (rightOrder !== undefined) return 1;
-        return (originalIndex.get(getKey(left)) ?? 0) - (originalIndex.get(getKey(right)) ?? 0);
-    });
-};
-
-/** 维护可拖拽排序的键顺序，拖拽结束后回调新的完整顺序。 */
-function useSortableOrder(currentKeys: string[], onOrderChange?: (nextOrder: string[]) => void) {
-    const [order, setOrder] = useState<string[]>(currentKeys);
-    useEffect(() => {
-        setOrder((previousOrder) => reconcileOrder(previousOrder, currentKeys));
-    }, [currentKeys]);
-    const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
-    const handleDragEnd = useCallback(
-        ({ active, over }: DragEndEvent) => {
-            if (!over || active.id === over.id) return;
-            const activeIndex = order.indexOf(String(active.id));
-            const overIndex = order.indexOf(String(over.id));
-            if (activeIndex < 0 || overIndex < 0) return;
-            const nextOrder = arrayMove(order, activeIndex, overIndex);
-            setOrder(nextOrder);
-            onOrderChange?.(nextOrder);
-        },
-        [onOrderChange, order]
-    );
-    return { order, sensors, handleDragEnd };
+interface SortableItem {
+    id: string;
+    group?: string;
 }
 
-function useSortableFrameStyle(id: string, disabled: boolean, style?: CSSProperties) {
-    const sortable = useSortable({ id, disabled });
-    const frameStyle: CSSProperties = {
-        transform: CSS.Transform.toString(sortable.transform),
-        transition: sortable.transition || undefined,
-        opacity: sortable.isDragging ? 0.75 : 1,
-        zIndex: sortable.isDragging ? 1 : undefined,
-        ...style,
-    };
-    const dragHandle = (
+interface GroupSection<T> {
+    /** 数字 ID 与业务字符串 ID 分属不同类型，不会冲突。 */
+    id: number;
+    name: string;
+    items: T[];
+}
+
+interface SortableGroupListProps<T extends SortableItem> {
+    items: readonly T[];
+    renderItem: (item: T, dragHandle: ReactNode, index: number) => ReactNode;
+    /** 卡片最小宽度（px），列数随容器宽度变化。 */
+    minItemWidth: number;
+    grouped?: boolean;
+    disabled?: boolean;
+    empty?: ReactNode;
+    /** 分组标题右侧的统计标签。 */
+    groupMeta?: (items: T[]) => ReactNode;
+    sectionClassName?: string;
+    onReorder: (items: T[]) => Promise<unknown>;
+}
+
+const groupName = (item: SortableItem) => item.group?.trim() ?? '';
+
+interface DragHandleProps {
+    attributes: DraggableAttributes;
+    listeners: DraggableSyntheticListeners;
+    setActivatorNodeRef: (element: HTMLElement | null) => void;
+    disabled: boolean;
+}
+
+function DragHandle({ attributes, listeners, setActivatorNodeRef, disabled }: DragHandleProps) {
+    return (
         <Button
+            ref={setActivatorNodeRef}
             type="text"
             size="small"
             icon={<HolderOutlined />}
             disabled={disabled}
-            aria-label="拖拽排序"
-            title="拖拽排序"
+            aria-label="拖动排序"
+            title="拖动排序；也可按空格选中、方向键移动、空格确认，Escape 取消"
             className="!cursor-grab active:!cursor-grabbing"
             style={{ touchAction: 'none' }}
-            {...sortable.attributes}
-            {...sortable.listeners}
+            {...attributes}
+            {...listeners}
         />
     );
-    return { setNodeRef: sortable.setNodeRef, frameStyle, dragHandle };
 }
 
-interface SortableGroupSectionFrameProps {
-    id: string;
-    title: ReactNode;
-    description?: ReactNode;
-    meta?: ReactNode;
-    actions?: ReactNode;
-    children: ReactNode;
-    disabled?: boolean;
-    className?: string;
-    bodyClassName?: string;
-    style?: CSSProperties;
-}
-
-/** 可拖拽分组的外框：标题、统计、操作和拖拽手柄。 */
-export const SortableGroupSectionFrame = memo(
-    ({
-        id,
-        title,
-        description,
-        meta,
-        actions,
-        children,
-        disabled = false,
-        className,
-        bodyClassName,
-        style,
-    }: SortableGroupSectionFrameProps) => {
-        const { setNodeRef, frameStyle, dragHandle } = useSortableFrameStyle(id, disabled, style);
-        return (
-            <section ref={setNodeRef} className={className} style={frameStyle}>
-                <Flex justify="space-between" align="center" gap={12} wrap className="mb-3">
-                    <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-800">{title}</div>
-                        {description ? (
-                            <div className="mt-1 text-xs text-slate-500">{description}</div>
-                        ) : null}
-                    </div>
-                    <Space size={6} wrap>
-                        {meta}
-                        {actions}
-                        {dragHandle}
-                    </Space>
-                </Flex>
-                <div className={bodyClassName}>{children}</div>
-            </section>
-        );
-    }
-);
-
-interface SortableGroupItemFrameProps {
-    id: string;
-    children: (dragHandle: ReactNode) => ReactNode;
-    disabled?: boolean;
-    className?: string;
-    style?: CSSProperties;
-}
-
-/** 可拖拽条目外框，拖拽手柄交给调用方放入卡片内。 */
-export const SortableGroupItemFrame = memo(
-    ({ id, children, disabled = false, className, style }: SortableGroupItemFrameProps) => {
-        const { setNodeRef, frameStyle, dragHandle } = useSortableFrameStyle(id, disabled, style);
-        return (
-            <div ref={setNodeRef} className={className} style={frameStyle}>
-                {children(dragHandle)}
-            </div>
-        );
-    }
-);
-
-const getSectionKey = (section: { key: string }) => section.key;
-
-interface SortableGroupSectionListProps<T extends { key: string }> {
-    sections: T[];
-    children: (section: T) => ReactNode;
-    empty?: ReactNode;
-    className?: string;
-    disabled?: boolean;
-    onOrderChange?: (nextOrder: string[]) => void;
-}
-
-/** 纵向虚拟渲染、可拖拽调整顺序的分组列表。 */
-export function SortableGroupSectionList<T extends { key: string }>({
-    sections,
-    children,
-    empty,
-    className,
-    disabled = false,
-    onOrderChange,
-}: SortableGroupSectionListProps<T>) {
-    const currentKeys = useMemo(() => sections.map(getSectionKey), [sections]);
-    const { order, sensors, handleDragEnd } = useSortableOrder(currentKeys, onOrderChange);
-    const orderedSections = useMemo(
-        () => sortByOrder(sections, order, getSectionKey),
-        [sections, order]
+function SortableItemFrame<T extends SortableItem>({
+    item,
+    index,
+    disabled,
+    renderItem,
+}: {
+    item: T;
+    index: number;
+    disabled: boolean;
+    renderItem: SortableGroupListProps<T>['renderItem'];
+}) {
+    const handle = useSortable({ id: item.id, disabled });
+    return (
+        <div
+            ref={handle.setNodeRef}
+            data-point-id={item.id}
+            className="h-full min-w-0"
+            style={{
+                transform: CSS.Translate.toString(handle.transform),
+                transition: handle.transition,
+                position: 'relative',
+                zIndex: handle.isDragging ? 2 : undefined,
+                opacity: handle.isDragging ? 0.75 : undefined,
+            }}
+        >
+            {renderItem(
+                item,
+                <DragHandle
+                    attributes={handle.attributes}
+                    listeners={handle.listeners}
+                    setActivatorNodeRef={handle.setActivatorNodeRef}
+                    disabled={disabled}
+                />,
+                index
+            )}
+        </div>
     );
-    if (orderedSections.length === 0) return empty ?? null;
+}
+
+function ItemGrid({ minItemWidth, children }: { minItemWidth: number; children: ReactNode }) {
+    return (
+        <div
+            className="grid gap-3"
+            style={{
+                gridTemplateColumns: `repeat(auto-fill, minmax(min(${minItemWidth}px, 100%), 1fr))`,
+            }}
+        >
+            {children}
+        </div>
+    );
+}
+
+function GroupSectionFrame<T>({
+    section,
+    disabled,
+    className,
+    meta,
+    children,
+}: {
+    section: GroupSection<T>;
+    disabled: boolean;
+    className: string;
+    meta?: ReactNode;
+    children: ReactNode;
+}) {
+    // 未分组只作为投放目标，不参与分组之间的排序。
+    const handle = useSortable({ id: section.id, disabled });
+    return (
+        <section
+            ref={handle.setNodeRef}
+            data-card-group={section.name}
+            data-group-name={section.name}
+            className={className}
+            style={{
+                transform: CSS.Translate.toString(handle.transform),
+                transition: handle.transition,
+                position: 'relative',
+                zIndex: handle.isDragging ? 2 : undefined,
+                outline: handle.isOver ? '2px dashed var(--ant-color-primary)' : undefined,
+            }}
+        >
+            <Flex justify="space-between" align="center" gap={12} wrap>
+                <div className="min-w-0 text-sm font-semibold text-slate-800">
+                    {section.name || '未分组'}
+                </div>
+                <Space size={6} wrap>
+                    <Tag color="blue">{section.items.length} 个</Tag>
+                    {meta}
+                    {section.name && (
+                        <DragHandle
+                            attributes={handle.attributes}
+                            listeners={handle.listeners}
+                            setActivatorNodeRef={handle.setActivatorNodeRef}
+                            disabled={disabled}
+                        />
+                    )}
+                </Space>
+            </Flex>
+            <div className="mt-4">
+                {section.items.length ? (
+                    children
+                ) : (
+                    <div className="rounded-xl border border-dashed border-slate-300 py-4 text-center text-xs text-slate-400">
+                        拖到此处移出分组
+                    </div>
+                )}
+            </div>
+        </section>
+    );
+}
+
+/**
+ * 受控的可拖拽卡片列表：分组内排序、跨组移动和分组排序都只在保存成功后生效，
+ * 失败或取消时保持原有顺序与分组。
+ */
+export function SortableGroupList<T extends SortableItem>({
+    items,
+    renderItem,
+    minItemWidth,
+    grouped = false,
+    disabled = false,
+    empty,
+    groupMeta,
+    sectionClassName = 'rounded-2xl border border-slate-200 bg-slate-50/70 p-4',
+    onReorder,
+}: SortableGroupListProps<T>) {
+    const { message } = App.useApp();
+    const [saving, setSaving] = useState(false);
+    const savingRef = useRef(false);
+    // 空的“未分组”只在拖动卡片时作为投放目标出现，平时不占位。
+    const [draggingItem, setDraggingItem] = useState(false);
+    const locked = disabled || saving;
+    const layout = useMemo(() => {
+        const indices = new Map(items.map((item, index) => [item.id, index]));
+        const ordered = grouped ? orderPoints(items) : [...items];
+        const sections = new Map<string, GroupSection<T>>();
+        for (const item of ordered) {
+            const name = grouped ? groupName(item) : '';
+            let section = sections.get(name);
+            if (!section) {
+                section = { id: sections.size, name, items: [] };
+                sections.set(name, section);
+            }
+            section.items.push(item);
+        }
+        if (grouped && sections.size > 0 && !sections.has('')) {
+            sections.set('', { id: sections.size, name: '', items: [] });
+        }
+        const groupOf = new Map<UniqueIdentifier, string>();
+        for (const section of sections.values()) {
+            groupOf.set(section.id, section.name);
+            for (const item of section.items) groupOf.set(item.id, section.name);
+        }
+        return { indices, ordered, sections: [...sections.values()], groupOf };
+    }, [items, grouped]);
+
+    const isGroupId = (id: UniqueIdentifier) => typeof id === 'number';
+    const collisionDetection: CollisionDetection = (args) => {
+        const draggingGroup = isGroupId(args.active.id);
+        const droppableContainers = draggingGroup
+            ? args.droppableContainers.filter((container) => isGroupId(container.id))
+            : args.droppableContainers;
+        const scoped = { ...args, droppableContainers };
+        const hits: Collision[] = args.pointerCoordinates ? pointerWithin(scoped) : [];
+        // 卡片优先于其所在分组，命中卡片时插到该卡片位置。
+        const itemHits = hits.filter((hit) => !isGroupId(hit.id));
+        if (!draggingGroup && itemHits.length) return itemHits;
+        return hits.length ? hits : closestCenter(scoped);
+    };
+    const keyboardCoordinates: KeyboardCoordinateGetter = (event, args) => {
+        const direction = ['ArrowDown', 'ArrowRight'].includes(event.code)
+            ? 1
+            : ['ArrowUp', 'ArrowLeft'].includes(event.code)
+              ? -1
+              : 0;
+        if (!direction) return;
+        event.preventDefault();
+        const { active, over, collisionRect, droppableRects, droppableContainers } = args.context;
+        if (!active || !collisionRect) return;
+        const targets: UniqueIdentifier[] = isGroupId(active.id)
+            ? layout.sections.filter((section) => section.name).map((section) => section.id)
+            : layout.sections.flatMap((section) => [
+                  ...(grouped ? [section.id] : []),
+                  ...section.items.map((item) => item.id),
+              ]);
+        const current = targets.indexOf(over?.id ?? active.id);
+        for (
+            let index = current + direction;
+            index >= 0 && index < targets.length;
+            index += direction
+        ) {
+            const id = targets[index];
+            const rect = droppableRects.get(id);
+            if (!droppableContainers.get(id) || !rect) continue;
+            return {
+                x: rect.left + (rect.width - collisionRect.width) / 2,
+                y: isGroupId(id) ? rect.top : rect.top + (rect.height - collisionRect.height) / 2,
+            };
+        }
+    };
+    const sensors = useSensors(
+        useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+        useSensor(KeyboardSensor, { coordinateGetter: keyboardCoordinates })
+    );
+
+    const nextOrder = (activeId: UniqueIdentifier, overId: UniqueIdentifier): T[] | undefined => {
+        const target = layout.groupOf.get(overId);
+        if (target === undefined) return;
+        if (isGroupId(activeId)) {
+            const from = layout.sections.findIndex((section) => section.id === activeId);
+            const to = layout.sections.findIndex((section) => section.name === target);
+            if (from < 0 || to < 0 || from === to) return;
+            return arrayMove(layout.sections, from, to).flatMap((section) => section.items);
+        }
+        const from = layout.ordered.findIndex((item) => item.id === activeId);
+        if (from < 0) return;
+        const source = layout.ordered[from];
+        const overIndex = layout.ordered.findIndex((item) => item.id === overId);
+        if (!grouped || groupName(source) === target) {
+            if (overIndex < 0 || overIndex === from) return;
+            return arrayMove(layout.ordered, from, overIndex);
+        }
+        const rest = layout.ordered.filter((item) => item.id !== activeId);
+        let insertion = rest.findIndex((item) => item.id === overId);
+        if (insertion < 0) {
+            // 投放到分组本身时追加到该组末尾；空分组（未分组）追加到列表末尾。
+            insertion = rest.length;
+            rest.forEach((item, index) => {
+                if (groupName(item) === target) insertion = index + 1;
+            });
+        }
+        rest.splice(insertion, 0, {
+            ...source,
+            group: target,
+        });
+        return orderPoints(rest);
+    };
+
+    const reorder = async ({ active, over }: DragEndEvent) => {
+        if (disabled || savingRef.current || !over || active.id === over.id) return;
+        const next = nextOrder(active.id, over.id);
+        if (!next) return;
+        savingRef.current = true;
+        setSaving(true);
+        try {
+            await onReorder(next);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : '排序保存失败，请重试');
+        } finally {
+            savingRef.current = false;
+            setSaving(false);
+        }
+    };
+
+    if (items.length === 0) return <>{empty ?? <Empty description="暂无配置项" />}</>;
+    const renderGrid = (sectionItems: T[]) => (
+        <ItemGrid minItemWidth={minItemWidth}>
+            {sectionItems.map((item) => (
+                <SortableItemFrame
+                    key={item.id}
+                    item={item}
+                    index={layout.indices.get(item.id) ?? 0}
+                    disabled={locked}
+                    renderItem={renderItem}
+                />
+            ))}
+        </ItemGrid>
+    );
     return (
         <DndContext
             sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragEnd={disabled ? undefined : handleDragEnd}
+            collisionDetection={collisionDetection}
+            onDragStart={({ active }) => setDraggingItem(!isGroupId(active.id))}
+            onDragCancel={() => setDraggingItem(false)}
+            onDragEnd={(event) => {
+                setDraggingItem(false);
+                void reorder(event);
+            }}
         >
             <SortableContext
-                items={orderedSections.map(getSectionKey)}
-                strategy={verticalListSortingStrategy}
+                items={[
+                    ...(grouped ? layout.sections.map((section) => section.id) : []),
+                    ...layout.ordered.map((item) => item.id),
+                ]}
+                strategy={() => null}
             >
-                <VirtualStack
-                    items={orderedSections}
-                    getItemKey={getSectionKey}
-                    className={className ?? 'w-full'}
-                    estimateSize={420}
-                    gap={24}
-                >
-                    {children}
-                </VirtualStack>
-            </SortableContext>
-        </DndContext>
-    );
-}
-
-const getItemId = (item: { id: string }) => item.id;
-
-interface SortableGroupItemListProps<T extends { id: string }> {
-    items: T[];
-    children: (item: T, dragHandle: ReactNode) => ReactNode;
-    empty?: ReactNode;
-    /** 卡片最小宽度（px），列数随容器宽度变化。 */
-    minItemWidth: number;
-    disabled?: boolean;
-    onOrderChange?: (nextOrder: string[]) => void;
-}
-
-/** 按行虚拟渲染、可拖拽调整顺序的卡片网格。 */
-export function SortableGroupItemList<T extends { id: string }>({
-    items,
-    children,
-    empty,
-    minItemWidth,
-    disabled = false,
-    onOrderChange,
-}: SortableGroupItemListProps<T>) {
-    const currentIds = useMemo(() => items.map(getItemId), [items]);
-    const { order, sensors, handleDragEnd } = useSortableOrder(currentIds, onOrderChange);
-    const orderedItems = useMemo(() => sortByOrder(items, order, getItemId), [items, order]);
-    if (orderedItems.length === 0) return empty ?? null;
-    return (
-        <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragEnd={disabled ? undefined : handleDragEnd}
-        >
-            <SortableContext items={orderedItems.map(getItemId)} strategy={rectSortingStrategy}>
-                <VirtualGrid
-                    items={orderedItems}
-                    getItemKey={getItemId}
-                    className="w-full"
-                    minItemWidth={minItemWidth}
-                    estimateSize={220}
-                    gap={12}
-                >
-                    {(item) => (
-                        <SortableGroupItemFrame
-                            key={item.id}
-                            id={item.id}
-                            disabled={disabled}
-                            className="h-full"
-                        >
-                            {(dragHandle) => children(item, dragHandle)}
-                        </SortableGroupItemFrame>
-                    )}
-                </VirtualGrid>
+                {grouped ? (
+                    <div className="flex flex-col gap-6" data-sortable-cards>
+                        {layout.sections
+                            .filter((section) => section.items.length > 0 || draggingItem)
+                            .map((section) => (
+                                <GroupSectionFrame
+                                    key={section.id}
+                                    section={section}
+                                    disabled={locked}
+                                    className={sectionClassName}
+                                    meta={groupMeta?.(section.items)}
+                                >
+                                    {renderGrid(section.items)}
+                                </GroupSectionFrame>
+                            ))}
+                    </div>
+                ) : (
+                    <div data-sortable-cards>{renderGrid(layout.ordered)}</div>
+                )}
             </SortableContext>
         </DndContext>
     );

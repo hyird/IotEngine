@@ -27,8 +27,7 @@ import {
     Tag,
     Tooltip,
 } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
-import type { CSSProperties, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import {
     forwardRef,
     useCallback,
@@ -41,21 +40,18 @@ import {
 import {
     DerivedPointsEditor,
     type DerivedPointsEditorHandle,
+    type DerivedPointValue,
 } from '@/components/derived_points_editor';
 import { DeviceTypeTree } from '@/components/device_type_tree';
 import { FormModal } from '@/components/form_modal';
 import { JsonEditor } from '@/components/json_editor';
 import { PageContainer } from '@/components/page_container';
 import { PointAccessFields } from '@/components/point_access_fields';
-import {
-    SortableGroupItemList,
-    SortableGroupSectionFrame,
-    SortableGroupSectionList,
-} from '@/components/sortable_group_list';
-import { VirtualStack } from '@/components/virtual_grid';
+import { SortableGroupList } from '@/components/sortable_group_list';
 import { usePermissions } from '@/hooks/use_permission';
 import { derivedPointSchema } from '@/utils/derived_point';
 import { normalizeGroupName } from '@/utils/group_key';
+import { orderPoints } from '@/utils/point_order';
 import { createUuid } from '@/utils/uuid';
 import {
     checkAddressConflict,
@@ -95,8 +91,7 @@ import {
     plcModelOptions,
     protocolDerivedPoints,
     protocolPointOptions,
-    reorderItemsByGroupOrder,
-    reorderItemsWithinGroupOrder,
+    protocolPointRows,
     supportsBitAddress,
     supportsS7Decimals,
     useDlt645PointCreate,
@@ -135,6 +130,105 @@ import type {
     SL651,
     StoragePolicy,
 } from './protocol.types';
+
+type FormListRow = { id: string; key: number; name: number; fieldKey?: number };
+
+interface CardField<T> {
+    /** 为空时作为卡片底部的整行内容。 */
+    label: string;
+    render: (item: T, index: number) => ReactNode;
+    /** 放在卡片标题区的操作。 */
+    action?: boolean;
+}
+
+/** 可编辑草稿项的小卡片：标签纵排，操作与拖拽手柄在标题区。 */
+function FieldCard<T>({
+    item,
+    index,
+    title,
+    fields,
+    dragHandle,
+}: {
+    item: T;
+    index: number;
+    title: ReactNode;
+    fields: CardField<T>[];
+    dragHandle: ReactNode;
+}) {
+    return (
+        <Card
+            size="small"
+            className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+            styles={{ body: { padding: 12 } }}
+            title={title}
+            extra={
+                <Space size={4}>
+                    {fields
+                        .filter((field) => field.action)
+                        .map((field) => (
+                            <span key={field.label}>{field.render(item, index)}</span>
+                        ))}
+                    {dragHandle}
+                </Space>
+            }
+        >
+            <div className="flex flex-col gap-2">
+                {fields
+                    .filter((field) => !field.action)
+                    .map((field) => (
+                        <div key={field.label} className="min-w-0">
+                            {field.label && (
+                                <div className="mb-1 text-xs text-slate-500">{field.label}</div>
+                            )}
+                            {field.render(item, index)}
+                        </div>
+                    ))}
+            </div>
+        </Card>
+    );
+}
+
+/** Form.List 草稿的小卡片：拖动只调整草稿顺序，确认保存后才写入配置。 */
+function FormListCards({
+    fields,
+    move,
+    details,
+    title = (index) => `第 ${index + 1} 项`,
+    disabled,
+}: {
+    fields: { key: number; name: number; fieldKey?: number }[];
+    move: (from: number, to: number) => void;
+    details: CardField<FormListRow>[];
+    title?: (index: number) => ReactNode;
+    disabled?: boolean;
+}) {
+    const { has } = usePermissions();
+    return (
+        <SortableGroupList<FormListRow>
+            items={fields.map((field) => ({ ...field, id: String(field.key) }))}
+            minItemWidth={320}
+            disabled={disabled || !has('iot:protocol:edit')}
+            onReorder={async (next) => {
+                const order = fields.map((field) => field.key);
+                next.forEach((field, to) => {
+                    const from = order.indexOf(field.key);
+                    if (from === to) return;
+                    move(from, to);
+                    order.splice(to, 0, order.splice(from, 1)[0]);
+                });
+            }}
+            renderItem={(row, dragHandle, index) => (
+                <FieldCard
+                    item={row}
+                    index={index}
+                    title={title(index)}
+                    fields={details}
+                    dragHandle={dragHandle}
+                />
+            )}
+        />
+    );
+}
 
 const STORAGE_POLICY_OPTIONS: {
     value: StoragePolicy;
@@ -341,6 +435,208 @@ function useProtocolConfigShell(protocol: Protocol.Type) {
 }
 
 type ProtocolConfigShell = ReturnType<typeof useProtocolConfigShell>;
+interface NativePoint {
+    id: string;
+    name: string;
+    group?: string;
+}
+type PointRow<T extends NativePoint> =
+    | (T & { pointType: 'native' })
+    | (DerivedPointValue & { pointType: 'derived' });
+
+/** 与 Modbus/S7 卡片一致的协议点位小卡片。 */
+function PointCard({
+    name,
+    subtitle,
+    tags,
+    note,
+    actions,
+    dragHandle,
+}: {
+    name: string;
+    subtitle: ReactNode;
+    tags: ReactNode;
+    note?: ReactNode;
+    actions?: ReactNode;
+    dragHandle: ReactNode;
+}) {
+    return (
+        <Card
+            size="small"
+            hoverable
+            className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+            styles={{ body: { padding: 12 } }}
+        >
+            <Flex justify="space-between" gap={12} align="start" className="mb-2">
+                <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-semibold text-slate-800">{name}</div>
+                    <div className="mt-0.5 truncate text-[12px] text-slate-400">{subtitle}</div>
+                </div>
+                <Space size={4} className="shrink-0">
+                    {dragHandle}
+                    {actions}
+                </Space>
+            </Flex>
+            <Space size={6} wrap className="mb-2">
+                {tags}
+            </Space>
+            {note ? <div className="break-all text-xs leading-5 text-slate-500">{note}</div> : null}
+        </Card>
+    );
+}
+
+interface ProtocolPointsCardsProps<T extends NativePoint> {
+    nativePoints: readonly T[];
+    nativeKey: 'registers' | 'areas' | 'funcs' | 'points';
+    shell: ProtocolConfigShell;
+    /** 原生点位的小卡片，拖拽手柄由列表提供。 */
+    renderNative: (point: T, dragHandle: ReactNode) => ReactNode;
+    editDerived: (point: DerivedPointValue) => void;
+    minItemWidth: number;
+    empty: ReactNode;
+    /** 分组标题中原生点位的统计标签，如寄存器类型数量。 */
+    nativeMeta?: (points: T[]) => ReactNode;
+}
+
+const DERIVED_KIND_LABELS: Record<DerivedPointValue['kind'], string> = {
+    expression: '表达式 / 条件',
+    average: '窗口平均值',
+    minimum: '窗口最小值',
+    maximum: '窗口最大值',
+};
+
+/** 原生点位与派生值共用分组卡片，排序、换组和派生值删除走同一次配置保存。 */
+function ProtocolPointsCards<T extends NativePoint>({
+    nativePoints,
+    nativeKey,
+    shell,
+    renderNative,
+    editDerived,
+    minItemWidth,
+    empty,
+    nativeMeta,
+}: ProtocolPointsCardsProps<T>) {
+    const { activeType, canEdit: editable, saveMutation } = shell;
+    const saving = saveMutation.isPending;
+    const derivedPoints = activeType ? protocolDerivedPoints(activeType) : [];
+    const config = activeType?.config as DeviceTypeTimingConfig | undefined;
+    const nativeById = new Map(nativePoints.map((point) => [point.id, point]));
+    const rows = orderPoints<PointRow<T>>(
+        [
+            ...nativePoints.map((point) => ({ ...point, pointType: 'native' as const })),
+            ...derivedPoints.map((point) => ({ ...point, pointType: 'derived' as const })),
+        ],
+        config?.pointOrder
+    );
+    const persist = (next: PointRow<T>[]) => {
+        if (!activeType) throw new Error('设备类型不存在');
+        const native: T[] = [];
+        const derived: DerivedPointValue[] = [];
+        for (const row of next) {
+            if (row.pointType === 'native') {
+                const original = nativeById.get(row.id);
+                if (original) native.push({ ...original, group: row.group || undefined });
+            } else {
+                const { pointType: _, ...point } = row;
+                derived.push({ ...point, group: point.group || undefined });
+            }
+        }
+        return saveMutation.mutateAsync({
+            id: activeType.id,
+            config: {
+                ...activeType.config,
+                [nativeKey]: native,
+                derivedPoints: derived,
+                pointOrder: orderPoints(next).map((point) => point.id),
+            },
+        });
+    };
+    const renderDerived = (point: DerivedPointValue, dragHandle: ReactNode) => (
+        <Card
+            size="small"
+            hoverable
+            className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+            styles={{ body: { padding: 12 } }}
+        >
+            <Flex justify="space-between" gap={12} align="start" className="mb-2">
+                <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-semibold text-slate-800">
+                        {point.name}
+                    </div>
+                    <div className="mt-0.5 text-[12px] text-slate-400">
+                        {DERIVED_KIND_LABELS[point.kind]}
+                    </div>
+                </div>
+                <Space size={4} className="shrink-0">
+                    {dragHandle}
+                    {editable && (
+                        <>
+                            <Button
+                                size="small"
+                                type="link"
+                                disabled={saving}
+                                onClick={() => editDerived(point)}
+                            >
+                                编辑
+                            </Button>
+                            <Popconfirm
+                                title="删除此派生值？引用它的公式也需要修改。"
+                                disabled={saving}
+                                onConfirm={() => persist(rows.filter((row) => row.id !== point.id))}
+                            >
+                                <Button size="small" type="link" danger disabled={saving}>
+                                    删除
+                                </Button>
+                            </Popconfirm>
+                        </>
+                    )}
+                </Space>
+            </Flex>
+            <Space size={4} wrap className="mb-2">
+                <Tag color="purple">派生值</Tag>
+                <Tag>只读</Tag>
+                {point.unitMode === 'conditional' ? (
+                    <Tag color="cyan">条件单位</Tag>
+                ) : (
+                    point.unit && <Tag>{point.unit}</Tag>
+                )}
+                {point.kind !== 'expression' && <Tag>{point.windowSeconds} 秒窗口</Tag>}
+                <Tag>{point.valueType === 'boolean' ? '布尔值' : '数值'}</Tag>
+                {!point.visible && <Tag>隐藏</Tag>}
+            </Space>
+            <div className="break-all text-xs leading-5 text-slate-500">
+                {point.kind === 'expression' ? point.expression : `统计输入：${point.sourceAlias}`}
+            </div>
+        </Card>
+    );
+    return (
+        <SortableGroupList<PointRow<T>>
+            grouped
+            items={rows}
+            minItemWidth={minItemWidth}
+            disabled={!editable || saving}
+            empty={empty}
+            onReorder={persist}
+            groupMeta={(items) => {
+                const native = items.flatMap((row) =>
+                    row.pointType === 'native' ? (nativeById.get(row.id) ?? []) : []
+                );
+                const derivedCount = items.length - native.length;
+                return (
+                    <>
+                        {nativeMeta?.(native)}
+                        {derivedCount > 0 ? <Tag color="purple">派生 {derivedCount}</Tag> : null}
+                    </>
+                );
+            }}
+            renderItem={(row, dragHandle) =>
+                row.pointType === 'native'
+                    ? renderNative(nativeById.get(row.id) ?? row, dragHandle)
+                    : renderDerived(row, dragHandle)
+            }
+        />
+    );
+}
 
 interface ProtocolConfigLayoutProps {
     shell: ProtocolConfigShell;
@@ -349,17 +645,17 @@ interface ProtocolConfigLayoutProps {
     typeSummary: (item: Protocol.Item) => ReactNode;
     onCreateType: () => void;
     onEditType: (item: Protocol.Item) => void;
-    /** 选中设备类型后右侧卡片的标题内容。 */
+    /** 选中设备类型后右侧卡片区的标题内容。 */
     heading: ReactNode;
-    /** 右侧卡片标题区的协议操作，排在“新增派生值”之前。 */
+    /** 卡片区的协议操作，排在“新增派生值”之前。 */
     actions?: ReactNode;
-    /** 选中设备类型后的配置内容；`derivedPoints` 为派生值区域，由协议页决定位置。 */
-    body: (derivedPoints: ReactNode) => ReactNode;
+    /** 卡片区使用同一个派生值编辑入口，不再渲染独立列表。 */
+    body: (editDerived: DerivedPointsEditorHandle['edit']) => ReactNode;
     /** 协议私有弹窗。 */
     children?: ReactNode;
 }
 
-/** 协议配置页外壳：左侧设备类型列表与操作，右侧配置卡片与派生值。 */
+/** 协议配置页外壳：左侧设备类型列表与操作，右侧分组配置卡片。 */
 function ProtocolConfigLayout({
     shell,
     title,
@@ -504,25 +800,38 @@ function ProtocolConfigLayout({
                         {shell.loading ? (
                             <Skeleton active paragraph={{ rows: 6 }} />
                         ) : activeType ? (
-                            body(
+                            <>
+                                {body((point) => derivedEditor.current?.edit(point))}
                                 <DerivedPointsEditor
                                     key={`derived-points:${activeType.id}`}
                                     ref={derivedEditor}
                                     points={derivedPoints}
                                     sourceOptions={sourceOptions}
+                                    groups={protocolPointRows(activeType).map(
+                                        (point) => point.group ?? ''
+                                    )}
                                     editable={canEdit}
                                     saving={saveMutation.isPending}
-                                    onSave={(points) =>
-                                        saveMutation.mutateAsync({
+                                    onSave={(points) => {
+                                        const native = protocolPointRows(activeType);
+                                        const config = activeType.config as DeviceTypeTimingConfig;
+                                        return saveMutation.mutateAsync({
                                             id: activeType.id,
-                                            config: { derivedPoints: points },
-                                        })
-                                    }
+                                            config: {
+                                                ...activeType.config,
+                                                derivedPoints: points,
+                                                pointOrder: orderPoints(
+                                                    [...native, ...points],
+                                                    config.pointOrder
+                                                ).map((point) => point.id),
+                                            },
+                                        });
+                                    }}
                                     validatePoint={derivedPointSchema.safeParse}
                                     validateExpression={validateProtocolExpression}
                                     testExpression={expressionTest.mutateAsync}
                                 />
-                            )
+                            </>
                         ) : (
                             <Empty description="暂无设备类型，请先新增设备类型" />
                         )}
@@ -1241,7 +1550,7 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                     <Form.Item
                         label="分组"
                         name="group"
-                        extra="同一分组的寄存器会在配置页聚合为同一组卡片，留空则显示在未分组中"
+                        extra="留空归入未分组；拖动到其他分组可换组"
                     >
                         <AutoComplete
                             allowClear
@@ -1406,42 +1715,13 @@ const ModbusConfigPage = () => {
         [registers]
     );
     const packet = normalizePacketConfig(activeConfig?.packet);
-    const saveRegisterConfig = useCallback(
-        async (nextRegisters: Modbus.Register[]) => {
-            if (!activeType || !activeConfig || hasSameGroupedOrder(nextRegisters, registers))
-                return;
-            await saveMutation.mutateAsync({
-                id: activeType.id,
-                protocol: 'Modbus',
-                config: {
-                    byteOrder: activeConfig.byteOrder,
-                    readInterval: numberOrDefault(activeConfig.readInterval, 300),
-                    packet: normalizePacketConfig(activeConfig.packet),
-                    registers: nextRegisters,
-                },
-            });
-            await refetch();
-        },
-        [activeConfig, activeType, refetch, registers, saveMutation]
-    );
-    const handleRegisterGroupOrderChange = useCallback(
-        async (nextOrder: string[]) => {
-            await saveRegisterConfig(reorderItemsByGroupOrder(registers, nextOrder));
-        },
-        [registers, saveRegisterConfig]
-    );
-    const handleRegisterItemOrderChange = useCallback(
-        async (groupKey: string, nextOrder: string[]) => {
-            await saveRegisterConfig(reorderItemsWithinGroupOrder(registers, groupKey, nextOrder));
-        },
-        [registers, saveRegisterConfig]
-    );
     const handleDeleteRegister = async (registerId: string) => {
         if (!activeType || !activeConfig) return;
         await saveMutation.mutateAsync({
             id: activeType.id,
             protocol: 'Modbus',
             config: {
+                ...activeConfig,
                 byteOrder: activeConfig.byteOrder,
                 readInterval: numberOrDefault(activeConfig.readInterval, 300),
                 packet: normalizePacketConfig(activeConfig.packet),
@@ -1449,7 +1729,7 @@ const ModbusConfigPage = () => {
             },
         });
     };
-    const renderRegisterCard = (register: Modbus.Register, dragHandle?: ReactNode) => {
+    const renderRegisterCard = (register: Modbus.Register, dragHandle: ReactNode) => {
         const meta = getRegisterTypeMeta(register.registerType);
         const typeLabel = RegisterTypeOptions.find(
             (opt) => opt.value === register.registerType
@@ -1463,7 +1743,6 @@ const ModbusConfigPage = () => {
         const addressLabel = `${meta.prefix}${register.address}`;
         return (
             <Card
-                key={register.id}
                 size="small"
                 hoverable
                 className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
@@ -1576,60 +1855,28 @@ const ModbusConfigPage = () => {
                     </Button>
                 )
             }
-            body={(derivedPoints) => (
-                <>
-                    {registers.length === 0 ? (
-                        <Empty description="暂无寄存器，点击右上角新增寄存器" />
-                    ) : (
-                        <SortableGroupSectionList
-                            sections={registerGroups}
-                            className="w-full"
-                            disabled={saveMutation.isPending}
-                            onOrderChange={handleRegisterGroupOrderChange}
-                        >
-                            {(group) => (
-                                <SortableGroupSectionFrame
-                                    id={group.key}
-                                    key={group.key}
-                                    className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4"
-                                    bodyClassName="mt-4"
-                                    disabled={saveMutation.isPending}
-                                    title={group.label}
-                                    meta={
-                                        <Space size={6} wrap>
-                                            <Tag color="blue">{group.count} 个</Tag>
-                                            {REGISTER_TYPE_ORDER.map((type) =>
-                                                group.typeCounts[type] > 0 ? (
-                                                    <Tag
-                                                        key={type}
-                                                        color={REGISTER_TYPE_META[type].color}
-                                                    >
-                                                        {REGISTER_TYPE_META[type].short}{' '}
-                                                        {group.typeCounts[type]}
-                                                    </Tag>
-                                                ) : null
-                                            )}
-                                        </Space>
-                                    }
-                                >
-                                    <SortableGroupItemList
-                                        items={group.registers}
-                                        minItemWidth={240}
-                                        disabled={saveMutation.isPending}
-                                        onOrderChange={(nextOrder) =>
-                                            handleRegisterItemOrderChange(group.key, nextOrder)
-                                        }
-                                    >
-                                        {(register, dragHandle) =>
-                                            renderRegisterCard(register, dragHandle)
-                                        }
-                                    </SortableGroupItemList>
-                                </SortableGroupSectionFrame>
-                            )}
-                        </SortableGroupSectionList>
-                    )}
-                    {derivedPoints}
-                </>
+            body={(editDerived) => (
+                <ProtocolPointsCards
+                    shell={shell}
+                    nativeKey="registers"
+                    nativePoints={registers}
+                    renderNative={renderRegisterCard}
+                    editDerived={editDerived}
+                    minItemWidth={240}
+                    empty={<Empty description="暂无寄存器，点击右上角新增寄存器" />}
+                    nativeMeta={(points) =>
+                        REGISTER_TYPE_ORDER.map((type) => {
+                            const count = points.filter(
+                                (point) => point.registerType === type
+                            ).length;
+                            return count > 0 ? (
+                                <Tag key={type} color={REGISTER_TYPE_META[type].color}>
+                                    {REGISTER_TYPE_META[type].short} {count}
+                                </Tag>
+                            ) : null;
+                        })
+                    }
+                />
             )}
         >
             <DeviceTypeModal
@@ -1809,11 +2056,7 @@ export function AreaModal({
                 >
                     <Input placeholder="例如: 温度" />
                 </Form.Item>
-                <Form.Item
-                    name="group"
-                    label="分组"
-                    extra="同一分组的数据区会在配置页聚合为同一组卡片，留空则显示在未分组中"
-                >
+                <Form.Item name="group" label="分组" extra="留空归入未分组；拖动到其他分组可换组">
                     <AutoComplete
                         allowClear
                         options={groupOptionList.options}
@@ -2067,35 +2310,7 @@ const S7ConfigPage = () => {
     const activeConnectionPreset = activeConfig
         ? getConnectionFormValues(activeConfig.plcModel, activeConfig.connection)
         : null;
-    const persistAreas = useCallback(
-        async (nextAreas: S7.Area[]) => {
-            if (!activeTypeId || !activeConfig || hasSameGroupedOrder(nextAreas, activeAreas))
-                return;
-            await saveMutation.mutateAsync({
-                id: activeTypeId,
-                protocol: 'S7',
-                config: {
-                    ...activeConfig,
-                    areas: nextAreas,
-                },
-            });
-            await refetch();
-        },
-        [activeAreas, activeConfig, activeTypeId, refetch, saveMutation]
-    );
-    const handleAreaGroupOrderChange = useCallback(
-        async (nextOrder: string[]) => {
-            await persistAreas(reorderItemsByGroupOrder(activeAreas, nextOrder));
-        },
-        [activeAreas, persistAreas]
-    );
-    const handleAreaItemOrderChange = useCallback(
-        async (groupKey: string, nextOrder: string[]) => {
-            await persistAreas(reorderItemsWithinGroupOrder(activeAreas, groupKey, nextOrder));
-        },
-        [activeAreas, persistAreas]
-    );
-    const renderAreaCard = (area: S7.Area, dragHandle?: ReactNode) => {
+    const renderAreaCard = (area: S7.Area, dragHandle: ReactNode) => {
         const displayArea =
             normalizeAreaTypeForPlcModel(activeConfig?.plcModel, area.area) ?? area.area;
         const displayDataType = normalizeS7DataType(area.dataType);
@@ -2109,7 +2324,6 @@ const S7ConfigPage = () => {
                   : `${displayArea} 区`;
         return (
             <Card
-                key={area.id}
                 size="small"
                 hoverable
                 className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
@@ -2148,7 +2362,7 @@ const S7ConfigPage = () => {
                                         protocol: 'S7',
                                         config: {
                                             ...activeConfig,
-                                            areas: activeConfig.areas.filter(
+                                            areas: activeAreas.filter(
                                                 (item) => item.id !== area.id
                                             ),
                                         },
@@ -2336,57 +2550,16 @@ const S7ConfigPage = () => {
                     </Button>
                 )
             }
-            body={(derivedPoints) => (
-                <>
-                    {activeAreas.length === 0 ? (
-                        <Empty description="暂无数据区，点击右上角新增数据区" />
-                    ) : (
-                        <SortableGroupSectionList
-                            sections={areaGroups}
-                            className="w-full"
-                            disabled={saveMutation.isPending || !canEdit}
-                            onOrderChange={handleAreaGroupOrderChange}
-                        >
-                            {(group) => (
-                                <SortableGroupSectionFrame
-                                    id={group.key}
-                                    key={group.key}
-                                    className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4"
-                                    bodyClassName="mt-4"
-                                    disabled={saveMutation.isPending || !canEdit}
-                                    title={group.label}
-                                    meta={
-                                        <Space size={6} wrap>
-                                            <Tag color="blue">{group.count} 个</Tag>
-                                            {group.items.some((area) => area.writable) && (
-                                                <Tag color="orange">
-                                                    {
-                                                        group.items.filter((area) => area.writable)
-                                                            .length
-                                                    }{' '}
-                                                    个可写
-                                                </Tag>
-                                            )}
-                                        </Space>
-                                    }
-                                >
-                                    <SortableGroupItemList
-                                        items={group.items}
-                                        minItemWidth={320}
-                                        disabled={saveMutation.isPending || !canEdit}
-                                        empty={<Empty description="暂无数据区" />}
-                                        onOrderChange={(nextOrder) =>
-                                            handleAreaItemOrderChange(group.key, nextOrder)
-                                        }
-                                    >
-                                        {(area, dragHandle) => renderAreaCard(area, dragHandle)}
-                                    </SortableGroupItemList>
-                                </SortableGroupSectionFrame>
-                            )}
-                        </SortableGroupSectionList>
-                    )}
-                    {derivedPoints}
-                </>
+            body={(editDerived) => (
+                <ProtocolPointsCards
+                    shell={shell}
+                    nativeKey="areas"
+                    nativePoints={activeAreas}
+                    renderNative={renderAreaCard}
+                    editDerived={editDerived}
+                    minItemWidth={320}
+                    empty={<Empty description="暂无数据区，点击右上角新增数据区" />}
+                />
             )}
         >
             <FormModal
@@ -2968,314 +3141,254 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                         }
                     >
                         <Form.List name="items">
-                            {(fields, { add, remove }) => (
+                            {(fields, { add, remove, move }) => (
                                 <>
-                                    {fields.map(({ key, name: itemName, ...restField }) => (
-                                        <div
-                                            key={key}
-                                            className="mb-3 border border-gray-100 p-3 rounded"
-                                        >
-                                            {mapType === 'BIT' ? (
-                                                <>
-                                                    <Flex gap={8} align="center" wrap="nowrap">
-                                                        <Form.Item
-                                                            {...restField}
-                                                            name={[itemName, 'key']}
-                                                            rules={[
-                                                                {
-                                                                    required: true,
-                                                                    message: '请输入位号',
-                                                                },
-                                                                {
-                                                                    pattern:
-                                                                        /^([0-9]|[1-2][0-9]|3[0-1])$/,
-                                                                    message: '位号范围 0-31',
-                                                                },
-                                                            ]}
-                                                            className="flex-1 !mb-0"
-                                                        >
-                                                            <Input placeholder="位号(0-31)" />
-                                                        </Form.Item>
-                                                        <Form.Item
-                                                            {...restField}
-                                                            name={[itemName, 'value']}
-                                                            initialValue="1"
-                                                            rules={[
-                                                                {
-                                                                    required: true,
-                                                                    message: '请选择触发值',
-                                                                },
-                                                            ]}
-                                                            className="w-20 !mb-0"
-                                                        >
-                                                            <Select
-                                                                options={[
-                                                                    { value: '1', label: '位=1' },
-                                                                    { value: '0', label: '位=0' },
-                                                                ]}
-                                                            />
-                                                        </Form.Item>
-                                                        <Form.Item
-                                                            {...restField}
-                                                            name={[itemName, 'label']}
-                                                            rules={[
-                                                                { required: true, message: '' },
-                                                            ]}
-                                                            className="flex-[2] !mb-0"
-                                                        >
-                                                            <Input placeholder="映射文本" />
-                                                        </Form.Item>
-                                                        <Tooltip title="添加依赖条件">
-                                                            <Button
-                                                                size="small"
-                                                                type="text"
-                                                                icon={
-                                                                    <span className="text-base font-bold">
-                                                                        +
-                                                                    </span>
-                                                                }
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    const conditions =
-                                                                        form.getFieldValue([
-                                                                            'items',
-                                                                            itemName,
-                                                                            'dependsOn',
-                                                                            'conditions',
-                                                                        ]) || [];
-                                                                    form.setFieldValue(
-                                                                        [
-                                                                            'items',
-                                                                            itemName,
-                                                                            'dependsOn',
-                                                                            'conditions',
-                                                                        ],
-                                                                        [
-                                                                            ...conditions,
-                                                                            {
-                                                                                bitIndex: '',
-                                                                                bitValue: '1',
-                                                                            },
-                                                                        ]
-                                                                    );
-                                                                }}
-                                                                className="shrink-0"
-                                                            />
-                                                        </Tooltip>
-                                                        <Button
-                                                            type="text"
-                                                            danger
-                                                            onClick={(e) => {
-                                                                e.stopPropagation();
-                                                                remove(itemName);
-                                                            }}
-                                                            className="shrink-0"
-                                                        >
-                                                            删除
-                                                        </Button>
-                                                    </Flex>
-
-                                                    {/* operator 字段 */}
+                                    <FormListCards
+                                        fields={fields}
+                                        move={move}
+                                        disabled={saveMutation.isPending}
+                                        details={[
+                                            {
+                                                label: mapType === 'BIT' ? '位号' : '数值',
+                                                render: (field) => (
                                                     <Form.Item
-                                                        noStyle
-                                                        shouldUpdate={(prev, curr) => {
-                                                            const prevConds =
-                                                                prev.items?.[itemName]?.dependsOn
-                                                                    ?.conditions;
-                                                            const currConds =
-                                                                curr.items?.[itemName]?.dependsOn
-                                                                    ?.conditions;
-                                                            return (
-                                                                prevConds?.length !==
-                                                                currConds?.length
-                                                            );
-                                                        }}
-                                                    >
-                                                        {() => {
-                                                            const conditions =
-                                                                form.getFieldValue([
-                                                                    'items',
-                                                                    itemName,
-                                                                    'dependsOn',
-                                                                    'conditions',
-                                                                ]) || [];
-                                                            return conditions.length > 0 ? (
-                                                                <div className="pl-3 border-l-2 border-gray-200 mt-2">
-                                                                    <Flex
-                                                                        justify="space-between"
-                                                                        align="center"
-                                                                        className="mb-2"
-                                                                    >
-                                                                        <span className="text-xs text-gray-500">
-                                                                            依赖条件
-                                                                        </span>
-                                                                        <Form.Item
-                                                                            name={[
-                                                                                itemName,
-                                                                                'dependsOn',
-                                                                                'operator',
-                                                                            ]}
-                                                                            initialValue="AND"
-                                                                            className="!mb-0"
-                                                                        >
-                                                                            <Select
-                                                                                size="small"
-                                                                                className="!w-[140px]"
-                                                                                options={[
-                                                                                    {
-                                                                                        value: 'AND',
-                                                                                        label: 'AND（全满足）',
-                                                                                    },
-                                                                                    {
-                                                                                        value: 'OR',
-                                                                                        label: 'OR（任一满足）',
-                                                                                    },
-                                                                                ]}
-                                                                            />
-                                                                        </Form.Item>
-                                                                    </Flex>
-                                                                </div>
-                                                            ) : null;
-                                                        }}
-                                                    </Form.Item>
-
-                                                    {/* 依赖条件列表 */}
-                                                    <Form.List
-                                                        name={[itemName, 'dependsOn', 'conditions']}
-                                                    >
-                                                        {(condFields, { remove: removeCond }) => (
-                                                            <>
-                                                                {condFields.length > 0 && (
-                                                                    <div className="pl-3 border-l-2 border-gray-200 -mt-2">
-                                                                        {condFields.map(
-                                                                            ({
-                                                                                key: condKey,
-                                                                                name: condName,
-                                                                                ...condRestField
-                                                                            }) => (
-                                                                                <Flex
-                                                                                    key={condKey}
-                                                                                    gap={8}
-                                                                                    align="center"
-                                                                                    className="mb-1"
-                                                                                >
-                                                                                    <span className="text-xs text-gray-400 w-[60px]">
-                                                                                        依赖位号
-                                                                                    </span>
-                                                                                    <Form.Item
-                                                                                        {...condRestField}
-                                                                                        name={[
-                                                                                            condName,
-                                                                                            'bitIndex',
-                                                                                        ]}
-                                                                                        rules={[
-                                                                                            {
-                                                                                                required: true,
-                                                                                                message:
-                                                                                                    '请输入位号',
-                                                                                            },
-                                                                                            {
-                                                                                                pattern:
-                                                                                                    /^([0-9]|[1-2][0-9]|3[0-1])$/,
-                                                                                                message:
-                                                                                                    '位号 0-31',
-                                                                                            },
-                                                                                        ]}
-                                                                                        className="flex-1 !mb-0"
-                                                                                    >
-                                                                                        <Input
-                                                                                            size="small"
-                                                                                            placeholder="位号(0-31)"
-                                                                                        />
-                                                                                    </Form.Item>
-                                                                                    <span className="text-xs text-gray-400">
-                                                                                        期望值
-                                                                                    </span>
-                                                                                    <Form.Item
-                                                                                        {...condRestField}
-                                                                                        name={[
-                                                                                            condName,
-                                                                                            'bitValue',
-                                                                                        ]}
-                                                                                        initialValue="1"
-                                                                                        rules={[
-                                                                                            {
-                                                                                                required: true,
-                                                                                                message:
-                                                                                                    '请选择',
-                                                                                            },
-                                                                                        ]}
-                                                                                        className="w-20 !mb-0"
-                                                                                    >
-                                                                                        <Select
-                                                                                            size="small"
-                                                                                            options={[
-                                                                                                {
-                                                                                                    value: '1',
-                                                                                                    label: '=1',
-                                                                                                },
-                                                                                                {
-                                                                                                    value: '0',
-                                                                                                    label: '=0',
-                                                                                                },
-                                                                                            ]}
-                                                                                        />
-                                                                                    </Form.Item>
-                                                                                    <Button
-                                                                                        size="small"
-                                                                                        type="text"
-                                                                                        danger
-                                                                                        onClick={(
-                                                                                            e
-                                                                                        ) => {
-                                                                                            e.stopPropagation();
-                                                                                            removeCond(
-                                                                                                condName
-                                                                                            );
-                                                                                        }}
-                                                                                    >
-                                                                                        删除
-                                                                                    </Button>
-                                                                                </Flex>
-                                                                            )
-                                                                        )}
-                                                                    </div>
-                                                                )}
-                                                            </>
-                                                        )}
-                                                    </Form.List>
-                                                </>
-                                            ) : (
-                                                <Flex gap={8} align="center">
-                                                    <Form.Item
-                                                        {...restField}
-                                                        name={[itemName, 'key']}
+                                                        name={[field.name, 'key']}
                                                         rules={[
                                                             { required: true, message: '请输入值' },
+                                                            ...(mapType === 'BIT'
+                                                                ? [
+                                                                      {
+                                                                          pattern:
+                                                                              /^([0-9]|[1-2][0-9]|3[0-1])$/,
+                                                                          message: '位号范围 0-31',
+                                                                      },
+                                                                  ]
+                                                                : []),
                                                         ]}
-                                                        className="flex-1 !mb-0"
+                                                        className="!mb-0"
                                                     >
-                                                        <Input placeholder="数值" />
+                                                        <Input />
                                                     </Form.Item>
+                                                ),
+                                            },
+                                            ...(mapType === 'BIT'
+                                                ? [
+                                                      {
+                                                          label: '触发值',
+                                                          render: (field: FormListRow) => (
+                                                              <Form.Item
+                                                                  name={[field.name, 'value']}
+                                                                  initialValue="1"
+                                                                  rules={[{ required: true }]}
+                                                                  className="!mb-0"
+                                                              >
+                                                                  <Select
+                                                                      options={[
+                                                                          {
+                                                                              value: '1',
+                                                                              label: '位=1',
+                                                                          },
+                                                                          {
+                                                                              value: '0',
+                                                                              label: '位=0',
+                                                                          },
+                                                                      ]}
+                                                                  />
+                                                              </Form.Item>
+                                                          ),
+                                                      },
+                                                  ]
+                                                : []),
+                                            {
+                                                label: '映射文本',
+                                                render: (field) => (
                                                     <Form.Item
-                                                        {...restField}
-                                                        name={[itemName, 'label']}
-                                                        rules={[{ required: true, message: '' }]}
-                                                        className="flex-1 !mb-0"
+                                                        name={[field.name, 'label']}
+                                                        rules={[
+                                                            {
+                                                                required: true,
+                                                                message: '请输入映射文本',
+                                                            },
+                                                        ]}
+                                                        className="!mb-0"
                                                     >
-                                                        <Input placeholder="映射文本" />
+                                                        <Input />
                                                     </Form.Item>
+                                                ),
+                                            },
+                                            ...(mapType === 'BIT'
+                                                ? [
+                                                      {
+                                                          label: '依赖条件',
+                                                          render: (field: FormListRow) => (
+                                                              <>
+                                                                  <Form.Item
+                                                                      name={[
+                                                                          field.name,
+                                                                          'dependsOn',
+                                                                          'operator',
+                                                                      ]}
+                                                                      initialValue="AND"
+                                                                      className="!mb-2"
+                                                                  >
+                                                                      <Select
+                                                                          options={[
+                                                                              {
+                                                                                  value: 'AND',
+                                                                                  label: 'AND（全满足）',
+                                                                              },
+                                                                              {
+                                                                                  value: 'OR',
+                                                                                  label: 'OR（任一满足）',
+                                                                              },
+                                                                          ]}
+                                                                      />
+                                                                  </Form.Item>
+                                                                  <Form.List
+                                                                      name={[
+                                                                          field.name,
+                                                                          'dependsOn',
+                                                                          'conditions',
+                                                                      ]}
+                                                                  >
+                                                                      {(
+                                                                          conditions,
+                                                                          {
+                                                                              add: addCondition,
+                                                                              remove:
+                                                                                  removeCondition,
+                                                                              move: moveCondition,
+                                                                          }
+                                                                      ) => (
+                                                                          <>
+                                                                              <FormListCards
+                                                                                  fields={
+                                                                                      conditions
+                                                                                  }
+                                                                                  move={
+                                                                                      moveCondition
+                                                                                  }
+                                                                                  disabled={
+                                                                                      saveMutation.isPending
+                                                                                  }
+                                                                                  details={[
+                                                                                      {
+                                                                                          label: '依赖位号',
+                                                                                          render: (
+                                                                                              condition
+                                                                                          ) => (
+                                                                                              <Form.Item
+                                                                                                  name={[
+                                                                                                      condition.name,
+                                                                                                      'bitIndex',
+                                                                                                  ]}
+                                                                                                  className="!mb-0"
+                                                                                                  rules={[
+                                                                                                      {
+                                                                                                          required: true,
+                                                                                                      },
+                                                                                                      {
+                                                                                                          pattern:
+                                                                                                              /^([0-9]|[1-2][0-9]|3[0-1])$/,
+                                                                                                          message:
+                                                                                                              '位号 0-31',
+                                                                                                      },
+                                                                                                  ]}
+                                                                                              >
+                                                                                                  <Input />
+                                                                                              </Form.Item>
+                                                                                          ),
+                                                                                      },
+                                                                                      {
+                                                                                          label: '期望值',
+                                                                                          render: (
+                                                                                              condition
+                                                                                          ) => (
+                                                                                              <Form.Item
+                                                                                                  name={[
+                                                                                                      condition.name,
+                                                                                                      'bitValue',
+                                                                                                  ]}
+                                                                                                  initialValue="1"
+                                                                                                  className="!mb-0"
+                                                                                                  rules={[
+                                                                                                      {
+                                                                                                          required: true,
+                                                                                                      },
+                                                                                                  ]}
+                                                                                              >
+                                                                                                  <Select
+                                                                                                      options={[
+                                                                                                          {
+                                                                                                              value: '1',
+                                                                                                              label: '=1',
+                                                                                                          },
+                                                                                                          {
+                                                                                                              value: '0',
+                                                                                                              label: '=0',
+                                                                                                          },
+                                                                                                      ]}
+                                                                                                  />
+                                                                                              </Form.Item>
+                                                                                          ),
+                                                                                      },
+                                                                                      {
+                                                                                          label: '操作',
+                                                                                          action: true,
+                                                                                          render: (
+                                                                                              condition
+                                                                                          ) => (
+                                                                                              <Button
+                                                                                                  type="link"
+                                                                                                  danger
+                                                                                                  onClick={() =>
+                                                                                                      removeCondition(
+                                                                                                          condition.name
+                                                                                                      )
+                                                                                                  }
+                                                                                              >
+                                                                                                  删除
+                                                                                              </Button>
+                                                                                          ),
+                                                                                      },
+                                                                                  ]}
+                                                                              />
+                                                                              <Button
+                                                                                  size="small"
+                                                                                  onClick={() =>
+                                                                                      addCondition({
+                                                                                          bitIndex:
+                                                                                              '',
+                                                                                          bitValue:
+                                                                                              '1',
+                                                                                      })
+                                                                                  }
+                                                                              >
+                                                                                  添加依赖条件
+                                                                              </Button>
+                                                                          </>
+                                                                      )}
+                                                                  </Form.List>
+                                                              </>
+                                                          ),
+                                                      },
+                                                  ]
+                                                : []),
+                                            {
+                                                label: '操作',
+                                                action: true,
+                                                render: (field) => (
                                                     <Button
-                                                        type="text"
+                                                        type="link"
                                                         danger
-                                                        onClick={() => remove(itemName)}
+                                                        onClick={() => remove(field.name)}
                                                     >
                                                         删除
                                                     </Button>
-                                                </Flex>
-                                            )}
-                                        </div>
-                                    ))}
+                                                ),
+                                            },
+                                        ]}
+                                    />
                                     <Button
                                         type="dashed"
                                         onClick={() => {
@@ -3433,7 +3546,7 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
                     <Form.Item
                         label="分组"
                         name="group"
-                        extra="同一分组的要素会在配置页聚合为同一组卡片，留空则显示在未分组中"
+                        extra="留空归入未分组；拖动到其他分组可换组"
                     >
                         <AutoComplete
                             allowClear
@@ -3690,31 +3803,59 @@ const PresetValueModal = forwardRef<PresetValueModalRef, PresetValueModalProps>(
                 <Form form={form} layout="vertical">
                     <Form.Item label="预设值选项" extra="配置后指令下发时可从下拉列表选择">
                         <Form.List name="options">
-                            {(fields, { add, remove }) => (
+                            {(fields, { add, remove, move }) => (
                                 <>
-                                    {fields.map(({ key, name, ...restField }) => (
-                                        <Flex key={key} gap={8} align="center" className="mb-2">
-                                            <Form.Item
-                                                {...restField}
-                                                name={[name, 'label']}
-                                                rules={[{ required: true, message: '请输入名称' }]}
-                                                className="flex-1 !mb-0"
-                                            >
-                                                <Input placeholder="显示名称" />
-                                            </Form.Item>
-                                            <Form.Item
-                                                {...restField}
-                                                name={[name, 'value']}
-                                                rules={[{ required: true, message: '请输入值' }]}
-                                                className="flex-1 !mb-0"
-                                            >
-                                                <Input placeholder="实际值" />
-                                            </Form.Item>
-                                            <Button type="text" danger onClick={() => remove(name)}>
-                                                删除
-                                            </Button>
-                                        </Flex>
-                                    ))}
+                                    <FormListCards
+                                        fields={fields}
+                                        move={move}
+                                        disabled={saveMutation.isPending}
+                                        details={[
+                                            {
+                                                label: '显示名称',
+                                                render: (field) => (
+                                                    <Form.Item
+                                                        name={[field.name, 'label']}
+                                                        rules={[
+                                                            {
+                                                                required: true,
+                                                                message: '请输入名称',
+                                                            },
+                                                        ]}
+                                                        className="!mb-0"
+                                                    >
+                                                        <Input />
+                                                    </Form.Item>
+                                                ),
+                                            },
+                                            {
+                                                label: '实际值',
+                                                render: (field) => (
+                                                    <Form.Item
+                                                        name={[field.name, 'value']}
+                                                        rules={[
+                                                            { required: true, message: '请输入值' },
+                                                        ]}
+                                                        className="!mb-0"
+                                                    >
+                                                        <Input />
+                                                    </Form.Item>
+                                                ),
+                                            },
+                                            {
+                                                label: '操作',
+                                                action: true,
+                                                render: (field) => (
+                                                    <Button
+                                                        type="link"
+                                                        danger
+                                                        onClick={() => remove(field.name)}
+                                                    >
+                                                        删除
+                                                    </Button>
+                                                ),
+                                            },
+                                        ]}
+                                    />
                                     <Button type="dashed" onClick={() => add()} block>
                                         + 添加预设值
                                     </Button>
@@ -3739,9 +3880,6 @@ interface ResponseElementsModalProps {
     onSuccess?: () => void;
     saveMutation: SaveMutation;
 }
-const RESPONSE_ELEMENT_CARD_GRID_STYLE: CSSProperties = {
-    gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
-};
 const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseElementsModalProps>(
     ({ types, onSuccess, saveMutation }, ref) => {
         const [open, setOpen] = useState(false);
@@ -3830,164 +3968,174 @@ const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseEleme
 
                 <Form form={form} layout="vertical">
                     <Form.List name="responseElements">
-                        {(fields, { add, remove }) => (
+                        {(fields, { add, remove, move }) => (
                             <>
-                                {fields.length > 0 ? (
-                                    <div
-                                        className="grid gap-3"
-                                        style={RESPONSE_ELEMENT_CARD_GRID_STYLE}
-                                    >
-                                        {fields.map((field, index) => (
-                                            <Card
-                                                key={field.key}
-                                                size="small"
-                                                hoverable
-                                                className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
-                                                styles={{ body: { padding: 12 } }}
-                                            >
-                                                <Flex
-                                                    justify="space-between"
-                                                    gap={12}
-                                                    align="start"
-                                                    className="mb-3"
+                                <FormListCards
+                                    fields={fields}
+                                    move={move}
+                                    disabled={saveMutation.isPending}
+                                    details={[
+                                        {
+                                            label: '名称',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'name']}
+                                                    rules={[{ required: true, message: '必填' }]}
+                                                    className="!mb-0"
                                                 >
-                                                    <div className="min-w-0 flex-1">
-                                                        <div className="text-sm font-semibold text-slate-800">
-                                                            应答要素 {index + 1}
-                                                        </div>
-                                                        <div className="mt-0.5 text-[12px] text-slate-400">
-                                                            配置名称、定位方式、编码、长度、单位和小数位数
-                                                        </div>
-                                                    </div>
-                                                    <Button
-                                                        type="text"
-                                                        danger
-                                                        size="small"
-                                                        onClick={() => remove(field.name)}
-                                                    >
-                                                        删除
-                                                    </Button>
-                                                </Flex>
-
-                                                <div className="grid gap-3 sm:grid-cols-2">
-                                                    <Form.Item
-                                                        name={[field.name, 'name']}
-                                                        rules={[
-                                                            { required: true, message: '必填' },
-                                                        ]}
-                                                        className="!mb-0"
-                                                    >
-                                                        <Input placeholder="要素名称" />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'group']}
-                                                        className="!mb-0"
-                                                    >
-                                                        <AutoComplete
-                                                            allowClear
-                                                            options={groupOptions.options}
-                                                            placeholder="分组"
-                                                            filterOption={false}
-                                                            onDropdownVisibleChange={
-                                                                groupOptions.onDropdownVisibleChange
-                                                            }
-                                                            onSearch={groupOptions.onSearch}
-                                                        />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'guideHex']}
-                                                        normalize={(value: string) =>
-                                                            value.replace(/\s/g, '')
+                                                    <Input placeholder="要素名称" />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '分组',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'group']}
+                                                    className="!mb-0"
+                                                >
+                                                    <AutoComplete
+                                                        allowClear
+                                                        options={groupOptions.options}
+                                                        placeholder="分组"
+                                                        filterOption={false}
+                                                        onDropdownVisibleChange={
+                                                            groupOptions.onDropdownVisibleChange
                                                         }
-                                                        className="!mb-0"
-                                                    >
-                                                        <Input placeholder="引导符，例如 3912；固定位置可留空" />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'positionMode']}
-                                                        label="定位方式"
-                                                        initialValue="GUIDE"
-                                                        className="!mb-0"
-                                                    >
-                                                        <Select
-                                                            options={[
-                                                                {
-                                                                    value: 'GUIDE',
-                                                                    label: '按引导符',
-                                                                },
-                                                                {
-                                                                    value: 'OFFSET',
-                                                                    label: '固定位置',
-                                                                },
-                                                            ]}
-                                                        />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'byteOffset']}
-                                                        label="正文偏移（从流水号计 0）"
-                                                        initialValue={0}
-                                                        className="!mb-0"
-                                                    >
-                                                        <InputNumber
-                                                            min={0}
-                                                            max={8388607}
-                                                            precision={0}
-                                                            className="!w-full"
-                                                        />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'encode']}
-                                                        rules={[
-                                                            { required: true, message: '必填' },
+                                                        onSearch={groupOptions.onSearch}
+                                                    />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '引导符',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'guideHex']}
+                                                    normalize={(value: string) =>
+                                                        value.replace(/\s/g, '')
+                                                    }
+                                                    className="!mb-0"
+                                                >
+                                                    <Input placeholder="例如 3912；固定位置可留空" />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '定位方式',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'positionMode']}
+                                                    initialValue="GUIDE"
+                                                    className="!mb-0"
+                                                >
+                                                    <Select
+                                                        options={[
+                                                            { value: 'GUIDE', label: '按引导符' },
+                                                            { value: 'OFFSET', label: '固定位置' },
                                                         ]}
-                                                        className="!mb-0"
-                                                    >
-                                                        <Select
-                                                            placeholder="选择"
-                                                            options={EncodeList.map((e) => ({
-                                                                value: e,
-                                                                label: e,
-                                                            }))}
-                                                        />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'length']}
-                                                        rules={[
-                                                            { required: true, message: '必填' },
-                                                        ]}
-                                                        className="!mb-0"
-                                                    >
-                                                        <InputNumber min={1} className="!w-full" />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'unit']}
-                                                        className="!mb-0"
-                                                    >
-                                                        <Input placeholder="单位" />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'digits']}
-                                                        className="!mb-0"
-                                                    >
-                                                        <InputNumber
-                                                            min={0}
-                                                            max={7}
-                                                            className="!w-full"
-                                                        />
-                                                    </Form.Item>
-                                                    <Form.Item
-                                                        name={[field.name, 'remark']}
-                                                        className="!mb-0 sm:col-span-2"
-                                                    >
-                                                        <Input placeholder="备注" />
-                                                    </Form.Item>
-                                                </div>
-                                            </Card>
-                                        ))}
-                                    </div>
-                                ) : (
-                                    <Empty description="暂无应答要素，点击下方按钮添加" />
-                                )}
+                                                    />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '正文偏移（从流水号计 0）',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'byteOffset']}
+                                                    initialValue={0}
+                                                    className="!mb-0"
+                                                >
+                                                    <InputNumber
+                                                        min={0}
+                                                        max={8388607}
+                                                        precision={0}
+                                                        className="!w-full"
+                                                    />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '编码',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'encode']}
+                                                    rules={[{ required: true, message: '必填' }]}
+                                                    className="!mb-0"
+                                                >
+                                                    <Select
+                                                        options={EncodeList.map((value) => ({
+                                                            value,
+                                                            label: value,
+                                                        }))}
+                                                    />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '字节数',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'length']}
+                                                    rules={[{ required: true, message: '必填' }]}
+                                                    className="!mb-0"
+                                                >
+                                                    <InputNumber min={1} className="!w-full" />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '单位',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'unit']}
+                                                    className="!mb-0"
+                                                >
+                                                    <Input />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '小数位数',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'digits']}
+                                                    className="!mb-0"
+                                                >
+                                                    <InputNumber
+                                                        min={0}
+                                                        max={7}
+                                                        className="!w-full"
+                                                    />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '备注',
+                                            render: (field) => (
+                                                <Form.Item
+                                                    name={[field.name, 'remark']}
+                                                    className="!mb-0"
+                                                >
+                                                    <Input />
+                                                </Form.Item>
+                                            ),
+                                        },
+                                        {
+                                            label: '操作',
+                                            action: true,
+                                            render: (field) => (
+                                                <Button
+                                                    type="link"
+                                                    danger
+                                                    onClick={() => remove(field.name)}
+                                                >
+                                                    删除
+                                                </Button>
+                                            ),
+                                        },
+                                    ]}
+                                />
                                 <Button
                                     type="dashed"
                                     onClick={() =>
@@ -4029,7 +4177,6 @@ interface FuncWithElements extends SL651.Func {
     responseElements?: SL651.Element[];
 }
 const EMPTY_SL651_FUNCS: FuncWithElements[] = [];
-const getFuncId = (func: FuncWithElements) => func.id;
 const SL651ConfigPage = () => {
     const shell = useProtocolConfigShell('SL651');
     const { activeType, canAdd, canEdit, canDelete, saveMutation, types, refetch } = shell;
@@ -4047,19 +4194,11 @@ const SL651ConfigPage = () => {
         await saveMutation.mutateAsync({
             id: activeTypeId,
             protocol: 'SL651',
-            config: { funcs: nextFuncs },
+            config: { ...activeConfig, funcs: nextFuncs },
         });
     };
     const handleDeleteFunc = (funcId: string) =>
         saveFuncs(funcs.filter((func) => func.id !== funcId));
-    const handleDeleteElement = (funcId: string, eleId: string) =>
-        saveFuncs(
-            funcs.map((func) =>
-                func.id === funcId
-                    ? { ...func, elements: func.elements.filter((element) => element.id !== eleId) }
-                    : func
-            )
-        );
     const persistElements = async (
         funcId: string,
         listKind: 'elements' | 'responseElements',
@@ -4079,21 +4218,18 @@ const SL651ConfigPage = () => {
     };
     const renderElementCard = (
         element: SL651.Element,
-        funcId: string,
-        funcDir: SL651.Direction,
-        options?: {
-            advancedActions?: boolean;
-        },
-        dragHandle?: ReactNode
+        record: FuncWithElements,
+        listKind: 'elements' | 'responseElements',
+        dragHandle: ReactNode
     ) => {
-        const advancedActions = options?.advancedActions !== false;
+        const advancedActions = listKind === 'elements';
+        const currentItems = record[listKind] ?? [];
         const presetValueCount = element.options?.length ?? 0;
         const dictItemCount = element.dictConfig?.items?.length ?? 0;
-        const showPresetValueTag = funcDir === 'DOWN' && advancedActions && presetValueCount > 0;
+        const showPresetValueTag = record.dir === 'DOWN' && advancedActions && presetValueCount > 0;
         const showDictTag = advancedActions && element.encode === 'DICT' && dictItemCount > 0;
         return (
             <Card
-                key={element.id}
                 size="small"
                 hoverable
                 className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
@@ -4117,12 +4253,18 @@ const SL651ConfigPage = () => {
                                 size="small"
                                 type="link"
                                 onClick={() => {
-                                    if (activeTypeId)
+                                    if (!activeTypeId) return;
+                                    if (advancedActions)
                                         elementModalRef.current?.open(
                                             'edit',
                                             activeTypeId,
-                                            funcId,
+                                            record.id,
                                             element
+                                        );
+                                    else
+                                        responseElementsModalRef.current?.open(
+                                            activeTypeId,
+                                            record
                                         );
                                 }}
                             >
@@ -4132,7 +4274,14 @@ const SL651ConfigPage = () => {
                         {canDelete && (
                             <Popconfirm
                                 title="确认删除？"
-                                onConfirm={() => handleDeleteElement(funcId, element.id)}
+                                onConfirm={() =>
+                                    persistElements(
+                                        record.id,
+                                        listKind,
+                                        currentItems.filter((item) => item.id !== element.id),
+                                        currentItems
+                                    )
+                                }
                             >
                                 <Button size="small" danger type="link">
                                     删除
@@ -4161,17 +4310,17 @@ const SL651ConfigPage = () => {
                     <div className="text-xs leading-5 text-slate-400">暂无备注</div>
                 )}
 
-                {(funcDir === 'DOWN' && advancedActions && canEdit) ||
+                {(record.dir === 'DOWN' && advancedActions && canEdit) ||
                 (advancedActions && element.encode === 'DICT' && canEdit) ? (
                     <Space size={4} wrap className="mt-3">
-                        {funcDir === 'DOWN' && advancedActions && canEdit && (
+                        {record.dir === 'DOWN' && advancedActions && canEdit && (
                             <Button
                                 size="small"
                                 onClick={() => {
                                     if (activeTypeId)
                                         presetValueModalRef.current?.open(
                                             activeTypeId,
-                                            funcId,
+                                            record.id,
                                             element
                                         );
                                 }}
@@ -4186,7 +4335,7 @@ const SL651ConfigPage = () => {
                                     if (activeTypeId)
                                         dictConfigModalRef.current?.open(
                                             activeTypeId,
-                                            funcId,
+                                            record.id,
                                             element
                                         );
                                 }}
@@ -4200,85 +4349,31 @@ const SL651ConfigPage = () => {
         );
     };
     const renderGroupedElements = (
-        elements: SL651.Element[] | undefined,
-        funcId: string,
-        funcDir: SL651.Direction,
-        emptyDescription: string,
-        options?: {
-            advancedActions?: boolean;
-            listKind?: 'elements' | 'responseElements';
-        }
+        record: FuncWithElements,
+        listKind: 'elements' | 'responseElements',
+        emptyDescription: string
     ) => {
-        const advancedActions = options?.advancedActions !== false;
-        const listKind = options?.listKind ?? 'elements';
-        const currentItems = elements ?? [];
-        const groups = buildGroupSections(currentItems);
-        if (!groups.length) {
-            return <Empty description={emptyDescription} />;
-        }
+        const currentItems = record[listKind] ?? [];
         return (
-            <SortableGroupSectionList
-                sections={groups}
-                className="w-full"
-                disabled={saveMutation.isPending || !canEdit}
-                onOrderChange={(nextOrder) =>
-                    persistElements(
-                        funcId,
-                        listKind,
-                        reorderItemsByGroupOrder(currentItems, nextOrder),
-                        currentItems
-                    )
+            <SortableGroupList
+                grouped
+                items={currentItems}
+                minItemWidth={280}
+                sectionClassName="rounded-xl border border-slate-200 bg-white p-3"
+                disabled={!canEdit || saveMutation.isPending}
+                empty={<Empty description={emptyDescription} />}
+                onReorder={(items) => persistElements(record.id, listKind, items, currentItems)}
+                renderItem={(element, dragHandle) =>
+                    renderElementCard(element, record, listKind, dragHandle)
                 }
-            >
-                {(group) => (
-                    <SortableGroupSectionFrame
-                        id={group.key}
-                        key={group.key}
-                        className="rounded-xl border border-slate-200 bg-white p-3"
-                        bodyClassName="mt-4"
-                        disabled={saveMutation.isPending || !canEdit}
-                        title={group.label}
-                        meta={<Tag color="blue">{group.count} 个</Tag>}
-                    >
-                        <SortableGroupItemList
-                            items={group.items}
-                            minItemWidth={280}
-                            disabled={saveMutation.isPending || !canEdit}
-                            empty={<Empty description={emptyDescription} />}
-                            onOrderChange={(nextOrder) =>
-                                persistElements(
-                                    funcId,
-                                    listKind,
-                                    reorderItemsWithinGroupOrder(
-                                        currentItems,
-                                        group.key,
-                                        nextOrder
-                                    ),
-                                    currentItems
-                                )
-                            }
-                        >
-                            {(element, dragHandle) =>
-                                renderElementCard(
-                                    element,
-                                    funcId,
-                                    funcDir,
-                                    { advancedActions },
-                                    dragHandle
-                                )
-                            }
-                        </SortableGroupItemList>
-                    </SortableGroupSectionFrame>
-                )}
-            </SortableGroupSectionList>
+            />
         );
     };
-    const renderFuncCard = (record: FuncWithElements) => {
+    const renderFuncCard = (record: FuncWithElements, dragHandle: ReactNode) => {
         const elementCount = record.elements?.length ?? 0;
         const responseCount = record.responseElements?.length ?? 0;
         return (
             <Card
-                key={record.id}
                 size="small"
                 hoverable
                 className="w-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
@@ -4294,6 +4389,7 @@ const SL651ConfigPage = () => {
                         </div>
                     </div>
                     <Space size={4} className="shrink-0">
+                        {dragHandle}
                         {canEdit && (
                             <Button
                                 size="small"
@@ -4370,25 +4466,14 @@ const SL651ConfigPage = () => {
                                 </Button>
                             )}
                         </Flex>
-                        {renderGroupedElements(record.elements, record.id, record.dir, '暂无要素', {
-                            listKind: 'elements',
-                        })}
+                        {renderGroupedElements(record, 'elements', '暂无要素')}
                     </div>
                     {record.dir === 'DOWN' && (
                         <div>
                             <div className="mb-2 text-sm font-semibold text-slate-700">
                                 应答要素
                             </div>
-                            {renderGroupedElements(
-                                record.responseElements,
-                                record.id,
-                                record.dir,
-                                '暂无应答要素',
-                                {
-                                    advancedActions: false,
-                                    listKind: 'responseElements',
-                                }
-                            )}
+                            {renderGroupedElements(record, 'responseElements', '暂无应答要素')}
                         </div>
                     )}
                 </div>
@@ -4415,22 +4500,16 @@ const SL651ConfigPage = () => {
                     </Button>
                 )
             }
-            body={(derivedPoints) => (
-                <>
-                    {funcs.length === 0 ? (
-                        <Empty description="暂无功能码，点击右上角新增功能码" />
-                    ) : (
-                        <VirtualStack
-                            items={funcs}
-                            getItemKey={getFuncId}
-                            estimateSize={520}
-                            gap={16}
-                        >
-                            {renderFuncCard}
-                        </VirtualStack>
-                    )}
-                    {derivedPoints}
-                </>
+            body={(editDerived) => (
+                <ProtocolPointsCards
+                    shell={shell}
+                    nativeKey="funcs"
+                    nativePoints={funcs}
+                    renderNative={renderFuncCard}
+                    editDerived={editDerived}
+                    minItemWidth={10000}
+                    empty={<Empty description="暂无功能码，点击右上角新增功能码" />}
+                />
             )}
         >
             <Sl651DeviceTypeModal
@@ -4497,18 +4576,6 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
     const [pointOpen, setPointOpen] = useState(false);
     const [editingPoint, setEditingPoint] = useState<string>();
     const [pointTypeId, setPointTypeId] = useState<string>();
-    const tableViewport = useRef<HTMLDivElement>(null);
-    const [tableBodyHeight, setTableBodyHeight] = useState(240);
-    useEffect(() => {
-        if (!active?.id) return;
-        const viewport = tableViewport.current;
-        if (!viewport) return;
-        const observer = new ResizeObserver(([entry]) => {
-            setTableBodyHeight(Math.max(80, Math.floor(entry.contentRect.height) - 96));
-        });
-        observer.observe(viewport);
-        return () => observer.disconnect();
-    }, [active?.id]);
     const [typeForm] = Form.useForm<{
         name: string;
         enabled: boolean;
@@ -4518,6 +4585,20 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
     const [pointForm] = Form.useForm<IndustrialPoint & { visible: boolean }>();
     const create645Point = useDlt645PointCreate();
     const pointType = Form.useWatch('dataType', pointForm);
+    const pointConfig = types.find((item) => item.id === pointTypeId)?.config as
+        | IndustrialConfig
+        | undefined;
+    const groupNames = useMemo(
+        () => [
+            ...new Set(
+                (pointConfig?.points ?? [])
+                    .map((point) => normalizeGroupName(point.group))
+                    .filter(Boolean)
+            ),
+        ],
+        [pointConfig?.points]
+    );
+    const groupOptions = useFilterableGroupOptions(groupNames);
     const label =
         protocol === 'MC' ? '三菱 MC / SLMP' : protocol === 'FINS' ? '欧姆龙 FINS' : 'DL/T645';
     const connectionFields: {
@@ -4662,87 +4743,71 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                     </Button>
                 )
             }
-            body={(derivedPoints) => (
+            body={(editDerived) => (
                 <>
-                    <div ref={tableViewport} className="min-h-[320px] shrink-0 overflow-hidden">
-                        <Table<IndustrialPoint>
-                            key={active?.id}
-                            rowKey="id"
-                            size="small"
-                            dataSource={config?.points ?? EMPTY_INDUSTRIAL_POINTS}
-                            pagination={{
-                                pageSize: 20,
-                                showSizeChanger: false,
-                                showTotal: (total) => `共 ${total} 个点位`,
-                            }}
-                            locale={{
-                                emptyText: <Empty description="暂无点位，点击右上角新增点位" />,
-                            }}
-                            scroll={{ x: 920, y: tableBodyHeight }}
-                            columns={[
-                                { title: '名称', dataIndex: 'name', width: 160 },
-                                ...(protocol === 'DLT645'
-                                    ? []
-                                    : [
-                                          {
-                                              title: '点位标识',
-                                              dataIndex: 'id',
-                                              width: 170,
-                                              ellipsis: true,
-                                          },
-                                      ]),
-                                {
-                                    title: protocol === 'DLT645' ? '数据标识 DI' : '地址',
-                                    width: 140,
-                                    render: (_, point) =>
-                                        protocol === 'DLT645'
-                                            ? point.identifier
-                                            : `${point.area}${point.address}${protocol === 'FINS' && point.dataType === 'BOOL' ? `.${point.bit ?? 0}` : ''}`,
-                                },
-                                { title: '数据类型', dataIndex: 'dataType', width: 110 },
-                                { title: '单位', dataIndex: 'unit', width: 80 },
-                                {
-                                    title: '读写',
-                                    width: 80,
-                                    render: (_, point) => (point.writable ? '可写' : '只读'),
-                                },
-                                {
-                                    title: '操作',
-                                    width: 140,
-                                    fixed: 'right',
-                                    render: (_, point) =>
-                                        canEdit && (
-                                            <Space>
-                                                <Button
-                                                    type="link"
-                                                    size="small"
-                                                    onClick={() => openPoint(point)}
-                                                >
-                                                    编辑
+                    <ProtocolPointsCards<IndustrialPoint>
+                        shell={shell}
+                        nativeKey="points"
+                        editDerived={editDerived}
+                        nativePoints={config?.points ?? EMPTY_INDUSTRIAL_POINTS}
+                        minItemWidth={240}
+                        empty={<Empty description="暂无点位，点击右上角新增点位" />}
+                        renderNative={(point, dragHandle) => (
+                            <PointCard
+                                name={point.name}
+                                subtitle={
+                                    protocol === 'DLT645'
+                                        ? `数据标识 ${point.identifier}`
+                                        : `地址 ${point.area}${point.address}${protocol === 'FINS' && point.dataType === 'BOOL' ? `.${point.bit ?? 0}` : ''}`
+                                }
+                                dragHandle={dragHandle}
+                                actions={
+                                    canEdit && (
+                                        <>
+                                            <Button
+                                                type="link"
+                                                size="small"
+                                                onClick={() => openPoint(point)}
+                                            >
+                                                编辑
+                                            </Button>
+                                            <Popconfirm
+                                                title="删除此点位？"
+                                                onConfirm={() =>
+                                                    config &&
+                                                    saveConfig({
+                                                        ...config,
+                                                        points: config.points.filter(
+                                                            (item) => item.id !== point.id
+                                                        ),
+                                                    })
+                                                }
+                                            >
+                                                <Button type="link" size="small" danger>
+                                                    删除
                                                 </Button>
-                                                <Popconfirm
-                                                    title="删除此点位？"
-                                                    onConfirm={() =>
-                                                        config &&
-                                                        saveConfig({
-                                                            ...config,
-                                                            points: config.points.filter(
-                                                                (item) => item.id !== point.id
-                                                            ),
-                                                        })
-                                                    }
-                                                >
-                                                    <Button type="link" size="small" danger>
-                                                        删除
-                                                    </Button>
-                                                </Popconfirm>
-                                            </Space>
-                                        ),
-                                },
-                            ]}
-                        />
-                    </div>
-                    {derivedPoints}
+                                            </Popconfirm>
+                                        </>
+                                    )
+                                }
+                                tags={
+                                    <>
+                                        <Tag color="geekblue">{point.dataType}</Tag>
+                                        {point.writable ? (
+                                            <Tag color="orange">读写</Tag>
+                                        ) : (
+                                            <Tag>只读</Tag>
+                                        )}
+                                        {point.unit ? <Tag>{point.unit}</Tag> : null}
+                                        {protocol === 'DLT645' ? (
+                                            <Tag>{point.length} 字节</Tag>
+                                        ) : null}
+                                    </>
+                                }
+                                note={protocol === 'DLT645' ? undefined : `点位标识 ${point.id}`}
+                            />
+                        )}
+                    />
                 </>
             )}
         >
@@ -4886,6 +4951,7 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                     if (!target) return;
                     const targetConfig = target.config as IndustrialConfig;
                     const { visible, ...values } = await pointForm.validateFields();
+                    values.group = normalizeGroupName(values.group) || undefined;
                     if (protocol === 'DLT645' && !editingPoint) {
                         const { id: _id, ...point } = values;
                         await create645Point.mutateAsync({
@@ -4941,6 +5007,16 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                             rules={[{ required: true, max: protocol === 'DLT645' ? 100 : 128 }]}
                         >
                             <Input />
+                        </Form.Item>
+                        <Form.Item name="group" label="分组" extra="留空归入未分组">
+                            <AutoComplete
+                                allowClear
+                                options={groupOptions.options}
+                                placeholder="例如：基础信息、告警、控制"
+                                filterOption={false}
+                                onDropdownVisibleChange={groupOptions.onDropdownVisibleChange}
+                                onSearch={groupOptions.onSearch}
+                            />
                         </Form.Item>
                         <Form.Item name="unit" label="单位">
                             <Input />
@@ -5105,6 +5181,17 @@ export function ExternalIoConfigPage() {
     const hardware = hardwareModels.find((item) => item.model === config?.edgeNodeModel);
     const pointType = shell.types.find((item) => item.id === pointTypeId);
     const pointConfig = pointType?.config as ExternalIoConfig | undefined;
+    const groupNames = useMemo(
+        () => [
+            ...new Set(
+                (pointConfig?.points ?? [])
+                    .map((point) => normalizeGroupName(point.group))
+                    .filter(Boolean)
+            ),
+        ],
+        [pointConfig?.points]
+    );
+    const groupOptions = useFilterableGroupOptions(groupNames);
     const pointHardware = hardwareModels.find((item) => item.model === pointConfig?.edgeNodeModel);
     const availableChannels = externalIoAvailableChannels(
         pointHardware,
@@ -5186,8 +5273,8 @@ export function ExternalIoConfigPage() {
                     </Button>
                 )
             }
-            body={(derivedPoints) => (
-                <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto">
+            body={(editDerived) => (
+                <div className="space-y-4">
                     {modelsError && (
                         <Alert
                             type="error"
@@ -5200,40 +5287,21 @@ export function ExternalIoConfigPage() {
                             }
                         />
                     )}
-                    <Table<ExternalIoPoint>
-                        rowKey="id"
-                        size="small"
-                        dataSource={points}
-                        pagination={false}
-                        scroll={{ x: 680, y: 320 }}
-                        locale={{ emptyText: <Empty description="暂无点位，点击右上角新增点位" /> }}
-                        columns={[
-                            { title: '名称', dataIndex: 'name', width: 160 },
-                            { title: '类型', dataIndex: 'kind', width: 80 },
-                            {
-                                title: '物理通道',
-                                dataIndex: 'channel',
-                                width: 100,
-                                render: (channel: string) => channel.toUpperCase(),
-                            },
-                            {
-                                title: '单位',
-                                width: 80,
-                                render: (_, point) =>
-                                    point.kind === 'AI' ? point.unit || 'uA' : '—',
-                            },
-                            {
-                                title: '读写',
-                                width: 80,
-                                render: (_, point) => (point.kind === 'DO' ? '可写' : '只读'),
-                            },
-                            {
-                                title: '操作',
-                                width: 140,
-                                fixed: 'right',
-                                render: (_, point) =>
+                    <ProtocolPointsCards<ExternalIoPoint>
+                        shell={shell}
+                        nativeKey="points"
+                        editDerived={editDerived}
+                        nativePoints={points}
+                        minItemWidth={240}
+                        empty={<Empty description="暂无点位，点击右上角新增点位" />}
+                        renderNative={(point, dragHandle) => (
+                            <PointCard
+                                name={point.name}
+                                subtitle={`物理通道 ${point.channel.toUpperCase()}`}
+                                dragHandle={dragHandle}
+                                actions={
                                     shell.canEdit && (
-                                        <Space>
+                                        <>
                                             <Button
                                                 type="link"
                                                 size="small"
@@ -5263,12 +5331,26 @@ export function ExternalIoConfigPage() {
                                                     删除
                                                 </Button>
                                             </Popconfirm>
-                                        </Space>
-                                    ),
-                            },
-                        ]}
+                                        </>
+                                    )
+                                }
+                                tags={
+                                    <>
+                                        <Tag color="blue">{point.kind}</Tag>
+                                        {point.kind === 'DO' ? (
+                                            <Tag color="orange">读写</Tag>
+                                        ) : (
+                                            <Tag>只读</Tag>
+                                        )}
+                                        {point.kind === 'AI' ? (
+                                            <Tag>{point.unit || 'uA'}</Tag>
+                                        ) : null}
+                                        {point.visible === false ? <Tag>隐藏</Tag> : null}
+                                    </>
+                                }
+                            />
+                        )}
                     />
-                    {derivedPoints}
                 </div>
             )}
         >
@@ -5395,6 +5477,7 @@ export function ExternalIoConfigPage() {
                         const oldPoint = previous.find((item) => item.id === editingPointId);
                         const point = {
                             ...values,
+                            group: normalizeGroupName(values.group) || undefined,
                             unit:
                                 values.kind === 'AI'
                                     ? oldPoint?.kind === 'AI'
@@ -5422,6 +5505,16 @@ export function ExternalIoConfigPage() {
                         rules={[{ required: true, whitespace: true, max: 100 }]}
                     >
                         <Input maxLength={100} />
+                    </Form.Item>
+                    <Form.Item name="group" label="分组" extra="留空归入未分组">
+                        <AutoComplete
+                            allowClear
+                            options={groupOptions.options}
+                            placeholder="例如：基础信息、告警、控制"
+                            filterOption={false}
+                            onDropdownVisibleChange={groupOptions.onDropdownVisibleChange}
+                            onSearch={groupOptions.onSearch}
+                        />
                     </Form.Item>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item name="kind" label="IO 类型" rules={[{ required: true }]}>
@@ -5573,6 +5666,11 @@ export function MqttConfigPage() {
     const [form] = Form.useForm<MqttTemplateDraft & { name: string; enabled: boolean }>();
     const points: MqttPoint[] =
         Form.useWatch('points', { form, preserve: true }) ?? EMPTY_MQTT_POINTS;
+    const groupNames = useMemo(
+        () => [...new Set(points.map((point) => normalizeGroupName(point.group)).filter(Boolean))],
+        [points]
+    );
+    const groupOptions = useFilterableGroupOptions(groupNames);
     const commands: MqttCommandMessage[] =
         Form.useWatch('commands', { form, preserve: true }) ?? EMPTY_MQTT_COMMANDS;
     const properties: NonNullable<MqttTemplateDraft['parameters']> =
@@ -5593,22 +5691,10 @@ export function MqttConfigPage() {
     const [previewBusy, setPreviewBusy] = useState(false);
     const previewSequence = useRef(0);
     const config = active?.config as MqttConfig | undefined;
-    const viewport = useRef<HTMLDivElement>(null);
     const editor = useRef<HTMLDivElement>(null);
     useEffect(() => {
         if (formError) editor.current?.parentElement?.scrollTo({ top: 0 });
     }, [formError]);
-    const [bodyHeight, setBodyHeight] = useState(240);
-    useEffect(() => {
-        if (!active?.id) return;
-        const element = viewport.current;
-        if (!element) return;
-        const observer = new ResizeObserver(([entry]) =>
-            setBodyHeight(Math.max(80, Math.floor(entry.contentRect.height) - 100))
-        );
-        observer.observe(element);
-        return () => observer.disconnect();
-    }, [active?.id]);
     const invalidatePreview = () => {
         ++previewSequence.current;
         setPreview(undefined);
@@ -5765,42 +5851,16 @@ export function MqttConfigPage() {
             if (sequence === previewSequence.current) setPreviewBusy(false);
         }
     };
-    const columns: ColumnsType<MqttPoint> = [
-        { title: '名称', dataIndex: 'name', width: 160 },
-        {
-            title: '消息路径',
-            dataIndex: 'field',
-            width: 260,
-            ellipsis: true,
-            render: (value, point) =>
-                config?.reports
-                    ? config.reports
-                          .flatMap((report) =>
-                              report.pointFields
-                                  .filter((field) => field.pointId === point.id)
-                                  .map(
-                                      (field) =>
-                                          `${report.name}：${formatMqttFieldPath(field.field)}`
-                                  )
-                          )
-                          .join('；') || '—'
-                    : formatMqttFieldPath(value) || '—',
-        },
-        {
-            title: '数据类型',
-            dataIndex: 'dataType',
-            width: 100,
-            render: (value) =>
-                MQTT_POINT_TYPES.find((item) => item.value === value)?.label ?? value,
-        },
-        { title: '单位', dataIndex: 'unit', width: 80 },
-        {
-            title: '读写',
-            dataIndex: 'writable',
-            width: 80,
-            render: (value) => (value ? '可写' : '只读'),
-        },
-    ];
+    const mqttPointPath = (point: MqttPoint) =>
+        config?.reports
+            ? config.reports
+                  .flatMap((report) =>
+                      report.pointFields
+                          .filter((field) => field.pointId === point.id)
+                          .map((field) => `${report.name}：${formatMqttFieldPath(field.field)}`)
+                  )
+                  .join('；') || '—'
+            : formatMqttFieldPath(point.field) || '—';
     return (
         <ProtocolConfigLayout
             shell={shell}
@@ -5825,7 +5885,7 @@ export function MqttConfigPage() {
                     </Button>
                 )
             }
-            body={(derivedPoints) => (
+            body={(editDerived) => (
                 <>
                     <div className="mb-3 shrink-0 space-y-1 break-all text-sm">
                         {config?.reports ? (
@@ -5844,22 +5904,39 @@ export function MqttConfigPage() {
                             </div>
                         ))}
                     </div>
-                    <div ref={viewport} className="min-h-0 flex-1 overflow-auto">
-                        <Table
-                            key={active?.id}
-                            rowKey="id"
-                            size="small"
-                            columns={columns}
-                            dataSource={config?.points ?? EMPTY_MQTT_POINTS}
-                            scroll={{ x: 720, y: bodyHeight }}
-                            pagination={{
-                                pageSize: 20,
-                                showSizeChanger: false,
-                                showTotal: (total) => `共 ${total} 个点位`,
-                            }}
-                        />
-                        {derivedPoints}
-                    </div>
+                    <ProtocolPointsCards
+                        shell={shell}
+                        nativeKey="points"
+                        editDerived={editDerived}
+                        nativePoints={config?.points ?? EMPTY_MQTT_POINTS}
+                        minItemWidth={240}
+                        empty={<Empty description="暂无属性，点击右上角编辑属性与消息" />}
+                        renderNative={(point, dragHandle) => (
+                            <PointCard
+                                name={point.name}
+                                subtitle={`消息路径 ${mqttPointPath(point)}`}
+                                dragHandle={dragHandle}
+                                tags={
+                                    <>
+                                        <Tag color="geekblue">
+                                            {MQTT_POINT_TYPES.find(
+                                                (item) => item.value === point.dataType
+                                            )?.label ?? point.dataType}
+                                        </Tag>
+                                        {point.writable ? (
+                                            <Tag color="orange">读写</Tag>
+                                        ) : (
+                                            <Tag>只读</Tag>
+                                        )}
+                                        {point.unit ? <Tag>{point.unit}</Tag> : null}
+                                        {point.enumValues?.length ? (
+                                            <Tag color="cyan">{point.enumValues.length} 个枚举</Tag>
+                                        ) : null}
+                                    </>
+                                }
+                            />
+                        )}
+                    />
                 </>
             )}
         >
@@ -5920,191 +5997,319 @@ export function MqttConfigPage() {
                                             <p className="mb-3 text-sm text-slate-500">
                                                 先定义属性，再在上报或控制消息中引用。属性可以仅用于控制；修改模板不会删除属性。
                                             </p>
-                                            <Table<MqttPoint>
-                                                rowKey="id"
-                                                size="small"
-                                                pagination={false}
-                                                dataSource={points}
-                                                scroll={{ x: 580 }}
-                                                columns={[
-                                                    {
-                                                        title: '属性名称',
-                                                        width: 160,
-                                                        render: (_, _point, index) => (
-                                                            <Form.Item
-                                                                name={['points', index, 'name']}
-                                                                className="mb-0"
-                                                                rules={[
-                                                                    {
-                                                                        required: true,
-                                                                        whitespace: true,
-                                                                        max: 100,
-                                                                        message: '请输入属性名称',
-                                                                    },
-                                                                ]}
-                                                            >
-                                                                <Input
-                                                                    aria-label={`属性 ${index + 1} 名称`}
-                                                                    maxLength={100}
-                                                                />
-                                                            </Form.Item>
-                                                        ),
-                                                    },
-                                                    {
-                                                        title: '类型',
-                                                        width: 120,
-                                                        render: (_, point, index) => (
-                                                            <Form.Item
-                                                                name={['points', index, 'dataType']}
-                                                                className="mb-0"
-                                                            >
-                                                                <Select
-                                                                    aria-label={`${point.name}类型`}
-                                                                    options={MQTT_POINT_TYPES}
-                                                                />
-                                                            </Form.Item>
-                                                        ),
-                                                    },
-                                                    {
-                                                        title: '单位',
-                                                        width: 100,
-                                                        render: (_, point, index) => (
-                                                            <Form.Item
-                                                                name={['points', index, 'unit']}
-                                                                className="mb-0"
-                                                            >
-                                                                <Input
-                                                                    aria-label={`${point.name}单位`}
-                                                                    maxLength={32}
-                                                                />
-                                                            </Form.Item>
-                                                        ),
-                                                    },
-                                                    {
-                                                        title: '操作',
-                                                        width: 75,
-                                                        fixed: 'right',
-                                                        render: (_, point) => (
-                                                            <Popconfirm
-                                                                title="删除此属性？相关消息引用需要同步修改。"
-                                                                onConfirm={() => {
-                                                                    form.setFieldValue(
-                                                                        'points',
-                                                                        form
-                                                                            .getFieldValue('points')
-                                                                            .filter(
-                                                                                (
-                                                                                    current: MqttPoint
-                                                                                ) =>
-                                                                                    current.id !==
-                                                                                    point.id
-                                                                            )
-                                                                    );
-                                                                    invalidatePreview();
-                                                                }}
-                                                            >
-                                                                <Button
-                                                                    size="small"
-                                                                    type="text"
-                                                                    danger
-                                                                >
-                                                                    删除
-                                                                </Button>
-                                                            </Popconfirm>
-                                                        ),
-                                                    },
-                                                ]}
-                                                expandable={{
-                                                    expandedRowKeys: expandedPoints,
-                                                    onExpandedRowsChange: (keys) =>
-                                                        setExpandedPoints(keys.map(String)),
-                                                    expandedRowRender: (point, index) => (
-                                                        <>
-                                                            <div className="mb-3 break-all text-xs text-slate-500">
-                                                                属性 ID：{point.id}
-                                                            </div>
-                                                            <PointAccessFields
-                                                                visibleName={[
-                                                                    'pointVisibility',
-                                                                    point.id,
-                                                                ]}
-                                                                initialVisible
-                                                            />
-                                                            <Form.List
-                                                                name={[
-                                                                    'points',
-                                                                    index,
-                                                                    'enumValues',
-                                                                ]}
-                                                            >
-                                                                {(
-                                                                    fields,
-                                                                    { add, remove: removeValue }
-                                                                ) => (
-                                                                    <>
-                                                                        {fields.map((field) => (
-                                                                            <div
-                                                                                key={field.key}
-                                                                                className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-x-2"
-                                                                            >
-                                                                                <Form.Item
-                                                                                    name={[
-                                                                                        field.name,
-                                                                                        'input',
-                                                                                    ]}
-                                                                                    label="枚举原值"
-                                                                                >
-                                                                                    <Input
-                                                                                        maxLength={
-                                                                                            256
-                                                                                        }
-                                                                                    />
-                                                                                </Form.Item>
-                                                                                <Form.Item
-                                                                                    name={[
-                                                                                        field.name,
-                                                                                        'output',
-                                                                                    ]}
-                                                                                    label="转换值"
-                                                                                >
-                                                                                    <Input
-                                                                                        maxLength={
-                                                                                            256
-                                                                                        }
-                                                                                    />
-                                                                                </Form.Item>
-                                                                                <Button
-                                                                                    className="mt-7"
-                                                                                    onClick={() =>
-                                                                                        removeValue(
-                                                                                            field.name
-                                                                                        )
-                                                                                    }
-                                                                                >
-                                                                                    删除
-                                                                                </Button>
-                                                                            </div>
-                                                                        ))}
+                                            <SortableGroupList<MqttPoint>
+                                                grouped
+                                                items={points}
+                                                minItemWidth={320}
+                                                disabled={!canEdit || save.isPending}
+                                                onReorder={async (next) =>
+                                                    form.setFieldValue('points', next)
+                                                }
+                                                renderItem={(point, dragHandle, index) => (
+                                                    <FieldCard
+                                                        item={point}
+                                                        index={index}
+                                                        title={point.name || `属性 ${index + 1}`}
+                                                        dragHandle={dragHandle}
+                                                        fields={[
+                                                            {
+                                                                label: '属性名称',
+                                                                render: (_point, index) => (
+                                                                    <Form.Item
+                                                                        name={[
+                                                                            'points',
+                                                                            index,
+                                                                            'name',
+                                                                        ]}
+                                                                        className="mb-0"
+                                                                        rules={[
+                                                                            {
+                                                                                required: true,
+                                                                                whitespace: true,
+                                                                                max: 100,
+                                                                                message:
+                                                                                    '请输入属性名称',
+                                                                            },
+                                                                        ]}
+                                                                    >
+                                                                        <Input
+                                                                            aria-label={`属性 ${index + 1} 名称`}
+                                                                            maxLength={100}
+                                                                        />
+                                                                    </Form.Item>
+                                                                ),
+                                                            },
+                                                            {
+                                                                label: '分组',
+                                                                render: (point, index) => (
+                                                                    <Form.Item
+                                                                        name={[
+                                                                            'points',
+                                                                            index,
+                                                                            'group',
+                                                                        ]}
+                                                                        className="mb-0"
+                                                                    >
+                                                                        <AutoComplete
+                                                                            aria-label={`${point.name}分组`}
+                                                                            allowClear
+                                                                            options={
+                                                                                groupOptions.options
+                                                                            }
+                                                                            placeholder="未分组"
+                                                                            filterOption={false}
+                                                                            onDropdownVisibleChange={
+                                                                                groupOptions.onDropdownVisibleChange
+                                                                            }
+                                                                            onSearch={
+                                                                                groupOptions.onSearch
+                                                                            }
+                                                                        />
+                                                                    </Form.Item>
+                                                                ),
+                                                            },
+                                                            {
+                                                                label: '类型',
+                                                                render: (point, index) => (
+                                                                    <Form.Item
+                                                                        name={[
+                                                                            'points',
+                                                                            index,
+                                                                            'dataType',
+                                                                        ]}
+                                                                        className="mb-0"
+                                                                    >
+                                                                        <Select
+                                                                            aria-label={`${point.name}类型`}
+                                                                            options={
+                                                                                MQTT_POINT_TYPES
+                                                                            }
+                                                                        />
+                                                                    </Form.Item>
+                                                                ),
+                                                            },
+                                                            {
+                                                                label: '单位',
+                                                                render: (point, index) => (
+                                                                    <Form.Item
+                                                                        name={[
+                                                                            'points',
+                                                                            index,
+                                                                            'unit',
+                                                                        ]}
+                                                                        className="mb-0"
+                                                                    >
+                                                                        <Input
+                                                                            aria-label={`${point.name}单位`}
+                                                                            maxLength={32}
+                                                                        />
+                                                                    </Form.Item>
+                                                                ),
+                                                            },
+                                                            {
+                                                                label: '操作',
+                                                                action: true,
+                                                                render: (point) => (
+                                                                    <Popconfirm
+                                                                        title="删除此属性？相关消息引用需要同步修改。"
+                                                                        onConfirm={() => {
+                                                                            form.setFieldValue(
+                                                                                'points',
+                                                                                form
+                                                                                    .getFieldValue(
+                                                                                        'points'
+                                                                                    )
+                                                                                    .filter(
+                                                                                        (
+                                                                                            current: MqttPoint
+                                                                                        ) =>
+                                                                                            current.id !==
+                                                                                            point.id
+                                                                                    )
+                                                                            );
+                                                                            invalidatePreview();
+                                                                        }}
+                                                                    >
                                                                         <Button
                                                                             size="small"
-                                                                            disabled={
-                                                                                fields.length >= 64
-                                                                            }
-                                                                            onClick={() =>
-                                                                                add({
-                                                                                    input: '',
-                                                                                    output: '',
-                                                                                })
-                                                                            }
+                                                                            type="text"
+                                                                            danger
                                                                         >
-                                                                            添加枚举映射
+                                                                            删除
                                                                         </Button>
-                                                                    </>
-                                                                )}
-                                                            </Form.List>
-                                                        </>
-                                                    ),
-                                                }}
+                                                                    </Popconfirm>
+                                                                ),
+                                                            },
+                                                            {
+                                                                label: '',
+                                                                render: (point, index) => (
+                                                                    <Collapse
+                                                                        activeKey={
+                                                                            expandedPoints.includes(
+                                                                                point.id
+                                                                            )
+                                                                                ? ['advanced']
+                                                                                : []
+                                                                        }
+                                                                        onChange={(keys) =>
+                                                                            setExpandedPoints(
+                                                                                (previous) =>
+                                                                                    keys.length
+                                                                                        ? [
+                                                                                              ...new Set(
+                                                                                                  [
+                                                                                                      ...previous,
+                                                                                                      point.id,
+                                                                                                  ]
+                                                                                              ),
+                                                                                          ]
+                                                                                        : previous.filter(
+                                                                                              (
+                                                                                                  id
+                                                                                              ) =>
+                                                                                                  id !==
+                                                                                                  point.id
+                                                                                          )
+                                                                            )
+                                                                        }
+                                                                        items={[
+                                                                            {
+                                                                                key: 'advanced',
+                                                                                label: '枚举与可见性',
+                                                                                children: (
+                                                                                    <>
+                                                                                        <div className="mb-3 break-all text-xs text-slate-500">
+                                                                                            属性
+                                                                                            ID：
+                                                                                            {
+                                                                                                point.id
+                                                                                            }
+                                                                                        </div>
+                                                                                        <PointAccessFields
+                                                                                            visibleName={[
+                                                                                                'pointVisibility',
+                                                                                                point.id,
+                                                                                            ]}
+                                                                                            initialVisible
+                                                                                        />
+                                                                                        <Form.List
+                                                                                            name={[
+                                                                                                'points',
+                                                                                                index,
+                                                                                                'enumValues',
+                                                                                            ]}
+                                                                                        >
+                                                                                            {(
+                                                                                                fields,
+                                                                                                {
+                                                                                                    add,
+                                                                                                    remove:
+                                                                                                        removeValue,
+                                                                                                    move,
+                                                                                                }
+                                                                                            ) => (
+                                                                                                <>
+                                                                                                    <FormListCards
+                                                                                                        fields={
+                                                                                                            fields
+                                                                                                        }
+                                                                                                        move={
+                                                                                                            move
+                                                                                                        }
+                                                                                                        disabled={
+                                                                                                            !canEdit ||
+                                                                                                            save.isPending
+                                                                                                        }
+                                                                                                        details={[
+                                                                                                            {
+                                                                                                                label: '枚举原值',
+                                                                                                                render: (
+                                                                                                                    field
+                                                                                                                ) => (
+                                                                                                                    <Form.Item
+                                                                                                                        name={[
+                                                                                                                            field.name,
+                                                                                                                            'input',
+                                                                                                                        ]}
+                                                                                                                        className="!mb-0"
+                                                                                                                    >
+                                                                                                                        <Input
+                                                                                                                            maxLength={
+                                                                                                                                256
+                                                                                                                            }
+                                                                                                                        />
+                                                                                                                    </Form.Item>
+                                                                                                                ),
+                                                                                                            },
+                                                                                                            {
+                                                                                                                label: '转换值',
+                                                                                                                render: (
+                                                                                                                    field
+                                                                                                                ) => (
+                                                                                                                    <Form.Item
+                                                                                                                        name={[
+                                                                                                                            field.name,
+                                                                                                                            'output',
+                                                                                                                        ]}
+                                                                                                                        className="!mb-0"
+                                                                                                                    >
+                                                                                                                        <Input
+                                                                                                                            maxLength={
+                                                                                                                                256
+                                                                                                                            }
+                                                                                                                        />
+                                                                                                                    </Form.Item>
+                                                                                                                ),
+                                                                                                            },
+                                                                                                            {
+                                                                                                                label: '操作',
+                                                                                                                action: true,
+                                                                                                                render: (
+                                                                                                                    field
+                                                                                                                ) => (
+                                                                                                                    <Button
+                                                                                                                        onClick={() =>
+                                                                                                                            removeValue(
+                                                                                                                                field.name
+                                                                                                                            )
+                                                                                                                        }
+                                                                                                                    >
+                                                                                                                        删除
+                                                                                                                    </Button>
+                                                                                                                ),
+                                                                                                            },
+                                                                                                        ]}
+                                                                                                    />
+                                                                                                    <Button
+                                                                                                        size="small"
+                                                                                                        disabled={
+                                                                                                            fields.length >=
+                                                                                                            64
+                                                                                                        }
+                                                                                                        onClick={() =>
+                                                                                                            add(
+                                                                                                                {
+                                                                                                                    input: '',
+                                                                                                                    output: '',
+                                                                                                                }
+                                                                                                            )
+                                                                                                        }
+                                                                                                    >
+                                                                                                        添加枚举映射
+                                                                                                    </Button>
+                                                                                                </>
+                                                                                            )}
+                                                                                        </Form.List>
+                                                                                    </>
+                                                                                ),
+                                                                            },
+                                                                        ]}
+                                                                    />
+                                                                ),
+                                                            },
+                                                        ]}
+                                                    />
+                                                )}
                                             />
                                             <Button
                                                 className="mt-3"
@@ -6155,18 +6360,16 @@ export function MqttConfigPage() {
                                                 "$param:固有属性名" 引用。
                                             </p>
                                             <Form.List name="parameters">
-                                                {(fields, { add, remove }) => (
+                                                {(fields, { add, remove, move }) => (
                                                     <>
-                                                        <Table
-                                                            rowKey="key"
-                                                            size="small"
-                                                            pagination={false}
-                                                            dataSource={fields}
-                                                            scroll={{ x: 480 }}
-                                                            columns={[
+                                                        <FormListCards
+                                                            fields={fields}
+                                                            move={move}
+                                                            disabled={!canEdit || save.isPending}
+                                                            details={[
                                                                 {
-                                                                    title: '固有属性名称',
-                                                                    render: (_, field) => (
+                                                                    label: '固有属性名称',
+                                                                    render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
@@ -6191,9 +6394,8 @@ export function MqttConfigPage() {
                                                                     ),
                                                                 },
                                                                 {
-                                                                    title: '类型',
-                                                                    width: 130,
-                                                                    render: (_, field) => (
+                                                                    label: '类型',
+                                                                    render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
@@ -6218,9 +6420,9 @@ export function MqttConfigPage() {
                                                                     ),
                                                                 },
                                                                 {
-                                                                    title: '操作',
-                                                                    width: 80,
-                                                                    render: (_, field) => (
+                                                                    label: '操作',
+                                                                    action: true,
+                                                                    render: (field) => (
                                                                         <Button
                                                                             type="link"
                                                                             danger
@@ -6262,83 +6464,85 @@ export function MqttConfigPage() {
                                                 <Select options={STORAGE_POLICY_OPTIONS} />
                                             </Form.Item>
                                             <Form.List name="reports">
-                                                {(fields, { add, remove }) => (
+                                                {(fields, { add, remove, move }) => (
                                                     <>
-                                                        <div className="space-y-4">
-                                                            {fields.map((field) => (
-                                                                <Card
-                                                                    key={field.key}
-                                                                    size="small"
-                                                                    title={`上报消息 ${field.name + 1}`}
-                                                                    extra={
-                                                                        <Popconfirm
-                                                                            title="删除此上报消息？"
-                                                                            onConfirm={() => {
-                                                                                remove(field.name);
-                                                                                invalidatePreview();
-                                                                            }}
-                                                                            disabled={
-                                                                                fields.length === 1
-                                                                            }
-                                                                        >
-                                                                            <Button
-                                                                                size="small"
-                                                                                type="text"
-                                                                                danger
-                                                                                disabled={
-                                                                                    fields.length ===
-                                                                                    1
-                                                                                }
+                                                        <FormListCards
+                                                            fields={fields}
+                                                            move={(from, to) => {
+                                                                move(from, to);
+                                                                invalidatePreview();
+                                                            }}
+                                                            disabled={!canEdit || save.isPending}
+                                                            details={[
+                                                                {
+                                                                    label: '消息名称',
+                                                                    render: (field) => (
+                                                                        <>
+                                                                            <Form.Item
+                                                                                name={[
+                                                                                    field.name,
+                                                                                    'id',
+                                                                                ]}
+                                                                                hidden
                                                                             >
-                                                                                删除消息
-                                                                            </Button>
-                                                                        </Popconfirm>
-                                                                    }
-                                                                >
-                                                                    <Form.Item
-                                                                        name={[field.name, 'id']}
-                                                                        hidden
-                                                                    >
-                                                                        <Input />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[field.name, 'name']}
-                                                                        label="消息名称"
-                                                                        rules={[
-                                                                            {
-                                                                                required: true,
-                                                                                whitespace: true,
-                                                                                max: 100,
-                                                                                message:
-                                                                                    '请输入消息名称',
-                                                                            },
-                                                                        ]}
-                                                                    >
-                                                                        <Input
-                                                                            aria-label={`上报消息 ${field.name + 1} 名称`}
-                                                                            maxLength={100}
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[field.name, 'topic']}
-                                                                        label="上报 Topic"
-                                                                        extra="Topic 用 {param:固有属性名} 引用设备值；共享 Topic 时，在模板中引用所选设备标识固有属性。"
-                                                                    >
-                                                                        <MqttMessageInput
-                                                                            label={`上报消息 ${field.name + 1} Topic`}
-                                                                            points={points}
-                                                                            properties={properties}
-                                                                            topic
-                                                                            report
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                                                                                <Input />
+                                                                            </Form.Item>
+                                                                            <Form.Item
+                                                                                name={[
+                                                                                    field.name,
+                                                                                    'name',
+                                                                                ]}
+                                                                                rules={[
+                                                                                    {
+                                                                                        required: true,
+                                                                                        whitespace: true,
+                                                                                        max: 100,
+                                                                                        message:
+                                                                                            '请输入消息名称',
+                                                                                    },
+                                                                                ]}
+                                                                                className="!mb-0"
+                                                                            >
+                                                                                <Input
+                                                                                    aria-label={`上报消息 ${field.name + 1} 名称`}
+                                                                                    maxLength={100}
+                                                                                />
+                                                                            </Form.Item>
+                                                                        </>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '上报 Topic',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'topic',
+                                                                            ]}
+                                                                            extra="Topic 用 {param:固有属性名} 引用设备值；共享 Topic 时，在模板中引用所选设备标识固有属性。"
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <MqttMessageInput
+                                                                                label={`上报消息 ${field.name + 1} Topic`}
+                                                                                points={points}
+                                                                                properties={
+                                                                                    properties
+                                                                                }
+                                                                                topic
+                                                                                report
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '订阅 QoS',
+                                                                    render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'qos',
                                                                             ]}
-                                                                            label="订阅 QoS"
+                                                                            className="!mb-0"
                                                                         >
                                                                             <Select
                                                                                 options={[
@@ -6349,12 +6553,52 @@ export function MqttConfigPage() {
                                                                                 }))}
                                                                             />
                                                                         </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '数据时间',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'timeSource',
+                                                                            ]}
+                                                                            rules={[
+                                                                                {
+                                                                                    required: true,
+                                                                                    message:
+                                                                                        '请选择数据时间',
+                                                                                },
+                                                                            ]}
+                                                                            extra={
+                                                                                '选择 $time 时，上报模板必须包含且只能包含一个完整的 "$time"。'
+                                                                            }
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <Select
+                                                                                options={[
+                                                                                    {
+                                                                                        value: 'payload',
+                                                                                        label: '$time',
+                                                                                    },
+                                                                                    {
+                                                                                        value: 'received',
+                                                                                        label: '以上报时间为准',
+                                                                                    },
+                                                                                ]}
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '设备时间格式',
+                                                                    render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'timeFormat',
                                                                             ]}
-                                                                            label="设备时间格式"
+                                                                            className="!mb-0"
                                                                         >
                                                                             <Select
                                                                                 disabled={
@@ -6380,55 +6624,60 @@ export function MqttConfigPage() {
                                                                                 ]}
                                                                             />
                                                                         </Form.Item>
-                                                                    </div>
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            field.name,
-                                                                            'timeSource',
-                                                                        ]}
-                                                                        label="数据时间"
-                                                                        rules={[
-                                                                            {
-                                                                                required: true,
-                                                                                message:
-                                                                                    '请选择数据时间',
-                                                                            },
-                                                                        ]}
-                                                                        extra={
-                                                                            '选择 $time 时，上报模板必须包含且只能包含一个完整的 "$time"。'
-                                                                        }
-                                                                    >
-                                                                        <Select
-                                                                            options={[
-                                                                                {
-                                                                                    value: 'payload',
-                                                                                    label: '$time',
-                                                                                },
-                                                                                {
-                                                                                    value: 'received',
-                                                                                    label: '以上报时间为准',
-                                                                                },
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '上报消息模板',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'reportTemplate',
                                                                             ]}
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            field.name,
-                                                                            'reportTemplate',
-                                                                        ]}
-                                                                        label="上报消息模板"
-                                                                        extra="用 $point:属性名 绑定消息属性，$param:固有属性名 标记设备标识。所有 JSON 字段均由你定义。"
-                                                                    >
-                                                                        <MqttMessageInput
-                                                                            label={`上报消息 ${field.name + 1} 模板`}
-                                                                            points={points}
-                                                                            properties={properties}
-                                                                            report
-                                                                        />
-                                                                    </Form.Item>
-                                                                </Card>
-                                                            ))}
-                                                        </div>
+                                                                            extra="用 $point:属性名 绑定消息属性，$param:固有属性名 标记设备标识。所有 JSON 字段均由你定义。"
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <MqttMessageInput
+                                                                                label={`上报消息 ${field.name + 1} 模板`}
+                                                                                points={points}
+                                                                                properties={
+                                                                                    properties
+                                                                                }
+                                                                                report
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '操作',
+                                                                    action: true,
+                                                                    render: (field) => (
+                                                                        <Popconfirm
+                                                                            title="删除此上报消息？"
+                                                                            disabled={
+                                                                                fields.length === 1
+                                                                            }
+                                                                            onConfirm={() => {
+                                                                                remove(field.name);
+                                                                                invalidatePreview();
+                                                                            }}
+                                                                        >
+                                                                            <Button
+                                                                                size="small"
+                                                                                type="text"
+                                                                                danger
+                                                                                disabled={
+                                                                                    fields.length ===
+                                                                                    1
+                                                                                }
+                                                                            >
+                                                                                删除消息
+                                                                            </Button>
+                                                                        </Popconfirm>
+                                                                    ),
+                                                                },
+                                                            ]}
+                                                        />
                                                         <Space wrap className="mt-3">
                                                             <Button
                                                                 disabled={fields.length >= 32}
@@ -6536,12 +6785,11 @@ export function MqttConfigPage() {
                                                                     />
                                                                 )}
                                                                 {preview?.records.map((record) => (
-                                                                    <Card
+                                                                    <section
                                                                         key={record.key}
-                                                                        size="small"
                                                                         className="mt-3"
-                                                                        title={`设备 ${record.deviceCode || '未识别'} · ${record.time}`}
                                                                     >
+                                                                        <h4>{`设备 ${record.deviceCode || '未识别'} · ${record.time}`}</h4>
                                                                         {record.errors.length >
                                                                             0 && (
                                                                             <Alert
@@ -6556,7 +6804,10 @@ export function MqttConfigPage() {
                                                                             rowKey="id"
                                                                             size="small"
                                                                             pagination={false}
-                                                                            scroll={{ x: 420 }}
+                                                                            tableLayout="auto"
+                                                                            scroll={{
+                                                                                x: 'max-content',
+                                                                            }}
                                                                             dataSource={
                                                                                 record.points
                                                                             }
@@ -6578,7 +6829,7 @@ export function MqttConfigPage() {
                                                                                 },
                                                                             ]}
                                                                         />
-                                                                    </Card>
+                                                                    </section>
                                                                 ))}
                                                                 {preview &&
                                                                     preview.records.length ===
@@ -6604,30 +6855,166 @@ export function MqttConfigPage() {
                                                 JSON 字段。
                                             </p>
                                             <Form.List name="commands">
-                                                {(fields, { add, remove: removeCommand }) => (
+                                                {(fields, { add, remove: removeCommand, move }) => (
                                                     <>
-                                                        {fields.map((field) => {
-                                                            const command = commands[field.name];
-                                                            let referenced: MqttPoint[] = [];
-                                                            try {
-                                                                referenced = mqttCommandPoints(
-                                                                    command?.template || '{}',
-                                                                    points,
-                                                                    command?.topic || ''
-                                                                );
-                                                            } catch {
-                                                                /* 编辑中的模板由保存校验报告错误。 */
-                                                            }
-                                                            return (
-                                                                <Card
-                                                                    key={field.key}
-                                                                    size="small"
-                                                                    className="mb-3"
-                                                                    title={
-                                                                        command?.name ||
-                                                                        `控制消息 ${field.name + 1}`
-                                                                    }
-                                                                    extra={
+                                                        <FormListCards
+                                                            fields={fields}
+                                                            move={move}
+                                                            disabled={!canEdit || save.isPending}
+                                                            details={[
+                                                                {
+                                                                    label: '消息名称',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'name',
+                                                                            ]}
+                                                                            rules={[
+                                                                                {
+                                                                                    required: true,
+                                                                                    whitespace: true,
+                                                                                    max: 100,
+                                                                                    message:
+                                                                                        '请输入消息名称',
+                                                                                },
+                                                                            ]}
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <Input
+                                                                                aria-label={`控制消息 ${field.name + 1} 名称`}
+                                                                                maxLength={100}
+                                                                                placeholder="例如：设置目标温度"
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '控制 Topic',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'topic',
+                                                                            ]}
+                                                                            extra="可插入 {param:固有属性名} 或 {point:属性名}，每个占位符独占一层。"
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <MqttMessageInput
+                                                                                label={`控制消息 ${field.name + 1} Topic`}
+                                                                                points={points}
+                                                                                properties={
+                                                                                    properties
+                                                                                }
+                                                                                topic
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '控制消息模板',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'template',
+                                                                            ]}
+                                                                            extra={
+                                                                                '使用 "$point:属性名" 引用本次填写的控制值，"$param:固有属性名" 引用设备固有属性。字段名称、结构和指令关联值均由你定义。'
+                                                                            }
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <MqttMessageInput
+                                                                                label={`控制消息 ${field.name + 1} 模板`}
+                                                                                points={points}
+                                                                                properties={
+                                                                                    properties
+                                                                                }
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '设备回执规则（JSON，可选）',
+                                                                    render: (field) => (
+                                                                        <Form.Item
+                                                                            name={[
+                                                                                field.name,
+                                                                                'response',
+                                                                            ]}
+                                                                            extra="matchFields 与原指令同路径字段比较，须包含用户定义的必填控制属性；关联值应在每次操作中唯一。超时不会自动重发。留空时仅确认 Broker 接收。"
+                                                                            getValueProps={(
+                                                                                value: unknown
+                                                                            ) => ({
+                                                                                value:
+                                                                                    typeof value ===
+                                                                                    'string'
+                                                                                        ? value
+                                                                                        : value
+                                                                                          ? JSON.stringify(
+                                                                                                value,
+                                                                                                null,
+                                                                                                2
+                                                                                            )
+                                                                                          : '',
+                                                                            })}
+                                                                            className="!mb-0"
+                                                                        >
+                                                                            <JsonEditor
+                                                                                label={`${commands[field.name]?.name || `控制消息 ${field.name + 1}`}回执规则 JSON`}
+                                                                                placeholder={
+                                                                                    '{"topic":"用户定义的设备回执 Topic","matchFields":["/用户定义的关联字段"],"codeField":"/用户定义的结果字段","successCode":0,"timeoutMs":10000}'
+                                                                                }
+                                                                            />
+                                                                        </Form.Item>
+                                                                    ),
+                                                                },
+                                                                {
+                                                                    label: '必填控制点',
+                                                                    render: (field) => {
+                                                                        const command =
+                                                                            commands[field.name];
+                                                                        let referenced: MqttPoint[] =
+                                                                            [];
+                                                                        try {
+                                                                            referenced =
+                                                                                mqttCommandPoints(
+                                                                                    command?.template ||
+                                                                                        '{}',
+                                                                                    points,
+                                                                                    command?.topic ||
+                                                                                        ''
+                                                                                );
+                                                                        } catch {
+                                                                            /* 编辑中的模板由保存校验报告错误。 */
+                                                                        }
+                                                                        return (
+                                                                            <Form.Item
+                                                                                name={[
+                                                                                    field.name,
+                                                                                    'requiredPointIds',
+                                                                                ]}
+                                                                                extra="仅列出当前 Topic 或消息引用的属性。Topic 和数组直接引用的属性必须设为必填。"
+                                                                                className="!mb-0"
+                                                                            >
+                                                                                <Checkbox.Group
+                                                                                    options={referenced.map(
+                                                                                        (
+                                                                                            point
+                                                                                        ) => ({
+                                                                                            label: point.name,
+                                                                                            value: point.id,
+                                                                                        })
+                                                                                    )}
+                                                                                />
+                                                                            </Form.Item>
+                                                                        );
+                                                                    },
+                                                                },
+                                                                {
+                                                                    label: '操作',
+                                                                    action: true,
+                                                                    render: (field) => (
                                                                         <Popconfirm
                                                                             title="删除此控制消息？"
                                                                             onConfirm={() =>
@@ -6644,105 +7031,10 @@ export function MqttConfigPage() {
                                                                                 删除消息
                                                                             </Button>
                                                                         </Popconfirm>
-                                                                    }
-                                                                >
-                                                                    <Form.Item
-                                                                        name={[field.name, 'name']}
-                                                                        label="消息名称"
-                                                                        rules={[
-                                                                            {
-                                                                                required: true,
-                                                                                whitespace: true,
-                                                                                max: 100,
-                                                                                message:
-                                                                                    '请输入消息名称',
-                                                                            },
-                                                                        ]}
-                                                                    >
-                                                                        <Input
-                                                                            aria-label={`控制消息 ${field.name + 1} 名称`}
-                                                                            maxLength={100}
-                                                                            placeholder="例如：设置目标温度"
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[field.name, 'topic']}
-                                                                        label="控制 Topic"
-                                                                        extra="可插入 {param:固有属性名} 或 {point:属性名}，每个占位符独占一层。"
-                                                                    >
-                                                                        <MqttMessageInput
-                                                                            label={`控制消息 ${field.name + 1} Topic`}
-                                                                            points={points}
-                                                                            properties={properties}
-                                                                            topic
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            field.name,
-                                                                            'template',
-                                                                        ]}
-                                                                        label="控制消息模板"
-                                                                        extra={
-                                                                            '使用 "$point:属性名" 引用本次填写的控制值，"$param:固有属性名" 引用设备固有属性。字段名称、结构和指令关联值均由你定义。'
-                                                                        }
-                                                                    >
-                                                                        <MqttMessageInput
-                                                                            label={`控制消息 ${field.name + 1} 模板`}
-                                                                            points={points}
-                                                                            properties={properties}
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            field.name,
-                                                                            'response',
-                                                                        ]}
-                                                                        label="设备回执规则（JSON，可选）"
-                                                                        extra="matchFields 与原指令同路径字段比较，须包含用户定义的必填控制属性；关联值应在每次操作中唯一。超时不会自动重发。留空时仅确认 Broker 接收。"
-                                                                        getValueProps={(
-                                                                            value: unknown
-                                                                        ) => ({
-                                                                            value:
-                                                                                typeof value ===
-                                                                                'string'
-                                                                                    ? value
-                                                                                    : value
-                                                                                      ? JSON.stringify(
-                                                                                            value,
-                                                                                            null,
-                                                                                            2
-                                                                                        )
-                                                                                      : '',
-                                                                        })}
-                                                                    >
-                                                                        <JsonEditor
-                                                                            label={`${command?.name || `控制消息 ${field.name + 1}`}回执规则 JSON`}
-                                                                            placeholder={
-                                                                                '{"topic":"用户定义的设备回执 Topic","matchFields":["/用户定义的关联字段"],"codeField":"/用户定义的结果字段","successCode":0,"timeoutMs":10000}'
-                                                                            }
-                                                                        />
-                                                                    </Form.Item>
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            field.name,
-                                                                            'requiredPointIds',
-                                                                        ]}
-                                                                        label="必填控制点"
-                                                                        extra="仅列出当前 Topic 或消息引用的属性。Topic 和数组直接引用的属性必须设为必填。"
-                                                                    >
-                                                                        <Checkbox.Group
-                                                                            options={referenced.map(
-                                                                                (point) => ({
-                                                                                    label: point.name,
-                                                                                    value: point.id,
-                                                                                })
-                                                                            )}
-                                                                        />
-                                                                    </Form.Item>
-                                                                </Card>
-                                                            );
-                                                        })}
+                                                                    ),
+                                                                },
+                                                            ]}
+                                                        />
                                                         <Button
                                                             disabled={fields.length >= 32}
                                                             onClick={() => {

@@ -156,17 +156,34 @@ class TelemetryValues final {
     }
 
     static std::string telemetryJson(const pb::TelemetryRecord& record) {
+        return telemetryJson(record.protocol(), record.function_code(), record.function_name(), record.direction(), record.values(), false);
+    }
+
+    // A command outcome may contain actual readings even when the write failed or
+    // mismatched. Missing scalars are not readings and must not erase latest values.
+    static std::string commandReadbackJson(const pb::CommandResult& result, bool externalIo) {
+        if (result.actual_values().empty()) {
+            return {};
+        }
+        return telemetryJson(externalIo ? pb::PROTOCOL_EXTERNAL_IO : pb::PROTOCOL_UNSPECIFIED, "READBACK", "command readback", "UP", result.actual_values(), true);
+    }
+
+  private:
+    static std::string telemetryJson(pb::Protocol protocol, std::string_view functionCode, std::string_view functionName, std::string_view direction, const google::protobuf::RepeatedPtrField<pb::TelemetryValue>& values, bool readback) {
         std::string output = "{\"function_code\":\"" +
-            service::utils::jsonEscape(record.function_code()) +
+            service::utils::jsonEscape(functionCode) +
             "\",\"function_name\":\"" +
-            service::utils::jsonEscape(record.function_name()) + "\",\"direction\":\"" +
-            service::utils::jsonEscape(record.direction()) + "\",\"values\":{";
+            service::utils::jsonEscape(functionName) + "\",\"direction\":\"" +
+            service::utils::jsonEscape(direction) + "\",\"values\":{";
         bool first = true;
-        for (const auto& item : record.values()) {
+        for (const auto& item : values) {
+            if (readback && (item.element_id().empty() || !item.has_value() || item.value().value_case() == pb::ScalarValue::VALUE_NOT_SET)) {
+                continue;
+            }
             std::string valueJson = item.has_value() ? scalarJson(item.value()) : "null";
             std::string dataType = item.has_value() ? scalarKind(item.value()) : "UNSPECIFIED";
             if (!item.encoding().empty()) {
-                if (record.protocol() != pb::PROTOCOL_SL651 || item.has_value() ||
+                if (protocol != pb::PROTOCOL_SL651 || item.has_value() ||
                     item.encoded_value().empty() || item.encoded_value().size() > 8192) {
                     throw std::runtime_error("invalid edge SL651 binary element");
                 }
@@ -200,7 +217,7 @@ class TelemetryValues final {
             } else if (!item.encoded_value().empty()) {
                 throw std::runtime_error("edge binary element has no encoding");
             }
-            if ((item.derived() || record.protocol() == pb::PROTOCOL_EXTERNAL_IO) && item.has_value()) {
+            if ((readback || item.derived() || protocol == pb::PROTOCOL_EXTERNAL_IO) && item.has_value()) {
                 if (item.value().value_case() == pb::ScalarValue::kBoolValue) {
                     valueJson = item.value().bool_value() ? "true" : "false";
                 } else if (item.value().value_case() == pb::ScalarValue::kDoubleValue) {
@@ -225,11 +242,14 @@ class TelemetryValues final {
             if (item.derived()) {
                 output += ",\"derived\":true,\"visible\":" + std::string(item.hidden() ? "false" : "true") +
                     ",\"quality\":" + service::utils::jsonQuoted(item.quality()) + ",\"sample_time_ms\":" + std::to_string(item.sample_time_ms());
-            } else if (record.protocol() == pb::PROTOCOL_EXTERNAL_IO) {
+            } else if (protocol == pb::PROTOCOL_EXTERNAL_IO) {
                 output += ",\"visible\":" + std::string(item.hidden() ? "false" : "true");
             }
             output += '}';
             first = false;
+        }
+        if (readback && first) {
+            return {};
         }
         output += "}}";
         return output;

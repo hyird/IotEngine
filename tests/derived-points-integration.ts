@@ -4,6 +4,7 @@ import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 const db=new Bun.SQL(databaseUrl),redis=new Bun.RedisClient(redisUrl);
 const uuid=()=>crypto.randomUUID(), admin='00000000-0000-7000-8000-000000000002';
 const link=uuid(),target=uuid(),model=uuid(),device=uuid(),pressure=uuid(),mode=uuid(),derived=uuid(),average=uuid();
+const slLink=uuid(),slModel=uuid(),slDevice=uuid(),slFunc=uuid(),slFirst=uuid(),slSecond=uuid(),slDerived=uuid();
 const encode=(v:unknown)=>Buffer.from(JSON.stringify(v)).toString('base64url'), now=Math.floor(Date.now()/1000);
 const unsigned=`${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'derived-test',token_type:'access',iat:now,exp:now+3600})}`;
 const token=`${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
@@ -31,7 +32,7 @@ const latest=async()=>{
 };
 try {
     const registers=[{id:pressure,name:'pressure',unit:'kPa',address:0},{id:mode,name:'unit mode',unit:'',address:1}].map(p=>({...p,registerType:'HOLDING_REGISTER',dataType:'UINT16',quantity:1}));
-    const definition={id:derived,name:'normalized pressure',kind:'expression',valueType:'number',expression:'if(mode == 1, p / 1000, p)',inputs:[{alias:'p',pointId:pressure},{alias:'mode',pointId:mode}],unit:'kPa',unitMode:'conditional',unitRules:[{condition:'mode == 1',unit:'MPa'}],maxAgeSeconds:3,visible:true};
+    const definition={id:derived,name:'normalized pressure',group:'计算指标',kind:'expression',valueType:'number',expression:'if(mode == 1, p / 1000, p)',inputs:[{alias:'p',pointId:pressure},{alias:'mode',pointId:mode}],unit:'kPa',unitMode:'conditional',unitRules:[{condition:'mode == 1',unit:'MPa'}],maxAgeSeconds:3,visible:true};
     const config={storagePolicy:'report',readInterval:1,byteOrder:'BIG_ENDIAN',registers,derivedPoints:[definition,{...definition,id:average,name:'average',kind:'average',sourceAlias:'p',windowSeconds:2,unitMode:'fixed',unitRules:[],unit:'kPa',inputs:[{alias:'p',pointId:pressure}],maxAgeSeconds:10}],pointVisibility:{[pressure]:false}};
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
     const endpoint={transport:'tcp',mode:'TCP Client',ip:'',port:0,targets:[{id:target,name:'derived fixture',ip:'127.0.0.1',port:server.port,status:'enabled'}]};
@@ -49,6 +50,34 @@ try {
     silent=true;
     await until(async()=>{const points=await latest();return points[derived]?.quality==='stale' && points[derived]?.value===null;},'no-sample expiration did not invalidate derived value');
     const expired=(await latest())[derived];assert.equal(expired.unit,'','invalid conditional unit was guessed');
+    const movedConfig={...config,pointOrder:[average,mode,derived],derivedPoints:config.derivedPoints.map(point=>({...point,group:'运行统计'}))};
+    await http('PUT',`/v1/protocol/configs/${model}`,{config:movedConfig});
+    await until(async()=> {
+        const value=await redis.send('HGET',[`iot:v2:device:${device}:latest`,derived]);
+        return value !== null && JSON.parse(String(value)).group === '运行统计';
+    },'derived group edit did not refresh device metadata');
+    await until(async()=> {
+        const points=await Promise.all([average,mode,derived,pressure].map(async id=>JSON.parse(String(await redis.send('HGET',[`iot:v2:device:${device}:latest`,id])))));
+        return points.every((point,index)=>point.sort===index);
+    },'mixed native/derived pointOrder did not refresh metadata or append unlisted native points');
+    const slConfig={storagePolicy:'report',responseMode:'M3',funcs:[{id:slFunc,funcCode:'32',dir:'UP',name:'rainfall',elements:[
+        {id:slFirst,name:'first',guideHex:'2610',encode:'BCD',length:2,digits:0},
+        {id:slSecond,name:'second',guideHex:'3910',encode:'BCD',length:2,digits:0},
+    ]}],derivedPoints:[{id:slDerived,name:'derived rain',kind:'expression',valueType:'number',expression:'x * 2',inputs:[{alias:'x',pointId:slFirst}],unit:'mm',unitMode:'fixed',maxAgeSeconds:30,visible:true}]};
+    await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${slModel},${slModel},'SL651',${slConfig}::jsonb,${admin})`;
+    await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${slLink},${slLink},'SL651',${endpoint}::jsonb,'disabled','collector',${admin})`;
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${slDevice},${slDevice},${slLink},${slModel},${{device_code:'0000001234',target_id:target}}::jsonb,${admin})`;
+    // SQL fixtures bypass device APIs; a protocol save is the real projection trigger.
+    await http('PUT',`/v1/protocol/configs/${slModel}`,{config:slConfig});
+    await until(async()=> {
+        const values=await Promise.all([slFirst,slSecond,slDerived].map(async id=>await redis.send('HGET',[`iot:v2:device:${slDevice}:latest`,id])));
+        return values.every((value,index)=>value!==null && JSON.parse(String(value)).sort===index);
+    },'legacy SL651 metadata did not preserve function element order');
+    await http('PUT',`/v1/protocol/configs/${slModel}`,{config:{...slConfig,pointOrder:[slDerived,slFunc]}});
+    await until(async()=> {
+        const values=await Promise.all([slDerived,slFirst,slSecond].map(async id=>await redis.send('HGET',[`iot:v2:device:${slDevice}:latest`,id])));
+        return values.every((value,index)=>value!==null && JSON.parse(String(value)).sort===index);
+    },'SL651 pointOrder must use function IDs and retain function element order');
     console.log('PASS real Modbus -> Redis calculation -> history: conditional units, averages, timer expiration and invalid quality');
 } catch (error) {
     const keys=await redis.send('KEYS',[`iot:derived:state:${device}:*`]) as string[];
@@ -58,6 +87,9 @@ try {
     server.stop(true);
     await db`UPDATE link SET status='disabled' WHERE id=${link}`;
     await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE id=${device}`;
+    await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slDevice}`;
+    await db`UPDATE link SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slLink}`;
+    await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slModel}`;
     await db`UPDATE link SET deleted_at=NOW(),updated_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${model}`;
     redis.close();await db.close();

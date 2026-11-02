@@ -6,6 +6,7 @@ import type { RequestConfig } from '@/lib/http';
 import type { PaginatedResult } from '@/types/pagination';
 import { getGroupKey, normalizeGroupName } from '@/utils/group_key';
 import { fetchAllPages } from '@/utils/pagination';
+import { orderPoints } from '@/utils/point_order';
 import { createQueryKeys } from '@/utils/query';
 import type { Edge } from '../edge_node/edge_node.types';
 import * as api from './protocol.api';
@@ -112,6 +113,26 @@ export function protocolPointOptions(item: Protocol.Item): { value: string; labe
 export function protocolDerivedPoints(item: Protocol.Item): DerivedPoint[] {
     return (item.config as DeviceTypeTimingConfig).derivedPoints ?? [];
 }
+
+/** 原生主卡片；SL651 按功能码排列，元素分组仍保存在功能码内。 */
+export function protocolPointRows(
+    item: Protocol.Item
+): { id: string; name: string; group?: string }[] {
+    if (item.protocol === 'SL651') {
+        const config = item.config as SL651.Config;
+        return config.funcs ?? [];
+    }
+    if (item.protocol === 'Modbus') {
+        const config = item.config as Modbus.Config;
+        return config.registers ?? [];
+    }
+    if (item.protocol === 'S7') {
+        const config = item.config as S7.Config;
+        return config.areas ?? [];
+    }
+    const config = item.config as ExternalIoConfig;
+    return config.points ?? [];
+}
 export const getAllProtocolConfigs = (params?: Protocol.Query, requestConfig?: RequestConfig) => {
     const { page: _page, pageSize: _pageSize, ...filters } = params ?? {};
     return fetchAllPages(MAX_PAGE_SIZE, (page, pageSize) =>
@@ -161,64 +182,6 @@ export const hasSameGroupedOrder = <T extends { id: string; group?: string }>(
             item.id === current[index]?.id &&
             getGroupKey(item.group) === getGroupKey(current[index]?.group)
     );
-export const reorderItemsByGroupOrder = <
-    T extends {
-        group?: string;
-    },
->(
-    items: T[],
-    orderedKeys: string[]
-): T[] => {
-    const groupMap = new Map<string, T[]>();
-    const originalOrder: string[] = [];
-    for (const item of items) {
-        const key = getGroupKey(item.group);
-        const bucket = groupMap.get(key);
-        if (bucket) {
-            bucket.push(item);
-            continue;
-        }
-        groupMap.set(key, [item]);
-        originalOrder.push(key);
-    }
-    const nextOrder = [
-        ...orderedKeys.filter((key) => groupMap.has(key)),
-        ...originalOrder.filter((key) => !orderedKeys.includes(key)),
-    ];
-    return nextOrder.flatMap((key) => groupMap.get(key) ?? []);
-};
-export const reorderItemsWithinGroupOrder = <
-    T extends {
-        id: string;
-        group?: string;
-    },
->(
-    items: T[],
-    groupKey: string,
-    orderedIds: string[]
-): T[] => {
-    const sections = buildGroupSections(items);
-    const orderedIdSet = new Set(orderedIds);
-    return sections.flatMap((section) => {
-        if (section.key !== groupKey) {
-            return section.items;
-        }
-        const itemMap = new Map(section.items.map((item) => [item.id, item]));
-        const nextItems: T[] = [];
-        for (const id of orderedIds) {
-            const item = itemMap.get(id);
-            if (item) {
-                nextItems.push(item);
-            }
-        }
-        for (const item of section.items) {
-            if (!orderedIdSet.has(item.id)) {
-                nextItems.push(item);
-            }
-        }
-        return nextItems;
-    });
-};
 
 export const protocolQueryKeys = {
     ...createQueryKeys('protocol-configs'),
@@ -257,11 +220,31 @@ export function useProtocolConfigDetail(
     });
 }
 export function useProtocolConfigSave() {
+    const queryClient = useQueryClient();
     return useSaveMutation<SaveProtocolConfigParams, Protocol.CreateDto, Protocol.UpdateDto>({
         createFn: api.create,
         updateFn: api.update,
         toUpdatePayload: (data) => {
-            const { id: _id, protocol: _protocol, ...rest } = data;
+            const { id, protocol: _protocol, ...rest } = data;
+            if (rest.config) {
+                const previous = queryClient
+                    .getQueriesData<Protocol.Item[]>({
+                        queryKey: [...protocolQueryKeys.all, 'list'],
+                    })
+                    .flatMap(([, items]) => items ?? [])
+                    .find((item) => item.id === id);
+                if (previous) {
+                    const item = { ...previous, config: { ...previous.config, ...rest.config } };
+                    const config = item.config as DeviceTypeTimingConfig;
+                    rest.config = {
+                        ...item.config,
+                        pointOrder: orderPoints(
+                            [...protocolPointRows(item), ...protocolDerivedPoints(item)],
+                            config.pointOrder
+                        ).map((point) => point.id),
+                    };
+                }
+            }
             return rest as Protocol.UpdateDto;
         },
         createMessage: '创建成功',

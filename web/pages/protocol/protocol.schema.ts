@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { derivedPointSchema } from '@/utils/derived_point';
+import { normalizeGroupName } from '@/utils/group_key';
 import { formatJson, type JsonValue as MqttJson, parseJson } from '@/utils/json';
 import {
     CONFIG_PROTOCOL_TYPES,
@@ -25,6 +26,7 @@ const externalIoConfigSchema = z
                                 '点位 UUID 必须为小写'
                             ),
                         name: z.string().min(1).max(100),
+                        group: z.string().optional(),
                         kind: z.enum(['DI', 'DO', 'AI']),
                         channel: z.string().min(1).max(16),
                         unit: z.string().max(32).optional(),
@@ -303,6 +305,7 @@ export const mqttConfigSchema = z
             .array(z.lazy(() => derivedPointSchema))
             .max(32)
             .optional(),
+        pointOrder: z.array(z.uuid()).optional(),
         pointVisibility: z.record(z.string(), z.boolean()).optional(),
         storagePolicy: z.enum(['report', 'change']),
         topic: mqttTopicSchema,
@@ -376,6 +379,7 @@ export const mqttConfigSchema = z
                 z.object({
                     id: z.uuid(),
                     name: z.string().trim().min(1).max(100),
+                    group: z.string().optional(),
                     field: mqttPathSchema,
                     scale: z.never().optional(),
                     offset: z.never().optional(),
@@ -803,12 +807,14 @@ function compileMqttReport(draft: MqttTemplateDraft): MqttConfig {
         (point) =>
             ({
                 ...point,
+                group: normalizeGroupName(point.group) || undefined,
                 field: report.points.get(point.name) ?? '',
                 writable: references.has(point.name),
             }) satisfies MqttPoint
     );
     const result = mqttConfigSchema.safeParse({
         ...(draft.derivedPoints ? { derivedPoints: draft.derivedPoints } : {}),
+        ...(draft.pointOrder ? { pointOrder: draft.pointOrder } : {}),
         ...(draft.pointVisibility ? { pointVisibility: draft.pointVisibility } : {}),
         ...(draft.parameters !== undefined ? { parameters: draft.parameters } : {}),
         identityProperty: draft.identityProperty,
@@ -1032,6 +1038,7 @@ export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
             config.timeSource ??
             (config.timeField || timeMapping.timeField ? 'payload' : 'received'),
         ...(config.derivedPoints ? { derivedPoints: config.derivedPoints } : {}),
+        ...(config.pointOrder ? { pointOrder: config.pointOrder } : {}),
         ...(config.pointVisibility ? { pointVisibility: config.pointVisibility } : {}),
         reportTemplate,
         qos: config.qos,
@@ -1089,6 +1096,7 @@ export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
 
 export const dlt645PointCreateSchema = z.object({
     name: z.string().trim().min(1).max(100),
+    group: z.string().optional(),
     unit: z.string().max(32).optional(),
     dataType: z.enum(['BCD', 'BCD_SIGNED', 'HEX']),
     identifier: z.string().regex(/^(?:[\dA-Fa-f]{4}|[\dA-Fa-f]{8})$/),
@@ -1143,6 +1151,7 @@ export function industrialConfigSchema(protocol: 'MC' | 'FINS' | 'DLT645') {
                     z.object({
                         id: z.uuid(),
                         name: z.string().trim().min(1).max(100),
+                        group: z.string().optional(),
                         unit: z.string().max(32).optional(),
                         writable: z.boolean().optional(),
                         dataType: z.enum([

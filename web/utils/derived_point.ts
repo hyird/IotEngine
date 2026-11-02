@@ -1,9 +1,14 @@
 import { z } from 'zod';
+import { normalizeGroupName } from '@/utils/group_key';
 
 export const derivedPointSchema = z
     .object({
         id: z.uuid(),
         name: z.string().trim().min(1).max(100),
+        group: z
+            .string()
+            .optional()
+            .transform((group) => normalizeGroupName(group) || undefined),
         unit: z.string().max(32).optional(),
         kind: z.enum(['expression', 'average', 'minimum', 'maximum']),
         unitMode: z.enum(['fixed', 'conditional']),

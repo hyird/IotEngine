@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001', admin = '00000000-0000-7000-8000-000000000002';
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -50,6 +51,7 @@ const node=crypto.randomUUID(),identity=imei(),link=crypto.randomUUID(),device=c
 let primary=crypto.randomUUID(),io=crypto.randomUUID();
 const point=crypto.randomUUID(),analog=crypto.randomUUID(),output=crypto.randomUUID(),derived=crypto.randomUUID(),ioDerived=crypto.randomUUID(),combined=crypto.randomUUID();
 let socket:WebSocket|undefined,epoch=0n,sequence=1n;
+let readbackStream:SnapshotSubscription|undefined;
 const received=new Map<number,Buffer[]>();
 const envelope=(tag:number,payload:Buffer)=>Buffer.concat([field(1,6),field(2,bytes(crypto.randomUUID())),field(3,bytes(node)),field(4,bytes(platform)),field(5,epoch),field(6,Date.now()),field(8,sequence++),field(tag,payload)]);
 try {
@@ -96,9 +98,19 @@ try {
     }
     const invalid=await fetch(`${apiBase}/v1/protocol/configs/${primary}`,{method:'PUT',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({config:{registers:[]}})});
     assert.notEqual(invalid.status,200,'model edit removed an input used by a device-level derived point');
-    const changedPoints=[{...ioConfig.points[0],name:'current updated'},ioConfig.points[1]];
-    await request(`/v1/protocol/configs/${io}`,{config:{points:changedPoints}},'PUT');
+    const changedPoints=[{...ioConfig.points[0],name:'current updated',group:'模拟量'}, {...ioConfig.points[1],group:'开关量'}];
+    await request(`/v1/protocol/configs/${io}`,{config:{points:changedPoints,pointOrder:[ioDerived,output]}},'PUT');
     await until(async()=> (received.get(31)??[]).some(payload=>{const item=decode(payload);if(!item.has(20))return false;const value=decode(item.get(20) as Buffer);return (value.get(3) as Buffer)?.toString()===analog && (value.get(6) as Buffer)?.toString()==='current updated';}),'IO model edit did not sync to its edge node');
+    await until(async()=> {
+        const analogValue=await redis.send('HGET',[`iot:v2:device:${device}:latest`,analog]);
+        const outputValue=await redis.send('HGET',[`iot:v2:device:${device}:latest`,output]);
+        return analogValue !== null && JSON.parse(String(analogValue)).group === '模拟量' &&
+            outputValue !== null && JSON.parse(String(outputValue)).group === '开关量';
+    },'attached IO scheme group edit did not refresh its host device metadata');
+    await until(async()=> {
+        const points=await Promise.all([point,ioDerived,output,analog].map(async id=>JSON.parse(String(await redis.send('HGET',[`iot:v2:device:${device}:latest`,id])))));
+        return points.every((value,index)=>value.sort===index);
+    },'attached IO mixed pointOrder did not use its own model or preserve primary device point order');
     await request(`/v1/edge/${node}/sync`,{});
     await until(async()=> (received.get(31)??[]).filter(payload=>decode(payload).has(20)).length>=2,'external IO config not sent');
     const items=(received.get(31)??[]).map(decode).filter(value=>value.has(20)).map(value=>decode(value.get(20) as Buffer));
@@ -128,9 +140,26 @@ try {
     await until(async()=> (received.get(50)?.length??0)>0,'IO command not delivered');
     const command=decode(received.get(50)!.at(-1)!);assert.equal(command.get(9),1n);assert.equal((decode(command.get(3) as Buffer).get(1) as Buffer).toString(),output);
     const operation=accepted.data.command_ids[0];
-    socket.send(envelope(52,Buffer.concat([field(1,bytes(operation)),field(2,3),field(6,Date.now()),field(7,bytes(device))])));
+    readbackStream=await openSnapshotSubscription(`/v1/device/events?commandIds=${operation}`,token);
+    const resultAt=Date.now();
+    const readback=Buffer.concat([field(1,output),field(2,'switch'),field(4,Buffer.concat([field(1,1),field(2,1)]))]);
+    socket.send(envelope(52,Buffer.concat([field(1,bytes(operation)),field(2,3),field(4,readback),field(6,resultAt),field(7,bytes(device))])));
     await until(async()=> (await db`SELECT status FROM command_operation WHERE id=${operation}`)[0]?.status==='SUCCEEDED','IO command result missing');
     const [saved]=await db`SELECT protocol,model_id FROM command_operation WHERE id=${operation}`;assert.equal(saved.protocol,'ExternalIO');assert.equal(saved.model_id,io);
+    await until(async()=> (await db`SELECT 1 FROM device_data WHERE device_id=${device} AND model_id=${io} AND protocol='ExternalIO' AND data->'values'->${output}->'value'='true'::jsonb`).length>0,
+        'ExternalIO DO command readback did not reach history with its own model');
+    await until(async()=> {
+        const value=await redis.send('HGET',[`iot:v2:device:${device}:latest`,output]);
+        return value!==null && JSON.parse(String(value)).value==='1';
+    },'ExternalIO DO command readback did not refresh latest');
+    for (;;) {
+        const event=await readbackStream.next();
+        assert.notEqual(event.event,'error',event.data);
+        if(event.event!=='realtime')continue;
+        const payload=JSON.parse(event.data),rows=payload.data?.list??payload.delta?.upsert??[];
+        if(rows.some((row:{id:string;elements?:{id:string;value:string}[]})=>row.id===device&&row.elements?.some(element=>element.id===output&&element.value==='1')))break;
+    }
+    await readbackStream.close();readbackStream=undefined;
     sendRecord(Buffer.concat([...common(crypto.randomUUID(),7,io,t+2),field(9,aiValue)]));
     await until(async()=> Number((await db`SELECT count(*) AS count FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND data->'values'->${analog}->>'value'='2'`)[0].count)>=2,'IO report policy inherited the acquisition protocol change policy');
     // An older sample must be retained in history without moving the combined
@@ -266,6 +295,7 @@ try {
     console.error('IO integration diagnostics', JSON.stringify(await db`SELECT protocol,source,data->'values' AS values FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 8`));
     throw error;
 } finally {
+    await readbackStream?.close();
     if(socket){socket.onclose=null;socket.close();}
     await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
