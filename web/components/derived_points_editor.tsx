@@ -14,6 +14,7 @@ import {
 import type { Ref } from 'react';
 import { useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { FormulaEditor } from '@/components/formula_editor';
 import { PointAccessFields } from '@/components/point_access_fields';
 import { SortableGroupList } from '@/components/sortable_group_list';
 import { normalizeGroupName } from '@/utils/group_key';
@@ -179,6 +180,13 @@ export function DerivedPointsEditor({
             },
         },
     ];
+    const aliases = (inputs ?? [])
+        .map((input) => input?.alias)
+        .filter((alias): alias is string => Boolean(alias));
+    const aliasKey = aliases.join('\u0000');
+    const formulaVariables = useMemo(() => (aliasKey ? aliasKey.split('\u0000') : []), [aliasKey]);
+    const validateFormula = (expression: string) =>
+        validateExpression(expression, formulaVariables);
     const options = [
         ...sourceOptions,
         ...points
@@ -357,10 +365,15 @@ export function DerivedPointsEditor({
                         label="计算公式"
                         dependencies={['inputs']}
                         validateTrigger="onBlur"
-                        extra="支持 + - * / %、比较、&& || ! 和 if(条件, 真值, 假值)、min、max、abs、sqrt、round。例如 if(x > 10, x * 2, 0)。"
+                        extra="支持 + - * / %、比较、&& || ! 和 if(条件, 真值, 假值)、min、max、abs、sqrt、round，输入时可补全变量与函数。例如 if(x > 10, x * 2, 0)。"
                         rules={expressionRules}
                     >
-                        <Input.TextArea rows={3} maxLength={512} />
+                        <FormulaEditor
+                            label="计算公式"
+                            variables={formulaVariables}
+                            disabled={!editable || saving}
+                            validate={validateFormula}
+                        />
                     </Form.Item>
                 ) : (
                     <Form.Item
@@ -436,10 +449,13 @@ export function DerivedPointsEditor({
                                                         validateTrigger="onBlur"
                                                         rules={expressionRules}
                                                     >
-                                                        <Input
-                                                            aria-label={`条件 ${index + 1} 表达式`}
+                                                        <FormulaEditor
+                                                            label={`条件 ${index + 1} 表达式`}
+                                                            variables={formulaVariables}
                                                             placeholder="例如 mode == 1"
-                                                            maxLength={512}
+                                                            singleLine
+                                                            disabled={!editable || saving}
+                                                            validate={validateFormula}
                                                         />
                                                     </Form.Item>
                                                     <Form.Item

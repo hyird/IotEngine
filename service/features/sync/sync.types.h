@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -14,13 +15,14 @@
 
 #include <ruvia/web/model.h>
 
+#include "service/features/collector/collector.protocol.h"
 #include "service/utils/crypto.h"
 #include "service/utils/expression.h"
 #include "service/utils/text.h"
 
 namespace service::sync {
 
-// 一条启用规则在本次样本处理中的定义；表达式、死区与修订时间在规则行锁内重新读取。
+// 一条启用规则在本次样本处理中的定义；表达式、死区、上下限与修订时间在规则行锁内重新读取。
 struct Rule {
     std::string id;
     std::string sourceDeviceId;
@@ -29,9 +31,16 @@ struct Rule {
     std::string targetPointId;
 };
 
+// 规则写入上下限：均可空；公式结果在类型转换前截断到 [lower, upper]。
+struct WriteLimits {
+    std::optional<double> lower;
+    std::optional<double> upper;
+};
+
 struct RuleDefinition {
     std::string expression;
     double deadband{};
+    WriteLimits limits;
     std::string revision;
 };
 
@@ -156,6 +165,12 @@ inline service::utils::Expression ruleExpression(std::string_view text) {
     return expression;
 }
 
+// 一次写入：命令要素值文本与公式结果是否被上下限截断。
+struct TargetWrite {
+    std::string value;
+    bool clamped{};
+};
+
 namespace detail {
 
 struct IntegerRange {
@@ -164,78 +179,195 @@ struct IntegerRange {
     double maximum;
 };
 
-inline constexpr std::array<IntegerRange, 8> kIntegerRanges{ {
+// 与指令下发 validateValue 的整数类型集合一致（BYTE/WORD/DWORD 为 UINT8/16/32 的别名）。
+inline constexpr std::array<IntegerRange, 11> kIntegerRanges{ {
     { "INT8", -128.0, 127.0 },
     { "UINT8", 0.0, 255.0 },
+    { "BYTE", 0.0, 255.0 },
     { "INT16", -32768.0, 32767.0 },
     { "UINT16", 0.0, 65535.0 },
+    { "WORD", 0.0, 65535.0 },
     { "INT32", -2147483648.0, 2147483647.0 },
     { "UINT32", 0.0, 4294967295.0 },
+    { "DWORD", 0.0, 4294967295.0 },
     { "INT64", -9223372036854775808.0, 9223372036854774784.0 },
     { "UINT64", 0.0, 18446744073709549568.0 },
 } };
 
-inline std::string formatTarget(double value, std::string_view dataType) {
+inline std::string outOfRange(std::string_view type) {
+    return "计算结果超出目标点位 " + std::string(type) + " 的取值范围";
+}
+
+// 整数部分与 digits 位小数组成的十进制文本（magnitude 已按 10^digits 缩放）。
+inline std::string scaledDecimal(std::uint64_t magnitude, std::int64_t digits, bool negative) {
+    auto text = std::to_string(magnitude);
+    if (digits > 0) {
+        const auto width = static_cast<std::size_t>(digits);
+        if (text.size() <= width) {
+            text.insert(0, width + 1 - text.size(), '0');
+        }
+        text.insert(text.size() - width, 1, '.');
+    }
+    return negative && magnitude != 0 ? "-" + text : text;
+}
+
+// DL/T645 BCD：工程值按 digits 位小数四舍五入，由下发编码器按 length 字节打包；负数只能写 BCD_SIGNED。
+inline std::string bcdText(double value, const service::collector::ElementDefinition& element) {
+    const bool signedValue = element.dataType == "BCD_SIGNED";
+    if (element.length < 1 || element.length > 8 || element.digits < 0 || element.digits > 8) {
+        throw std::invalid_argument("目标点位 BCD 长度或小数位无效");
+    }
+    const auto scaled = std::round(std::abs(value) * std::pow(10.0, static_cast<double>(element.digits)));
+    const bool negative = value < 0 && scaled != 0;
+    if (negative && !signedValue) {
+        throw std::invalid_argument("负数不能写入无符号 BCD 点位");
+    }
+    // 与 encodeDlt645Bcd 相同的位数上限：有符号时最高位为符号位。
+    auto limit = std::pow(10.0, static_cast<double>(element.length * 2));
+    if (signedValue) {
+        limit = limit / 10 * 8;
+    }
+    if (!(scaled < limit)) {
+        throw std::invalid_argument("计算结果超出目标点位 BCD 位数（" + std::to_string(element.length) + " 字节，" + std::to_string(element.digits) + " 位小数）");
+    }
+    return scaledDecimal(static_cast<std::uint64_t>(scaled), element.digits, negative);
+}
+
+// SL651 BCD 要素：工程值按 digits 位小数四舍五入；负数占用一个字节的符号位。
+inline std::string sl651BcdText(double value, const service::collector::ElementDefinition& element) {
+    if (element.digits < 0 || element.digits > 7 || element.length < 1 || element.length > 31) {
+        throw std::invalid_argument("目标点位 BCD 长度或小数位无效");
+    }
+    const auto scaled = std::round(std::abs(value) * std::pow(10.0, static_cast<double>(element.digits)));
+    const bool negative = value < 0 && scaled != 0;
+    const auto length = element.length - (negative ? 1 : 0);
+    if (length == 0 || !(scaled < std::pow(10.0, static_cast<double>(length * 2))) || scaled > 18446744073709549568.0) {
+        throw std::invalid_argument("计算结果超出目标点位 BCD 位数（" + std::to_string(element.length) + " 字节，" + std::to_string(element.digits) + " 位小数）");
+    }
+    return scaledDecimal(static_cast<std::uint64_t>(scaled), element.digits, negative);
+}
+
+// HEX 要素：四舍五入为非负整数，按 length 字节输出定宽大写十六进制。
+inline std::string hexText(double value, std::int64_t length) {
+    const auto rounded = std::round(value);
+    const auto width = static_cast<std::size_t>(std::max<std::int64_t>(1, length)) * 2;
+    if (rounded < 0) {
+        throw std::invalid_argument("负数不能写入 HEX 点位");
+    }
+    if (!(rounded < 18446744073709551616.0) || (width < 16 && rounded >= std::pow(16.0, static_cast<double>(width)))) {
+        throw std::invalid_argument("计算结果超出目标点位 HEX 长度（" + std::to_string(width / 2) + " 字节）");
+    }
+    auto number = static_cast<std::uint64_t>(rounded);
+    std::string text(width, '0');
+    for (auto position = width; position > 0 && number != 0; --position) {
+        text[position - 1] = "0123456789ABCDEF"[number % 16];
+        number /= 16;
+    }
+    return text;
+}
+
+inline std::string floatText(double value, std::string_view dataType) {
+    const auto narrowed = static_cast<float>(value);
+    if (!std::isfinite(narrowed)) {
+        throw std::invalid_argument(outOfRange(dataType));
+    }
+    if (narrowed == 0) {
+        return "0";
+    }
+    std::array<char, 64> buffer{};
+    const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), narrowed);
+    if (error != std::errc{}) {
+        throw std::invalid_argument("数值无法格式化");
+    }
+    return std::string(buffer.data(), end);
+}
+
+// 数值按目标要素定义生成指令要素值文本（与手动下发提交的值格式相同）。
+inline std::string formatTarget(double value, const service::collector::ElementDefinition& element) {
     if (!std::isfinite(value)) {
         throw std::invalid_argument("计算结果不是有限数值");
     }
-    if (dataType == "BOOL") {
+    const std::string_view type = element.dataType;
+    if (type == "BOOL") {
         return value != 0 ? "1" : "0";
     }
     for (const auto& range : kIntegerRanges) {
-        if (range.type != dataType) {
+        if (range.type != type) {
             continue;
         }
         const auto rounded = std::round(value);
         if (rounded < range.minimum || rounded > range.maximum) {
-            throw std::invalid_argument("计算结果超出目标点位 " + std::string(dataType) + " 的取值范围");
+            throw std::invalid_argument(outOfRange(type));
         }
         if (range.minimum < 0) {
             return std::to_string(static_cast<std::int64_t>(rounded));
         }
         return std::to_string(static_cast<std::uint64_t>(rounded));
     }
-    if (dataType == "FLOAT32" || dataType == "FLOAT") {
-        const auto narrowed = static_cast<float>(value);
-        if (!std::isfinite(narrowed)) {
-            throw std::invalid_argument("计算结果超出目标点位 " + std::string(dataType) + " 的取值范围");
-        }
-        if (narrowed == 0) {
-            return "0";
-        }
-        std::array<char, 64> buffer{};
-        const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), narrowed);
-        if (error != std::errc{}) {
-            throw std::invalid_argument("数值无法格式化");
-        }
-        return std::string(buffer.data(), end);
+    if (type == "FLOAT" || type == "FLOAT32" || type == "REAL") {
+        return floatText(value, type);
+    }
+    if (type == "BCD" || type == "BCD_SIGNED") {
+        return bcdText(value, element);
+    }
+    if (type == "HEX") {
+        return hexText(value, element.length);
+    }
+    if (type == "DOUBLE" || type == "LREAL" || type == "STRING") {
+        return formatNumber(value);
+    }
+    if (element.encoding == "BCD") {
+        return sl651BcdText(value, element);
+    }
+    if (!element.encoding.empty()) {
+        return hexText(value, element.length);
     }
     return formatNumber(value);
 }
 
 } // namespace detail
 
-// 公式求值并按目标点位数据类型生成写入值（布尔为 1/0，整数四舍五入并校验范围）。
-// 非数值源值只允许以恒等公式 x 原样写入 STRING 点位。
-inline std::string targetValue(const service::utils::Expression& expression, std::string_view expressionText, const SourceValue& source, std::string_view targetDataType) {
+inline double clampToLimits(double value, const WriteLimits& limits, bool& clamped) {
+    if (limits.lower && value < *limits.lower) {
+        clamped = true;
+        return *limits.lower;
+    }
+    if (limits.upper && value > *limits.upper) {
+        clamped = true;
+        return *limits.upper;
+    }
+    return value;
+}
+
+// 公式求值 → 上下限截断 → 按目标要素类型转换；最终值再经指令下发的 validateValue 校验，与手动下发同一契约。
+// 非数值源值只允许以恒等公式 x 原样写入 STRING 点位（不应用上下限）。
+inline TargetWrite targetValue(const service::utils::Expression& expression, std::string_view expressionText, const SourceValue& source, const service::collector::ElementDefinition& target, const WriteLimits& limits) {
+    TargetWrite write;
     if (!source.number) {
-        if (service::utils::trim(expressionText) != "x" || targetDataType != "STRING") {
+        if (service::utils::trim(expressionText) != "x" || target.dataType != "STRING") {
             throw std::invalid_argument("源值不是数值，只能以公式 x 写入字符串点位");
         }
-        if (source.text.empty() || source.text.size() > 4096) {
-            throw std::invalid_argument("写入值长度必须在 1 - 4096 之间");
+        write.value = source.text;
+    } else {
+        double result{};
+        try {
+            result = expression.evaluate([&source](std::string_view) {
+                return *source.number;
+            });
+        } catch (const std::domain_error& error) {
+            throw std::invalid_argument(std::string("公式计算失败：") + error.what());
         }
-        return source.text;
+        if (!std::isfinite(result)) {
+            throw std::invalid_argument("计算结果不是有限数值");
+        }
+        write.value = detail::formatTarget(clampToLimits(result, limits, write.clamped), target);
     }
-    double result{};
     try {
-        result = expression.evaluate([&source](std::string_view) {
-            return *source.number;
-        });
-    } catch (const std::domain_error& error) {
-        throw std::invalid_argument(std::string("公式计算失败：") + error.what());
+        service::collector::command::validateValue(target, write.value);
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(std::string("目标点位拒绝写入值 ") + write.value + "：" + error.what());
     }
-    return detail::formatTarget(result, targetDataType);
+    return write;
 }
 
 // 由规则、规则修订与源消息确定的命令幂等键（UUID 形式）；同一样本重放得到同一指令请求。

@@ -222,7 +222,7 @@ class SynchronizationService final {
         );
         const auto revision = query.cast(query.cast(query.binary(query.extract(ruvia::db_date_part::epoch, RuleEntity::column<"updated_at">().expression(query)), Op::multiply, query.value(1000000)), Type::big_int), Type::text);
         auto builder = transaction.template repository<RuleEntity>().query_builder();
-        builder.select({ { "expression", RuleEntity::column<"expression">().expression(query) }, { "deadband", query.cast(RuleEntity::column<"deadband">().expression(query), Type::text) }, { "revision", revision }, { "active", active } })
+        builder.select({ { "expression", RuleEntity::column<"expression">().expression(query) }, { "deadband", query.cast(RuleEntity::column<"deadband">().expression(query), Type::text) }, { "revision", revision }, { "active", active }, { "lower_limit", query.cast(RuleEntity::column<"lower_limit">().expression(query), Type::text) }, { "upper_limit", query.cast(RuleEntity::column<"upper_limit">().expression(query), Type::text) } })
             .where(query.binary(RuleEntity::column<"id">().expression(query), Op::equal, query.cast(query.value(ruleId), Type::uuid)))
             .set_lock({ .mode_ = ruvia::db_row_lock::share });
         const auto rows = co_await builder.get_raw_many();
@@ -235,6 +235,12 @@ class SynchronizationService final {
         result.definition.deadband = parseNumber(row[1].value().value_or(std::string_view{})).value_or(0);
         result.definition.revision = std::string(row[2].value().value_or(std::string_view{}));
         result.active = row[3].value().value_or(std::string_view{}) == "t";
+        if (row[4].value()) {
+            result.definition.limits.lower = parseNumber(*row[4].value());
+        }
+        if (row[5].value()) {
+            result.definition.limits.upper = parseNumber(*row[5].value());
+        }
         co_return result;
     }
 
@@ -273,6 +279,7 @@ class SynchronizationService final {
 
     struct Outcome {
         std::string targetValue;
+        bool clamped{};
         std::string commandId;
         std::string status;
         std::string error;
@@ -298,37 +305,60 @@ class SynchronizationService final {
             .set(StateEntity::column_name<"command_id">(), outcome.commandId.empty() ? query.cast(query.null_value(), Type::uuid) : query.cast(query.value(outcome.commandId), Type::uuid))
             .set(StateEntity::column_name<"status">(), query.value(outcome.status))
             .set(StateEntity::column_name<"error">(), query.value(outcome.error))
+            .set(StateEntity::column_name<"clamped">(), query.value(outcome.clamped))
             .set(StateEntity::column_name<"synced_at">(), query.call("now"))
             .set(StateEntity::column_name<"updated_at">(), query.call("now"))
             .and_where(query.binary(StateEntity::column<"rule_id">().expression(query), Op::equal, query.cast(query.value(ruleId), Type::uuid)));
         (void)co_await builder.execute();
     }
 
-    // 目标点位的数据类型与可写性来自设备点位投影；不可写或已移除时拒绝写入（fail closed）。
-    static ruvia::task<std::string> targetDataType(ruvia::web_worker_context& context, const Rule& rule) {
-        const auto key = service::message::telemetry::latestKey(rule.targetDeviceId);
-        const std::vector<std::string_view> command{ "HGET", key, rule.targetPointId };
-        const auto reply = co_await context.redis().command(command);
-        if (reply.kind() == ruvia::redis_value::kind_type::null) {
-            throw std::invalid_argument("目标点位不存在于设备点位目录");
+    // 目标要素定义与指令下发使用同一份设备协议配置（含长度、小数位、编码与可写性）；不存在或不可写时拒绝写入（fail closed）。
+    static ruvia::task<service::collector::ElementDefinition> targetElement(ruvia::db_transaction& transaction, const Rule& rule) {
+        using Device = service::configuration::persistence::DeviceEntity;
+        ruvia::db_query query;
+        auto builder = service::configuration::deviceModelsQuery(transaction);
+        builder.and_where(query.binary(Device::column<"id">().expression(query, "d"), Op::equal, query.cast(query.value(rule.targetDeviceId), Type::uuid)));
+        const auto models = co_await service::configuration::loadDeviceModels(transaction, builder);
+        if (models.empty()) {
+            throw std::invalid_argument("目标设备协议配置不可用");
         }
-        if (reply.kind() != ruvia::redis_value::kind_type::string) {
-            service::utils::redis::throwValue("read data sync target point", reply);
+        const auto& model = models.front();
+        for (const auto& point : model.externalIo) {
+            if (point.id != rule.targetPointId) {
+                continue;
+            }
+            if (point.kind != "DO") {
+                throw std::invalid_argument("目标点位不可写");
+            }
+            // 外部 IO DO 的指令值为 0/1。
+            service::collector::ElementDefinition element;
+            element.id = point.id;
+            element.name = point.name;
+            element.dataType = "BOOL";
+            element.writable = true;
+            co_return element;
         }
-        const auto point = ruvia::json_value::parse(reply.string());
-        const auto access = point.get<ruvia::string>("access");
-        if (!access || access->view() != "rw") {
-            throw std::invalid_argument("目标点位不可写");
+        bool configured = false;
+        for (const auto& element : model.device.elements) {
+            if (element.id != rule.targetPointId || element.responseElement) {
+                continue;
+            }
+            configured = true;
+            if (element.writable || (element.direction == "DOWN" && element.encoding != "JPEG")) {
+                co_return element;
+            }
         }
-        const auto dataType = point.get<ruvia::string>("dataType");
-        co_return dataType ? std::string(dataType->view()) : std::string{};
+        throw std::invalid_argument(configured ? "目标点位不可写" : "目标点位不存在于设备协议配置");
     }
 
-    static ruvia::task<Outcome> write(ruvia::web_worker_context& context, const Rule& rule, const RuleDefinition& definition, const service::message::ParsedDeviceMessage& message, const SourceValue& source, ruvia::stop_token stop) {
+    static ruvia::task<Outcome> write(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, const Rule& rule, const RuleDefinition& definition, const service::message::ParsedDeviceMessage& message, const SourceValue& source, ruvia::stop_token stop) {
         Outcome outcome;
         try {
             const auto expression = ruleExpression(definition.expression);
-            outcome.targetValue = targetValue(expression, definition.expression, source, co_await targetDataType(context, rule));
+            const auto target = co_await targetElement(transaction, rule);
+            const auto written = targetValue(expression, definition.expression, source, target, definition.limits);
+            outcome.targetValue = written.value;
+            outcome.clamped = written.clamped;
         } catch (const std::invalid_argument& error) {
             outcome.status = "FAILED";
             outcome.error = error.what();
@@ -374,7 +404,7 @@ class SynchronizationService final {
             co_await transaction.commit();
             co_return;
         }
-        const auto outcome = co_await write(context, rule, locked.definition, message, value, stop);
+        const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, stop);
         co_await recordSynced(transaction, rule.id, message, value, outcome);
         co_await transaction.commit();
     }

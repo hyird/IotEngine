@@ -72,7 +72,7 @@ class SyncRuleService final {
         const auto timestamp = [&q](ruvia::db_expression value) {
             return q.call("iot_utc_timestamp", { value });
         };
-        builder.select({ { "id", q.cast(Rule::column<"id">().expression(q, "r"), Type::text) }, { "name", Rule::column<"name">().expression(q, "r") }, { "source_device_id", q.cast(Rule::column<"source_device_id">().expression(q, "r"), Type::text) }, { "source_device_name", q.column(Device::column_name<"name">(), "sd") }, { "source_point_id", Rule::column<"source_point_id">().expression(q, "r") }, { "target_device_id", q.cast(Rule::column<"target_device_id">().expression(q, "r"), Type::text) }, { "target_device_name", q.column(Device::column_name<"name">(), "td") }, { "target_point_id", Rule::column<"target_point_id">().expression(q, "r") }, { "expression", Rule::column<"expression">().expression(q, "r") }, { "deadband", q.cast(Rule::column<"deadband">().expression(q, "r"), Type::text) }, { "status", q.cast(Rule::column<"status">().expression(q, "r"), Type::text) }, { "created_at", timestamp(Rule::column<"created_at">().expression(q, "r")) }, { "updated_at", timestamp(Rule::column<"updated_at">().expression(q, "r")) }, { "source_value", State::column<"source_value">().expression(q, "st") }, { "target_value", State::column<"target_value">().expression(q, "st") }, { "observed_at_ms", q.cast(State::column<"observed_at_ms">().expression(q, "st"), Type::text) }, { "synced_at", timestamp(State::column<"synced_at">().expression(q, "st")) }, { "sync_status", State::column<"status">().expression(q, "st") }, { "sync_error", State::column<"error">().expression(q, "st") }, { "command_id", q.cast(State::column<"command_id">().expression(q, "st"), Type::text) }, { "command_status", Operation::column<"status">().expression(q, "co") }, { "command_reason", Operation::column<"reason">().expression(q, "co") }, { "total", q.cast(q.over(q.aggregate("count", { q.star() }), ruvia::db_window_options{}), Type::text) } })
+        builder.select({ { "id", q.cast(Rule::column<"id">().expression(q, "r"), Type::text) }, { "name", Rule::column<"name">().expression(q, "r") }, { "source_device_id", q.cast(Rule::column<"source_device_id">().expression(q, "r"), Type::text) }, { "source_device_name", q.column(Device::column_name<"name">(), "sd") }, { "source_point_id", Rule::column<"source_point_id">().expression(q, "r") }, { "target_device_id", q.cast(Rule::column<"target_device_id">().expression(q, "r"), Type::text) }, { "target_device_name", q.column(Device::column_name<"name">(), "td") }, { "target_point_id", Rule::column<"target_point_id">().expression(q, "r") }, { "expression", Rule::column<"expression">().expression(q, "r") }, { "deadband", q.cast(Rule::column<"deadband">().expression(q, "r"), Type::text) }, { "status", q.cast(Rule::column<"status">().expression(q, "r"), Type::text) }, { "created_at", timestamp(Rule::column<"created_at">().expression(q, "r")) }, { "updated_at", timestamp(Rule::column<"updated_at">().expression(q, "r")) }, { "source_value", State::column<"source_value">().expression(q, "st") }, { "target_value", State::column<"target_value">().expression(q, "st") }, { "observed_at_ms", q.cast(State::column<"observed_at_ms">().expression(q, "st"), Type::text) }, { "synced_at", timestamp(State::column<"synced_at">().expression(q, "st")) }, { "sync_status", State::column<"status">().expression(q, "st") }, { "sync_error", State::column<"error">().expression(q, "st") }, { "command_id", q.cast(State::column<"command_id">().expression(q, "st"), Type::text) }, { "command_status", Operation::column<"status">().expression(q, "co") }, { "command_reason", Operation::column<"reason">().expression(q, "co") }, { "total", q.cast(q.over(q.aggregate("count", { q.star() }), ruvia::db_window_options{}), Type::text) }, { "lower_limit", q.cast(Rule::column<"lower_limit">().expression(q, "r"), Type::text) }, { "upper_limit", q.cast(Rule::column<"upper_limit">().expression(q, "r"), Type::text) }, { "clamped", q.coalesce({ State::column<"clamped">().expression(q, "st"), q.value(false) }) } })
             .template join<State>(ruvia::db_join_type::left, "st", q.binary(State::column<"rule_id">().expression(q, "st"), Op::equal, Rule::column<"id">().expression(q, "r")))
             .template join<Operation>(ruvia::db_join_type::left, "co", q.binary(Operation::column<"id">().expression(q, "co"), Op::equal, State::column<"command_id">().expression(q, "st")));
         visibleRules(builder, q, actor, parameters);
@@ -116,7 +116,14 @@ class SyncRuleService final {
                 .template set<"createdAt">(cell(11))
                 .template set<"updatedAt">(cell(12))
                 .template set<"syncStatus">(row[17].value() ? cell(17) : std::string_view("IDLE"))
-                .template set<"syncError">(cell(18));
+                .template set<"syncError">(cell(18))
+                .template set<"clamped">(ruvia::bool_value{ cell(25) == "t" });
+            if (row[23].value()) {
+                item.template set<"lowerLimit">(ruvia::double_value{ number(cell(23)) });
+            }
+            if (row[24].value()) {
+                item.template set<"upperLimit">(ruvia::double_value{ number(cell(24)) });
+            }
             if (row[13].value()) {
                 item.template set<"lastSourceValue">(cell(13));
             }
@@ -194,9 +201,9 @@ class SyncRuleService final {
         co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
         co_await ensureConsistent(c, transaction, rule, std::nullopt);
         ruvia::db_query q(c.pool());
-        const std::array<std::string_view, 10> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
+        const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
         ruvia::db_values_builder values(columns);
-        values.row({ q.cast(q.value(id), Type::uuid), q.value(rule.name), q.cast(q.value(rule.sourceDeviceId), Type::uuid), q.value(rule.sourcePointId), q.cast(q.value(rule.targetDeviceId), Type::uuid), q.value(rule.targetPointId), q.value(rule.expression), q.cast(q.value(rule.deadband), Type::double_value), q.cast(q.value(rule.status), { .custom_name_ = "status_enum" }), q.cast(q.value(c.userId), Type::uuid) });
+        values.row({ q.cast(q.value(id), Type::uuid), q.value(rule.name), q.cast(q.value(rule.sourceDeviceId), Type::uuid), q.value(rule.sourcePointId), q.cast(q.value(rule.targetDeviceId), Type::uuid), q.value(rule.targetPointId), q.value(rule.expression), q.cast(q.value(rule.deadband), Type::double_value), limitValue(q, rule.lowerLimit), limitValue(q, rule.upperLimit), q.cast(q.value(rule.status), { .custom_name_ = "status_enum" }), q.cast(q.value(c.userId), Type::uuid) });
         auto insert = transaction.template repository<Rule>().insert_builder();
         insert.insert_from(columns, values.query());
         (void)co_await insert.execute();
@@ -222,6 +229,8 @@ class SyncRuleService final {
             .set(Rule::column_name<"target_point_id">(), q.value(rule.targetPointId))
             .set(Rule::column_name<"expression">(), q.value(rule.expression))
             .set(Rule::column_name<"deadband">(), q.cast(q.value(rule.deadband), Type::double_value))
+            .set(Rule::column_name<"lower_limit">(), limitValue(q, rule.lowerLimit))
+            .set(Rule::column_name<"upper_limit">(), limitValue(q, rule.upperLimit))
             .set(Rule::column_name<"status">(), q.cast(q.value(rule.status), { .custom_name_ = "status_enum" }))
             .set(Rule::column_name<"updated_at">(), q.call("now"))
             .and_where(q.binary(Rule::column<"id">().expression(q), Op::equal, q.cast(q.value(id), Type::uuid)))
@@ -262,8 +271,14 @@ class SyncRuleService final {
         std::string targetPointId;
         std::string expression;
         double deadband{};
+        std::optional<double> lowerLimit;
+        std::optional<double> upperLimit;
         std::string status;
     };
+
+    static ruvia::db_expression limitValue(ruvia::db_query& q, const std::optional<double>& limit) {
+        return limit ? q.cast(q.value(*limit), Type::double_value) : q.cast(q.null_value(), Type::double_value);
+    }
 
     struct CatalogPoint {
         std::string id;
@@ -299,6 +314,8 @@ class SyncRuleService final {
             .targetPointId = std::string(input.template get<"targetPointId">().view()),
             .expression = service::utils::trim(input.template get<"expression">()->view()),
             .deadband = input.template get<"deadband">() ? input.template get<"deadband">()->value_ : 0.0,
+            .lowerLimit = input.template get<"lowerLimit">() ? std::optional<double>(input.template get<"lowerLimit">()->value_) : std::nullopt,
+            .upperLimit = input.template get<"upperLimit">() ? std::optional<double>(input.template get<"upperLimit">()->value_) : std::nullopt,
             .status = std::string(input.template get<"status">()->view()),
         };
         if (rule.expression.empty()) {
@@ -306,6 +323,12 @@ class SyncRuleService final {
         }
         if (!std::isfinite(rule.deadband) || rule.deadband < 0) {
             service::common::fail(kSyncValidationError, "死区必须是不小于 0 的有限数值", 400);
+        }
+        if ((rule.lowerLimit && !std::isfinite(*rule.lowerLimit)) || (rule.upperLimit && !std::isfinite(*rule.upperLimit))) {
+            service::common::fail(kSyncValidationError, "写入上下限必须是有限数值", 400);
+        }
+        if (rule.lowerLimit && rule.upperLimit && *rule.lowerLimit > *rule.upperLimit) {
+            service::common::fail(kSyncValidationError, "写入下限不能大于上限", 400);
         }
         if (rule.sourceDeviceId == rule.targetDeviceId && rule.sourcePointId == rule.targetPointId) {
             service::common::fail(kSyncPointInvalid, "源点位与目标点位不能相同", 400);

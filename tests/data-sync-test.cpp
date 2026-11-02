@@ -24,9 +24,27 @@ std::string rejected(auto operation) {
     throw std::runtime_error("invalid data sync input accepted");
 }
 
-std::string convert(std::string_view expression, const service::sync::SourceValue& source, std::string_view dataType) {
+service::collector::ElementDefinition element(std::string_view dataType, std::int64_t length = 0, std::int64_t digits = 0, std::string_view encoding = {}) {
+    service::collector::ElementDefinition result;
+    result.id = "point";
+    result.name = "point";
+    result.dataType = dataType;
+    result.length = length;
+    result.digits = digits;
+    // 与配置解码一致：DL/T645 的编码即数据类型。
+    result.encoding = encoding.empty() && (dataType == "BCD" || dataType == "BCD_SIGNED" || dataType == "HEX") ? dataType : encoding;
+    result.size = dataType == "STRING" ? 8 : 0;
+    result.writable = true;
+    return result;
+}
+
+service::sync::TargetWrite write(std::string_view expression, const service::sync::SourceValue& source, const service::collector::ElementDefinition& target, service::sync::WriteLimits limits = {}) {
     const auto parsed = service::sync::ruleExpression(expression);
-    return service::sync::targetValue(parsed, expression, source, dataType);
+    return service::sync::targetValue(parsed, expression, source, target, limits);
+}
+
+std::string convert(std::string_view expression, const service::sync::SourceValue& source, std::string_view dataType) {
+    return write(expression, source, element(dataType)).value;
 }
 
 void testSourceValues() {
@@ -78,17 +96,77 @@ void testOrderingAndDeadband() {
 void testConversion() {
     using service::sync::sourceValueFromText;
     require(convert("x", sourceValueFromText("12.5"), "DOUBLE") == "12.5", "identity formula changed a double");
+    require(convert("x", sourceValueFromText("0.1"), "LREAL") == "0.1", "LREAL was not written unchanged");
     require(convert("x * 2 + 1", sourceValueFromText("20"), "UINT16") == "41", "formula result was not written");
     require(convert("x / 3", sourceValueFromText("10"), "INT16") == "3", "integer target was not rounded");
     require(convert("x * -1", sourceValueFromText("2.5"), "INT32") == "-3", "negative half did not round away from zero");
+    require(convert("x", sourceValueFromText("127.4"), "INT8") == "127", "INT8 maximum rejected");
+    require(convert("x", sourceValueFromText("255"), "BYTE") == "255", "BYTE alias rejected");
+    require(convert("x", sourceValueFromText("65535"), "WORD") == "65535", "WORD alias rejected");
+    require(convert("x", sourceValueFromText("4294967295"), "DWORD") == "4294967295", "DWORD alias rejected");
+    require(convert("x", sourceValueFromText("-9007199254740992"), "INT64") == "-9007199254740992", "INT64 lost precision");
     require(convert("x > 10", sourceValueFromText("11"), "BOOL") == "1", "boolean target was not 1");
     require(convert("x", sourceValueFromText("0"), "BOOL") == "0", "boolean target was not 0");
+    require(convert("x", sourceValueFromText("-0.5"), "BOOL") == "1", "non-zero was not written as true");
     require(convert("x", sourceValueFromText("true"), "BOOL") == "1", "boolean source was not mapped");
     require(convert("x * 0.1", sourceValueFromText("2500"), "FLOAT32") == "250", "float target was not formatted");
+    require(convert("x", sourceValueFromText("0.1"), "FLOAT") == "0.1", "float narrowing changed the shortest text");
+    require(convert("x", sourceValueFromText("1.5"), "REAL") == "1.5", "REAL was not treated as float");
     require(convert("x", sourceValueFromText("-0"), "DOUBLE") == "0", "negative zero leaked into a command");
     require(convert("x", sourceValueFromText("RUN"), "STRING") == "RUN", "text identity was not written to a string point");
+    require(convert("x * 2", sourceValueFromText("21"), "STRING") == "42", "number was not written as string text");
     require(convert("x", sourceValueFromText("4294967295"), "UINT32") == "4294967295", "uint32 maximum rejected");
-    require(convert("round(x)", sourceValueFromText("12.4"), "BCD") == "12", "unknown numeric target type was not written as decimal");
+
+    // DL/T645 BCD：值为工程值，按点位小数位四舍五入，并能被下发编码器按长度打包。
+    const auto bcd = element("BCD", 4, 2);
+    const auto bcdValue = write("x / 3", sourceValueFromText("100"), bcd).value;
+    require(bcdValue == "33.33", "BCD value was not rounded to point digits");
+    require(service::collector::command::encodeDlt645Bcd(bcdValue, 4, 2, false) == 0x3333, "BCD value was not encodable");
+    require(write("x", sourceValueFromText("0.004"), bcd).value == "0.00", "BCD zero was not padded to digits");
+    require(write("x", sourceValueFromText("999999.99"), bcd).value == "999999.99", "BCD maximum rejected");
+    require(write("x", sourceValueFromText("12"), element("BCD", 2, 0)).value == "12", "integer BCD changed");
+    const auto signedBcd = element("BCD_SIGNED", 2, 1);
+    const auto negative = write("x", sourceValueFromText("-12.34"), signedBcd).value;
+    require(negative == "-12.3", "signed BCD was not rounded");
+    require(service::collector::command::encodeDlt645Bcd(negative, 2, 1, true) == 0x8123, "signed BCD was not encodable");
+    require(write("x", sourceValueFromText("799.9"), signedBcd).value == "799.9", "signed BCD maximum rejected");
+    require(write("x", sourceValueFromText("-0.01"), signedBcd).value == "0.0", "signed BCD negative zero kept its sign");
+    require(rejected([&] {
+                return write("x", sourceValueFromText("-1"), bcd);
+            }).find("负数") != std::string::npos,
+            "negative unsigned BCD accepted");
+    require(!rejected([&] {
+                 return write("x", sourceValueFromText("1000000"), bcd);
+             }).empty(),
+            "BCD overflow accepted");
+    require(!rejected([&] {
+                 return write("x", sourceValueFromText("999999.996"), bcd);
+             }).empty(),
+            "BCD rounding overflow accepted");
+    require(!rejected([&] {
+                 return write("x", sourceValueFromText("800"), signedBcd);
+             }).empty(),
+            "signed BCD sign bit overflow accepted");
+
+    // HEX：非负整数按点位字节长度输出定宽大写十六进制。
+    require(write("x", sourceValueFromText("255"), element("HEX", 2)).value == "00FF", "HEX was not padded to point length");
+    require(write("x", sourceValueFromText("4095.6"), element("HEX", 2)).value == "1000", "HEX value was not rounded");
+    require(!rejected([&] {
+                 return write("x", sourceValueFromText("65536"), element("HEX", 2));
+             }).empty(),
+            "HEX overflow accepted");
+    require(!rejected([&] {
+                 return write("x", sourceValueFromText("-1"), element("HEX", 2));
+             }).empty(),
+            "negative HEX accepted");
+
+    // SL651 要素编码：BCD 按小数位、HEX 按长度。
+    require(write("x", sourceValueFromText("-1.25"), element("", 3, 2, "BCD")).value == "-1.25", "SL651 signed BCD rejected");
+    require(write("x", sourceValueFromText("26"), element("", 1, 0, "HEX")).value == "1A", "SL651 HEX not formatted");
+    require(!rejected([&] {
+                 return write("x", sourceValueFromText("10000"), element("", 2, 0, "BCD"));
+             }).empty(),
+            "SL651 BCD overflow accepted");
 
     require(rejected([] {
                 return convert("x", sourceValueFromText("70000"), "UINT16");
@@ -98,6 +176,18 @@ void testConversion() {
                  return convert("x", sourceValueFromText("-1"), "UINT8");
              }).empty(),
             "unsigned underflow accepted");
+    require(!rejected([] {
+                 return convert("x", sourceValueFromText("128"), "INT8");
+             }).empty(),
+            "INT8 overflow accepted");
+    require(!rejected([] {
+                 return convert("x", sourceValueFromText("1e39"), "FLOAT32");
+             }).empty(),
+            "float overflow accepted");
+    require(!rejected([] {
+                 return convert("x", sourceValueFromText("123456789"), "STRING");
+             }).empty(),
+            "string longer than the point size accepted");
     require(!rejected([] {
                  return convert("x / (x - 1)", sourceValueFromText("1"), "DOUBLE");
              }).empty(),
@@ -122,6 +212,34 @@ void testConversion() {
                  return service::sync::ruleExpression("x +");
              }).empty(),
             "malformed formula accepted");
+}
+
+// 上下限在类型转换前截断：边界值不算限幅，截断后再做类型范围检查。
+void testLimits() {
+    using service::sync::sourceValueFromText;
+    const service::sync::WriteLimits limits{ .lower = 0.0, .upper = 100.0 };
+    const auto above = write("x * 2", sourceValueFromText("60"), element("DOUBLE"), limits);
+    require(above.value == "100" && above.clamped, "value above the upper limit was not clamped");
+    const auto below = write("x", sourceValueFromText("-5"), element("UINT16"), limits);
+    require(below.value == "0" && below.clamped, "value below the lower limit was not clamped before type checks");
+    const auto edge = write("x", sourceValueFromText("100"), element("DOUBLE"), limits);
+    require(edge.value == "100" && !edge.clamped, "value equal to the limit was reported as clamped");
+    const auto inside = write("x", sourceValueFromText("12.6"), element("INT16"), limits);
+    require(inside.value == "13" && !inside.clamped, "value inside the limits changed");
+    const auto lowerOnly = write("x", sourceValueFromText("-3"), element("INT16"), { .lower = -1.0 });
+    require(lowerOnly.value == "-1" && lowerOnly.clamped, "lower-only limit was ignored");
+    const auto upperOnly = write("x", sourceValueFromText("1e9"), element("DOUBLE"), { .upper = 5.5 });
+    require(upperOnly.value == "5.5" && upperOnly.clamped, "upper-only limit was ignored");
+    const auto unlimited = write("x", sourceValueFromText("1e9"), element("DOUBLE"));
+    require(unlimited.value == "1e+09" && !unlimited.clamped, "missing limits changed the value");
+    const auto clampedBcd = write("x", sourceValueFromText("-7"), element("BCD", 2, 1), { .lower = 0.5 });
+    require(clampedBcd.value == "0.5" && clampedBcd.clamped, "BCD sign check ran before clamping");
+    require(!rejected([] {
+                 return write("x", sourceValueFromText("70000"), element("UINT16"), { .upper = 80000.0 });
+             }).empty(),
+            "type range was not checked after clamping");
+    const auto text = write("x", sourceValueFromText("RUN"), element("STRING"), limits);
+    require(text.value == "RUN" && !text.clamped, "limits were applied to text");
 }
 
 void testIdentity() {
@@ -162,6 +280,7 @@ int main() {
         testSourceValues();
         testOrderingAndDeadband();
         testConversion();
+        testLimits();
         testIdentity();
         testCycles();
         std::cout << "data sync rules passed\n";

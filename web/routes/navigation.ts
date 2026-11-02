@@ -46,14 +46,15 @@ export interface ManagementPage {
 }
 
 export interface NavigationGroup {
+    /** 分组键，同时作为侧栏子菜单的 key（不以 / 开头，与页面路径区分）。 */
     key: string;
     title: string;
     icon: NavigationIcon;
-    menuKey?: string;
     pages: readonly ManagementPage[];
 }
 
-// 路由注册、菜单和面包屑共用此定义；目录调整不改变页面地址和权限码。
+// 路由注册、菜单和面包屑共用此定义：每个分组在菜单中是一个子菜单，与面包屑层级一致；
+// 目录调整不改变页面地址和权限码。
 export const navigationGroups: readonly NavigationGroup[] = [
     {
         key: 'connections',
@@ -80,7 +81,6 @@ export const navigationGroups: readonly NavigationGroup[] = [
         key: 'protocol',
         title: '协议管理',
         icon: 'protocol',
-        menuKey: '/iot/protocol',
         pages: [
             {
                 id: 'sl651',
@@ -164,7 +164,6 @@ export const navigationGroups: readonly NavigationGroup[] = [
         key: 'system',
         title: '系统管理',
         icon: 'system',
-        menuKey: '/system',
         pages: [
             {
                 id: 'role',
@@ -192,9 +191,22 @@ export const navigationGroups: readonly NavigationGroup[] = [
 ];
 
 export const managementPages = navigationGroups.flatMap((group) => group.pages);
-export const expandedMenuKeys = navigationGroups.flatMap((group) =>
-    group.menuKey ? [group.menuKey] : []
-);
+
+/** 页面所在分组的键；不属于任何分组时为 undefined。 */
+export function getNavigationGroupKey(pathname: string): string | undefined {
+    return navigationGroups.find((group) => group.pages.some((page) => page.path === pathname))
+        ?.key;
+}
+
+/** 路由变化后的展开分组：保留用户已展开的分组并展开当前页所在分组。 */
+export function withActiveGroupOpen(
+    openKeys: readonly string[],
+    activeGroupKey: string | undefined
+): string[] {
+    return activeGroupKey && !openKeys.includes(activeGroupKey)
+        ? [...openKeys, activeGroupKey]
+        : [...openKeys];
+}
 
 export function getManagementPagePath(id: ManagementPageId): string {
     const page = managementPages.find((item) => item.id === id);

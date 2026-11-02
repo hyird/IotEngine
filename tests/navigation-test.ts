@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
 import {
     DEFAULT_MANAGEMENT_PATH,
-    expandedMenuKeys,
+    getNavigationGroupKey,
     getVisibleNavigationGroups,
     managementPages,
     navigationGroups,
+    withActiveGroupOpen,
 } from '../web/routes/navigation';
 
 // 外部地址和权限码是契约，移动源码目录时不得修改。
@@ -34,7 +35,28 @@ test('all legacy management URLs and permission codes are preserved exactly once
     expect(managementPages).toHaveLength(Object.keys(expectedPermissions).length);
     expect(new Set(managementPages.map(page => page.id)).size).toBe(managementPages.length);
     expect(DEFAULT_MANAGEMENT_PATH).toBe('/system/role');
-    expect(expandedMenuKeys).toEqual(['/iot/protocol', '/system']);
+});
+
+test('every navigation group is a menu group matching the breadcrumb hierarchy', () => {
+    expect(navigationGroups.map(group => [group.key, group.title, group.pages.map(page => page.path)])).toEqual([
+        ['connections', '设备接入', ['/iot/link', '/iot/edge']],
+        ['protocol', '协议管理', ['/iot/sl651', '/iot/modbus', '/iot/s7', '/iot/dlt645', '/iot/fins', '/iot/mqtt', '/iot/mc', '/iot/external-io']],
+        ['operations', '设备运营', ['/device', '/iot/alert', '/iot/sync', '/iot/gb28181', '/iot/open-access']],
+        ['system', '系统管理', ['/system/role', '/system/dept', '/system/user']],
+    ]);
+    // 分组键作为子菜单 key，不能与页面路径冲突。
+    expect(navigationGroups.some(group => managementPages.some(page => page.path === group.key))).toBe(false);
+});
+
+test('only the active group opens by default and route changes keep manually opened groups', () => {
+    expect(getNavigationGroupKey('/iot/sync')).toBe('operations');
+    expect(getNavigationGroupKey('/iot/edge')).toBe('connections');
+    expect(getNavigationGroupKey('/unknown')).toBeUndefined();
+    expect(withActiveGroupOpen([], getNavigationGroupKey('/system/user'))).toEqual(['system']);
+    const opened = withActiveGroupOpen(['system', 'protocol'], getNavigationGroupKey('/iot/link'));
+    expect(opened).toEqual(['system', 'protocol', 'connections']);
+    expect(withActiveGroupOpen(opened, 'protocol')).toEqual(opened);
+    expect(withActiveGroupOpen(['protocol'], undefined)).toEqual(['protocol']);
 });
 
 test('navigation filters each permission independently and removes empty groups', () => {

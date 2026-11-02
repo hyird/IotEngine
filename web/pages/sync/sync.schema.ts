@@ -1,27 +1,15 @@
 import { z } from 'zod';
+import { findFormulaIssue, formulaVariables } from '@/utils/formula';
 
-/** 公式中允许出现的标识符：源值变量 `x`、布尔字面量与求值器支持的函数。 */
-const EXPRESSION_IDENTIFIERS: Record<string, true> = {
-    x: true,
-    true: true,
-    false: true,
-    if: true,
-    min: true,
-    max: true,
-    abs: true,
-    sqrt: true,
-    round: true,
-};
-/** 先匹配数字字面量，避免把 `1e5` 中的 `e5` 识别为变量。 */
-const EXPRESSION_TOKEN = /\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|[A-Za-z_]\w*/g;
+/** 同步规则公式唯一可引用的变量（源点位值）。 */
+export const SYNC_FORMULA_VARIABLES = ['x'] as const;
 
-function findUnknownExpressionIdentifiers(expression: string): string[] {
-    const unknown = new Set<string>();
-    for (const [token] of expression.matchAll(EXPRESSION_TOKEN))
-        if (/^[A-Za-z_]/.test(token) && !Object.hasOwn(EXPRESSION_IDENTIFIERS, token))
-            unknown.add(token);
-    return [...unknown];
-}
+const optionalLimit = (label: string) =>
+    z
+        .number({ error: `${label}必须是数字` })
+        .refine(Number.isFinite, `${label}必须是有限数值`)
+        .nullish()
+        .transform((limit) => limit ?? null);
 
 export const syncRuleSchema = z
     .object({
@@ -41,7 +29,6 @@ export const syncRuleSchema = z
         expression: z
             .string({ error: '公式无效' })
             .trim()
-            .max(512, '公式不能超过 512 个字符')
             .nullish()
             .transform((expression) => expression || 'x'),
         deadband: z
@@ -49,15 +36,29 @@ export const syncRuleSchema = z
             .min(0, '死区不能小于 0')
             .nullish()
             .transform((deadband) => deadband ?? 0),
+        lower_limit: optionalLimit('写入下限'),
+        upper_limit: optionalLimit('写入上限'),
         status: z.enum(['enabled', 'disabled'], { error: '状态无效' }).default('enabled'),
     })
     .superRefine((rule, context) => {
-        const unknown = findUnknownExpressionIdentifiers(rule.expression);
-        if (unknown.length)
+        const issue = findFormulaIssue(rule.expression, SYNC_FORMULA_VARIABLES);
+        if (issue)
+            context.addIssue({ code: 'custom', path: ['expression'], message: issue.message });
+        else if (!formulaVariables(rule.expression)?.includes('x'))
             context.addIssue({
                 code: 'custom',
                 path: ['expression'],
-                message: `公式只能引用变量 x，不支持：${unknown.join('、')}`,
+                message: '公式必须引用变量 x',
+            });
+        if (
+            rule.lower_limit !== null &&
+            rule.upper_limit !== null &&
+            rule.lower_limit > rule.upper_limit
+        )
+            context.addIssue({
+                code: 'custom',
+                path: ['upper_limit'],
+                message: '写入上限不能小于下限',
             });
         if (
             rule.source_device_id === rule.target_device_id &&

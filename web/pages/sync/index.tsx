@@ -18,16 +18,24 @@ import {
     Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { FormulaEditor } from '@/components/formula_editor';
 import { PageContainer } from '@/components/page_container';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermission } from '@/hooks/use_permission';
 import { formatDateTime } from '@/utils/date_time';
 import { validateForm } from '@/utils/validation';
 import { useDeviceOptions } from '../device/device.service';
-import { syncRuleSchema } from './sync.schema';
-import { useSyncPoints, useSyncRuleDelete, useSyncRuleList, useSyncRuleSave } from './sync.service';
+import { useProtocolExpressionTest } from '../protocol/protocol.service';
+import { SYNC_FORMULA_VARIABLES, syncRuleSchema } from './sync.schema';
+import {
+    useSyncPoints,
+    useSyncRuleDelete,
+    useSyncRuleList,
+    useSyncRuleSave,
+    validateSyncFormula,
+} from './sync.service';
 import type { Sync } from './sync.types';
 
 const { Search } = Input;
@@ -50,10 +58,13 @@ const COMMAND_STATUS_TAGS: Record<Sync.CommandStatus, { color: string; label: st
 const DEFAULT_RULE_VALUES: Partial<Sync.RuleDto> = {
     expression: 'x',
     deadband: 0,
+    lower_limit: null,
+    upper_limit: null,
     status: 'enabled',
 };
 const EXPRESSION_HELP =
-    'x 为源点位当前值；支持 + - * / %、比较运算、&& || !、if(条件, 值1, 值2)、min、max、abs、sqrt、round。结果按目标点位数据类型转换，布尔值写入 1/0。';
+    'x 为源点位当前值；支持 + - * / %、比较运算、&& || !、if(条件, 值1, 值2)、min、max、abs、sqrt、round，输入时可补全。结果先按上下限截断，再按目标点位数据类型转换。';
+const LIMIT_HELP = '可选；公式结果超出时截断为该值再写入，列表标记“已限幅”。留空表示不限。';
 const DEADBAND_HELP = '源值为数值时，与上次同步值的差值超过死区才写入；0 表示任意变化都写入。';
 
 type RuleFormValues = Partial<Sync.RuleDto>;
@@ -67,6 +78,8 @@ function toRuleDto(rule: Sync.RuleItem): Sync.RuleDto {
         target_point_id: rule.target_point_id,
         expression: rule.expression,
         deadband: rule.deadband,
+        lower_limit: rule.lower_limit ?? null,
+        upper_limit: rule.upper_limit ?? null,
         status: rule.status,
     };
 }
@@ -98,6 +111,57 @@ function renderPointOption(option: { label?: unknown; data: { point?: Sync.Point
     );
 }
 
+/** 测试值预览：用与后台相同的求值器计算 x 的公式结果（不含上下限与类型转换）。 */
+function FormulaPreview({ expression }: { expression?: string }) {
+    const [sample, setSample] = useState<number | null>(null);
+    const test = useProtocolExpressionTest();
+    const { run: schedule, cancel } = useDebounceFn((formula: string, value: number) => {
+        test.mutate({
+            expression: formula,
+            inputs: [{ alias: 'x', value }],
+            unit: '',
+            unitRules: [],
+        });
+    }, 300);
+    const formula = expression?.trim() || 'x';
+    const { reset } = test;
+    useEffect(() => {
+        if (sample === null) {
+            cancel();
+            reset();
+            return;
+        }
+        schedule(formula, sample);
+    }, [formula, sample, schedule, cancel, reset]);
+    return (
+        <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
+            <label htmlFor="sync-formula-sample" className="text-slate-500">
+                测试值 x =
+            </label>
+            <InputNumber
+                id="sync-formula-sample"
+                value={sample}
+                onChange={(value) => setSample(typeof value === 'number' ? value : null)}
+                className="w-40"
+                placeholder="输入源值"
+            />
+            <span aria-live="polite">
+                {sample === null ? (
+                    <Typography.Text type="secondary">输入测试值预览公式结果</Typography.Text>
+                ) : test.isPending ? (
+                    <Typography.Text type="secondary">计算中…</Typography.Text>
+                ) : test.isError ? (
+                    <Typography.Text type="danger">{test.error.message}</Typography.Text>
+                ) : test.data ? (
+                    <Typography.Text>
+                        公式结果：<Typography.Text code>{String(test.data.value)}</Typography.Text>
+                    </Typography.Text>
+                ) : null}
+            </span>
+        </div>
+    );
+}
+
 function SyncRuleModal({
     open,
     editing,
@@ -112,6 +176,7 @@ function SyncRuleModal({
     const save = useSyncRuleSave();
     const sourceDeviceId = Form.useWatch('source_device_id', form);
     const targetDeviceId = Form.useWatch('target_device_id', form);
+    const expression = Form.useWatch('expression', form);
     const { data: devices = [], isLoading: devicesLoading } = useDeviceOptions({ enabled: open });
     const { data: sourcePoints = [], isFetching: sourcePointsLoading } = useSyncPoints(
         sourceDeviceId,
@@ -227,10 +292,47 @@ function SyncRuleModal({
                         />
                     </Form.Item>
                 </div>
-                <Form.Item label="公式" name="expression" extra={EXPRESSION_HELP}>
-                    <Input maxLength={512} placeholder="x" className="font-mono" />
+                <Form.Item
+                    label="公式"
+                    name="expression"
+                    extra={EXPRESSION_HELP}
+                    rules={[
+                        {
+                            validator: async (_, value?: string) => {
+                                if (value?.trim()) await validateSyncFormula(value.trim());
+                            },
+                        },
+                    ]}
+                    validateTrigger="onBlur"
+                >
+                    <FormulaEditor
+                        label="公式"
+                        variables={SYNC_FORMULA_VARIABLES}
+                        placeholder="x"
+                        validate={validateSyncFormula}
+                    />
                 </Form.Item>
+                <FormulaPreview expression={expression} />
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="写入下限" name="lower_limit" extra={LIMIT_HELP}>
+                        <InputNumber className="w-full" placeholder="不限" />
+                    </Form.Item>
+                    <Form.Item
+                        label="写入上限"
+                        name="upper_limit"
+                        dependencies={['lower_limit']}
+                        rules={[
+                            ({ getFieldValue }) => ({
+                                validator: async (_, upper?: number | null) => {
+                                    const lower = getFieldValue('lower_limit') as number | null;
+                                    if (lower != null && upper != null && lower > upper)
+                                        throw new Error('写入上限不能小于下限');
+                                },
+                            }),
+                        ]}
+                    >
+                        <InputNumber className="w-full" placeholder="不限" />
+                    </Form.Item>
                     <Form.Item label="死区" name="deadband" extra={DEADBAND_HELP}>
                         <InputNumber min={0} className="w-full" />
                     </Form.Item>
@@ -269,6 +371,13 @@ function SyncStateCell({ rule }: { rule: Sync.RuleItem }) {
                 <Tag color={syncTag.color} className="m-0">
                     {syncTag.label}
                 </Tag>
+                {rule.clamped && (
+                    <Tooltip title="公式结果超出写入上下限，已截断后写入">
+                        <Tag color="warning" className="m-0">
+                            已限幅
+                        </Tag>
+                    </Tooltip>
+                )}
                 {commandTag && (
                     <Tooltip title={rule.command_id ? `命令 ID：${rule.command_id}` : undefined}>
                         <Tag color={commandTag.color} className="m-0">
@@ -368,6 +477,15 @@ export function SyncPage() {
             width: 160,
             ellipsis: true,
             render: (value: string) => <code>{value}</code>,
+        },
+        {
+            title: '上下限',
+            key: 'limits',
+            width: 140,
+            render: (_, rule) =>
+                rule.lower_limit === undefined && rule.upper_limit === undefined
+                    ? '不限'
+                    : `${rule.lower_limit ?? '-∞'} ~ ${rule.upper_limit ?? '+∞'}`,
         },
         { title: '死区', dataIndex: 'deadband', width: 80 },
         {

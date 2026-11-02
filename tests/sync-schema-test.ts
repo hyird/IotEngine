@@ -23,6 +23,8 @@ test('省略公式、死区和状态时使用后端默认值并裁剪文本', ()
         ...input,
         expression: 'x',
         deadband: 0,
+        lower_limit: null,
+        upper_limit: null,
         status: 'enabled',
     });
     expect(syncRuleSchema.parse({ ...input, expression: '   ', deadband: null }).expression).toBe('x');
@@ -34,10 +36,13 @@ test('接受合法规则与支持的公式函数', () => {
         ...input,
         expression: 'if(x > 1e3 && !(x == 0), round(max(abs(x), 2.5) / 10), sqrt(min(x, 4)) % 3)',
         deadband: 0.5,
+        lower_limit: -10,
+        upper_limit: 10,
         status: 'disabled' as const,
     };
     expect(syncRuleSchema.parse(rule)).toEqual(rule);
-    expect(syncRuleSchema.safeParse({ ...input, expression: '1' }).success).toBe(true);
+    // 与后端一致：公式必须引用 x。
+    expect(issuePaths({ ...input, expression: '1' })).toEqual(['expression']);
 });
 
 test('拒绝空名称、超长名称和非法设备点位', () => {
@@ -68,8 +73,21 @@ test('公式只能引用变量 x 且不超过 512 个字符', () => {
     expect(issuePaths({ ...input, expression: 'x + y' })).toEqual(['expression']);
     expect(issuePaths({ ...input, expression: 'value * 2' })).toEqual(['expression']);
     expect(issuePaths({ ...input, expression: 'constructor(x)' })).toEqual(['expression']);
-    expect(issuePaths({ ...input, expression: `${'x+'.repeat(256)}x` })).toEqual(['expression']);
-    expect(syncRuleSchema.safeParse({ ...input, expression: `${'x+'.repeat(255)}x` }).success).toBe(true);
+    expect(issuePaths({ ...input, expression: `x + 0.${'0'.repeat(507)}` })).toEqual(['expression']);
+    expect(syncRuleSchema.safeParse({ ...input, expression: `x + 0.${'0'.repeat(506)}` }).success).toBe(true);
+    // 后端求值器最多 128 个节点。
+    expect(issuePaths({ ...input, expression: `${'x+'.repeat(64)}x` })).toEqual(['expression']);
+    expect(issuePaths({ ...input, expression: 'x +' })).toEqual(['expression']);
     const result = syncRuleSchema.safeParse({ ...input, expression: 'x + y + y' });
-    expect(result.success ? '' : result.error.issues[0]?.message).toBe('公式只能引用变量 x，不支持：y');
+    expect(result.success ? '' : result.error.issues[0]?.message).toBe('未知变量 y，可用变量：x');
+});
+
+test('写入上下限可空，填写时必须为有限数且下限不大于上限', () => {
+    expect(syncRuleSchema.parse({ ...input, lower_limit: 5 })).toMatchObject({ lower_limit: 5, upper_limit: null });
+    expect(syncRuleSchema.parse({ ...input, upper_limit: 5, lower_limit: undefined })).toMatchObject({ lower_limit: null, upper_limit: 5 });
+    expect(syncRuleSchema.safeParse({ ...input, lower_limit: 3, upper_limit: 3 }).success).toBe(true);
+    expect(issuePaths({ ...input, lower_limit: 4, upper_limit: 3 })).toEqual(['upper_limit']);
+    expect(issuePaths({ ...input, lower_limit: Number.NaN })).toEqual(['lower_limit']);
+    expect(issuePaths({ ...input, upper_limit: Number.NEGATIVE_INFINITY })).toEqual(['upper_limit']);
+    expect(issuePaths({ ...input, upper_limit: '1' })).toEqual(['upper_limit']);
 });

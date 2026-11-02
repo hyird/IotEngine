@@ -89,7 +89,7 @@ const commandValue = (command: Map<number, bigint | Buffer>) => {
     return { element: (value.get(1) as Buffer).toString(), value: (decode(value.get(2) as Buffer).get(6) as Buffer).toString() };
 };
 const state = async (rule: string) => (await db`SELECT observed_at_ms::text AS observed, message_id::text AS message, source_value, target_value,
-    command_id::text AS command, status, error, synced_at FROM data_sync_state WHERE rule_id=${rule}`)[0];
+    command_id::text AS command, status, error, clamped, synced_at FROM data_sync_state WHERE rule_id=${rule}`)[0];
 // 同步消费者 ACK 后删除条目；历史行出现说明扩出已完成，再等同步流排空即为处理完成的屏障。
 async function processed(recordId: string) {
     await until(async () => (await db`SELECT 1 FROM device_data WHERE id=${recordId}`).length > 0, `telemetry ${recordId} was not persisted`);
@@ -195,6 +195,8 @@ try {
     await rejected('POST', '/v1/sync/rules', rulePayload({ expression: 'x + y' }), 400, 22006);
     await rejected('POST', '/v1/sync/rules', rulePayload({ expression: 'x +' }), 400, 22006);
     await rejected('POST', '/v1/sync/rules', rulePayload({ deadband: -1 }), 400, 22001);
+    await rejected('POST', '/v1/sync/rules', rulePayload({ lower_limit: 10, upper_limit: 5 }), 400, 22001);
+    await rejected('POST', '/v1/sync/rules', rulePayload({ lower_limit: '1' }), 400, 22001);
     await rejected('POST', '/v1/sync/rules', rulePayload({ target_device_id: manual }), 403, 18005);
     await ok('POST', '/v1/sync/rules', rulePayload());
     const [rule] = await db`SELECT id::text AS id FROM data_sync_rule WHERE name=${`${tag}-a`} AND deleted_at IS NULL`;
@@ -207,7 +209,7 @@ try {
     assert.equal(await visibleTo(limited), true, 'rule hidden although both devices are visible');
     await db`DELETE FROM device_access_grant WHERE user_id=${limited} AND device_id=${target}`;
     assert.equal(await visibleTo(limited), false, 'rule visible without target device access');
-    console.log('PASS rule validation: distinct points, writable native target, formula, deadband, remote control, unique name, direct and derived cycles');
+    console.log('PASS rule validation: distinct points, writable native target, formula, deadband, write limits, remote control, unique name, direct and derived cycles');
 
     // 源值变化 → 目标设备收到公式结果的写指令，状态与命令记录一致。
     const first = await send(20, 0);
@@ -269,11 +271,26 @@ try {
     await processed(whileDisabled.recordId);
     assert.equal(commands().length, 2, 'disabled rule wrote a command');
     assert.equal(await state(rule.id), undefined, 'disabled rule recorded state');
-    await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload());
+    // 重新启用并设置上下限：公式结果 161 在写入前截断为上限 100，状态与列表标记已限幅。
+    await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ lower_limit: 0, upper_limit: 100 }));
     await send(80, 4000);
     await until(async () => commands().length === 3, 're-enabled rule did not write');
-    assert.deepEqual(commandValue(commands()[2]), { element: pointB, value: '161' });
-    console.log('PASS disabled rules do not write; re-enabling resynchronizes on the next sample');
+    assert.deepEqual(commandValue(commands()[2]), { element: pointB, value: '100' });
+    await until(async () => (await state(rule.id))?.target_value === '100', 'clamped sync state was not recorded');
+    assert.equal((await state(rule.id)).clamped, true, 'clamped write was not marked');
+    const limitedRule = (await ok('GET', `/v1/sync/rules?keyword=${tag}`)).list.find((item: Json) => item.id === rule.id);
+    assert.equal(limitedRule.lower_limit, 0);
+    assert.equal(limitedRule.upper_limit, 100);
+    assert.equal(limitedRule.clamped, true);
+    // PUT 完整替换：null 清空上下限，同时清空同步状态。
+    await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ lower_limit: null, upper_limit: null }));
+    const [cleared] = await db`SELECT lower_limit, upper_limit FROM data_sync_rule WHERE id=${rule.id}`;
+    assert.deepEqual([cleared.lower_limit, cleared.upper_limit], [null, null], 'null did not clear the write limits');
+    assert.equal(await state(rule.id), undefined, 'limit update did not clear sync state');
+    const unlimitedRule = (await ok('GET', `/v1/sync/rules?keyword=${tag}`)).list.find((item: Json) => item.id === rule.id);
+    assert.equal('lower_limit' in unlimitedRule || 'upper_limit' in unlimitedRule, false, 'cleared limits were listed');
+    assert.equal(unlimitedRule.clamped, false);
+    console.log('PASS disabled rules do not write; re-enabling resynchronizes; write limits clamp before conversion and clear with null');
 
     // 目标离线：记录失败，不重试；同值样本不再尝试。
     await ok('POST', '/v1/sync/rules', rulePayload({ name: `${tag}-offline`, target_device_id: offline, expression: 'x', deadband: 0 }));
@@ -281,6 +298,8 @@ try {
     const failedSample = await send(90, 5000);
     await until(async () => commands().length === 4, 'source rule did not write the 90 sample');
     assert.deepEqual(commandValue(commands()[3]), { element: pointB, value: '181' });
+    await until(async () => (await state(rule.id))?.target_value === '181', 'unlimited sync state missing');
+    assert.equal((await state(rule.id)).clamped, false, 'unclamped write was marked as clamped');
     await until(async () => (await state(offlineRule.id))?.status === 'FAILED', 'offline target failure was not recorded');
     const failure = await state(offlineRule.id);
     assert(failure.error.length > 0 && failure.command === null, `offline failure lacks an error: ${JSON.stringify(failure)}`);

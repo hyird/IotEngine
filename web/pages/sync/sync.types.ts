@@ -23,6 +23,10 @@ export namespace Sync {
         target_point_name: string;
         expression: string;
         deadband: number;
+        /** 写入下限；缺省表示不限 */
+        lower_limit?: number;
+        /** 写入上限；缺省表示不限 */
+        upper_limit?: number;
         status: Status;
         created_at: string;
         updated_at: string;
@@ -34,6 +38,8 @@ export namespace Sync {
         last_synced_at: string | null;
         sync_status: SyncStatus;
         sync_error: string;
+        /** 最近一次写入值是否被上下限截断 */
+        clamped: boolean;
         command_id: string | null;
         command_status: CommandStatus | null;
         command_reason: string | null;
@@ -46,6 +52,9 @@ export namespace Sync {
         target_point_id: string;
         expression: string;
         deadband: number;
+        /** null 表示不限（PUT 完整替换时清空） */
+        lower_limit: number | null;
+        upper_limit: number | null;
         status: Status;
     }
     export type RuleQuery = {

@@ -2404,6 +2404,21 @@ CREATE TABLE data_sync_state (
 );
 END $schema$;
 )sql" }));
+    migrations.emplace_back(ruvia::db_migration({ .id_ = "0068_data_sync_limits", .sql_ = R"sql(
+DO $schema$
+BEGIN
+ALTER TABLE data_sync_rule
+    ADD COLUMN lower_limit DOUBLE PRECISION,
+    ADD COLUMN upper_limit DOUBLE PRECISION,
+    ADD CONSTRAINT ck_data_sync_rule_limits CHECK (
+        (lower_limit IS NULL OR (lower_limit > '-Infinity'::double precision AND lower_limit < 'Infinity'::double precision))
+        AND (upper_limit IS NULL OR (upper_limit > '-Infinity'::double precision AND upper_limit < 'Infinity'::double precision))
+        AND (lower_limit IS NULL OR upper_limit IS NULL OR lower_limit <= upper_limit)
+    );
+ALTER TABLE data_sync_state
+    ADD COLUMN clamped BOOLEAN NOT NULL DEFAULT FALSE;
+END $schema$;
+)sql" }));
     // Only audited original digests may transition to their equivalent ORM definitions.
     // This transaction runs before normal checksum validation; all other drift still fails.
     ruvia::db_schema adoption({ .driver_ = ruvia::db_driver::postgresql });
