@@ -2,7 +2,7 @@
 
 第三方依赖由根目录 `vcpkg.json` 声明，配置阶段通过 vcpkg 清单模式安装到构建目录的 `vcpkg_installed/`。
 vcpkg 与 Ruvia 一致跟踪最新端口，不固定 baseline；CI 的 `vcpkg_revision` 作业每次只解析一次最新 vcpkg 提交，
-Linux 与 Windows 构建都检出该提交，两个部署包都等待两个平台构建测试通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。
+Linux 服务端构建检出该提交，部署包等待 Linux 服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。服务端只发布 Linux 版本，CI 不构建 Windows 服务端。
 Ruvia、ZLMediaKit、FAAC、nanopb 不在 vcpkg 中，仍由 CMake FetchContent 固定获取：
 Ruvia、FAAC（`faac-1.31.1`）、nanopb 使用固定提交并带 SHA-256 校验的归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
 `ports/vcpkg/` 只保留需要调整的 overlay 端口：`usrsctp` 在上游端口基础上将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
@@ -12,7 +12,7 @@ Ruvia、FAAC（`faac-1.31.1`）、nanopb 使用固定提交并带 SHA-256 校验
 - 项目使用 C++20；两个平台的 triplet 将 Protobuf 与 Abseil 同样配置为 C++20，保持运行库和使用方的语言模式一致。
 - CMake 3.28 或更新版本、Git、Bun 1.4.3，以及已 bootstrap 的 vcpkg，`VCPKG_ROOT` 指向其根目录。
 - Linux：Ubuntu 24.04、由 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x86_64-unknown-linux-musl-clang` / `clang++`、`lld`、`x64-linux-musl` triplet）、`ccache`、Ninja、NASM、pkg-config、Bison、Flex、Make、curl、zip、unzip、tar、xz-utils；与 FlexEdge 的 Linux CI 工具链一致。
-- Windows：MSVC C++ 工具链和 Windows SDK；vcpkg 自行获取 NASM、MSYS2 等端口构建工具。
+- Windows（仅本地，CI 不验证服务端）：MSVC C++ 工具链和 Windows SDK；vcpkg 自行获取 NASM、MSYS2 等端口构建工具。
 
 具体工具安装步骤与 CI 保持一致，见 `.github/workflows/build.yml`。
 
@@ -80,8 +80,8 @@ IOT_TEST_MQTT_URL=mqtt://127.0.0.1:21883 \
 ctest --test-dir build --build-config Release --output-on-failure -L integration -j 4
 ```
 
-Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L integration`；Windows 托管 Runner 没有服务容器，
-这些用例在 Windows 作业中报告为跳过。`windows-native-backend-integration` 仅在 Windows 注册，
+Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L integration`。
+`windows-native-backend-integration` 仅在本地 Windows 构建中注册，
 需 `IOT_ENGINE_WINDOWS_CLIENT_PROBE` 指向 Windows 客户端构建的 `vpn_platform_http_probe.exe`；
 `windows-http-sse-integration` 由 `clients/windows` 的 `windows-native-tests` 运行。
 前端与契约测试在仓库根执行 `bun test ./tests/*-test.ts ./tests/*-test.tsx`，其中 `terminal-state-test.ts` 需要 `PATH` 中的 `redis-server`。
@@ -89,7 +89,7 @@ Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L in
 权限恢复、租约恢复及链路 SSE 竞态测试为每次执行启动独立的本地 Redis 和应用进程，故障注入不影响其他 fixture。
 这些用例还需要可执行的 `redis-server`，由 CMake 的 `REDIS_SERVER_EXECUTABLE` 定位；日志和进程记录仍位于对应 fixture 目录。
 
-Windows：
+Windows 本地构建（CI 不构建 Windows 服务端，MSVC 下的编译结果未经持续验证）：
 
 ```powershell
 cmake -S . -B build -DCMAKE_COMPILE_WARNING_AS_ERROR=ON

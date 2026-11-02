@@ -17,8 +17,6 @@ concurrency:
 env:
   BUILD_TYPE: Release
   BUN_VERSION: 1.4.3
-  UPX_WINDOWS_VERSION: 5.1.1
-  UPX_WINDOWS_SHA256: fa5380bca4c2718547aaa0134bc0d8a7fa27e102f0ac6371573d60d1c21d64de
   VCPKG_ROOT: ${{ github.workspace }}/vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.cache/vcpkg/archives
   VCPKG_FORCE_SYSTEM_BINARIES: '1'
@@ -307,151 +305,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  windows_build:
-    name: Windows MSVC build
-    needs: vcpkg_revision
-    # MSVC 14.51 reports C4737 for the projection coroutine under /WX.
-    # Keep the supported VS 2022 toolset until that compiler issue is resolved.
-    runs-on: windows-2022
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
-      VCPKG_COMMIT: ${{ needs.vcpkg_revision.outputs.commit }}
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.cache\vcpkg
-    steps:
-      - name: Checkout iot-engine
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      # The Visual Studio generator uses this default toolset.
-      - name: Detect MSVC toolset
-        id: toolchain
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $installation = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $version = (Get-Content "$installation\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Unexpected MSVC toolset version: $version" }
-          "compiler=msvc-$version" >> $env:GITHUB_OUTPUT
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Install frontend dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Bootstrap vcpkg ${{ env.VCPKG_COMMIT }}
-        shell: pwsh
-        run: |
-          git init --quiet $env:VCPKG_ROOT
-          git -C $env:VCPKG_ROOT fetch --quiet --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $env:VCPKG_ROOT checkout --quiet --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-
-      - name: Restore vcpkg binary cache
-        id: restore-vcpkg-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-x64-windows-static-${{ steps.toolchain.outputs.compiler }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'ports/vcpkg/**', 'ports/cmake/triplets/**') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-x64-windows-static-${{ steps.toolchain.outputs.compiler }}-
-
-      - name: Configure
-        id: configure
-        shell: pwsh
-        run: |
-          # vcpkg installs during configure; restored archives skip port builds.
-          $before = (Get-ChildItem -Recurse -File $env:VCPKG_DEFAULT_BINARY_CACHE).Count
-          cmake -S . -B build/ci `
-            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $after = (Get-ChildItem -Recurse -File $env:VCPKG_DEFAULT_BINARY_CACHE).Count
-          "new-binaries=$(($after -gt $before).ToString().ToLower())" >> $env:GITHUB_OUTPUT
-
-      - name: Upload configure diagnostics
-        if: ${{ !cancelled() && steps.configure.conclusion == 'failure' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: cmake-configure-${{ runner.os }}-${{ github.sha }}
-          path: |
-            build/ci/CMakeFiles/CMakeConfigureLog.yaml
-            build/ci/vcpkg-manifest-install.log
-            ${{ env.VCPKG_ROOT }}/buildtrees/*/*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Save vcpkg binary cache
-        if: github.ref == 'refs/heads/main' && steps.restore-vcpkg-cache.outputs.cache-hit != 'true' && steps.configure.outputs.new-binaries == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: ${{ steps.restore-vcpkg-cache.outputs.cache-primary-key }}
-
-      - name: Build
-        run: cmake --build build/ci --config ${{ env.BUILD_TYPE }} --parallel $env:NUMBER_OF_PROCESSORS
-
-      - name: Test
-        # Hosted runners do not reliably deliver the IPv6 UDP loopback packet
-        # used by gb28181-sip; keep that test available for local/targeted runs.
-        # Windows runners have no PostgreSQL/TimescaleDB and Redis service
-        # containers, so the `integration` tests report as skipped here and run
-        # in ubuntu_build.
-        run: ctest --test-dir build/ci --output-on-failure --build-config ${{ env.BUILD_TYPE }} --exclude-regex '^gb28181-sip$'
-
-      - name: Install UPX
-        shell: pwsh
-        run: |
-          $archive = "build/upx-$env:UPX_WINDOWS_VERSION-win64.zip"
-          Invoke-WebRequest `
-            -Uri "https://github.com/upx/upx/releases/download/v$env:UPX_WINDOWS_VERSION/upx-$env:UPX_WINDOWS_VERSION-win64.zip" `
-            -OutFile $archive
-          $actualSha256 = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          if ($actualSha256 -ne $env:UPX_WINDOWS_SHA256) {
-              throw "UPX archive SHA-256 mismatch: $actualSha256"
-          }
-          Expand-Archive -Path $archive -DestinationPath build
-          "UPX_BIN=$env:GITHUB_WORKSPACE\build\upx-$env:UPX_WINDOWS_VERSION-win64\upx.exe" |
-            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Stage artifact
-        shell: pwsh
-        run: |
-          cmake -E rm -rf build/artifact
-          cmake -E make_directory build/artifact
-          cmake -E copy "build/ci/$env:BUILD_TYPE/iot-engine.exe" build/artifact/iot-engine.exe
-          cmake -E copy_directory build/web build/artifact/web
-          "source=$env:GITHUB_SHA`nvcpkg=$env:VCPKG_COMMIT`n" | Set-Content -NoNewline -Encoding ascii build/artifact/build-info.txt
-          cmake -DDEPENDENCY_BUILD_DIR=build/ci -DDESTINATION=build/artifact `
-            -P ports/cmake/stage-third-party-notices.cmake
-          & $env:UPX_BIN --best --lzma build/artifact/iot-engine.exe
-          if ($LASTEXITCODE -ne 0) {
-              throw "UPX compression failed with exit code $LASTEXITCODE"
-          }
-          & $env:UPX_BIN --test build/artifact/iot-engine.exe
-          if ($LASTEXITCODE -ne 0) {
-              throw "UPX verification failed with exit code $LASTEXITCODE"
-          }
-
-      - name: Archive Windows build output
-        run: Compress-Archive -Path build/artifact/* -DestinationPath build/windows-build.zip
-
-      - name: Upload Windows build output
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-build-${{ github.sha }}
-          path: build/windows-build.zip
-          if-no-files-found: error
-          retention-days: 1
-
   ubuntu_package:
     name: Linux deployment package
-    needs: [vcpkg_revision, ubuntu_build, windows_build, windows_client, web_quality]
+    needs: [vcpkg_revision, ubuntu_build, windows_client, web_quality]
     runs-on: ubuntu-24.04
     steps:
       - name: Download Linux build output
@@ -484,45 +340,5 @@ jobs:
         with:
           name: iot-engine-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: build/iot-engine-${{ runner.os }}-${{ runner.arch }}.tar.gz
-          if-no-files-found: error
-          retention-days: 14
-
-  windows_package:
-    name: Windows deployment package
-    needs: [vcpkg_revision, ubuntu_build, windows_build, windows_client, web_quality]
-    runs-on: windows-2025
-    steps:
-      - name: Download Windows build output
-        uses: actions/download-artifact@v8
-        with:
-          name: windows-build-${{ github.sha }}
-          path: build
-
-      - name: Restore Windows build output
-        run: |
-          Expand-Archive -Path build/windows-build.zip -DestinationPath build/artifact
-          if (!(Test-Path build/artifact/iot-engine.exe)) { throw 'Missing server executable' }
-          if (!(Test-Path build/artifact/web/index.html)) { throw 'Missing frontend entry' }
-          if (!((Get-Content build/artifact/build-info.txt) -contains 'vcpkg=${{ needs.vcpkg_revision.outputs.commit }}')) { throw 'Artifact was built from another vcpkg commit' }
-
-      - name: Download Windows client for source-site distribution
-        uses: actions/download-artifact@v8
-        with:
-          name: iot-engine-Windows-client-X64-${{ github.sha }}
-          path: build/artifact/web/downloads
-
-      - name: Package artifact
-        shell: pwsh
-        run: |
-          $manifest = Get-Content build/artifact/web/downloads/windows-client.json -Raw | ConvertFrom-Json
-          $actualHash = (Get-FileHash build/artifact/web/downloads/iot-egine-Setup-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualHash -ne $manifest.sha256) { throw 'Windows installer checksum mismatch' }
-          Compress-Archive -Path build/artifact/* -DestinationPath "build/iot-engine-$env:RUNNER_OS-$env:RUNNER_ARCH.zip"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: iot-engine-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: build/iot-engine-${{ runner.os }}-${{ runner.arch }}.zip
           if-no-files-found: error
           retention-days: 14
