@@ -225,9 +225,8 @@ interface FormulaCodeEditorProps {
     /** Form.Item 注入的字段 id，供标签关联。 */
     id?: string;
     invalid?: boolean;
-    /** 多行时的最少 / 最多可见行数，超过最多行数后内部滚动。 */
+    /** 多行时的最少可见行数；编辑器随内容增高，不产生内部滚动（公式最长 512 字符）。 */
     minLines?: number;
-    maxLines?: number;
     autoFocus?: boolean;
     onCreateEditor?: (view: EditorView) => void;
     onBlur?: () => void;
@@ -251,7 +250,6 @@ export function FormulaCodeEditor({
     id,
     invalid = false,
     minLines = 3,
-    maxLines = 10,
     autoFocus,
     onCreateEditor,
     onBlur,
@@ -435,7 +433,6 @@ export function FormulaCodeEditor({
                 '.cm-scroller': {
                     fontFamily: monospace,
                     lineHeight: `${lineHeight}px`,
-                    ...(singleLine ? {} : { maxHeight: `${lineHeight * maxLines + 8}px` }),
                 },
                 '.cm-content': {
                     padding: '4px 0',
@@ -487,7 +484,7 @@ export function FormulaCodeEditor({
                 ])
             ),
         ];
-    }, [disabled, singleLine, token, lineHeight, minLines, maxLines]);
+    }, [disabled, singleLine, token, lineHeight, minLines]);
     const borderColor = invalid
         ? token.colorError
         : focused

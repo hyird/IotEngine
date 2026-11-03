@@ -12,6 +12,8 @@ const modalContainerStyle: CSSProperties = {
 };
 
 const FORM_MODAL_WIDTH = 720;
+/** 内容区上下内边距；吸顶内容据此覆盖滚动区顶部留白。 */
+export const FORM_MODAL_BODY_PADDING_BLOCK = 20;
 
 export function FormModal(props: ModalProps) {
     const { styles, centered = true, width = FORM_MODAL_WIDTH, ...rest } = props;
@@ -22,7 +24,7 @@ export function FormModal(props: ModalProps) {
         minHeight: 0,
         overflowX: 'hidden',
         overflowY: 'auto',
-        padding: '20px 24px',
+        padding: `${FORM_MODAL_BODY_PADDING_BLOCK}px 24px`,
         background: token.colorBgContainer,
     };
     const modalHeaderStyle: CSSProperties = {

@@ -3,7 +3,7 @@ import type { EditorView } from '@uiw/react-codemirror';
 import { Alert, Button, Grid, InputNumber, Tabs, Typography, theme } from 'antd';
 import type { ReactNode } from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
-import { FormModal } from '@/components/form_modal';
+import { FORM_MODAL_BODY_PADDING_BLOCK, FormModal } from '@/components/form_modal';
 import {
     FormulaCodeEditor,
     type FormulaValidate,
@@ -263,9 +263,7 @@ export function FormulaEditorModal({
     ];
     const panelBox = (children: ReactNode) => (
         <div
-            className="overflow-y-auto"
             style={{
-                height: 200,
                 padding: token.paddingXXS,
                 border: `1px solid ${token.colorBorderSecondary}`,
                 borderRadius: token.borderRadius,
@@ -284,9 +282,17 @@ export function FormulaEditorModal({
             onOk={() => onOk(draft)}
             onCancel={onCancel}
         >
-            {/* 编辑区固定在顶部，目录、说明与测试区在其下方独立滚动，公式与测试结果始终同屏。 */}
-            <div className="flex h-full min-h-0 flex-col">
-                <div className="shrink-0">
+            {/* 弹窗内容区是唯一滚动区域：编辑区吸顶，目录、说明与测试区按自然高度展开，公式与测试结果始终同屏。 */}
+            <div>
+                <div
+                    className="sticky z-10 pb-4"
+                    style={{
+                        top: -FORM_MODAL_BODY_PADDING_BLOCK,
+                        marginTop: -FORM_MODAL_BODY_PADDING_BLOCK,
+                        paddingTop: FORM_MODAL_BODY_PADDING_BLOCK,
+                        background: token.colorBgContainer,
+                    }}
+                >
                     <FormulaCodeEditor
                         value={draft}
                         onChange={(next) => {
@@ -298,14 +304,13 @@ export function FormulaEditorModal({
                         singleLine={singleLine}
                         validate={validate}
                         minLines={wide ? 6 : 3}
-                        maxLines={wide ? 10 : 5}
                         autoFocus
                         onCreateEditor={(view) => {
                             viewRef.current = view;
                         }}
                     />
                 </div>
-                <div className="mt-4 min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+                <div>
                     {wide ? (
                         <div className="grid grid-cols-3 gap-3">
                             {panels.map((panel) => (
