@@ -58,7 +58,11 @@ import { JsonEditor } from '@/components/json_editor';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PacketDebugPanel } from '@/components/packet_debug_panel';
 import { PageContainer } from '@/components/page_container';
-import { TimeSeriesChart, type TimeSeriesChartOption } from '@/components/time_series_chart';
+import {
+    TimeSeriesChart,
+    type TimeSeriesChartOption,
+    type TimeSeriesLegendSelection,
+} from '@/components/time_series_chart';
 import { VirtualGrid } from '@/components/virtual_grid';
 import { usePermissions } from '@/hooks/use_permission';
 import { useAuthStore } from '@/store/auth_store';
@@ -1833,7 +1837,7 @@ const HISTORY_VIEW_OPTIONS: Array<{ label: string; value: HistoryViewMode }> = [
 const HISTORY_CHART_AXIS_OFFSET = 56;
 /** 超过该采样总数时关闭动画，保证大批量记录首屏与缩放流畅。 */
 const HISTORY_CHART_ANIMATION_LIMIT = 5000;
-/** 点位按其在可绘制点位中的位置取色，增减勾选时已显示曲线的颜色不变。 */
+/** 点位按其在可绘制点位中的位置取色，图例开关时曲线颜色不变。 */
 const HISTORY_CHART_COLORS = [
     '#5070dd',
     '#b6d634',
@@ -1849,9 +1853,16 @@ const HISTORY_TABLE_MIN_BODY_HEIGHT = 120;
 const EMPTY_HISTORY_RECORDS: Device.HistoryRecord[] = [];
 const buildHistoryChartOption = (
     { axes, series }: Device.HistoryChart,
-    colors: Map<string, string>
+    colors: Map<string, string>,
+    visible: ReadonlySet<string>
 ): TimeSeriesChartOption => {
-    const sampleCount = series.reduce((count, item) => count + item.data.length, 0);
+    const shown = series.filter(({ point }) => visible.has(point.key));
+    const sampleCount = shown.reduce((count, item) => count + item.data.length, 0);
+    // 只为有显示中曲线的 Y 轴分配位置，隐藏曲线的坐标轴不占左右两侧的偏移。
+    const axisSlots = new Map<number, number>();
+    for (const { axisIndex } of shown) {
+        if (!axisSlots.has(axisIndex)) axisSlots.set(axisIndex, axisSlots.size);
+    }
     return {
         animation: sampleCount <= HISTORY_CHART_ANIMATION_LIMIT,
         grid: {
@@ -1863,7 +1874,14 @@ const buildHistoryChartOption = (
             outerBoundsContain: 'all',
         },
         // 图例占第一行（横向滚动），工具栏在第二行右侧：图例布局只取 left/right 其一，无法为工具栏预留宽度。
-        legend: { type: 'scroll', top: 0, left: 0 },
+        legend: {
+            type: 'scroll',
+            top: 0,
+            left: 0,
+            selected: Object.fromEntries(
+                series.map(({ point }) => [point.label, visible.has(point.key)])
+            ),
+        },
         toolbox: {
             top: 26,
             right: 0,
@@ -1877,11 +1895,15 @@ const buildHistoryChartOption = (
             trigger: 'axis',
             confine: true,
             // 降采样后各曲线保留的时刻不同，ECharts 只列出与指针最近时刻重合的曲线；
-            // 这里按指针所在上报时间从完整序列中取全部勾选点位的值。
+            // 这里按指针所在上报时间从完整序列中取全部显示中点位的值。
             formatter: (params) => {
                 const [first] = Array.isArray(params) ? params : [params];
-                const time = Number((first as { axisValue?: number } | undefined)?.axisValue);
-                const rows = series.map(({ point, data }) => {
+                const axisValue =
+                    first && typeof first === 'object' && 'axisValue' in first
+                        ? first.axisValue
+                        : undefined;
+                const time = Number(axisValue);
+                const rows = shown.map(({ point, data }) => {
                     const sample = getHistoryChartValue(data, time);
                     const text = sample ? formatHistoryValue({ value: sample[1] }, point) : '-';
                     return `${format.getTooltipMarker(colors.get(point.key) ?? '')}${format.encodeHTML(point.label)}：${format.encodeHTML(text)}`;
@@ -1890,15 +1912,19 @@ const buildHistoryChartOption = (
             },
         },
         xAxis: { type: 'time', axisLabel: { hideOverlap: true } },
-        yAxis: axes.map((axis, index) => ({
-            type: 'value',
-            name: axis.kind === 'boolean' ? '开关量' : (axis.unit ?? '数值'),
-            position: index % 2 ? 'right' : 'left',
-            offset: Math.floor(index / 2) * HISTORY_CHART_AXIS_OFFSET,
-            axisLine: { show: true },
-            splitLine: { show: index === 0 },
-            ...(axis.kind === 'boolean' ? { min: 0, max: 1, interval: 1 } : { scale: true }),
-        })),
+        yAxis: axes.map((axis, index) => {
+            const slot = axisSlots.get(index);
+            return {
+                type: 'value',
+                show: slot !== undefined,
+                name: axis.kind === 'boolean' ? '开关量' : (axis.unit ?? '数值'),
+                position: (slot ?? 0) % 2 ? 'right' : 'left',
+                offset: Math.floor((slot ?? 0) / 2) * HISTORY_CHART_AXIS_OFFSET,
+                axisLine: { show: true },
+                splitLine: { show: slot === 0 },
+                ...(axis.kind === 'boolean' ? { min: 0, max: 1, interval: 1 } : { scale: true }),
+            };
+        }),
         dataZoom: [
             { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
             { type: 'slider', xAxisIndex: 0, filterMode: 'none', height: 20, bottom: 8 },
@@ -1932,16 +1958,17 @@ const DeviceHistoryChart = ({
         () => getHistoryChartPoints(records, buildHistoryPointColumns(device, records)),
         [device, records]
     );
-    // null 表示用户尚未调整，按默认勾选；用户勾选的点位在切换时间范围后仍保留。
-    const [selection, setSelection] = useState<string[] | null>(null);
-    const selectedKeys = useMemo(() => {
-        if (selection === null) return getDefaultHistoryChartKeys(points);
-        const available = new Set(points.map((point) => point.key));
-        const kept = selection.filter((key) => available.has(key));
-        return kept.length || !selection.length ? kept : getDefaultHistoryChartKeys(points);
-    }, [points, selection]);
+    // 图例开关的选中状态（键为点位名称）；未操作过时按默认点位显示，切换时间范围后保留用户的开关。
+    const [legendSelection, setLegendSelection] = useState<TimeSeriesLegendSelection | null>(null);
+    const visibleKeys = useMemo(() => {
+        const defaults = new Set(getDefaultHistoryChartKeys(points));
+        return new Set(
+            points
+                .filter((point) => legendSelection?.[point.label] ?? defaults.has(point.key))
+                .map((point) => point.key)
+        );
+    }, [points, legendSelection]);
     const option = useMemo(() => {
-        const selected = new Set(selectedKeys);
         const colors = new Map(
             points.map((point, index) => [
                 point.key,
@@ -1949,26 +1976,11 @@ const DeviceHistoryChart = ({
             ])
         );
         return buildHistoryChartOption(
-            buildHistoryChartSeries(
-                records,
-                points.filter((point) => selected.has(point.key))
-            ),
-            colors
+            buildHistoryChartSeries(records, points),
+            colors,
+            visibleKeys
         );
-    }, [records, points, selectedKeys]);
-    const pointOptions = useMemo(
-        () =>
-            points.map((point) => ({
-                value: point.key,
-                label:
-                    point.kind === 'boolean'
-                        ? `${point.label}（开关量）`
-                        : point.unit
-                          ? `${point.label}（${point.unit}）`
-                          : point.label,
-            })),
-        [points]
-    );
+    }, [records, points, visibleKeys]);
     let content: ReactNode;
     if (error) {
         content = <Result status="warning" title="无法加载曲线" subTitle={error.message} />;
@@ -1978,38 +1990,23 @@ const DeviceHistoryChart = ({
         content = <Empty description="当前时间范围暂无历史数据" />;
     } else if (!points.length) {
         content = <Empty description="当前时间范围没有可绘制的数值或开关量点位" />;
-    } else if (!selectedKeys.length) {
-        content = <Empty description="请选择要显示的点位" />;
     } else {
         content = (
             <TimeSeriesChart
                 key={`${range.startTime}/${range.endTime}`}
                 option={option}
+                onLegendSelectChanged={setLegendSelection}
                 className="h-full w-full"
             />
         );
     }
     return (
         <div className="flex min-h-0 flex-1 flex-col gap-3">
-            <Flex align="center" gap={8} wrap className="shrink-0">
-                <Select
-                    mode="multiple"
-                    allowClear
-                    maxTagCount="responsive"
-                    placeholder="选择要显示的点位"
-                    optionFilterProp="label"
-                    options={pointOptions}
-                    value={selectedKeys}
-                    onChange={setSelection}
-                    disabled={!points.length}
-                    className="min-w-0 flex-1"
-                />
-                {data && (
-                    <Typography.Text type="secondary" className="shrink-0">
-                        共 {data.total} 条
-                    </Typography.Text>
-                )}
-            </Flex>
+            {data && (
+                <Flex justify="flex-end" className="shrink-0">
+                    <Typography.Text type="secondary">共 {data.total} 条</Typography.Text>
+                </Flex>
+            )}
             <Spin
                 spinning={isFetching}
                 wrapperClassName="min-h-0 flex-1 [&>.ant-spin-container]:h-full"
