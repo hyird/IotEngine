@@ -141,6 +141,7 @@ struct DeviceDefinition {
     dlt645::Connection dlt645Connection;
     std::int64_t readInterval = 300;
     std::string storagePolicy = "report";
+    std::int64_t storageIntervalSeconds = 0;
     std::int64_t commandFastReadDuration = 60;
     std::int64_t commandFastReadInterval = 1;
     std::vector<ElementDefinition> elements;

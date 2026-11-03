@@ -79,8 +79,8 @@ void testCommonFields() {
              { "SL651", R"({"areas":[{"offset":null}]})", false, conversion },
              { "SL651", R"({"points":[1,{"offset":1}]})", false, conversion },
              { "SL651", R"({"registers":5,"points":[1]})", false, kAccepted },
-             { "SL651", R"({"storageInterval":5})", false, "配置不允许 storageInterval，请使用 storagePolicy" },
-             { "SL651", R"({"storageInterval":null})", false, "配置不允许 storageInterval，请使用 storagePolicy" },
+             { "SL651", R"({"storageInterval":5})", false, "配置不允许 storageInterval，请使用 storageIntervalSeconds" },
+             { "SL651", R"({"storageInterval":null})", false, "配置不允许 storageInterval，请使用 storageIntervalSeconds" },
              { "SL651", R"({"storagePolicy":"daily"})", false, "配置的 storagePolicy 无效" },
              { "SL651", R"({"storagePolicy":5})", false, "配置的 storagePolicy 无效" },
              { "SL651", R"({"storagePolicy":null})", false, "配置的 storagePolicy 无效" },
@@ -99,6 +99,50 @@ void testCommonFields() {
              { "SL651", R"({"parameters":[],"parameters":[]})", false, "固有属性定义须为数组" },
          }) {
         check(item);
+    }
+}
+
+// ---- 基础设置时间字段：全部协议同一规则 ----
+void testTimingFields() {
+    const std::string readInterval = "采集间隔 readInterval 须为 1-3600 秒整数";
+    const std::string fastDuration = "写入后快读时长 commandFastReadDuration 须为 0-3600 秒整数";
+    const std::string fastInterval = "快读间隔 commandFastReadInterval 须为 1-3600 秒整数";
+    const std::string storageInterval = "存储间隔 storageIntervalSeconds 须为 0-86400 秒整数";
+    for (const std::string protocol : { "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT", "ExternalIO" }) {
+        // MC/FINS/DLT645 的 PATCH 也必须携带完整连接与点位，时间字段规则与其他协议相同。
+        const bool industrial = protocol == "MC" || protocol == "FINS" || protocol == "DLT645";
+        for (auto item : std::vector<ConfigCase>{
+                 { protocol, R"({"storageIntervalSeconds":0})", false, kAccepted },
+                 { protocol, R"({"storageIntervalSeconds":86400})", false, kAccepted },
+                 { protocol, R"({"storageIntervalSeconds":36e2})", false, kAccepted },
+                 { protocol, R"({"storageIntervalSeconds":86401})", false, storageInterval },
+                 { protocol, R"({"storageIntervalSeconds":-1})", false, storageInterval },
+                 { protocol, R"({"storageIntervalSeconds":1.5})", false, storageInterval },
+                 { protocol, R"({"storageIntervalSeconds":1.0})", false, storageInterval },
+                 { protocol, R"({"storageIntervalSeconds":"60"})", false, storageInterval },
+                 { protocol, R"({"storageIntervalSeconds":null})", false, storageInterval },
+                 { protocol, R"({"storageInterval":60,"storageIntervalSeconds":60})", false, "配置不允许 storageInterval，请使用 storageIntervalSeconds" },
+                 { protocol, R"({"readInterval":1,"commandFastReadDuration":0,"commandFastReadInterval":1})", false, kAccepted },
+                 { protocol, R"({"readInterval":3600,"commandFastReadDuration":3600,"commandFastReadInterval":3600})", false, kAccepted },
+                 { protocol, R"({"readInterval":"10"})", false, kAccepted },
+                 { protocol, R"({"readInterval":0})", false, readInterval },
+                 { protocol, R"({"readInterval":3601})", false, readInterval },
+                 { protocol, R"({"readInterval":1.5})", false, readInterval },
+                 { protocol, R"({"readInterval":null})", false, readInterval },
+                 { protocol, R"({"readInterval":"1e1"})", false, readInterval },
+                 { protocol, R"({"readInterval":5,"readInterval":0})", false, readInterval },
+                 { protocol, R"({"readInterval":0,"readInterval":5})", false, kAccepted },
+                 { protocol, R"({"commandFastReadDuration":-1})", false, fastDuration },
+                 { protocol, R"({"commandFastReadDuration":3601})", false, fastDuration },
+                 { protocol, R"({"commandFastReadInterval":0})", false, fastInterval },
+                 { protocol, R"({"commandFastReadInterval":3601})", false, fastInterval },
+                 { protocol, R"({"commandFastReadInterval":null})", false, fastInterval },
+             }) {
+            if (industrial) {
+                item.config.insert(1, R"("connection":{},"points":[],)");
+            }
+            check(item);
+        }
     }
 }
 
@@ -177,16 +221,6 @@ void testModbus() {
              { "Modbus", R"({"registers":[{"writable":"yes"}]})", false, "Modbus 配置的 registers 必须是数组" },
              { "Modbus", R"({"packet":[]})", false, "Modbus 配置的 packet 必须是对象" },
              { "Modbus", R"({"packet":{"mergeGap":null}})", false, "Modbus 配置的 packet 必须是对象" },
-             { "Modbus", R"({"readInterval":0})", false, "Modbus 配置的 readInterval 无效" },
-             { "Modbus", R"({"readInterval":3601})", false, "Modbus 配置的 readInterval 无效" },
-             { "Modbus", R"({"readInterval":1.5})", false, "Modbus 配置的 readInterval 无效" },
-             { "Modbus", R"({"readInterval":null})", false, "Modbus 配置的 readInterval 无效" },
-             { "Modbus", R"({"readInterval":"1e1"})", false, "Modbus 配置的 readInterval 无效" },
-             { "Modbus", R"({"readInterval":"10"})", false, kAccepted },
-             { "Modbus", R"({"readInterval":1e1})", false, kAccepted },
-             { "Modbus", R"({"readInterval":36e2})", false, kAccepted },
-             { "Modbus", R"({"readInterval":0,"readInterval":5})", false, kAccepted },
-             { "Modbus", R"({"readInterval":5,"readInterval":0})", false, "Modbus 配置的 readInterval 无效" },
              { "Modbus", R"({"packet":{"mergeGap":2001}})", false, "Modbus 配置的 packet.mergeGap 无效" },
              { "Modbus", R"({"packet":{"mergeGap":"5","maxQuantity":125}})", false, kAccepted },
              { "Modbus", R"({"packet":{"maxQuantity":126}})", false, "Modbus 配置的 packet.maxQuantity 无效" },
@@ -238,8 +272,6 @@ void testS7() {
              { "S7", R"({"connection":{"directProbeTimeout":"2000"}})", false, invalid },
              { "S7", R"({"pollInterval":5})", false, "S7 配置不允许 pollInterval，请使用 readInterval" },
              { "S7", R"({"pollInterval":null})", false, "S7 配置不允许 pollInterval，请使用 readInterval" },
-             { "S7", R"({"readInterval":0})", false, "S7 配置的 readInterval 无效" },
-             { "S7", R"({"readInterval":null})", false, "S7 配置的 readInterval 无效" },
              { "S7", withArea(R"("id":"a1")", R"("id":"")"), true, areaInvalid },
              { "S7", withArea(R"("name":"t",)", ""), true, areaInvalid },
              { "S7", withArea(R"("area":"DB")", R"("area":"XX")"), true, areaInvalid },
@@ -273,7 +305,8 @@ void testMc() {
     const auto withPoint = [&](std::string_view from, std::string_view to) {
         return industrial("{}", replaced(point, from, to));
     };
-    const std::string invalid = "协议连接、点位或采集周期配置无效";
+    const std::string invalid = "协议连接或点位配置无效";
+    const std::string readInterval = "采集间隔 readInterval 须为 1-3600 秒整数";
     const std::string connection = "MC/SLMP 连接参数无效";
     const std::string pointInvalid = "协议点位配置无效，请检查地址、类型、长度、唯一标识及写入认证";
     std::string many;
@@ -289,13 +322,13 @@ void testMc() {
              { "MC", R"({"storagePolicy":"report","connection":{}})", true, invalid },
              { "MC", R"({"connection":"tcp","points":[]})", false, invalid },
              { "MC", R"({"connection":{},"points":{}})", false, invalid },
-             { "MC", industrial("{}", point, R"("readInterval":0,)"), true, invalid },
+             { "MC", industrial("{}", point, R"("readInterval":0,)"), true, readInterval },
              { "MC", industrial("{}", point, R"("readInterval":"10",)"), true, kAccepted },
              { "MC", industrial("{}", point, R"("readInterval":1e1,)"), true, kAccepted },
-             { "MC", industrial("{}", point, R"("readInterval":"1e1",)"), true, invalid },
-             { "MC", industrial("{}", point, R"("commandFastReadDuration":3601,)"), true, invalid },
+             { "MC", industrial("{}", point, R"("readInterval":"1e1",)"), true, readInterval },
+             { "MC", industrial("{}", point, R"("commandFastReadDuration":3601,)"), true, "写入后快读时长 commandFastReadDuration 须为 0-3600 秒整数" },
              { "MC", industrial("{}", point, R"("commandFastReadDuration":0,)"), true, kAccepted },
-             { "MC", industrial("{}", point, R"("commandFastReadInterval":0,)"), true, invalid },
+             { "MC", industrial("{}", point, R"("commandFastReadInterval":0,)"), true, "快读间隔 commandFastReadInterval 须为 1-3600 秒整数" },
              { "MC", industrial(R"({"frame":"5E"})", point), true, connection },
              { "MC", industrial(R"({"network":256})", point), true, connection },
              { "MC", industrial(R"({"network":"1"})", point), true, connection },
@@ -342,12 +375,12 @@ void testFins() {
              { "FINS", industrial("{}", uuidPoint(R"("dataType":"BOOL","area":"CIO","address":0,"bit":16)")), true, pointInvalid },
              { "FINS", industrial("{}", uuidPoint(R"("dataType":"INT16","area":"D","address":0,"decimals":-2)")), true, pointInvalid },
              // 其他工业协议字段保持类型约束，但不按本协议取值规则校验。
-             { "FINS", industrial(R"({"frame":5})", point), true, "协议连接、点位或采集周期配置无效" },
+             { "FINS", industrial(R"({"frame":5})", point), true, "协议连接或点位配置无效" },
              { "FINS", industrial(R"({"frame":"5E","version":"2010"})", point), true, kAccepted },
-             { "FINS", industrial("{}", uuidPoint(R"("dataType":"INT16","area":"D","address":0,"identifier":5)")), true, "协议连接、点位或采集周期配置无效" },
-             { "MC", industrial(R"({"version":5})", uuidPoint(R"("dataType":"INT16","area":"D","address":0)")), true, "协议连接、点位或采集周期配置无效" },
-             { "MC", industrial(R"({"destinationNetwork":null})", uuidPoint(R"("dataType":"INT16","area":"D","address":0)")), true, "协议连接、点位或采集周期配置无效" },
-             { "MC", industrial("{}", uuidPoint(R"("dataType":"INT16","area":"D","address":0,"length":null)")), true, "协议连接、点位或采集周期配置无效" },
+             { "FINS", industrial("{}", uuidPoint(R"("dataType":"INT16","area":"D","address":0,"identifier":5)")), true, "协议连接或点位配置无效" },
+             { "MC", industrial(R"({"version":5})", uuidPoint(R"("dataType":"INT16","area":"D","address":0)")), true, "协议连接或点位配置无效" },
+             { "MC", industrial(R"({"destinationNetwork":null})", uuidPoint(R"("dataType":"INT16","area":"D","address":0)")), true, "协议连接或点位配置无效" },
+             { "MC", industrial("{}", uuidPoint(R"("dataType":"INT16","area":"D","address":0,"length":null)")), true, "协议连接或点位配置无效" },
          }) {
         check(item);
     }
@@ -370,8 +403,8 @@ void testDlt645() {
              { "DLT645", industrial(R"({"operatorCode":"ZZZZZZZZ"})", point), true, authentication },
              { "DLT645", industrial(R"({"writePassword":"","operatorCode":""})", point), true, kAccepted },
              { "DLT645", industrial(R"({"frame":"5E","destinationNetwork":999})", point), true, kAccepted },
-             { "DLT645", industrial(R"({"network":null})", point), true, "协议连接、点位或采集周期配置无效" },
-             { "DLT645", withPoint("{}", R"("digits":2)", R"("digits":2,"bit":null)"), true, "协议连接、点位或采集周期配置无效" },
+             { "DLT645", industrial(R"({"network":null})", point), true, "协议连接或点位配置无效" },
+             { "DLT645", withPoint("{}", R"("digits":2)", R"("digits":2,"bit":null)"), true, "协议连接或点位配置无效" },
              { "DLT645", withPoint("{}", R"("digits":2)", R"("digits":2,"area":"XX","address":"x")"), true, kAccepted },
              { "DLT645", withPoint("{}", R"("identifier":"00000000")", R"("identifier":"0000")"), true, pointInvalid },
              { "DLT645", withPoint(R"({"version":"1997"})", R"("identifier":"00000000")", R"("identifier":"0000")"), true, kAccepted },
@@ -588,6 +621,7 @@ void testUpdateBodyTypes() {
 int main() {
     try {
         testCommonFields();
+        testTimingFields();
         testSl651();
         testModbus();
         testS7();

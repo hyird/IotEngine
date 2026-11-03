@@ -19,7 +19,7 @@ export interface ExternalIoPoint {
     visible?: boolean;
 }
 
-export interface ExternalIoConfig extends DeviceTypeTimingConfig {
+export interface ExternalIoConfig extends DeviceTypeCommonConfig {
     edgeNodeModel?: string;
     points: ExternalIoPoint[];
 }
@@ -45,10 +45,10 @@ export interface MqttPoint {
     enumValues?: { input: string; output: string }[];
 }
 export type MqttTimeSource = 'payload' | 'received';
-export interface MqttConfig extends DeviceTypeTimingConfig {
+export interface MqttConfig extends DeviceTypeCommonConfig {
     identityProperty: string;
     reports?: MqttReportMessage[];
-    storagePolicy: 'report' | 'change';
+    storagePolicy: StoragePolicy;
     topic: string;
     recordsPath?: string;
     deviceCodeField?: string;
@@ -99,8 +99,8 @@ export interface MqttCommandResponse {
 }
 export interface MqttTemplateDraft
     extends Pick<
-        DeviceTypeTimingConfig,
-        'derivedPoints' | 'pointVisibility' | 'parameters' | 'pointOrder'
+        DeviceTypeCommonConfig,
+        'derivedPoints' | 'pointVisibility' | 'parameters' | 'pointOrder' | 'storageIntervalSeconds'
     > {
     reports?: Pick<
         MqttReportMessage,
@@ -114,7 +114,7 @@ export interface MqttTemplateDraft
     commandTemplate?: string;
     commands?: MqttCommandMessage[];
     qos: 0 | 1 | 2;
-    storagePolicy: 'report' | 'change';
+    storagePolicy: StoragePolicy;
     timeFormat?: 'unix_ms' | 'unix_s' | 'iso8601';
     points: MqttPoint[];
 }
@@ -151,7 +151,7 @@ export interface IndustrialPoint {
     digits?: number;
     writable?: boolean;
 }
-export interface IndustrialConfig extends DeviceTypeTimingConfig {
+export interface IndustrialConfig extends DeviceTypeCommonConfig {
     connection: {
         frame?: '3E' | '4E';
         network?: number;
@@ -173,8 +173,9 @@ export interface IndustrialConfig extends DeviceTypeTimingConfig {
     points: IndustrialPoint[];
 }
 export type Dlt645PointCreateDto = Omit<IndustrialPoint, 'id'> & { visible?: boolean };
-/** 历史数据存储策略 */
-export type StoragePolicy = 'report' | 'change';
+/** 历史数据存储策略：report 每次上报，change 数据变化时 */
+export const STORAGE_POLICIES = ['report', 'change'] as const;
+export type StoragePolicy = (typeof STORAGE_POLICIES)[number];
 export interface DerivedPoint {
     id: string;
     name: string;
@@ -191,21 +192,66 @@ export interface DerivedPoint {
     maxAgeSeconds: number;
     visible: boolean;
 }
-/** 设备类型采集与存储策略 */
-export interface DeviceTypeTimingConfig {
+/** 设备类型基础设置中写入 config 的字段（名称、启用、备注写顶层） */
+export interface DeviceTypeBasicConfig {
+    /** 采集间隔（整数秒 1..3600），缺省 300；SL651、MQTT 为设备自报，无此字段 */
+    readInterval?: number;
+    /** 写入后快读时长（整数秒 0..3600，0 关闭），缺省 60；仅轮询协议 */
+    commandFastReadDuration?: number;
+    /** 写入后快读间隔（整数秒 1..3600），缺省 1；仅轮询协议 */
+    commandFastReadInterval?: number;
+    /** 历史数据存储策略，缺省 report */
+    storagePolicy?: StoragePolicy;
+    /** 存储间隔（整数秒 0..86400）：历史记录每 N 秒最多保存一条，0 不限 */
+    storageIntervalSeconds?: number;
+}
+/** 基础设置的协议能力差异：是否有采集间隔、是否有写入后快读 */
+export interface DeviceTypeBasicCapabilities {
+    readInterval: boolean;
+    commandFastRead: boolean;
+}
+export const DEVICE_TYPE_BASIC_CAPABILITIES: Record<ProtocolType, DeviceTypeBasicCapabilities> = {
+    Modbus: { readInterval: true, commandFastRead: true },
+    S7: { readInterval: true, commandFastRead: true },
+    MC: { readInterval: true, commandFastRead: true },
+    FINS: { readInterval: true, commandFastRead: true },
+    DLT645: { readInterval: true, commandFastRead: true },
+    ExternalIO: { readInterval: true, commandFastRead: false },
+    SL651: { readInterval: false, commandFastRead: false },
+    MQTT: { readInterval: false, commandFastRead: false },
+};
+/** 基础设置默认值：新增时初始化，编辑时回填缺省字段 */
+export const DEVICE_TYPE_BASIC_DEFAULTS = {
+    readInterval: 300,
+    commandFastReadDuration: 60,
+    commandFastReadInterval: 1,
+    storagePolicy: 'report',
+    storageIntervalSeconds: 0,
+} as const satisfies Required<DeviceTypeBasicConfig>;
+/** 基础设置数值字段的整数秒范围 */
+export const DEVICE_TYPE_BASIC_LIMITS = {
+    readInterval: { min: 1, max: 3600 },
+    commandFastReadDuration: { min: 0, max: 3600 },
+    commandFastReadInterval: { min: 1, max: 3600 },
+    storageIntervalSeconds: { min: 0, max: 86400 },
+} as const;
+export const DEVICE_TYPE_NAME_MAX_LENGTH = 64;
+export const DEVICE_TYPE_REMARK_MAX_LENGTH = 500;
+/** 基础设置表单值：名称、启用、备注写顶层，其余写入 config */
+export interface DeviceTypeBasicFormValues extends DeviceTypeBasicConfig {
+    name: string;
+    enabled: boolean;
+    remark?: string;
+    storagePolicy: StoragePolicy;
+    storageIntervalSeconds: number;
+}
+/** 各协议 config 的公共部分 */
+export interface DeviceTypeCommonConfig extends DeviceTypeBasicConfig {
     parameters?: DeviceParameterDefinition[];
     derivedPoints?: DerivedPoint[];
     /** 分组卡片展开后的 UUID 顺序：原生点位（SL651 为功能码）与派生值混排。 */
     pointOrder?: string[];
     pointVisibility?: Record<string, boolean>;
-    /** 定时读取/边缘上报间隔（秒），默认 1 */
-    readInterval?: number;
-    /** 历史数据存储策略，默认每次上报都存储 */
-    storagePolicy?: StoragePolicy;
-    /** 下发后快读窗口（秒），0 表示关闭，默认 60 */
-    commandFastReadDuration?: number;
-    /** 下发后快读间隔（秒），默认 1 */
-    commandFastReadInterval?: number;
 }
 /** SL651 传输方向 */
 export type SL651Direction = 'UP' | 'DOWN';
@@ -282,7 +328,7 @@ export interface SL651Func {
     responseElements?: SL651Element[];
 }
 /** SL651 配置结构 */
-export interface SL651Config extends DeviceTypeTimingConfig {
+export interface SL651Config extends DeviceTypeCommonConfig {
     responseMode?: SL651ResponseMode;
     funcs: SL651Func[];
 }
@@ -358,7 +404,7 @@ export interface ModbusPacketConfig {
     maxQuantity?: number;
 }
 /** Modbus 配置结构 */
-export interface ModbusConfig extends DeviceTypeTimingConfig {
+export interface ModbusConfig extends DeviceTypeCommonConfig {
     /** 字节序 */
     byteOrder: ModbusByteOrder;
     /** 组包配置 */
@@ -420,7 +466,7 @@ export interface S7Connection {
     directProbeTimeout?: number;
 }
 /** S7 配置结构 */
-export interface S7Config extends DeviceTypeTimingConfig {
+export interface S7Config extends DeviceTypeCommonConfig {
     deviceType: string;
     plcModel: S7PlcModel;
     connection: S7Connection;
@@ -557,8 +603,8 @@ export interface RegisterModalRef {
     open: (mode: 'create' | 'edit', typeId: string, register?: Modbus.Register) => void;
 }
 
-export type DeviceTypeFormValues = {
-    deviceType: string;
+/** S7 设备类型表单值：基础设置 + 连接参数 */
+export interface S7DeviceTypeFormValues extends DeviceTypeBasicFormValues {
     plcModel: S7.PlcModel;
     connectionMode: S7.ConnectionMode;
     connectionType: S7.ConnectionType;
@@ -569,13 +615,7 @@ export type DeviceTypeFormValues = {
     probeMode: S7.ProbeMode;
     handshakeTimeout: number;
     directProbeTimeout: number;
-    readInterval: number;
-    storagePolicy: StoragePolicy;
-    commandFastReadDuration: number;
-    commandFastReadInterval: number;
-    enabled: boolean;
-    remark?: string;
-};
+}
 
 export type PlcConnectionPreset = {
     value: S7.PlcModel;

@@ -1964,6 +1964,7 @@ class ProjectionService final {
             parsed.occurredAtMs = receivedAtMs;
             parsed.observedAtMs = record.observed_at_ms();
             parsed.storagePolicy = device->second.storagePolicy;
+            parsed.storageIntervalSeconds = device->second.storageIntervalSeconds;
             parsed.onlineWindowMs = device->second.onlineWindowMs;
             parsed.source = record.derived_update() ? "derived" : "edge";
             if (record.protocol() == pb::PROTOCOL_EXTERNAL_IO) {
@@ -1981,6 +1982,7 @@ class ProjectionService final {
                     throw std::runtime_error("invalid external IO storage policy");
                 }
                 parsed.storagePolicy = policy->view();
+                parsed.storageIntervalSeconds = metadata::storageIntervalSeconds(ioConfig);
                 std::map<std::string, std::string, std::less<>> units;
                 const auto configuredPoints = ioConfig.get<ruvia::json_value>("points");
                 if (!configuredPoints) {
@@ -2187,6 +2189,7 @@ class ProjectionService final {
             .template join<Model>(ruvia::db_join_type::left, "m", operationQuery.binary(Model::column<"id">().expression(operationQuery, "m"), ruvia::db_binary_operator::equal, Operation::column<"model_id">().expression(operationQuery, "o")))
             .template join<Attempt>(ruvia::db_join_type::inner, "a", operationQuery.binary(Attempt::column<"operation_id">().expression(operationQuery, "a"), ruvia::db_binary_operator::equal, Operation::column<"id">().expression(operationQuery, "o")))
             .where(operationQuery.binary(operationQuery.binary(operationQuery.binary(Operation::column<"id">().expression(operationQuery, "o"), ruvia::db_binary_operator::equal, operationQuery.cast(operationQuery.value(commandId), ruvia::db_data_type::uuid)), ruvia::db_binary_operator::and_value, operationQuery.binary(Operation::column<"device_id">().expression(operationQuery, "o"), ruvia::db_binary_operator::equal, operationQuery.cast(operationQuery.value(deviceId), ruvia::db_data_type::uuid))), ruvia::db_binary_operator::and_value, operationQuery.binary(Attempt::column<"node_id">().expression(operationQuery, "a"), ruvia::db_binary_operator::equal, operationQuery.value(nodeId))));
+        operationBuilder.add_select({ { "storage_interval", config::detail::textDefault(operationQuery, config::detail::jsonText(operationQuery, Model::column<"config">().expression(operationQuery, "m"), "storageIntervalSeconds"), "0") } });
         const auto operations = co_await operationBuilder.get_raw_many();
         if (operations.empty()) {
             co_return;
@@ -2254,6 +2257,7 @@ class ProjectionService final {
             parsed.occurredAtMs = receivedAtMs;
             parsed.observedAtMs = completedAtMs;
             parsed.storagePolicy = commandProtocol == "ExternalIO" ? modelPolicy : std::string_view(device->second.storagePolicy);
+            parsed.storageIntervalSeconds = commandProtocol == "ExternalIO" ? metadata::storageIntervalSeconds(operations.front()[4].value().value_or("")) : device->second.storageIntervalSeconds;
             parsed.onlineWindowMs = device->second.onlineWindowMs;
             parsed.source = "edge";
             parsed.valuesJson = std::move(readback);

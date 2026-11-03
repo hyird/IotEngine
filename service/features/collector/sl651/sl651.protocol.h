@@ -1032,6 +1032,7 @@ class Session final : public ProtocolSession,
         message.observedAtMs = detail::observationTimeMilliseconds(frame.body, frame.functionCode, device.timezone)
             .value_or(detail::reportTimeMilliseconds(frame.body, device.timezone).value_or(input.receivedAtMs));
         message.storagePolicy = device.storagePolicy;
+        message.storageIntervalSeconds = device.storageIntervalSeconds;
         message.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
         message.source = "push";
         message.rawPayloads = frame.rawFrames;

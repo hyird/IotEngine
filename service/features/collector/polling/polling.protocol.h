@@ -136,7 +136,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession,
         std::size_t pollIndex = 0;
         std::uint64_t pollDeadline = 0;
         AcquisitionCycle cycle;
-        std::chrono::steady_clock::time_point fastReadUntil{};
+        FastReadWindow fastRead;
     };
     struct Operation {
         std::size_t device = 0;
@@ -257,12 +257,10 @@ class Session final : public ProtocolSession, public CommandCapabilitySession,
                 state.polling = false;
                 state.cycle.finish(actions);
                 state.pollDeadline = nextToken_++;
-                const auto interval = std::chrono::steady_clock::now() < state.fastReadUntil
-                    ? state.device->commandFastReadInterval : state.device->readInterval;
+                const auto interval = state.fastRead.pollInterval(state.device->readInterval, state.device->commandFastReadInterval);
                 actions.push_back({.kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_,
                     .deviceId = state.device->id, .deadlineToken = state.pollDeadline,
-                    .deadlineAfter = staggeredPollDelay(state.device->id,
-                        std::chrono::seconds(std::clamp<std::int64_t>(interval, 1, 86400)))});
+                    .deadlineAfter = staggeredPollDelay(state.device->id, interval)});
                 continue;
             }
             pending_ = Operation{.device = i, .element = &state.device->elements[state.pollIndex], .phase = Phase::Read};
@@ -304,8 +302,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession,
         parsed.parsed.rawPayloads = std::move(operation.rawFrames);
         parsed.parsed.rawPacketIds = std::move(operation.rawPacketIds);
         if (operation.phase == Phase::Readback) {
-            state.fastReadUntil = std::chrono::steady_clock::now() +
-                std::chrono::seconds(std::clamp<std::int64_t>(state.device->commandFastReadDuration, 0, 3600));
+            state.fastRead.open(state.device->commandFastReadDuration);
             actions.push_back(std::move(parsed));
             actions.push_back(commandResult(operation, reply.data == operation.expected, "polling_readback_mismatch"));
         } else {
@@ -323,7 +320,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession,
         message.linkId = link_.id; message.deviceId = device.id; message.modelId = device.modelId;
         message.deviceCode = device.code; message.protocol = device.protocol; message.connectionId = connectionId_;
         message.occurredAtMs = input.receivedAtMs; message.observedAtMs = input.receivedAtMs;
-        message.storagePolicy = device.storagePolicy;
+        message.storagePolicy = device.storagePolicy; message.storageIntervalSeconds = device.storageIntervalSeconds;
         message.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
         message.source = "query"; message.rawPayloads = {frame};
         message.rawPacketIds = {std::string(input.messageId) + ":frame:" + std::to_string(nextPacket_++)};

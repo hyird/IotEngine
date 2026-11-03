@@ -20,6 +20,7 @@ int main() {
             .protocol = "Modbus",
             .storagePolicy = "change",
             .onlineWindowMs = 300000,
+            .storageIntervalSeconds = 600,
         };
         const auto encoded = metadata::encode(input);
         const auto decoded = metadata::decode(encoded);
@@ -33,6 +34,14 @@ int main() {
                 "storage policy changed during metadata round trip");
         require(decoded->onlineWindowMs == input.onlineWindowMs,
                 "online timeout changed during metadata round trip");
+        require(decoded->storageIntervalSeconds == input.storageIntervalSeconds,
+                "storage interval changed during metadata round trip");
+        const auto legacy = metadata::decode("1:a1:b1:c6:change6:300000");
+        require(legacy.has_value() && legacy->storageIntervalSeconds == 0,
+                "metadata written before storage intervals was not decoded as unlimited");
+        require(!metadata::decode("1:a1:b1:c6:change6:3000005:86401").has_value() &&
+                    !metadata::decode("1:a1:b1:c6:change6:3000002:-1").has_value(),
+                "metadata decoder accepted an invalid storage interval");
         require(!metadata::decode(encoded + "trailing").has_value(),
                 "metadata decoder accepted trailing bytes");
         require(!metadata::decode("1:a1:b1:c1:01:0").has_value(),

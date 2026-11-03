@@ -90,11 +90,38 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 |元素与函数顺序|Collector 地址排序、Edge ID 排序；Redis Set 再按 ID 排序|按配置数组顺序保存；SL651 先按 funcs 顺序，再普通 elements、responseElements 各自顺序。工业轮询和 SL651 解码依次消费向量，完整函数元数据不能丢失；Modbus/S7 自己的采集分组仍按协议地址合并，不把展示顺序当作线协议读取地址。|
 |同 pointId 跨 SL651 函数|Edge 保留各函数项，Collector 同名 Hash 覆盖；命令首个 UP 项可能遮挡 DOWN|原生运行定义保留每个 occurrence，现有 element Hash 的字段按全局数组 ordinal 限定；读取只 HMGET 当前 ordinal 的字段，不扫描/复用其他函数。外部 pointId、`element:` / `response:` configKey 和 Redis key 字符串不变。|
 |边缘命令准备|另有第三份 JSON 展开：S7 BOOL、SL651 length=1、DLT645 digits=0，可写文本和快读范围另行解释|删除 `command.service.h` 的 `loadEdgeElements`；在既有授权/已应用配置检查之后，复用同一 configuration 投影及快读参数，不让命令验证与实际下发定义分叉。|
-|读取/上报与快读|Collector 整数、Edge ceil；快读仅 Edge 钳制|API 本就要求整数读取间隔，缺省 300；共享投影不再 ceil 非法小数。快读统一保留原 Edge duration `[0,3600]`、interval `[1,3600]`，缺省 `60/1`。`io_interval_ms=0` 和已有兼容调度注释不变。|
-|在线超时与存储|重复解析；存储仅服务端使用|online_timeout 仍为整数、缺省 300，不做 ceil；storagePolicy 缺省 `report`，保持 `report/change`，不向无该字段的固件消息注入新字段。|
+|读取/上报与快读|Collector 整数、Edge ceil；快读仅 Edge 钳制|API 本就要求整数读取间隔，缺省 300；共享投影不再 ceil 非法小数。快读统一保留原 Edge duration `[0,3600]`、interval `[1,3600]`，缺省 `60/1`；Collector 的 Modbus、S7、MC、FINS、DLT645 共用 `scheduling.protocol.h::FastReadWindow`（见下文“协议配置的基础设置”）。`io_interval_ms=0` 和已有兼容调度注释不变。|
+|在线超时与存储|重复解析；存储仅服务端使用|online_timeout 仍为整数、缺省 300，不做 ceil；storagePolicy 缺省 `report`，保持 `report/change`；storageIntervalSeconds 缺省 0（不限），只在平台入库生效，不向固件消息注入新字段。|
 |心跳/注册包|Edge 曾不做 Collector 的模式限制|依据 `modules/device/device.service.h` 校验，仅 TCP Server 且非 SL651 保留包；Edge 注册仍被数据库强制 OFF，Protobuf 已移除的字段 23 继续 reserved，不恢复它。|
 |停用/执行目标|Collector 排除停用，Edge 要下发停用状态|这是执行边界而非协议缺省：Collector 只取启用的 collector 设备/链路/模型；Edge 保留本节点停用对象并发送 enabled=false；完整实时点位读模型仍包含所有未删除设备。删除关联对象不再执行。|
 |MQTT|无 Edge 对应协议枚举|保持 Collector-only；点位保留 JSON field、unit 空串、writable=false、size=65535 和原数组顺序，不生成 PROTOCOL_UNSPECIFIED 配置。|
+
+### 协议配置的基础设置
+
+所有协议配置（设备型号）弹窗使用同一“基础设置”区块，字段名称、顺序、单位、范围、缺省值、前端 schema 与后端校验一致；协议私有设置（S7 握手/探测超时、MC 监视定时器、Modbus 组包、MQTT 时间源等）仍在各自区域。
+
+|字段|config 键|范围（秒，整数）|缺省|适用协议|
+|---|---|---|---|---|
+|名称 / 启用 / 备注|顶层 `name` / `enabled` / `remark`|名称 1–64，备注 ≤500|启用|全部|
+|采集间隔|`readInterval`|1–3600|300|Modbus、S7、MC、FINS、DLT645、ExternalIO|
+|写入后快读时长|`commandFastReadDuration`|0–3600，0 关闭|60|Modbus、S7、MC、FINS、DLT645|
+|快读间隔|`commandFastReadInterval`|1–3600|1|同上|
+|存储策略|`storagePolicy`|`report` 每次上报 / `change` 数据变化时|`report`|全部|
+|存储间隔|`storageIntervalSeconds`|0–86400，0 不限|0|全部|
+
+- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（迁移 `0069_protocol_storage_interval`）同时校验 `storageIntervalSeconds`；缺省等同 0，迁移不回写既有配置。
+- 独立 ExternalIO 设备的 `readInterval` 经 `DeviceConfig.report_interval_sec` 下发给固件作为采样上报周期；附加 ExternalIO 方案随宿主设备调度。
+- 快读：写命令回读完成时按 `commandFastReadDuration` 打开窗口，窗口内轮询周期取 `commandFastReadInterval`，窗口外取 `readInterval`。MC、FINS、DLT645 在命令后立即重新轮询；Modbus、S7 把已排定的下一次常规轮询改按快读间隔重新排定。Edge 设备沿用 `DeviceConfig` / `CommandRequest` 中已有的快读字段。
+
+### 存储间隔
+
+存储间隔只影响历史表 `device_data`；最新值、在线状态、派生值计算、告警与 SSE 仍处理每个样本。判定在 History 消费者的同一条入库语句内完成：
+
+- 存储流：同一设备的主协议样本、附加 ExternalIO 方案样本（按样本模型 ID 区分）与平台派生值样本（`source=derived`）各自独立计数，附加 ExternalIO 使用方案自己的存储策略与存储间隔。锚点保存在 `device_data_storage_state(device_id, stream, last_stored_at)`，即该流最近一条落库历史的观测时间。
+- 候选：`report` 的每个样本；`change` 只有任一点位与前一观测不同的样本。候选在间隔为 0、该流尚无锚点，或观测时间不早于“锚点 + 间隔”时落库，并把锚点推进到该观测时间；`change` 必须同时满足“有变化”与“间隔已到”。
+- 同一批的多条样本按存储流分组，按观测时间、记录 ID、批内顺序逐条判定，每条落库都推进锚点，后续样本与新锚点比较，而不是只与批前状态比较。观测时间早于“锚点 + 间隔”的迟到样本不落库。
+- `history_only` 样本（配置代次已变化的积压采样、历史派生值重算）保持原语义：不受存储策略与存储间隔约束，也不推进锚点，因为它们回填的是当时配置下的历史，按当前间隔筛除会丢失补传数据。
+- 并发：入库前按设备取 advisory 事务锁（与既有顺序一致），同一设备的批次串行判定；锚点只被更晚的观测时间覆盖。
 
 ### 重复点位的控制与最新值
 

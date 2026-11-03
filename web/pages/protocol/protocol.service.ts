@@ -11,26 +11,30 @@ import { createQueryKeys } from '@/utils/query';
 import type { Edge } from '../edge_node/edge_node.types';
 import * as api from './protocol.api';
 import { formatTsapValue } from './protocol.schema';
-import type {
-    DerivedPoint,
-    DeviceTypeFormValues,
-    DeviceTypeTimingConfig,
-    Dlt645PointCreateDto,
-    ExpressionTestRequest,
-    ExternalIoConfig,
-    ExternalIoHardwareModel,
-    ExternalIoPoint,
-    GroupSection,
-    Modbus,
-    MqttPreviewRequest,
-    PlcConnectionPreset,
-    Protocol,
-    ProtocolExportItem,
-    ProtocolImportResult,
-    RegisterGroupSection,
-    S7,
-    SaveProtocolConfigParams,
-    SL651,
+import {
+    DEVICE_TYPE_BASIC_CAPABILITIES,
+    DEVICE_TYPE_BASIC_DEFAULTS,
+    type DerivedPoint,
+    type DeviceTypeBasicConfig,
+    type DeviceTypeBasicFormValues,
+    type DeviceTypeCommonConfig,
+    type Dlt645PointCreateDto,
+    type ExpressionTestRequest,
+    type ExternalIoConfig,
+    type ExternalIoHardwareModel,
+    type ExternalIoPoint,
+    type GroupSection,
+    type Modbus,
+    type MqttPreviewRequest,
+    type PlcConnectionPreset,
+    type Protocol,
+    type ProtocolExportItem,
+    type ProtocolImportResult,
+    type RegisterGroupSection,
+    type S7,
+    type S7DeviceTypeFormValues,
+    type SaveProtocolConfigParams,
+    type SL651,
 } from './protocol.types';
 
 export function externalIoAvailableChannels(
@@ -115,7 +119,7 @@ export function protocolPointOptions(item: Protocol.Item): { value: string; labe
 }
 
 export function protocolDerivedPoints(item: Protocol.Item): DerivedPoint[] {
-    return (item.config as DeviceTypeTimingConfig).derivedPoints ?? [];
+    return (item.config as DeviceTypeCommonConfig).derivedPoints ?? [];
 }
 
 /** 原生主卡片；SL651 按功能码排列，元素分组仍保存在功能码内。 */
@@ -239,7 +243,7 @@ export function useProtocolConfigSave() {
                     .find((item) => item.id === id);
                 if (previous) {
                     const item = { ...previous, config: { ...previous.config, ...rest.config } };
-                    const config = item.config as DeviceTypeTimingConfig;
+                    const config = item.config as DeviceTypeCommonConfig;
                     rest.config = {
                         ...item.config,
                         pointOrder: orderPoints(
@@ -346,21 +350,65 @@ export const numberOrDefault = (value: unknown, fallback: number) => {
     const numericValue = Number(value);
     return Number.isFinite(numericValue) ? numericValue : fallback;
 };
+/** 按协议能力取出写入 config 的基础设置字段；不适用的字段不写入。 */
+export function buildDeviceTypeBasicConfig(
+    protocol: Protocol.Type,
+    values: DeviceTypeBasicConfig &
+        Pick<DeviceTypeBasicFormValues, 'storagePolicy' | 'storageIntervalSeconds'>
+) {
+    const { readInterval, commandFastRead } = DEVICE_TYPE_BASIC_CAPABILITIES[protocol];
+    return {
+        ...(readInterval ? { readInterval: values.readInterval } : {}),
+        ...(commandFastRead
+            ? {
+                  commandFastReadDuration: values.commandFastReadDuration,
+                  commandFastReadInterval: values.commandFastReadInterval,
+              }
+            : {}),
+        storagePolicy: values.storagePolicy,
+        storageIntervalSeconds: values.storageIntervalSeconds,
+    };
+}
+/** 基础设置表单值：新增时取默认值，编辑时回填，缺省字段回填默认值。 */
+export function getDeviceTypeBasicFormValues(
+    protocol: Protocol.Type,
+    data?: Protocol.Item
+): DeviceTypeBasicFormValues {
+    const config = data?.config as DeviceTypeBasicConfig | undefined;
+    return {
+        name: data?.name ?? '',
+        enabled: data?.enabled ?? true,
+        remark: data?.remark ?? '',
+        ...buildDeviceTypeBasicConfig(protocol, {
+            readInterval: numberOrDefault(
+                config?.readInterval,
+                DEVICE_TYPE_BASIC_DEFAULTS.readInterval
+            ),
+            commandFastReadDuration: numberOrDefault(
+                config?.commandFastReadDuration,
+                DEVICE_TYPE_BASIC_DEFAULTS.commandFastReadDuration
+            ),
+            commandFastReadInterval: numberOrDefault(
+                config?.commandFastReadInterval,
+                DEVICE_TYPE_BASIC_DEFAULTS.commandFastReadInterval
+            ),
+            storagePolicy: config?.storagePolicy ?? DEVICE_TYPE_BASIC_DEFAULTS.storagePolicy,
+            storageIntervalSeconds: numberOrDefault(
+                config?.storageIntervalSeconds,
+                DEVICE_TYPE_BASIC_DEFAULTS.storageIntervalSeconds
+            ),
+        }),
+    };
+}
 /** 设备类型表单的默认值，也用于兼容缺少新字段的历史配置。 */
 export const getModbusDeviceTypeFormValues = (data?: Protocol.Item) => {
     const config = data?.config as Modbus.Config | undefined;
     const packet = normalizePacketConfig(config?.packet);
     return {
-        name: data?.name ?? '',
-        enabled: data?.enabled ?? true,
+        ...getDeviceTypeBasicFormValues('Modbus', data),
         byteOrder: config?.byteOrder ?? 'BIG_ENDIAN',
-        readInterval: numberOrDefault(config?.readInterval, 300),
-        storagePolicy: config?.storagePolicy ?? 'report',
-        commandFastReadDuration: numberOrDefault(config?.commandFastReadDuration, 60),
-        commandFastReadInterval: numberOrDefault(config?.commandFastReadInterval, 1),
         packetMergeGap: packet.mergeGap,
         packetMaxQuantity: packet.maxQuantity,
-        remark: data?.remark ?? '',
     };
 };
 export const normalizePacketConfig = (
@@ -451,10 +499,7 @@ export const defaultConfig = (): S7.Config => ({
         handshakeTimeout: 5000,
         directProbeTimeout: 5000,
     },
-    readInterval: 300,
-    storagePolicy: 'report',
-    commandFastReadDuration: 60,
-    commandFastReadInterval: 1,
+    ...buildDeviceTypeBasicConfig('S7', DEVICE_TYPE_BASIC_DEFAULTS),
     areas: [],
 });
 export const plcModelOptions: PlcConnectionPreset[] = [
@@ -564,22 +609,16 @@ export const getConnectionFormValues = (plcModel: S7.PlcModel, connection?: S7.C
     };
 };
 /** 设备类型表单默认值与编辑回填值。 */
-export const getS7DeviceTypeFormValues = (data?: Protocol.Item): DeviceTypeFormValues => {
+export const getS7DeviceTypeFormValues = (data?: Protocol.Item): S7DeviceTypeFormValues => {
     const config = data?.config as S7.Config | undefined;
     const plcModel = config?.plcModel ?? 'S7-1200';
     return {
-        deviceType: data?.name ?? '',
+        ...getDeviceTypeBasicFormValues('S7', data),
         plcModel,
         ...getConnectionFormValues(plcModel, config?.connection),
-        readInterval: numberOrDefault(config?.readInterval, 300),
-        storagePolicy: config?.storagePolicy ?? 'report',
-        commandFastReadDuration: numberOrDefault(config?.commandFastReadDuration, 60),
-        commandFastReadInterval: numberOrDefault(config?.commandFastReadInterval, 1),
-        enabled: data?.enabled ?? true,
-        remark: data?.remark ?? '',
     };
 };
-export const buildConnectionConfig = (values: DeviceTypeFormValues): S7.Connection => {
+export const buildConnectionConfig = (values: S7DeviceTypeFormValues): S7.Connection => {
     const preset = getPlcPreset(values.plcModel);
     const forceTsap = values.plcModel === 'S7-200' || values.connectionMode === 'TSAP';
     if (forceTsap) {
@@ -662,10 +701,7 @@ export const supportsBitAddress = (areaType?: S7.AreaType, dataType?: S7.AreaDat
 export const getSl651DeviceTypeFormValues = (data?: Protocol.Item) => {
     const config = data?.config as SL651.Config | undefined;
     return {
-        name: data?.name ?? '',
-        enabled: data?.enabled ?? true,
+        ...getDeviceTypeBasicFormValues('SL651', data),
         responseMode: config?.responseMode ?? 'M1',
-        storagePolicy: config?.storagePolicy ?? 'report',
-        remark: data?.remark ?? '',
     };
 };

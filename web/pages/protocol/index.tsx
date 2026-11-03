@@ -71,10 +71,12 @@ import {
     buildGroupSections,
     buildRegisterGroupSections,
     buildRemoteTsapFromRackSlot,
+    buildDeviceTypeBasicConfig,
     defaultConfig,
     externalIoAvailableChannels,
     getConnectionFormValues,
     getDataTypeSize,
+    getDeviceTypeBasicFormValues,
     getModbusDeviceTypeFormValues,
     getPlcPreset,
     getS7DeviceTypeFormValues,
@@ -105,30 +107,37 @@ import {
     validateProtocolExpression,
     writableAreaTypes,
 } from './protocol.service';
-import type {
-    DerivedPoint,
-    DeviceTypeFormValues,
-    DeviceTypeTimingConfig,
-    ExternalIoConfig,
-    ExternalIoPoint,
-    FormCondition,
-    FormMapItem,
-    IndustrialConfig,
-    IndustrialPoint,
-    IndustrialProtocol,
-    Modbus,
-    DeviceTypeModalRef as ModbusDeviceTypeModalRef,
-    ModbusDictConfig,
-    MqttCommandMessage,
-    MqttConfig,
-    MqttPoint,
-    MqttPreviewResult,
-    MqttTemplateDraft,
-    Protocol,
-    RegisterModalRef,
-    S7,
-    SL651,
-    StoragePolicy,
+import {
+    DEVICE_TYPE_BASIC_CAPABILITIES,
+    DEVICE_TYPE_BASIC_DEFAULTS,
+    DEVICE_TYPE_BASIC_LIMITS,
+    DEVICE_TYPE_NAME_MAX_LENGTH,
+    DEVICE_TYPE_REMARK_MAX_LENGTH,
+    type DeviceTypeBasicCapabilities,
+    type DeviceTypeBasicFormValues,
+    type DerivedPoint,
+    type DeviceTypeCommonConfig,
+    type ExternalIoConfig,
+    type ExternalIoPoint,
+    type FormCondition,
+    type FormMapItem,
+    type IndustrialConfig,
+    type IndustrialPoint,
+    type IndustrialProtocol,
+    type Modbus,
+    type DeviceTypeModalRef as ModbusDeviceTypeModalRef,
+    type ModbusDictConfig,
+    type MqttCommandMessage,
+    type MqttConfig,
+    type MqttPoint,
+    type MqttPreviewResult,
+    type MqttTemplateDraft,
+    type Protocol,
+    type RegisterModalRef,
+    type S7,
+    type S7DeviceTypeFormValues,
+    type SL651,
+    type StoragePolicy,
 } from './protocol.types';
 
 type FormListRow = { id: string; key: number; name: number; fieldKey?: number };
@@ -234,9 +243,116 @@ const STORAGE_POLICY_OPTIONS: {
     value: StoragePolicy;
     label: string;
 }[] = [
-    { value: 'report', label: '上报时' },
-    { value: 'change', label: '数据改变时' },
+    { value: 'report', label: '每次上报' },
+    { value: 'change', label: '数据变化时' },
 ];
+
+/** 基础设置中的整数秒输入：统一控件形态、单位后缀与范围。 */
+function DeviceTypeSecondsItem({
+    field,
+    label,
+    tooltip,
+    className,
+}: {
+    field: keyof typeof DEVICE_TYPE_BASIC_LIMITS;
+    label: string;
+    tooltip: string;
+    className?: string;
+}) {
+    const { min, max } = DEVICE_TYPE_BASIC_LIMITS[field];
+    return (
+        <Form.Item
+            name={field}
+            label={label}
+            tooltip={tooltip}
+            className={className}
+            rules={[{ required: true, message: `请输入 ${min}–${max} 的整数秒` }]}
+        >
+            <InputNumber className="w-full" precision={0} min={min} max={max} suffix="秒" />
+        </Form.Item>
+    );
+}
+
+/**
+ * 全部协议设备类型弹窗共用的基础设置。
+ * 参数只表达协议能力差异；字段名称、顺序、布局、单位与范围一致，不适用的字段不渲染。
+ */
+function DeviceTypeBasicSettings({ readInterval, commandFastRead }: DeviceTypeBasicCapabilities) {
+    return (
+        <>
+            <Divider titlePlacement="start" plain className="!my-4">
+                基础设置
+            </Divider>
+            <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                <Form.Item
+                    name="name"
+                    label="名称"
+                    rules={[
+                        { required: true, whitespace: true, message: '请输入名称' },
+                        { max: DEVICE_TYPE_NAME_MAX_LENGTH },
+                    ]}
+                >
+                    <Input
+                        placeholder="例如：温湿度传感器"
+                        maxLength={DEVICE_TYPE_NAME_MAX_LENGTH}
+                    />
+                </Form.Item>
+                <Form.Item name="enabled" label="启用" valuePropName="checked">
+                    <Switch />
+                </Form.Item>
+                <Form.Item
+                    name="remark"
+                    label="备注"
+                    className="sm:col-span-2"
+                    rules={[{ max: DEVICE_TYPE_REMARK_MAX_LENGTH }]}
+                >
+                    <Input.TextArea
+                        rows={2}
+                        maxLength={DEVICE_TYPE_REMARK_MAX_LENGTH}
+                        showCount
+                        placeholder="选填，说明设备类型的用途"
+                    />
+                </Form.Item>
+                {readInterval && (
+                    <DeviceTypeSecondsItem
+                        field="readInterval"
+                        label="采集间隔（秒）"
+                        tooltip="平台采集时控制读取频率；边缘采集时控制上报频率"
+                    />
+                )}
+                {commandFastRead && (
+                    <>
+                        <DeviceTypeSecondsItem
+                            field="commandFastReadDuration"
+                            label="写入后快读时长（秒，0 关闭）"
+                            tooltip="写入成功后按快读间隔加速读取的时长，0 关闭"
+                            className="sm:col-start-1"
+                        />
+                        <DeviceTypeSecondsItem
+                            field="commandFastReadInterval"
+                            label="快读间隔（秒）"
+                            tooltip="快读时长内的读取间隔"
+                        />
+                    </>
+                )}
+                <Form.Item
+                    name="storagePolicy"
+                    label="存储策略"
+                    tooltip="每次上报：每条上报都写入历史；数据变化时：仅点位值变化时写入历史"
+                    className="sm:col-start-1"
+                    rules={[{ required: true, message: '请选择存储策略' }]}
+                >
+                    <Select options={STORAGE_POLICY_OPTIONS} />
+                </Form.Item>
+                <DeviceTypeSecondsItem
+                    field="storageIntervalSeconds"
+                    label="存储间隔（秒，0 不限）"
+                    tooltip="历史记录每 N 秒最多保存一条，0 不限；存储策略为“数据变化时”时还要求数据变化"
+                />
+            </div>
+        </>
+    );
+}
 
 const REGISTER_TYPE_ORDER: Modbus.RegisterType[] = [
     'COIL',
@@ -519,7 +635,7 @@ function ProtocolPointsCards<T extends NativePoint>({
     const { activeType, canEdit: editable, saveMutation } = shell;
     const saving = saveMutation.isPending;
     const derivedPoints = activeType ? protocolDerivedPoints(activeType) : [];
-    const config = activeType?.config as DeviceTypeTimingConfig | undefined;
+    const config = activeType?.config as DeviceTypeCommonConfig | undefined;
     const nativeById = new Map(nativePoints.map((point) => [point.id, point]));
     const rows = orderPoints<PointRow<T>>(
         [
@@ -814,7 +930,7 @@ function ProtocolConfigLayout({
                                     saving={saveMutation.isPending}
                                     onSave={(points) => {
                                         const native = protocolPointRows(activeType);
-                                        const config = activeType.config as DeviceTypeTimingConfig;
+                                        const config = activeType.config as DeviceTypeCommonConfig;
                                         return saveMutation.mutateAsync({
                                             id: activeType.id,
                                             config: {
@@ -1170,10 +1286,7 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                 enabled: values.enabled,
                 config: {
                     byteOrder: values.byteOrder,
-                    readInterval: values.readInterval,
-                    storagePolicy: values.storagePolicy,
-                    commandFastReadDuration: values.commandFastReadDuration,
-                    commandFastReadInterval: values.commandFastReadInterval,
+                    ...buildDeviceTypeBasicConfig('Modbus', values),
                     packet,
                     registers: normalizeModbusRegisters(existingConfig.registers),
                 },
@@ -1192,116 +1305,18 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                 forceRender
             >
                 <Form form={form} layout="vertical" initialValues={getModbusDeviceTypeFormValues()}>
+                    <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.Modbus} />
                     <Divider titlePlacement="start" plain className="!my-4">
-                        基础信息
+                        协议参数
                     </Divider>
-                    <Flex gap={16} align="start">
-                        <Form.Item
-                            label="名称"
-                            name="name"
-                            rules={[{ required: true, message: '请输入名称' }]}
-                            className={pairedFormItemClassName}
-                        >
-                            <Input placeholder="如：温湿度传感器、电表" maxLength={64} />
-                        </Form.Item>
-                        <Form.Item
-                            label="字节序"
-                            name="byteOrder"
-                            rules={[{ required: true, message: '请选择字节序' }]}
-                            extra="不同字节序将影响寄存器值解析"
-                            className={pairedFormItemClassName}
-                        >
-                            <Select options={ByteOrderOptions} />
-                        </Form.Item>
-                    </Flex>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        采集与存储
-                    </Divider>
-                    <Flex gap={16} align="start">
-                        <Form.Item
-                            label="读取间隔（秒）"
-                            extra="数值越小采集越频繁，建议按设备负载设置间隔"
-                            className={pairedFormItemClassName}
-                        >
-                            <Space.Compact block>
-                                <Form.Item name="readInterval" noStyle>
-                                    <InputNumber
-                                        min={1}
-                                        max={3600}
-                                        className={numericInputClassName}
-                                    />
-                                </Form.Item>
-                                <Input
-                                    value="秒"
-                                    readOnly
-                                    tabIndex={-1}
-                                    className={numericUnitClassName}
-                                    aria-label="单位：秒"
-                                />
-                            </Space.Compact>
-                        </Form.Item>
-                        <Form.Item
-                            label="存储策略"
-                            name="storagePolicy"
-                            rules={[{ required: true, message: '请选择存储策略' }]}
-                            extra="上报时存储每条历史数据；数据改变时仅在点位值变化时存储"
-                            className={pairedFormItemClassName}
-                        >
-                            <Select options={STORAGE_POLICY_OPTIONS} />
-                        </Form.Item>
-                    </Flex>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        下发快读
-                    </Divider>
-                    <Flex gap={16} align="start">
-                        <Form.Item
-                            label="下发快读窗口"
-                            className={pairedFormItemClassName}
-                            extra="下发成功后保持快读的时长，0 表示关闭"
-                        >
-                            <Space.Compact block>
-                                <Form.Item name="commandFastReadDuration" noStyle>
-                                    <InputNumber
-                                        min={0}
-                                        max={3600}
-                                        className={numericInputClassName}
-                                    />
-                                </Form.Item>
-                                <Input
-                                    value="秒"
-                                    readOnly
-                                    tabIndex={-1}
-                                    className={numericUnitClassName}
-                                    aria-label="单位：秒"
-                                />
-                            </Space.Compact>
-                        </Form.Item>
-                        <Form.Item
-                            label="快读间隔"
-                            className={pairedFormItemClassName}
-                            extra="快读窗口内的读取间隔"
-                        >
-                            <Space.Compact block>
-                                <Form.Item name="commandFastReadInterval" noStyle>
-                                    <InputNumber
-                                        min={1}
-                                        max={60}
-                                        className={numericInputClassName}
-                                    />
-                                </Form.Item>
-                                <Input
-                                    value="秒"
-                                    readOnly
-                                    tabIndex={-1}
-                                    className={numericUnitClassName}
-                                    aria-label="单位：秒"
-                                />
-                            </Space.Compact>
-                        </Form.Item>
-                    </Flex>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        组包参数
-                    </Divider>
+                    <Form.Item
+                        label="字节序"
+                        name="byteOrder"
+                        rules={[{ required: true, message: '请选择字节序' }]}
+                        extra="不同字节序将影响寄存器值解析"
+                    >
+                        <Select options={ByteOrderOptions} />
+                    </Form.Item>
                     <Flex gap={16} align="start">
                         <Form.Item
                             label="组包地址间隙"
@@ -1348,15 +1363,6 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                             </Space.Compact>
                         </Form.Item>
                     </Flex>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        其他
-                    </Divider>
-                    <Form.Item label="备注" name="remark">
-                        <Input.TextArea rows={3} placeholder="备注说明" />
-                    </Form.Item>
-                    <Form.Item label="启用" name="enabled" valuePropName="checked">
-                        <Switch />
-                    </Form.Item>
                 </Form>
             </FormModal>
         );
@@ -1417,7 +1423,7 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                 form.setFieldValue(
                     'visible',
                     !register ||
-                        (types.find((item) => item.id === t)?.config as DeviceTypeTimingConfig)
+                        (types.find((item) => item.id === t)?.config as DeviceTypeCommonConfig)
                             ?.pointVisibility?.[register.id] !== false
                 );
                 setOpen(true);
@@ -1723,7 +1729,10 @@ const ModbusConfigPage = () => {
             config: {
                 ...activeConfig,
                 byteOrder: activeConfig.byteOrder,
-                readInterval: numberOrDefault(activeConfig.readInterval, 300),
+                readInterval: numberOrDefault(
+                    activeConfig.readInterval,
+                    DEVICE_TYPE_BASIC_DEFAULTS.readInterval
+                ),
                 packet: normalizePacketConfig(activeConfig.packet),
                 registers: registers.filter((register) => register.id !== registerId),
             },
@@ -1833,7 +1842,10 @@ const ModbusConfigPage = () => {
                         {ByteOrderOptions.find((o) => o.value === activeConfig?.byteOrder)?.label ||
                             'Big-endian'}
                     </Tag>
-                    <Tag>间隔 {activeConfig?.readInterval ?? 300}s</Tag>
+                    <Tag>
+                        间隔 {activeConfig?.readInterval ?? DEVICE_TYPE_BASIC_DEFAULTS.readInterval}
+                        s
+                    </Tag>
                     <Tag>组包 gap≤{packet.mergeGap}</Tag>
                     <Tag>单包≤{packet.maxQuantity}</Tag>
                     <Tag color="blue">{registers.length} 个寄存器</Tag>
@@ -2276,7 +2288,7 @@ const S7ConfigPage = () => {
     const [deviceTypeModalOpen, setDeviceTypeModalOpen] = useState(false);
     const [editingDeviceType, setEditingDeviceType] = useState<boolean>(false);
     const [editingDeviceTypeItem, setEditingDeviceTypeItem] = useState<Protocol.Item>();
-    const [createForm] = Form.useForm<DeviceTypeFormValues>();
+    const [createForm] = Form.useForm<S7DeviceTypeFormValues>();
     const [areaModalOpen, setAreaModalOpen] = useState(false);
     const [editingAreaId, setEditingAreaId] = useState<string | null>(null);
     const selectedPlcModel = Form.useWatch('plcModel', createForm) as S7.PlcModel | undefined;
@@ -2458,34 +2470,27 @@ const S7ConfigPage = () => {
                     ...currentConfig.connection,
                     ...buildConnectionConfig(values),
                 },
-                readInterval: values.readInterval,
-                storagePolicy: values.storagePolicy,
-                commandFastReadDuration: values.commandFastReadDuration,
-                commandFastReadInterval: values.commandFastReadInterval,
+                ...buildDeviceTypeBasicConfig('S7', values),
             };
             await saveMutation.mutateAsync({
                 id: editingDeviceTypeItem.id,
                 protocol: 'S7',
-                name: values.deviceType,
+                name: values.name,
                 enabled: values.enabled,
                 config: nextConfig,
                 remark: values.remark,
             });
         } else {
-            const config = defaultConfig();
             const nextConfig: S7.Config = {
-                ...config,
-                deviceType: values.deviceType,
+                ...defaultConfig(),
+                deviceType: values.name,
                 plcModel: values.plcModel,
-                readInterval: values.readInterval,
-                storagePolicy: values.storagePolicy,
-                commandFastReadDuration: values.commandFastReadDuration,
-                commandFastReadInterval: values.commandFastReadInterval,
+                ...buildDeviceTypeBasicConfig('S7', values),
                 connection: buildConnectionConfig(values),
             };
             await saveMutation.mutateAsync({
                 protocol: 'S7',
-                name: values.deviceType,
+                name: values.name,
                 enabled: values.enabled,
                 config: nextConfig,
                 remark: values.remark,
@@ -2534,7 +2539,10 @@ const S7ConfigPage = () => {
                             </Tag>
                         </>
                     )}
-                    <Tag>读取间隔 {activeConfig?.readInterval ?? 300}s</Tag>
+                    <Tag>
+                        读取间隔{' '}
+                        {activeConfig?.readInterval ?? DEVICE_TYPE_BASIC_DEFAULTS.readInterval}s
+                    </Tag>
                 </Space>
             }
             actions={
@@ -2580,17 +2588,7 @@ const S7ConfigPage = () => {
                     layout="vertical"
                     initialValues={getS7DeviceTypeFormValues()}
                 >
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        基础信息
-                    </Divider>
-                    <Form.Item
-                        name="deviceType"
-                        label="名称"
-                        rules={[{ required: true, message: '请输入名称' }]}
-                        extra="用于区分同一协议下不同设备类别"
-                    >
-                        <Input placeholder="例如: 温湿度传感器" maxLength={64} />
-                    </Form.Item>
+                    <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.S7} />
                     <Divider titlePlacement="start" plain className="!my-4">
                         连接参数
                     </Divider>
@@ -2727,64 +2725,6 @@ const S7ConfigPage = () => {
                             </Form.Item>
                         </Col>
                     </Row>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        采集与存储
-                    </Divider>
-                    <Form.Item
-                        name="readInterval"
-                        label="读取/上报间隔（秒）"
-                        rules={[{ required: true, message: '请输入读取/上报间隔' }]}
-                        extra="平台采集时控制读取频率；边缘采集时控制上报频率，底层读取固定为 1 秒"
-                    >
-                        <InputNumber min={1} max={3600} className="w-full" addonAfter="秒" />
-                    </Form.Item>
-                    <Form.Item
-                        name="storagePolicy"
-                        label="存储策略"
-                        rules={[{ required: true, message: '请选择存储策略' }]}
-                        extra="上报时存储每条历史数据；数据改变时仅在点位值变化时存储"
-                    >
-                        <Select options={STORAGE_POLICY_OPTIONS} />
-                    </Form.Item>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        下发快读
-                    </Divider>
-                    <Row gutter={12}>
-                        <Col xs={24} sm={12}>
-                            <Form.Item
-                                name="commandFastReadDuration"
-                                label="下发快读窗口"
-                                rules={[{ required: true, message: '请输入快读窗口' }]}
-                                extra="下发成功后保持快读的时长，0 表示关闭"
-                            >
-                                <InputNumber
-                                    min={0}
-                                    max={3600}
-                                    className="w-full"
-                                    addonAfter="秒"
-                                />
-                            </Form.Item>
-                        </Col>
-                        <Col xs={24} sm={12}>
-                            <Form.Item
-                                name="commandFastReadInterval"
-                                label="快读间隔"
-                                rules={[{ required: true, message: '请输入快读间隔' }]}
-                                extra="快读窗口内的读取间隔"
-                            >
-                                <InputNumber min={1} max={60} className="w-full" addonAfter="秒" />
-                            </Form.Item>
-                        </Col>
-                    </Row>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        其他
-                    </Divider>
-                    <Form.Item name="remark" label="备注">
-                        <Input.TextArea rows={3} placeholder="备注说明" />
-                    </Form.Item>
-                    <Form.Item name="enabled" label="启用" valuePropName="checked">
-                        <Switch />
-                    </Form.Item>
                 </Form>
             </FormModal>
 
@@ -2890,7 +2830,7 @@ const Sl651DeviceTypeModal = forwardRef<DeviceTypeModalRef, Sl651DeviceTypeModal
                 config: {
                     ...existingConfig,
                     responseMode: values.responseMode,
-                    storagePolicy: values.storagePolicy,
+                    ...buildDeviceTypeBasicConfig('SL651', values),
                 },
                 remark: values.remark,
             });
@@ -2907,16 +2847,7 @@ const Sl651DeviceTypeModal = forwardRef<DeviceTypeModalRef, Sl651DeviceTypeModal
                 forceRender
             >
                 <Form form={form} layout="vertical" initialValues={getSl651DeviceTypeFormValues()}>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        基础信息
-                    </Divider>
-                    <Form.Item
-                        label="名称"
-                        name="name"
-                        rules={[{ required: true, message: '请输入名称' }]}
-                    >
-                        <Input maxLength={64} />
-                    </Form.Item>
+                    <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.SL651} />
                     <Divider titlePlacement="start" plain className="!my-4">
                         协议参数
                     </Divider>
@@ -2933,26 +2864,6 @@ const Sl651DeviceTypeModal = forwardRef<DeviceTypeModalRef, Sl651DeviceTypeModal
                                 { value: 'M4', label: 'M4 - 查询/响应' },
                             ]}
                         />
-                    </Form.Item>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        存储策略
-                    </Divider>
-                    <Form.Item
-                        label="存储策略"
-                        name="storagePolicy"
-                        rules={[{ required: true, message: '请选择存储策略' }]}
-                        extra="上报时存储每条历史数据；数据改变时仅在点位值变化时存储"
-                    >
-                        <Select options={STORAGE_POLICY_OPTIONS} />
-                    </Form.Item>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        其他
-                    </Divider>
-                    <Form.Item label="启用" name="enabled" valuePropName="checked">
-                        <Switch />
-                    </Form.Item>
-                    <Form.Item label="备注" name="remark">
-                        <Input.TextArea rows={3} />
                     </Form.Item>
                 </Form>
             </FormModal>
@@ -3471,7 +3382,7 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
                 form.setFieldValue(
                     'visible',
                     !element ||
-                        (types.find((item) => item.id === t)?.config as DeviceTypeTimingConfig)
+                        (types.find((item) => item.id === t)?.config as DeviceTypeCommonConfig)
                             ?.pointVisibility?.[element.id] !== false
                 );
                 setOpen(true);
@@ -4576,12 +4487,9 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
     const [pointOpen, setPointOpen] = useState(false);
     const [editingPoint, setEditingPoint] = useState<string>();
     const [pointTypeId, setPointTypeId] = useState<string>();
-    const [typeForm] = Form.useForm<{
-        name: string;
-        enabled: boolean;
-        remark?: string;
-        config: IndustrialConfig;
-    }>();
+    const [typeForm] = Form.useForm<
+        DeviceTypeBasicFormValues & { config: Pick<IndustrialConfig, 'connection'> }
+    >();
     const [pointForm] = Form.useForm<IndustrialPoint & { visible: boolean }>();
     const create645Point = useDlt645PointCreate();
     const pointType = Form.useWatch('dataType', pointForm);
@@ -4633,46 +4541,37 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
     const openType = (item?: Protocol.Item) => {
         setEditingType(item);
         typeForm.resetFields();
-        typeForm.setFieldsValue(
-            item
-                ? { ...item, config: item.config as IndustrialConfig }
-                : {
-                      name: '',
-                      enabled: true,
-                      config: {
-                          storagePolicy: 'report',
-                          readInterval: 300,
-                          commandFastReadDuration: 60,
-                          commandFastReadInterval: 1,
-                          points: [],
-                          connection:
-                              protocol === 'MC'
-                                  ? {
-                                        frame: '3E',
-                                        network: 0,
-                                        station: 255,
-                                        moduleIo: 1023,
-                                        multidrop: 0,
-                                        monitoringTimer: 16,
-                                    }
-                                  : protocol === 'FINS'
-                                    ? {
-                                          sourceNetwork: 0,
-                                          sourceNode: 0,
-                                          sourceUnit: 0,
-                                          destinationNetwork: 0,
-                                          destinationNode: 0,
-                                          destinationUnit: 0,
-                                      }
-                                    : {
-                                          version: '2007',
-                                          wakeupBytes: 4,
-                                          writePassword: '',
-                                          operatorCode: '',
-                                      },
-                      },
-                  }
-        );
+        typeForm.setFieldsValue({
+            ...getDeviceTypeBasicFormValues(protocol, item),
+            config: {
+                connection: item
+                    ? (item.config as IndustrialConfig).connection
+                    : protocol === 'MC'
+                      ? {
+                            frame: '3E',
+                            network: 0,
+                            station: 255,
+                            moduleIo: 1023,
+                            multidrop: 0,
+                            monitoringTimer: 16,
+                        }
+                      : protocol === 'FINS'
+                        ? {
+                              sourceNetwork: 0,
+                              sourceNode: 0,
+                              sourceUnit: 0,
+                              destinationNetwork: 0,
+                              destinationNode: 0,
+                              destinationUnit: 0,
+                          }
+                        : {
+                              version: '2007',
+                              wakeupBytes: 4,
+                              writePassword: '',
+                              operatorCode: '',
+                          },
+            },
+        });
         setTypeOpen(true);
     };
     const saveConfig = async (next: IndustrialConfig, item = active) => {
@@ -4731,7 +4630,9 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                               ? `DL/T645-${config?.connection.version ?? '2007'}`
                               : 'FINS/TCP'}
                     </Tag>
-                    <Tag>间隔 {config?.readInterval ?? 300}s</Tag>
+                    <Tag>
+                        间隔 {config?.readInterval ?? DEVICE_TYPE_BASIC_DEFAULTS.readInterval}s
+                    </Tag>
                     <Tag color="blue">{config?.points.length ?? 0} 个点位</Tag>
                     {writableCount > 0 && <Tag color="orange">{writableCount} 个可写</Tag>}
                 </Space>
@@ -4818,8 +4719,9 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                 confirmLoading={save.isPending}
                 onOk={async () => {
                     const values = await typeForm.validateFields();
-                    const next = {
+                    const next: IndustrialConfig = {
                         ...values.config,
+                        ...buildDeviceTypeBasicConfig(protocol, values),
                         points: (editingType?.config as IndustrialConfig | undefined)?.points ?? [],
                     };
                     const validation = industrialConfigSchema(protocol).safeParse(next);
@@ -4828,26 +4730,18 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                         return;
                     }
                     await save.mutateAsync({
-                        ...values,
                         protocol,
                         id: editingType?.id,
+                        name: values.name,
+                        enabled: values.enabled,
+                        remark: values.remark,
                         config: next,
                     });
                     setTypeOpen(false);
                 }}
             >
                 <Form name={`industrial-type-${protocol}`} form={typeForm} layout="vertical">
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        基础信息
-                    </Divider>
-                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name="name" label="名称" rules={[{ required: true, max: 64 }]}>
-                            <Input />
-                        </Form.Item>
-                        <Form.Item name="enabled" label="启用" valuePropName="checked">
-                            <Switch />
-                        </Form.Item>
-                    </div>
+                    <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES[protocol]} />
                     <Divider titlePlacement="start" plain className="!my-4">
                         连接参数
                     </Divider>
@@ -4905,40 +4799,6 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                             </Form.Item>
                         </>
                     )}
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        采集与存储
-                    </Divider>
-                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name={['config', 'storagePolicy']} label="历史存储策略">
-                            <Select options={STORAGE_POLICY_OPTIONS} />
-                        </Form.Item>
-                        <Form.Item name={['config', 'readInterval']} label="采集间隔（秒）">
-                            <InputNumber className="w-full" min={1} max={3600} precision={0} />
-                        </Form.Item>
-                    </div>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        下发快读
-                    </Divider>
-                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item
-                            name={['config', 'commandFastReadDuration']}
-                            label="写入后快读时长（秒，0 关闭）"
-                        >
-                            <InputNumber className="w-full" min={0} max={3600} precision={0} />
-                        </Form.Item>
-                        <Form.Item
-                            name={['config', 'commandFastReadInterval']}
-                            label="快读间隔（秒）"
-                        >
-                            <InputNumber className="w-full" min={1} max={3600} precision={0} />
-                        </Form.Item>
-                    </div>
-                    <Divider titlePlacement="start" plain className="!my-4">
-                        备注
-                    </Divider>
-                    <Form.Item name="remark" label="备注">
-                        <Input.TextArea rows={3} placeholder="选填，说明设备类型的用途" />
-                    </Form.Item>
                 </Form>
             </FormModal>
             <FormModal
@@ -5171,7 +5031,7 @@ export function ExternalIoConfigPage() {
     const [editing, setEditing] = useState<Protocol.Item>();
     const [pointTypeId, setPointTypeId] = useState<string>();
     const [editingPointId, setEditingPointId] = useState<string>();
-    const [form] = Form.useForm<{ name: string; enabled: boolean; edgeNodeModel: string }>();
+    const [form] = Form.useForm<DeviceTypeBasicFormValues & { edgeNodeModel: string }>();
     const [pointForm] = Form.useForm<ExternalIoPoint>();
     const selectedModel = Form.useWatch('edgeNodeModel', form);
     const selectedKind = Form.useWatch('kind', pointForm);
@@ -5203,8 +5063,7 @@ export function ExternalIoConfigPage() {
         setEditing(item);
         form.resetFields();
         form.setFieldsValue({
-            name: item?.name ?? '',
-            enabled: item?.enabled ?? true,
+            ...getDeviceTypeBasicFormValues('ExternalIO', item),
             edgeNodeModel: (item?.config as ExternalIoConfig | undefined)?.edgeNodeModel,
         });
         setOpen(true);
@@ -5378,10 +5237,11 @@ export function ExternalIoConfigPage() {
                             protocol: 'ExternalIO',
                             name: values.name,
                             enabled: values.enabled,
+                            remark: values.remark,
                             config: {
-                                storagePolicy: 'report',
                                 points: [],
                                 ...previous,
+                                ...buildDeviceTypeBasicConfig('ExternalIO', values),
                                 edgeNodeModel: values.edgeNodeModel,
                             },
                         });
@@ -5393,16 +5253,10 @@ export function ExternalIoConfigPage() {
                         );
                     }}
                 >
-                    <Form.Item
-                        name="name"
-                        label="配置名称"
-                        rules={[{ required: true, whitespace: true, max: 64 }]}
-                    >
-                        <Input maxLength={64} />
-                    </Form.Item>
-                    <Form.Item name="enabled" label="启用" valuePropName="checked">
-                        <Switch />
-                    </Form.Item>
+                    <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.ExternalIO} />
+                    <Divider titlePlacement="start" plain className="!my-4">
+                        协议参数
+                    </Divider>
                     <Form.Item
                         name="edgeNodeModel"
                         label="边缘节点型号"
@@ -5663,7 +5517,7 @@ export function MqttConfigPage() {
     const [open, setOpen] = useState(false);
     const [tab, setTab] = useState('points');
     const [expandedPoints, setExpandedPoints] = useState<string[]>([]);
-    const [form] = Form.useForm<MqttTemplateDraft & { name: string; enabled: boolean }>();
+    const [form] = Form.useForm<MqttTemplateDraft & DeviceTypeBasicFormValues>();
     const points: MqttPoint[] =
         Form.useWatch('points', { form, preserve: true }) ?? EMPTY_MQTT_POINTS;
     const groupNames = useMemo(
@@ -5711,7 +5565,7 @@ export function MqttConfigPage() {
                       reportTemplate: '{}',
                       parameters: [],
                       commands: [],
-                      storagePolicy: 'report',
+                      storagePolicy: DEVICE_TYPE_BASIC_DEFAULTS.storagePolicy,
                       timeSource: 'received',
                       timeFormat: 'unix_ms',
                       qos: 1,
@@ -5774,7 +5628,7 @@ export function MqttConfigPage() {
         setTab(initialTab);
         setExpandedPoints(pointId ? [pointId] : []);
         form.resetFields();
-        form.setFieldsValue({ ...draft, name: item?.name ?? '', enabled: item?.enabled ?? true });
+        form.setFieldsValue({ ...draft, ...getDeviceTypeBasicFormValues('MQTT', item) });
         setOpen(true);
     };
     const compile = () => {
@@ -5816,6 +5670,7 @@ export function MqttConfigPage() {
                 protocol: 'MQTT',
                 name: values.name,
                 enabled: values.enabled,
+                remark: values.remark,
                 config: compiled,
             });
             close();
@@ -5962,25 +5817,7 @@ export function MqttConfigPage() {
                         {formError && (
                             <Alert type="error" showIcon title={formError} className="mb-3" />
                         )}
-                        <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4">
-                            <Form.Item
-                                name="name"
-                                label="配置名称"
-                                rules={[
-                                    {
-                                        required: true,
-                                        whitespace: true,
-                                        max: 64,
-                                        message: '请输入配置名称，最多 64 个字符',
-                                    },
-                                ]}
-                            >
-                                <Input placeholder="例如：温湿度传感器" maxLength={64} />
-                            </Form.Item>
-                            <Form.Item name="enabled" label="启用" valuePropName="checked">
-                                <Switch />
-                            </Form.Item>
-                        </div>
+                        <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.MQTT} />
                         <Tabs
                             activeKey={tab}
                             onChange={(key) => {
@@ -5997,319 +5834,213 @@ export function MqttConfigPage() {
                                             <p className="mb-3 text-sm text-slate-500">
                                                 先定义属性，再在上报或控制消息中引用。属性可以仅用于控制；修改模板不会删除属性。
                                             </p>
-                                            <SortableGroupList<MqttPoint>
-                                                grouped
-                                                items={points}
-                                                minItemWidth={320}
-                                                disabled={!canEdit || save.isPending}
-                                                onReorder={async (next) =>
-                                                    form.setFieldValue('points', next)
-                                                }
-                                                renderItem={(point, dragHandle, index) => (
-                                                    <FieldCard
-                                                        item={point}
-                                                        index={index}
-                                                        title={point.name || `属性 ${index + 1}`}
-                                                        dragHandle={dragHandle}
-                                                        fields={[
-                                                            {
-                                                                label: '属性名称',
-                                                                render: (_point, index) => (
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            'points',
-                                                                            index,
-                                                                            'name',
-                                                                        ]}
-                                                                        className="mb-0"
-                                                                        rules={[
-                                                                            {
-                                                                                required: true,
-                                                                                whitespace: true,
-                                                                                max: 100,
-                                                                                message:
-                                                                                    '请输入属性名称',
-                                                                            },
-                                                                        ]}
-                                                                    >
-                                                                        <Input
-                                                                            aria-label={`属性 ${index + 1} 名称`}
-                                                                            maxLength={100}
-                                                                        />
-                                                                    </Form.Item>
-                                                                ),
-                                                            },
-                                                            {
-                                                                label: '分组',
-                                                                render: (point, index) => (
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            'points',
-                                                                            index,
-                                                                            'group',
-                                                                        ]}
-                                                                        className="mb-0"
-                                                                    >
-                                                                        <AutoComplete
-                                                                            aria-label={`${point.name}分组`}
-                                                                            allowClear
-                                                                            options={
-                                                                                groupOptions.options
-                                                                            }
-                                                                            placeholder="未分组"
-                                                                            filterOption={false}
-                                                                            onDropdownVisibleChange={
-                                                                                groupOptions.onDropdownVisibleChange
-                                                                            }
-                                                                            onSearch={
-                                                                                groupOptions.onSearch
-                                                                            }
-                                                                        />
-                                                                    </Form.Item>
-                                                                ),
-                                                            },
-                                                            {
-                                                                label: '类型',
-                                                                render: (point, index) => (
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            'points',
-                                                                            index,
-                                                                            'dataType',
-                                                                        ]}
-                                                                        className="mb-0"
-                                                                    >
-                                                                        <Select
-                                                                            aria-label={`${point.name}类型`}
-                                                                            options={
-                                                                                MQTT_POINT_TYPES
-                                                                            }
-                                                                        />
-                                                                    </Form.Item>
-                                                                ),
-                                                            },
-                                                            {
-                                                                label: '单位',
-                                                                render: (point, index) => (
-                                                                    <Form.Item
-                                                                        name={[
-                                                                            'points',
-                                                                            index,
-                                                                            'unit',
-                                                                        ]}
-                                                                        className="mb-0"
-                                                                    >
-                                                                        <Input
-                                                                            aria-label={`${point.name}单位`}
-                                                                            maxLength={32}
-                                                                        />
-                                                                    </Form.Item>
-                                                                ),
-                                                            },
-                                                            {
-                                                                label: '操作',
-                                                                action: true,
-                                                                render: (point) => (
-                                                                    <Popconfirm
-                                                                        title="删除此属性？相关消息引用需要同步修改。"
-                                                                        onConfirm={() => {
-                                                                            form.setFieldValue(
-                                                                                'points',
-                                                                                form
-                                                                                    .getFieldValue(
-                                                                                        'points'
-                                                                                    )
-                                                                                    .filter(
-                                                                                        (
-                                                                                            current: MqttPoint
-                                                                                        ) =>
-                                                                                            current.id !==
-                                                                                            point.id
-                                                                                    )
-                                                                            );
-                                                                            invalidatePreview();
-                                                                        }}
-                                                                    >
+                                            <Table<MqttPoint>
+                                                rowKey="id"
+                                                size="small"
+                                                pagination={false}
+                                                dataSource={points}
+                                                scroll={{ x: 720 }}
+                                                columns={[
+                                                    {
+                                                        title: '属性名称',
+                                                        width: 160,
+                                                        render: (_, _point, index) => (
+                                                            <Form.Item
+                                                                name={['points', index, 'name']}
+                                                                className="mb-0"
+                                                                rules={[
+                                                                    {
+                                                                        required: true,
+                                                                        whitespace: true,
+                                                                        max: 100,
+                                                                        message: '请输入属性名称',
+                                                                    },
+                                                                ]}
+                                                            >
+                                                                <Input
+                                                                    aria-label={`属性 ${index + 1} 名称`}
+                                                                    maxLength={100}
+                                                                />
+                                                            </Form.Item>
+                                                        ),
+                                                    },
+                                                    {
+                                                        title: '分组',
+                                                        width: 140,
+                                                        render: (_, point, index) => (
+                                                            <Form.Item
+                                                                name={['points', index, 'group']}
+                                                                className="mb-0"
+                                                            >
+                                                                <AutoComplete
+                                                                    aria-label={`${point.name}分组`}
+                                                                    allowClear
+                                                                    options={groupOptions.options}
+                                                                    placeholder="未分组"
+                                                                    filterOption={false}
+                                                                    onDropdownVisibleChange={
+                                                                        groupOptions.onDropdownVisibleChange
+                                                                    }
+                                                                    onSearch={groupOptions.onSearch}
+                                                                />
+                                                            </Form.Item>
+                                                        ),
+                                                    },
+                                                    {
+                                                        title: '类型',
+                                                        width: 120,
+                                                        render: (_, point, index) => (
+                                                            <Form.Item
+                                                                name={['points', index, 'dataType']}
+                                                                className="mb-0"
+                                                            >
+                                                                <Select
+                                                                    aria-label={`${point.name}类型`}
+                                                                    options={MQTT_POINT_TYPES}
+                                                                />
+                                                            </Form.Item>
+                                                        ),
+                                                    },
+                                                    {
+                                                        title: '单位',
+                                                        width: 100,
+                                                        render: (_, point, index) => (
+                                                            <Form.Item
+                                                                name={['points', index, 'unit']}
+                                                                className="mb-0"
+                                                            >
+                                                                <Input
+                                                                    aria-label={`${point.name}单位`}
+                                                                    maxLength={32}
+                                                                />
+                                                            </Form.Item>
+                                                        ),
+                                                    },
+                                                    {
+                                                        title: '操作',
+                                                        width: 75,
+                                                        fixed: 'right',
+                                                        render: (_, point) => (
+                                                            <Popconfirm
+                                                                title="删除此属性？相关消息引用需要同步修改。"
+                                                                onConfirm={() => {
+                                                                    form.setFieldValue(
+                                                                        'points',
+                                                                        form
+                                                                            .getFieldValue('points')
+                                                                            .filter(
+                                                                                (
+                                                                                    current: MqttPoint
+                                                                                ) =>
+                                                                                    current.id !==
+                                                                                    point.id
+                                                                            )
+                                                                    );
+                                                                    invalidatePreview();
+                                                                }}
+                                                            >
+                                                                <Button
+                                                                    size="small"
+                                                                    type="text"
+                                                                    danger
+                                                                >
+                                                                    删除
+                                                                </Button>
+                                                            </Popconfirm>
+                                                        ),
+                                                    },
+                                                ]}
+                                                expandable={{
+                                                    expandedRowKeys: expandedPoints,
+                                                    onExpandedRowsChange: (keys) =>
+                                                        setExpandedPoints(keys.map(String)),
+                                                    expandedRowRender: (point, index) => (
+                                                        <>
+                                                            <div className="mb-3 break-all text-xs text-slate-500">
+                                                                属性 ID：{point.id}
+                                                            </div>
+                                                            <PointAccessFields
+                                                                visibleName={[
+                                                                    'pointVisibility',
+                                                                    point.id,
+                                                                ]}
+                                                                initialVisible
+                                                            />
+                                                            <Form.List
+                                                                name={[
+                                                                    'points',
+                                                                    index,
+                                                                    'enumValues',
+                                                                ]}
+                                                            >
+                                                                {(
+                                                                    fields,
+                                                                    { add, remove: removeValue }
+                                                                ) => (
+                                                                    <>
+                                                                        {fields.map((field) => (
+                                                                            <div
+                                                                                key={field.key}
+                                                                                className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-x-2"
+                                                                            >
+                                                                                <Form.Item
+                                                                                    name={[
+                                                                                        field.name,
+                                                                                        'input',
+                                                                                    ]}
+                                                                                    label="枚举原值"
+                                                                                >
+                                                                                    <Input
+                                                                                        maxLength={
+                                                                                            256
+                                                                                        }
+                                                                                    />
+                                                                                </Form.Item>
+                                                                                <Form.Item
+                                                                                    name={[
+                                                                                        field.name,
+                                                                                        'output',
+                                                                                    ]}
+                                                                                    label="转换值"
+                                                                                >
+                                                                                    <Input
+                                                                                        maxLength={
+                                                                                            256
+                                                                                        }
+                                                                                    />
+                                                                                </Form.Item>
+                                                                                <Button
+                                                                                    className="mt-7"
+                                                                                    onClick={() =>
+                                                                                        removeValue(
+                                                                                            field.name
+                                                                                        )
+                                                                                    }
+                                                                                >
+                                                                                    删除
+                                                                                </Button>
+                                                                            </div>
+                                                                        ))}
                                                                         <Button
                                                                             size="small"
-                                                                            type="text"
-                                                                            danger
+                                                                            disabled={
+                                                                                fields.length >= 64
+                                                                            }
+                                                                            onClick={() =>
+                                                                                add({
+                                                                                    input: '',
+                                                                                    output: '',
+                                                                                })
+                                                                            }
                                                                         >
-                                                                            删除
+                                                                            添加枚举映射
                                                                         </Button>
-                                                                    </Popconfirm>
-                                                                ),
-                                                            },
-                                                            {
-                                                                label: '',
-                                                                render: (point, index) => (
-                                                                    <Collapse
-                                                                        activeKey={
-                                                                            expandedPoints.includes(
-                                                                                point.id
-                                                                            )
-                                                                                ? ['advanced']
-                                                                                : []
-                                                                        }
-                                                                        onChange={(keys) =>
-                                                                            setExpandedPoints(
-                                                                                (previous) =>
-                                                                                    keys.length
-                                                                                        ? [
-                                                                                              ...new Set(
-                                                                                                  [
-                                                                                                      ...previous,
-                                                                                                      point.id,
-                                                                                                  ]
-                                                                                              ),
-                                                                                          ]
-                                                                                        : previous.filter(
-                                                                                              (
-                                                                                                  id
-                                                                                              ) =>
-                                                                                                  id !==
-                                                                                                  point.id
-                                                                                          )
-                                                                            )
-                                                                        }
-                                                                        items={[
-                                                                            {
-                                                                                key: 'advanced',
-                                                                                label: '枚举与可见性',
-                                                                                children: (
-                                                                                    <>
-                                                                                        <div className="mb-3 break-all text-xs text-slate-500">
-                                                                                            属性
-                                                                                            ID：
-                                                                                            {
-                                                                                                point.id
-                                                                                            }
-                                                                                        </div>
-                                                                                        <PointAccessFields
-                                                                                            visibleName={[
-                                                                                                'pointVisibility',
-                                                                                                point.id,
-                                                                                            ]}
-                                                                                            initialVisible
-                                                                                        />
-                                                                                        <Form.List
-                                                                                            name={[
-                                                                                                'points',
-                                                                                                index,
-                                                                                                'enumValues',
-                                                                                            ]}
-                                                                                        >
-                                                                                            {(
-                                                                                                fields,
-                                                                                                {
-                                                                                                    add,
-                                                                                                    remove:
-                                                                                                        removeValue,
-                                                                                                    move,
-                                                                                                }
-                                                                                            ) => (
-                                                                                                <>
-                                                                                                    <FormListCards
-                                                                                                        fields={
-                                                                                                            fields
-                                                                                                        }
-                                                                                                        move={
-                                                                                                            move
-                                                                                                        }
-                                                                                                        disabled={
-                                                                                                            !canEdit ||
-                                                                                                            save.isPending
-                                                                                                        }
-                                                                                                        details={[
-                                                                                                            {
-                                                                                                                label: '枚举原值',
-                                                                                                                render: (
-                                                                                                                    field
-                                                                                                                ) => (
-                                                                                                                    <Form.Item
-                                                                                                                        name={[
-                                                                                                                            field.name,
-                                                                                                                            'input',
-                                                                                                                        ]}
-                                                                                                                        className="!mb-0"
-                                                                                                                    >
-                                                                                                                        <Input
-                                                                                                                            maxLength={
-                                                                                                                                256
-                                                                                                                            }
-                                                                                                                        />
-                                                                                                                    </Form.Item>
-                                                                                                                ),
-                                                                                                            },
-                                                                                                            {
-                                                                                                                label: '转换值',
-                                                                                                                render: (
-                                                                                                                    field
-                                                                                                                ) => (
-                                                                                                                    <Form.Item
-                                                                                                                        name={[
-                                                                                                                            field.name,
-                                                                                                                            'output',
-                                                                                                                        ]}
-                                                                                                                        className="!mb-0"
-                                                                                                                    >
-                                                                                                                        <Input
-                                                                                                                            maxLength={
-                                                                                                                                256
-                                                                                                                            }
-                                                                                                                        />
-                                                                                                                    </Form.Item>
-                                                                                                                ),
-                                                                                                            },
-                                                                                                            {
-                                                                                                                label: '操作',
-                                                                                                                action: true,
-                                                                                                                render: (
-                                                                                                                    field
-                                                                                                                ) => (
-                                                                                                                    <Button
-                                                                                                                        onClick={() =>
-                                                                                                                            removeValue(
-                                                                                                                                field.name
-                                                                                                                            )
-                                                                                                                        }
-                                                                                                                    >
-                                                                                                                        删除
-                                                                                                                    </Button>
-                                                                                                                ),
-                                                                                                            },
-                                                                                                        ]}
-                                                                                                    />
-                                                                                                    <Button
-                                                                                                        size="small"
-                                                                                                        disabled={
-                                                                                                            fields.length >=
-                                                                                                            64
-                                                                                                        }
-                                                                                                        onClick={() =>
-                                                                                                            add(
-                                                                                                                {
-                                                                                                                    input: '',
-                                                                                                                    output: '',
-                                                                                                                }
-                                                                                                            )
-                                                                                                        }
-                                                                                                    >
-                                                                                                        添加枚举映射
-                                                                                                    </Button>
-                                                                                                </>
-                                                                                            )}
-                                                                                        </Form.List>
-                                                                                    </>
-                                                                                ),
-                                                                            },
-                                                                        ]}
-                                                                    />
-                                                                ),
-                                                            },
-                                                        ]}
-                                                    />
-                                                )}
+                                                                    </>
+                                                                )}
+                                                            </Form.List>
+                                                        </>
+                                                    ),
+                                                }}
                                             />
                                             <Button
                                                 className="mt-3"
@@ -6360,16 +6091,18 @@ export function MqttConfigPage() {
                                                 "$param:固有属性名" 引用。
                                             </p>
                                             <Form.List name="parameters">
-                                                {(fields, { add, remove, move }) => (
+                                                {(fields, { add, remove }) => (
                                                     <>
-                                                        <FormListCards
-                                                            fields={fields}
-                                                            move={move}
-                                                            disabled={!canEdit || save.isPending}
-                                                            details={[
+                                                        <Table
+                                                            rowKey="key"
+                                                            size="small"
+                                                            pagination={false}
+                                                            dataSource={fields}
+                                                            scroll={{ x: 480 }}
+                                                            columns={[
                                                                 {
-                                                                    label: '固有属性名称',
-                                                                    render: (field) => (
+                                                                    title: '固有属性名称',
+                                                                    render: (_, field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
@@ -6394,8 +6127,9 @@ export function MqttConfigPage() {
                                                                     ),
                                                                 },
                                                                 {
-                                                                    label: '类型',
-                                                                    render: (field) => (
+                                                                    title: '类型',
+                                                                    width: 130,
+                                                                    render: (_, field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
@@ -6420,9 +6154,9 @@ export function MqttConfigPage() {
                                                                     ),
                                                                 },
                                                                 {
-                                                                    label: '操作',
-                                                                    action: true,
-                                                                    render: (field) => (
+                                                                    title: '操作',
+                                                                    width: 80,
+                                                                    render: (_, field) => (
                                                                         <Button
                                                                             type="link"
                                                                             danger
@@ -6460,9 +6194,6 @@ export function MqttConfigPage() {
                                     forceRender: true,
                                     children: (
                                         <>
-                                            <Form.Item name="storagePolicy" label="存储策略">
-                                                <Select options={STORAGE_POLICY_OPTIONS} />
-                                            </Form.Item>
                                             <Form.List name="reports">
                                                 {(fields, { add, remove, move }) => (
                                                     <>

@@ -2419,6 +2419,30 @@ ALTER TABLE data_sync_state
     ADD COLUMN clamped BOOLEAN NOT NULL DEFAULT FALSE;
 END $schema$;
 )sql" }));
+    // storageIntervalSeconds 缺省等同 0（不限），不回写历史配置；存储间隔锚点按设备存储流独立保存，
+    // 取代只被自身读写的 device_data_ingest_state.last_stored_at。
+    migrations.emplace_back(ruvia::db_migration({ .id_ = "0069_protocol_storage_interval", .sql_ = R"sql(
+DO $schema$
+BEGIN
+ALTER TABLE protocol_config DROP CONSTRAINT ck_protocol_config_storage_policy;
+ALTER TABLE protocol_config
+    ADD CONSTRAINT ck_protocol_config_storage_policy
+    CHECK (NOT (config ? 'storageInterval')
+           AND COALESCE(config->>'storagePolicy' IN ('report', 'change'), FALSE)
+           AND CASE jsonb_typeof(config->'storageIntervalSeconds')
+                   WHEN 'number' THEN (config->'storageIntervalSeconds')::numeric BETWEEN 0 AND 86400
+                                      AND scale((config->'storageIntervalSeconds')::numeric) = 0
+                   ELSE NOT (config ? 'storageIntervalSeconds')
+               END);
+CREATE TABLE device_data_storage_state (
+    device_id      UUID NOT NULL REFERENCES device(id) ON DELETE CASCADE,
+    stream         VARCHAR(36) NOT NULL,
+    last_stored_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (device_id, stream)
+);
+ALTER TABLE device_data_ingest_state DROP COLUMN last_stored_at;
+END $schema$;
+)sql" }));
     // Only audited original digests may transition to their equivalent ORM definitions.
     // This transaction runs before normal checksum validation; all other drift still fails.
     ruvia::db_schema adoption({ .driver_ = ruvia::db_driver::postgresql });

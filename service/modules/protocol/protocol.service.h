@@ -93,9 +93,9 @@ class ProtocolService {
                 service::common::fail(16004, "原生点位不支持倍率和偏移，请使用派生值表达式", 400);
             }
         }
-        const auto common = parseConfig<ProtocolConfigCommon>(config, { { "storageInterval", "配置不允许 storageInterval，请使用 storagePolicy" }, { "storagePolicy", kStoragePolicyInvalid.view() }, { "deviceParameters", "固有属性请在设备管理中配置" } }, "config 必须是对象");
+        const auto common = parseConfig<ProtocolConfigCommon>(config, { { "storageInterval", kStorageIntervalRetired }, { "storagePolicy", kStoragePolicyInvalid.view() }, { "deviceParameters", "固有属性请在设备管理中配置" } }, "config 必须是对象");
         if (common.is_present<"storageInterval">()) {
-            service::common::fail(16004, "配置不允许 storageInterval，请使用 storagePolicy", 400);
+            service::common::fail(16004, std::string(kStorageIntervalRetired), 400);
         }
         if (complete && !common.get<"storagePolicy">()) {
             service::common::fail(16004, "配置的 storagePolicy 不能为空", 400);
@@ -103,6 +103,7 @@ class ProtocolService {
         if (common.is_present<"deviceParameters">()) {
             service::common::fail(16004, "固有属性请在设备管理中配置", 400);
         }
+        validateTiming(config);
         const auto parameters = parseConfig<service::common::DeviceParameterConfiguration>(config, {}, "固有属性定义须为数组", false);
 
         if (const auto& definitions = parameters.get<"parameters">()) {
@@ -130,6 +131,30 @@ class ProtocolService {
             validateModbus(config, complete);
         } else if (protocol == "ExternalIO") {
             validateExternalIo(config, complete);
+        }
+    }
+
+    static constexpr std::string_view kStorageIntervalRetired = "配置不允许 storageInterval，请使用 storageIntervalSeconds";
+
+    // 基础设置的采集、快读与存储时间字段：同一规则校验全部协议中出现的字段。
+    // 适用范围由运行侧决定：设备自报协议（SL651、MQTT）不按 readInterval 轮询，快读只作用于轮询协议的写入回读。
+    static void validateTiming(const ruvia::json_value& config) {
+        constexpr std::string_view readInterval = "采集间隔 readInterval 须为 1-3600 秒整数";
+        constexpr std::string_view fastReadDuration = "写入后快读时长 commandFastReadDuration 须为 0-3600 秒整数";
+        constexpr std::string_view fastReadInterval = "快读间隔 commandFastReadInterval 须为 1-3600 秒整数";
+        constexpr std::string_view storageInterval = "存储间隔 storageIntervalSeconds 须为 0-86400 秒整数";
+        const auto typed = parseConfig<ProtocolTimingConfig>(config, { { "readInterval", readInterval }, { "commandFastReadDuration", fastReadDuration }, { "commandFastReadInterval", fastReadInterval }, { "storageIntervalSeconds", storageInterval } }, "config 必须是对象");
+        if (!numberValid(typed.get<"readInterval">(), kReadInterval)) {
+            fail(readInterval);
+        }
+        if (!numberValid(typed.get<"commandFastReadDuration">(), kCommandFastReadDuration)) {
+            fail(fastReadDuration);
+        }
+        if (!numberValid(typed.get<"commandFastReadInterval">(), kCommandFastReadInterval)) {
+            fail(fastReadInterval);
+        }
+        if (!numberValid(typed.get<"storageIntervalSeconds">(), kStorageIntervalSeconds)) {
+            fail(storageInterval);
         }
     }
 
@@ -821,12 +846,9 @@ class ProtocolService {
     // MC/FINS/DLT645 的连接、点位与采集周期在创建和 PATCH 中都必须完整且有效。
     template <typename Config>
     static Config parseIndustrial(const ruvia::json_value& config) {
-        constexpr std::string_view invalid = "协议连接、点位或采集周期配置无效";
+        constexpr std::string_view invalid = "协议连接或点位配置无效";
         auto typed = parseConfig<Config>(config, {}, invalid);
-        if (!typed.template get<"connection">() || !typed.template get<"points">() ||
-            !numberValid(typed.template get<"readInterval">(), kReadInterval) ||
-            !numberValid(typed.template get<"commandFastReadDuration">(), kCommandFastReadDuration) ||
-            !numberValid(typed.template get<"commandFastReadInterval">(), kCommandFastReadInterval)) {
+        if (!typed.template get<"connection">() || !typed.template get<"points">()) {
             fail(invalid);
         }
         return typed;
@@ -928,8 +950,7 @@ class ProtocolService {
 
     static void validateS7(const ruvia::json_value& config, bool complete) {
         constexpr std::string_view pollInterval = "S7 配置不允许 pollInterval，请使用 readInterval";
-        constexpr std::string_view readInterval = "S7 配置的 readInterval 无效";
-        const auto typed = parseConfig<S7Config>(config, { { "pollInterval", pollInterval }, { "readInterval", readInterval } }, kS7Invalid.view());
+        const auto typed = parseConfig<S7Config>(config, { { "pollInterval", pollInterval } }, kS7Invalid.view());
         const auto& connection = typed.get<"connection">();
         const auto& areas = typed.get<"areas">();
         if ((complete && (!typed.get<"plcModel">() || !connection || !areas)) ||
@@ -938,9 +959,6 @@ class ProtocolService {
         }
         if (typed.is_present<"pollInterval">()) {
             fail(pollInterval);
-        }
-        if (!numberValid(typed.get<"readInterval">(), kReadInterval)) {
-            fail(readInterval);
         }
         if (!areas) {
             return;
@@ -960,18 +978,14 @@ class ProtocolService {
 
     static void validateModbus(const ruvia::json_value& config, bool complete) {
         constexpr std::string_view registersInvalid = "Modbus 配置的 registers 必须是数组";
-        constexpr std::string_view readInterval = "Modbus 配置的 readInterval 无效";
         constexpr std::string_view pollInterval = "Modbus 配置不允许 pollInterval，请使用 readInterval";
-        const auto typed = parseConfig<ModbusConfig>(config, { { "byteOrder", kModbusByteOrderInvalid.view() }, { "registers", registersInvalid }, { "packet", "Modbus 配置的 packet 必须是对象" }, { "readInterval", readInterval }, { "pollInterval", pollInterval } }, registersInvalid);
+        const auto typed = parseConfig<ModbusConfig>(config, { { "byteOrder", kModbusByteOrderInvalid.view() }, { "registers", registersInvalid }, { "packet", "Modbus 配置的 packet 必须是对象" }, { "pollInterval", pollInterval } }, registersInvalid);
         if (complete && !typed.get<"byteOrder">()) {
             fail(kModbusByteOrderInvalid);
         }
         const auto& registers = typed.get<"registers">();
         if (complete && !registers) {
             fail(registersInvalid);
-        }
-        if (!numberValid(typed.get<"readInterval">(), kReadInterval)) {
-            fail(readInterval);
         }
         if (const auto& packet = typed.get<"packet">()) {
             if (!numberValid(packet->get<"mergeGap">(), kModbusMergeGap)) {

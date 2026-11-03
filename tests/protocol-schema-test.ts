@@ -1,29 +1,228 @@
 import { expect, test } from 'bun:test';
 
 import {
+    buildDeviceTypeBasicConfig,
     defaultConfig,
+    getDeviceTypeBasicFormValues,
     getModbusDeviceTypeFormValues,
     getS7DeviceTypeFormValues,
+    getSl651DeviceTypeFormValues,
     numberOrDefault,
 } from '../web/pages/protocol/protocol.service';
 import {
+    compileMqttTemplate,
+    deviceTypeBasicSchema,
     dlt645PointCreateSchema,
     industrialConfigSchema,
+    mqttConfigSchema,
+    mqttTemplateDraft,
     parseProtocolImport,
     protocolCreateSchema,
+    protocolUpdateSchema,
 } from '../web/pages/protocol/protocol.schema';
+import {
+    CONFIG_PROTOCOL_TYPES,
+    DEVICE_TYPE_BASIC_CAPABILITIES,
+    DEVICE_TYPE_BASIC_DEFAULTS,
+    type ProtocolType,
+} from '../web/pages/protocol/protocol.types';
 import { derivedPointSchema } from '../web/utils/derived_point';
+import { orderPoints } from '../web/utils/point_order';
+
+const mqttPointId = '00000000-0000-7000-8000-000000000001';
+const protocolConfigs: Record<ProtocolType, Record<string, unknown>> = {
+    Modbus: { byteOrder: 'BIG_ENDIAN', registers: [] },
+    S7: { plcModel: 'S7-1200', connection: {}, areas: [] },
+    MC: { connection: {}, points: [] },
+    FINS: { connection: {}, points: [] },
+    DLT645: { connection: {}, points: [] },
+    SL651: { responseMode: 'M1', funcs: [] },
+    ExternalIO: { points: [] },
+    MQTT: {
+        identityProperty: 'serial',
+        parameters: [{ name: 'serial', dataType: 'STRING' }],
+        topic: 'devices/+/telemetry',
+        identitySource: 'topic',
+        topicDeviceSegment: 1,
+        qos: 1,
+        points: [{ id: mqttPointId, name: '温度', field: '/t', dataType: 'DOUBLE' }],
+    },
+};
+const createWith = (protocol: ProtocolType, basics: Record<string, unknown>, remark?: string) =>
+    protocolCreateSchema.safeParse({
+        name: `${protocol} 类型`,
+        protocol,
+        ...(remark === undefined ? {} : { remark }),
+        config: { ...protocolConfigs[protocol], storagePolicy: 'report', ...basics },
+    });
+
+test('基础设置默认值单一来源，新增取默认、编辑缺省回填默认、显式值保留', () => {
+    expect(DEVICE_TYPE_BASIC_DEFAULTS).toEqual({
+        readInterval: 300,
+        commandFastReadDuration: 60,
+        commandFastReadInterval: 1,
+        storagePolicy: 'report',
+        storageIntervalSeconds: 0,
+    });
+    for (const protocol of CONFIG_PROTOCOL_TYPES) {
+        const { readInterval, commandFastRead } = DEVICE_TYPE_BASIC_CAPABILITIES[protocol];
+        const created = getDeviceTypeBasicFormValues(protocol);
+        expect(created).toEqual({
+            name: '',
+            enabled: true,
+            remark: '',
+            ...(readInterval ? { readInterval: 300 } : {}),
+            ...(commandFastRead ? { commandFastReadDuration: 60, commandFastReadInterval: 1 } : {}),
+            storagePolicy: 'report',
+            storageIntervalSeconds: 0,
+        });
+        const item = { id: 'id', name: 'n', protocol, enabled: false, remark: 'r' };
+        expect(getDeviceTypeBasicFormValues(protocol, { ...item, config: {} })).toEqual({
+            ...created,
+            name: 'n',
+            enabled: false,
+            remark: 'r',
+        });
+        const edited = getDeviceTypeBasicFormValues(protocol, {
+            ...item,
+            config: {
+                readInterval: 10,
+                commandFastReadDuration: 0,
+                commandFastReadInterval: 5,
+                storagePolicy: 'change',
+                storageIntervalSeconds: 600,
+            },
+        });
+        expect(edited.storagePolicy).toBe('change');
+        expect(edited.storageIntervalSeconds).toBe(600);
+        expect(edited.readInterval).toBe(readInterval ? 10 : undefined);
+        expect(edited.commandFastReadDuration).toBe(commandFastRead ? 0 : undefined);
+        // 保存只写入协议支持的字段，不写顶层字段与已退役的 storageInterval。
+        expect(Object.keys(buildDeviceTypeBasicConfig(protocol, edited)).sort()).toEqual(
+            [
+                ...(readInterval ? ['readInterval'] : []),
+                ...(commandFastRead ? ['commandFastReadDuration', 'commandFastReadInterval'] : []),
+                'storagePolicy',
+                'storageIntervalSeconds',
+            ].sort()
+        );
+    }
+    expect(getSl651DeviceTypeFormValues().storageIntervalSeconds).toBe(0);
+    expect(getModbusDeviceTypeFormValues().storageIntervalSeconds).toBe(0);
+    expect(getS7DeviceTypeFormValues().name).toBe('');
+    expect(defaultConfig().storageIntervalSeconds).toBe(0);
+});
+
+test('每种协议的基础设置校验一致：整数范围、存储策略枚举、存储间隔与退役字段', () => {
+    for (const protocol of CONFIG_PROTOCOL_TYPES) {
+        const { readInterval, commandFastRead } = DEVICE_TYPE_BASIC_CAPABILITIES[protocol];
+        const accepts = (basics: Record<string, unknown>) =>
+            expect(createWith(protocol, basics).success).toBe(true);
+        const rejects = (basics: Record<string, unknown>) =>
+            expect(createWith(protocol, basics).success).toBe(false);
+        accepts({});
+        accepts({ storagePolicy: 'change' });
+        for (const storageIntervalSeconds of [0, 1, 300, 86400]) accepts({ storageIntervalSeconds });
+        for (const storageIntervalSeconds of [-1, 86401, 1.5, '60', null])
+            rejects({ storageIntervalSeconds });
+        for (const storagePolicy of ['interval', '', undefined]) rejects({ storagePolicy });
+        rejects({ storageInterval: 60 });
+        expect(deviceTypeBasicSchema(protocol).safeParse({ storageIntervalSeconds: 0 }).success).toBe(
+            false
+        );
+        if (readInterval) {
+            for (const value of [1, 300, 3600]) accepts({ readInterval: value });
+            for (const value of [0, 3601, 2.5, '300']) rejects({ readInterval: value });
+        }
+        if (commandFastRead) {
+            for (const value of [0, 60, 3600]) accepts({ commandFastReadDuration: value });
+            for (const value of [-1, 3601, 0.5]) rejects({ commandFastReadDuration: value });
+            for (const value of [1, 61, 3600]) accepts({ commandFastReadInterval: value });
+            for (const value of [0, 3601, 1.5]) rejects({ commandFastReadInterval: value });
+        }
+        expect(createWith(protocol, {}, 'x'.repeat(500)).success).toBe(true);
+        expect(createWith(protocol, {}, 'x'.repeat(501)).success).toBe(false);
+    }
+});
+
+test('局部更新只校验出现的基础设置字段', () => {
+    expect(protocolUpdateSchema.safeParse({ config: { registers: [] } }).success).toBe(true);
+    expect(protocolUpdateSchema.safeParse({ config: { storageIntervalSeconds: 86400 } }).success)
+        .toBe(true);
+    for (const config of [
+        { storageIntervalSeconds: 86401 },
+        { storagePolicy: 'always' },
+        { readInterval: 0 },
+        { commandFastReadInterval: 1.5 },
+        { storageInterval: 1 },
+    ])
+        expect(protocolUpdateSchema.safeParse({ config }).success).toBe(false);
+    expect(protocolUpdateSchema.safeParse({ remark: 'x'.repeat(501) }).success).toBe(false);
+});
+
+test('MQTT 模板编辑保留存储间隔', () => {
+    expect(
+        mqttConfigSchema.parse({
+            ...protocolConfigs.MQTT,
+            storagePolicy: 'change',
+            storageIntervalSeconds: 120,
+        }).storageIntervalSeconds
+    ).toBe(120);
+    const compiled = compileMqttTemplate({
+        identityProperty: 'serial',
+        parameters: [{ name: 'serial', dataType: 'STRING' }],
+        topic: 'devices/{param:serial}/telemetry',
+        reportTemplate: '{"device":"$param:serial","time":"$time","t":"$point:温度"}',
+        qos: 1,
+        storagePolicy: 'change',
+        storageIntervalSeconds: 120,
+        timeFormat: 'unix_ms',
+        points: [{ id: mqttPointId, name: '温度', field: '', dataType: 'DOUBLE' }],
+    });
+    expect(compiled.storagePolicy).toBe('change');
+    expect(compiled.storageIntervalSeconds).toBe(120);
+    const draft = mqttTemplateDraft(compiled);
+    expect(draft.storageIntervalSeconds).toBe(120);
+    expect(compileMqttTemplate(draft).storageIntervalSeconds).toBe(120);
+});
+
+test('MQTT 属性表格编辑不改变主页面顺序，新增属性追加到末尾且保留分组', () => {
+    const ids = ['00000000-0000-7000-8000-00000000000a', '00000000-0000-7000-8000-00000000000b'];
+    const added = '00000000-0000-7000-8000-00000000000c';
+    const compiled = compileMqttTemplate({
+        identityProperty: 'serial',
+        parameters: [{ name: 'serial', dataType: 'STRING' }],
+        topic: 'devices/{param:serial}/telemetry',
+        reportTemplate: '{"device":"$param:serial","a":"$point:a","b":"$point:b"}',
+        qos: 1,
+        storagePolicy: 'report',
+        pointOrder: [ids[1], ids[0]],
+        points: [
+            { id: ids[0], name: 'a', group: '车间', field: '', dataType: 'DOUBLE' },
+            { id: ids[1], name: 'b', group: '车间', field: '', dataType: 'DOUBLE' },
+            { id: added, name: 'c', field: '', dataType: 'DOUBLE' },
+        ],
+    });
+    expect(compiled.pointOrder).toEqual([ids[1], ids[0]]);
+    expect(compiled.points.map((point) => point.group)).toEqual(['车间', '车间', undefined]);
+    expect(orderPoints(compiled.points, compiled.pointOrder).map((point) => point.id)).toEqual([
+        ids[1],
+        ids[0],
+        added,
+    ]);
+});
 
 test('外部 IO 与采集协议平级，校验点位类型、单位和唯一标识', () => {
     const point = { id: '00000000-0000-4000-8000-000000000001', name: '电流', kind: 'AI', channel: 'AI0', unit: 'uA' };
-    const input = { name: '外部 IO', protocol: 'ExternalIO', config: { points: [point] } };
+    const input = { name: '外部 IO', protocol: 'ExternalIO', config: { storagePolicy: 'report', points: [point] } };
+    const withPoints = (points: unknown[]) => ({ ...input, config: { ...input.config, points } });
     expect(protocolCreateSchema.safeParse(input).success).toBe(true);
-    expect(protocolCreateSchema.safeParse({ ...input, config: { points: [point, point] } }).success).toBe(false);
-    expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, channel: 'di0' }] } }).success).toBe(false);
-    expect(protocolCreateSchema.safeParse({ ...input, config: { points: [point, { ...point, id: '00000000-0000-4000-8000-000000000002' }] } }).success).toBe(false);
-    expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, unit: 'mA' }] } }).success).toBe(true);
-    expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, unit: 'A' }] } }).success).toBe(false);
-    expect(protocolCreateSchema.safeParse({ ...input, config: { points: [{ ...point, kind: 'DO' }] } }).success).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([point, point])).success).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, channel: 'di0' }])).success).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([point, { ...point, id: '00000000-0000-4000-8000-000000000002' }])).success).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, unit: 'mA' }])).success).toBe(true);
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, unit: 'A' }])).success).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, kind: 'DO' }])).success).toBe(false);
 });
 
 test('工业协议解析、导入和电表新增点位保留可选分组', () => {
@@ -62,11 +261,11 @@ test('外部 IO 导入保留分组，缺省和空字符串兼容且拒绝非字�
             channel: 'di0',
             ...(group === undefined ? {} : { group }),
         };
-        const input = { name: '外部 IO', protocol: 'ExternalIO', config: { points: [point] } };
+        const input = { name: '外部 IO', protocol: 'ExternalIO', config: { storagePolicy: 'report', points: [point] } };
         expect(parseProtocolImport(JSON.stringify([input]), 'ExternalIO')[0].config.points)
             .toEqual([point]);
         expect(protocolCreateSchema.safeParse({
-            ...input, config: { points: [{ ...point, group: 42 }] },
+            ...input, config: { ...input.config, points: [{ ...point, group: 42 }] },
         }).success).toBe(false);
     }
 });
@@ -214,6 +413,7 @@ test('派生值分组保存后重开和协议导入保留，清空返回未分�
                 name: '派生值分组',
                 protocol: 'ExternalIO',
                 config: {
+                    storagePolicy: 'report',
                     points: [{
                         id: point.inputs[0].pointId,
                         name: '原始压力',

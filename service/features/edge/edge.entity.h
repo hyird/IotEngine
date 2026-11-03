@@ -63,7 +63,8 @@ RUVIA_DB_ENTITY(EdgeNodeEntity, "edge_node", RUVIA_DB_COLUMN(id, std::pmr::strin
 
 namespace service::edge::metadata {
 
-// Redis Hash 以设备 ID 为动态字段，值为五个长度前缀字段的记录。
+// Redis Hash 以设备 ID 为动态字段，值为长度前缀字段的记录；storageIntervalSeconds 为末尾追加字段，
+// 升级前写入的五字段记录按 0（不限）解码。
 // Ruvia Redis ORM 的固定字段与键前缀不能表达此现有映射；整节点替换
 // 仍由 service 中的 DEL/HSET 原子 Lua 执行，避免部分目录可见。
 struct Device final {
@@ -72,6 +73,7 @@ struct Device final {
     std::string protocol;
     std::string storagePolicy{ "report" };
     std::int64_t onlineWindowMs{ 300000 };
+    std::int64_t storageIntervalSeconds{ 0 };
 };
 
 using NodeSnapshot = std::unordered_map<std::string, Device>;
@@ -91,6 +93,7 @@ inline std::string encode(const Device& device) {
     appendField(output, device.protocol);
     appendField(output, device.storagePolicy);
     appendField(output, std::to_string(device.onlineWindowMs));
+    appendField(output, std::to_string(device.storageIntervalSeconds));
     return output;
 }
 
@@ -131,15 +134,20 @@ inline std::optional<Device> decode(std::string_view value) {
     const auto protocol = takeField(value, offset);
     const auto storagePolicy = takeField(value, offset);
     const auto onlineWindowMs = takeField(value, offset);
-    if (!linkId || !deviceCode || !protocol || !storagePolicy || !onlineWindowMs ||
-        offset != value.size()) {
+    if (!linkId || !deviceCode || !protocol || !storagePolicy || !onlineWindowMs) {
         return std::nullopt;
+    }
+    std::optional<std::int64_t> storageInterval = 0;
+    if (offset != value.size()) {
+        const auto field = takeField(value, offset);
+        storageInterval = field ? integer(*field) : std::nullopt;
     }
     const auto online = integer(*onlineWindowMs);
-    if (!validStoragePolicy(*storagePolicy) || !online || *online < 1000) {
+    if (offset != value.size() || !validStoragePolicy(*storagePolicy) || !online || *online < 1000 || !storageInterval ||
+        *storageInterval < 0 || *storageInterval > service::message::kStorageIntervalSecondsMaximum) {
         return std::nullopt;
     }
-    return Device{ std::string(*linkId), std::string(*deviceCode), std::string(*protocol), std::string(*storagePolicy), *online };
+    return Device{ std::string(*linkId), std::string(*deviceCode), std::string(*protocol), std::string(*storagePolicy), *online, *storageInterval };
 }
 
 // Replaces one node hash atomically so readers never observe a partial catalog.

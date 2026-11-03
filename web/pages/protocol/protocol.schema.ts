@@ -4,16 +4,67 @@ import { normalizeGroupName } from '@/utils/group_key';
 import { formatJson, type JsonValue as MqttJson, parseJson } from '@/utils/json';
 import {
     CONFIG_PROTOCOL_TYPES,
+    DEVICE_TYPE_BASIC_CAPABILITIES,
+    DEVICE_TYPE_BASIC_LIMITS,
+    DEVICE_TYPE_NAME_MAX_LENGTH,
+    DEVICE_TYPE_REMARK_MAX_LENGTH,
     type Modbus,
     type MqttConfig,
     type MqttPoint,
     type MqttTemplateDraft,
+    type ProtocolType,
+    STORAGE_POLICIES,
 } from './protocol.types';
 export const protocolIdSchema = z.uuid({ error: 'id 必须是 UUID' });
 export const protocolTypeSchema = z.enum(CONFIG_PROTOCOL_TYPES);
 
-const externalIoConfigSchema = z
-    .object({
+const basicSeconds = (label: string, { min, max }: { min: number; max: number }) => {
+    const range = `${label}须为 ${min}–${max} 的整数秒`;
+    return z.number({ error: range }).int(range).min(min, range).max(max, range);
+};
+/** 基础设置片段：存储策略与存储间隔，全部协议共用。 */
+const deviceTypeStorageBasicsSchema = z.object({
+    storagePolicy: z.enum(STORAGE_POLICIES, { error: '存储策略须为 report 或 change' }),
+    storageIntervalSeconds: basicSeconds(
+        '存储间隔',
+        DEVICE_TYPE_BASIC_LIMITS.storageIntervalSeconds
+    ).optional(),
+    storageInterval: z
+        .never({ error: '配置不允许 storageInterval，请使用 storageIntervalSeconds' })
+        .optional(),
+});
+/** 基础设置片段：增加采集间隔（ExternalIO）。 */
+const deviceTypeReportBasicsSchema = deviceTypeStorageBasicsSchema.extend({
+    readInterval: basicSeconds('采集间隔', DEVICE_TYPE_BASIC_LIMITS.readInterval).optional(),
+});
+/** 基础设置片段：增加写入后快读（Modbus、S7、MC、FINS、DLT645）。 */
+const deviceTypePollingBasicsSchema = deviceTypeReportBasicsSchema.extend({
+    commandFastReadDuration: basicSeconds(
+        '写入后快读时长',
+        DEVICE_TYPE_BASIC_LIMITS.commandFastReadDuration
+    ).optional(),
+    commandFastReadInterval: basicSeconds(
+        '快读间隔',
+        DEVICE_TYPE_BASIC_LIMITS.commandFastReadInterval
+    ).optional(),
+});
+/** 按协议能力选择基础设置片段；各协议 config schema 均由此片段扩展。 */
+export function deviceTypeBasicSchema(protocol: ProtocolType) {
+    const { readInterval, commandFastRead } = DEVICE_TYPE_BASIC_CAPABILITIES[protocol];
+    if (commandFastRead) return deviceTypePollingBasicsSchema;
+    return readInterval ? deviceTypeReportBasicsSchema : deviceTypeStorageBasicsSchema;
+}
+const configIssues = (result: z.ZodSafeParseResult<unknown>) =>
+    result.success
+        ? []
+        : result.error.issues.map((issue) => ({
+              code: 'custom' as const,
+              path: ['config', ...issue.path],
+              message: issue.message,
+          }));
+
+const externalIoConfigSchema = deviceTypeReportBasicsSchema
+    .extend({
         edgeNodeModel: z.string().min(1, '请选择边缘节点型号').max(128).optional(),
         points: z
             .array(
@@ -275,8 +326,8 @@ const mqttJsonInput = (value: unknown) => {
         return value;
     }
 };
-export const mqttConfigSchema = z
-    .object({
+export const mqttConfigSchema = deviceTypeStorageBasicsSchema
+    .extend({
         identityProperty: z.string().min(1).max(100),
         reports: z
             .array(
@@ -307,7 +358,6 @@ export const mqttConfigSchema = z
             .optional(),
         pointOrder: z.array(z.uuid()).optional(),
         pointVisibility: z.record(z.string(), z.boolean()).optional(),
-        storagePolicy: z.enum(['report', 'change']),
         topic: mqttTopicSchema,
         recordsPath: mqttPathSchema.optional(),
         deviceCodeField: mqttPathSchema.optional(),
@@ -820,6 +870,9 @@ function compileMqttReport(draft: MqttTemplateDraft): MqttConfig {
         identityProperty: draft.identityProperty,
         topic: draft.topic,
         storagePolicy: draft.storagePolicy,
+        ...(draft.storageIntervalSeconds !== undefined
+            ? { storageIntervalSeconds: draft.storageIntervalSeconds }
+            : {}),
         qos: draft.qos,
         payloadFormat: 'json',
         identitySource: markers ? 'bound' : report.deviceCodeField ? 'payload' : 'bound',
@@ -1043,6 +1096,9 @@ export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
         reportTemplate,
         qos: config.qos,
         storagePolicy: config.storagePolicy,
+        ...(config.storageIntervalSeconds !== undefined
+            ? { storageIntervalSeconds: config.storageIntervalSeconds }
+            : {}),
         ...(config.timeFormat ? { timeFormat: config.timeFormat } : {}),
         ...(config.commandTopic ? { commandTopic: config.commandTopic } : {}),
         ...(config.commandTemplate ? { commandTemplate: config.commandTemplate } : {}),
@@ -1139,12 +1195,8 @@ export function industrialConfigSchema(protocol: 'MC' | 'FINS' | 'DLT645') {
                         .regex(/^(?:[\da-fA-F]{8})?$/)
                         .optional(),
                 });
-    return z
-        .object({
-            storagePolicy: z.enum(['report', 'change']),
-            readInterval: integer(3600, 1),
-            commandFastReadDuration: integer(3600),
-            commandFastReadInterval: integer(3600, 1),
+    return deviceTypePollingBasicsSchema
+        .extend({
             connection,
             points: z
                 .array(
@@ -1393,49 +1445,41 @@ function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 const baseSchema = z.object({
-    name: z.string().trim().min(1, '请输入配置名称').max(64, '配置名称最多64个字符'),
+    name: z
+        .string()
+        .trim()
+        .min(1, '请输入配置名称')
+        .max(DEVICE_TYPE_NAME_MAX_LENGTH, `配置名称最多${DEVICE_TYPE_NAME_MAX_LENGTH}个字符`),
     enabled: z.boolean().optional(),
     config: configSchema,
-    remark: z.string().optional(),
+    remark: z
+        .string()
+        .max(DEVICE_TYPE_REMARK_MAX_LENGTH, `备注最多${DEVICE_TYPE_REMARK_MAX_LENGTH}个字符`)
+        .optional(),
 });
 export const protocolCreateSchema = baseSchema
     .extend({ protocol: protocolTypeSchema })
     .superRefine((value, context) => {
-        const config = value.config;
-        if (value.protocol === 'ExternalIO') {
-            const result = externalIoConfigSchema.safeParse(config);
-            if (!result.success)
-                for (const issue of result.error.issues)
-                    context.addIssue({
-                        code: 'custom',
-                        path: ['config', ...issue.path],
-                        message: issue.message,
-                    });
+        const { config, protocol } = value;
+        if (
+            protocol === 'ExternalIO' ||
+            protocol === 'MQTT' ||
+            protocol === 'MC' ||
+            protocol === 'FINS' ||
+            protocol === 'DLT645'
+        ) {
+            const result =
+                protocol === 'ExternalIO'
+                    ? externalIoConfigSchema.safeParse(config)
+                    : protocol === 'MQTT'
+                      ? mqttConfigSchema.safeParse(config)
+                      : industrialConfigSchema(protocol).safeParse(config);
+            for (const issue of configIssues(result)) context.addIssue(issue);
             return;
         }
-        if (value.protocol === 'MQTT') {
-            const result = mqttConfigSchema.safeParse(config);
-            if (!result.success)
-                for (const issue of result.error.issues)
-                    context.addIssue({
-                        code: 'custom',
-                        path: ['config', ...issue.path],
-                        message: issue.message,
-                    });
-            return;
-        }
-        if (value.protocol === 'MC' || value.protocol === 'FINS' || value.protocol === 'DLT645') {
-            const result = industrialConfigSchema(value.protocol).safeParse(config);
-            if (!result.success)
-                for (const issue of result.error.issues)
-                    context.addIssue({
-                        code: 'custom',
-                        path: ['config', ...issue.path],
-                        message: issue.message,
-                    });
-            return;
-        }
-        if (value.protocol === 'Modbus') {
+        for (const issue of configIssues(deviceTypeBasicSchema(protocol).safeParse(config)))
+            context.addIssue(issue);
+        if (protocol === 'Modbus') {
             if (
                 ![
                     'BIG_ENDIAN',
@@ -1462,7 +1506,7 @@ export const protocolCreateSchema = baseSchema
                     path: ['config', 'packet'],
                     message: '组包配置必须是对象',
                 });
-        } else if (value.protocol === 'SL651') {
+        } else if (protocol === 'SL651') {
             if (!['M1', 'M2', 'M3', 'M4'].includes(String(config.responseMode ?? '')))
                 context.addIssue({
                     code: 'custom',
@@ -1534,7 +1578,14 @@ export const protocolCreateSchema = baseSchema
             }
         }
     });
-export const protocolUpdateSchema = baseSchema.partial();
+// PATCH 不携带协议且允许局部 config：只校验出现的基础设置字段。
+export const protocolUpdateSchema = baseSchema.partial().superRefine((value, context) => {
+    if (value.config === undefined) return;
+    for (const issue of configIssues(
+        deviceTypePollingBasicsSchema.partial().safeParse(value.config)
+    ))
+        context.addIssue(issue);
+});
 
 export function parseProtocolImport(text: string, protocol: z.infer<typeof protocolTypeSchema>) {
     let rawItems: unknown;

@@ -149,6 +149,7 @@ inline std::string signature(const RuntimeSnapshot& snapshot) {
         text(device.calculationConfig);
         text(device.parameters);
         text(device.storagePolicy);
+        integer(device.storageIntervalSeconds);
         integer(device.commandFastReadDuration);
         integer(device.commandFastReadInterval);
         number(device.elements.size());
@@ -433,6 +434,7 @@ inline DeviceDefinition device(const std::vector<message::StreamField>& fields) 
     if (result.storagePolicy != "report" && result.storagePolicy != "change") {
         throw std::runtime_error("invalid runtime storage policy");
     }
+    result.storageIntervalSeconds = integerInRange(fields, "storage_interval_seconds", 0, message::kStorageIntervalSecondsMaximum, 0);
     result.commandFastReadDuration = integer(fields, "command_fast_read_duration", 60);
     result.commandFastReadInterval = integer(fields, "command_fast_read_interval", 1);
     return result;
@@ -612,6 +614,7 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
               { "calculation_config", device.calculationConfig },
               { "parameters", device.parameters },
               { "storage_policy", device.storagePolicy },
+              { "storage_interval_seconds", std::to_string(device.storageIntervalSeconds) },
               { "command_fast_read_duration", std::to_string(device.commandFastReadDuration) },
               { "command_fast_read_interval", std::to_string(device.commandFastReadInterval) } }
         );
@@ -1329,6 +1332,7 @@ class CollectorDerivedService final {
         parsed.connectionId = connectionId;
         parsed.observedAtMs = parsed.occurredAtMs = message::utcNowMilliseconds();
         parsed.storagePolicy = device.storagePolicy;
+        parsed.storageIntervalSeconds = device.storageIntervalSeconds;
         parsed.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
         parsed.source = "derived";
         parsed.valuesJson = "{\"values\":{}}";

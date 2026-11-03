@@ -456,6 +456,16 @@ inline std::int64_t onlineWindowMilliseconds(std::string_view value, std::int64_
     return seconds * 1000;
 }
 
+// 运行投影的存储间隔：缺省或无效为 0（不限），协议校验与数据库约束保证合法值。
+inline std::int64_t storageIntervalSeconds(std::string_view value) noexcept {
+    return std::clamp<std::int64_t>(integer(value).value_or(0), 0, service::message::kStorageIntervalSecondsMaximum);
+}
+
+inline std::int64_t storageIntervalSeconds(const ruvia::json_value& config) {
+    const auto value = config.get<ruvia::int64>("storageIntervalSeconds");
+    return value ? std::clamp<std::int64_t>(value->value_, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
+}
+
 // Device metadata of every approved or pending node, or of one node when `nodeId` is set.
 template <typename Database>
 auto catalogQuery(Database&& database, std::optional<std::string_view> nodeId) {
@@ -470,6 +480,7 @@ auto catalogQuery(Database&& database, std::optional<std::string_view> nodeId) {
     const auto modelConfig = column<ModelRow, "config">(query, "p");
     auto queryBuilder = database.template repository<Node>().query_builder("n");
     queryBuilder.select({ { "value0", query.cast(column<Node, "id">(query, "n"), ruvia::db_data_type::text) }, { "value1", query.cast(column<DeviceRow, "id">(query, "d"), ruvia::db_data_type::text) }, { "value2", query.cast(column<DeviceRow, "link_id">(query, "d"), ruvia::db_data_type::text) }, { "value3", config::detail::jsonText(query, protocolParams, "device_code") }, { "value4", column<ModelRow, "protocol">(query, "p") }, { "value6", config::detail::textDefault(query, config::detail::jsonText(query, modelConfig, "storagePolicy"), "report") }, { "value7", config::detail::textDefault(query, config::detail::jsonText(query, protocolParams, "online_timeout"), "300") } }).template join<LinkRow>(ruvia::db_join_type::left, "l", query.binary(query.binary(column<LinkRow, "edge_node_id">(query, "l"), Op::equal, column<Node, "id">(query, "n")), Op::and_value, query.binary(query.binary(column<LinkRow, "execution">(query, "l"), Op::equal, query.value(std::string_view{ "edge" })), Op::and_value, query.unary(ruvia::db_unary_operator::is_null, column<LinkRow, "deleted_at">(query, "l"))))).template join<DeviceRow>(ruvia::db_join_type::left, "d", query.binary(query.binary(column<DeviceRow, "link_id">(query, "d"), Op::equal, column<LinkRow, "id">(query, "l")), Op::and_value, query.unary(ruvia::db_unary_operator::is_null, column<DeviceRow, "deleted_at">(query, "d")))).template join<ModelRow>(ruvia::db_join_type::left, "p", query.binary(query.binary(column<ModelRow, "device_id">(query, "p"), Op::equal, column<DeviceRow, "id">(query, "d")), Op::and_value, query.unary(ruvia::db_unary_operator::is_null, column<ModelRow, "deleted_at">(query, "p"))));
+    queryBuilder.add_select({ { "value8", config::detail::textDefault(query, config::detail::jsonText(query, modelConfig, "storageIntervalSeconds"), "0") } });
     if (nodeId) {
         queryBuilder.where(query.binary(column<Node, "id">(query, "n"), Op::equal, query.cast(query.value(*nodeId), ruvia::db_data_type::uuid)));
     }
@@ -488,7 +499,7 @@ ruvia::task<Catalog> loadCatalogFromDatabase(Context& context, std::optional<std
         }
         snapshot.emplace(
             std::string(row[1].value().value_or(std::string_view{})),
-            Device{ std::string(row[2].value().value_or(std::string_view{})), std::string(row[3].value().value_or(std::string_view{})), std::string(row[4].value().value_or(std::string_view{})), std::string(row[5].value().value_or(std::string_view{})), onlineWindowMilliseconds(row[6].value().value_or(std::string_view{})) }
+            Device{ std::string(row[2].value().value_or(std::string_view{})), std::string(row[3].value().value_or(std::string_view{})), std::string(row[4].value().value_or(std::string_view{})), std::string(row[5].value().value_or(std::string_view{})), onlineWindowMilliseconds(row[6].value().value_or(std::string_view{})), storageIntervalSeconds(row[7].value().value_or(std::string_view{})) }
         );
     }
     co_return catalog;
@@ -1120,7 +1131,7 @@ class ConfigService final {
             if (!policy || (policy->view() != "report" && policy->view() != "change") || protocol.empty()) {
                 throw std::runtime_error("invalid snapshot device policy");
             }
-            result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->view()), metadata::onlineWindowMilliseconds(std::to_string(device.online_timeout_sec())) });
+            result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->view()), metadata::onlineWindowMilliseconds(std::to_string(device.online_timeout_sec())), metadata::storageIntervalSeconds(config) });
         }
         return result;
     }

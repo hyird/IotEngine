@@ -133,7 +133,7 @@ function configuration(protocol: Protocol, explicit: boolean) {
     // IDs and addresses both descend while source array order remains intact.
     const ids = Array.from({ length: 3 }, () => crypto.randomUUID()).sort().reverse();
     const points = ids.slice(0, 2).map((id, index) => ({ id, name: `${protocol} ${index} \"quote\", ] \\ slash`, unit: 'V' }));
-    const common = explicit ? { readInterval: 17, commandFastReadDuration: 23, commandFastReadInterval: 2, storagePolicy: 'report' } : { storagePolicy: 'report' };
+    const common = explicit ? { readInterval: 17, commandFastReadDuration: 23, commandFastReadInterval: 2, storagePolicy: 'report', storageIntervalSeconds: 45 } : { storagePolicy: 'report' };
     let config: Json;
     switch (protocol) {
         case 'Modbus':
@@ -264,6 +264,7 @@ async function assertCollector(version: string, present: (fixture: Fixture) => b
         assert.equal(row.model_id, fixture.model);
         assert.equal(row.command_fast_read_duration, String(fixture.config.commandFastReadDuration ?? 60));
         assert.equal(row.command_fast_read_interval, String(fixture.config.commandFastReadInterval ?? 1));
+        assert.equal(row.storage_interval_seconds, String(fixture.config.storageIntervalSeconds ?? 0));
         assert.deepEqual(JSON.parse(row.calculation_config), fixture.config, 'runtime config text must remain original JSON');
         const expected = elements(fixture);
         assert.deepEqual(await list(`${key}:elements`), expected.map(value => value.key), `${fixture.protocol}: Collector reordered the source array or collapsed a response ID`);

@@ -1019,7 +1019,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             return;
         }
         ProtocolAction action{ .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = item.device->id, .deviceCode = item.device->code, .publicationToken = id ? ++publicationId_ : 0 };
-        action.parsed = { .rawPacketIds = { message.messageId }, .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = occurredAt, .observedAtMs = message.time, .storagePolicy = item.device->storagePolicy, .onlineWindowMs = item.device->onlineTimeout * 1000, .valuesJson = "{\"function_code\":\"PUBLISH\",\"values\":" + values + '}', .rawPayloads = { message.frame } };
+        action.parsed = { .rawPacketIds = { message.messageId }, .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = occurredAt, .observedAtMs = message.time, .storagePolicy = item.device->storagePolicy, .storageIntervalSeconds = item.device->storageIntervalSeconds, .onlineWindowMs = item.device->onlineTimeout * 1000, .valuesJson = "{\"function_code\":\"PUBLISH\",\"values\":" + values + '}', .rawPayloads = { message.frame } };
         action.parsed.acquisitionId = acquisitionIdentity(connectionId_, ++acquisitionSequence_);
         if (id) {
             publications_.emplace(action.publicationToken, id);

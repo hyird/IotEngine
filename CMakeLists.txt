@@ -628,6 +628,7 @@ foreach(test_name
         rpc-receipt-integration
         system-http-integration
         system-orm-integration
+        storage-interval-integration
         telemetry-consumers-integration
         vpn-desktop-integration)
     iot_engine_add_integration("${test_name}" FIXTURE api)
@@ -701,6 +702,9 @@ iot_engine_add_integration(edge-io-management-migration-integration
     FIXTURE migration MIGRATION_FAILURE "already exists")
 
 iot_engine_add_integration(external-io-migration-integration
+    FIXTURE migration MIGRATION_FAILURE "already exists")
+
+iot_engine_add_integration(storage-interval-migration-integration
     FIXTURE migration MIGRATION_FAILURE "already exists")
 
 iot_engine_add_integration_fixture(storage-policy MANAGED)

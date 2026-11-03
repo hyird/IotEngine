@@ -285,6 +285,9 @@ struct EgressPacket {
     std::string acquisitionId;
 };
 
+// 协议配置 storageIntervalSeconds 的上限（秒）；协议校验、运行投影与遥测流解码共用。
+inline constexpr std::int64_t kStorageIntervalSecondsMaximum = 86400;
+
 struct ParsedDeviceMessage {
     std::string acquisitionId;
     bool historyOnly = false;
@@ -304,6 +307,8 @@ struct ParsedDeviceMessage {
     std::int64_t occurredAtMs = 0;
     std::int64_t observedAtMs = 0;
     std::string storagePolicy = "report";
+    // 历史存储间隔（秒，0..86400）：同一设备同一存储流两条非 history_only 历史至少相隔该时长，0 不限。
+    std::int64_t storageIntervalSeconds = 0;
     std::int64_t onlineWindowMs = 300000;
     std::string source = "push";
     std::string valuesJson;
@@ -536,6 +541,7 @@ inline std::vector<StreamField> parsedFields(const ParsedDeviceMessage& message)
              { "occurred_at_ms", std::to_string(message.occurredAtMs) },
              { "observed_at_ms", std::to_string(message.observedAtMs) },
              { "storage_policy", message.storagePolicy },
+             { "storage_interval_seconds", std::to_string(message.storageIntervalSeconds) },
              { "online_window_ms", std::to_string(message.onlineWindowMs) },
              { "source", message.source },
              { "values_json", message.valuesJson },
@@ -609,6 +615,13 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     parsed.storagePolicy = std::string(require("storage_policy"));
     if (parsed.storagePolicy != "report" && parsed.storagePolicy != "change") {
         throw std::runtime_error("Invalid parsed packet storage policy");
+    }
+    // 升级前写入流的条目没有该字段，按 0（不限）处理。
+    if (const auto interval = message.get("storage_interval_seconds"); !interval.empty()) {
+        const auto [end, error] = std::from_chars(interval.data(), interval.data() + interval.size(), parsed.storageIntervalSeconds);
+        if (error != std::errc{} || end != interval.data() + interval.size() || parsed.storageIntervalSeconds < 0 || parsed.storageIntervalSeconds > kStorageIntervalSecondsMaximum) {
+            throw std::runtime_error("Invalid parsed packet storage interval");
+        }
     }
     const auto onlineWindow = message.get("online_window_ms");
     if (!onlineWindow.empty()) {

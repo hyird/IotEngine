@@ -1010,6 +1010,8 @@ class Session final : public ProtocolSession,
             pollCycle_.observe(std::move(parsed), actions);
         else
             actions.push_back(std::move(parsed));
+        if (inflight_->phase == Phase::Readback)
+            openFastRead(actions);
         if (inflight_->phase == Phase::Readback && inflight_->boolElement) {
             const auto bit = static_cast<unsigned>(
                 std::clamp<std::int64_t>(inflight_->boolElement->startBit, 0, 7));
@@ -1221,8 +1223,7 @@ class Session final : public ProtocolSession,
         if (!device_ || device_->elements.empty() || pollDeadlineToken_ != 0)
             return;
         pollDeadlineToken_ = nextDeadlineToken_++;
-        const auto interval = std::chrono::seconds(
-            std::clamp<std::int64_t>(device_->readInterval, 1, 86400));
+        const auto interval = fastRead_.pollInterval(device_->readInterval, device_->commandFastReadInterval);
         const auto deadlineAfter =
             delay.value_or(staggeredPollDelay(device_->id, interval));
         actions.push_back({.kind = ProtocolActionKind::ScheduleDeadline,
@@ -1231,6 +1232,19 @@ class Session final : public ProtocolSession,
                            .deviceCode = device_->code,
                            .deadlineToken = pollDeadlineToken_,
                            .deadlineAfter = deadlineAfter});
+    }
+
+    // 写命令回读完成后打开快读窗口；已排定的常规轮询按快读间隔重新排定，正在进行的轮询结束后自然按快读间隔排定。
+    void openFastRead(std::vector<ProtocolAction>& actions) {
+        fastRead_.open(device_->commandFastReadDuration);
+        if (!fastRead_.active() || pollDeadlineToken_ == 0) {
+            return;
+        }
+        actions.push_back({.kind = ProtocolActionKind::CancelDeadline,
+                           .connectionId = connectionId_,
+                           .deadlineToken = pollDeadlineToken_});
+        pollDeadlineToken_ = 0;
+        schedulePoll(actions);
     }
 
     [[nodiscard]] static bool probeModeEquals(const DeviceDefinition& device,
@@ -1532,6 +1546,7 @@ class Session final : public ProtocolSession,
         message.occurredAtMs = input.receivedAtMs;
         message.observedAtMs = input.receivedAtMs;
         message.storagePolicy = device.storagePolicy;
+        message.storageIntervalSeconds = device.storageIntervalSeconds;
         message.onlineWindowMs =
             std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
         message.source = "query";
@@ -1624,6 +1639,7 @@ class Session final : public ProtocolSession,
     std::map<std::string, const DeviceDefinition*, std::less<>> devicesByCode_;
     std::map<std::string, DeviceQueues, std::less<>> queues_;
     AcquisitionCycle pollCycle_;
+    FastReadWindow fastRead_;
     std::string sessionAcquisitionId_;
     mutable std::uint64_t nextPacketSequence_ = 0;
     const DeviceDefinition* device_ = nullptr;
