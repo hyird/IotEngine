@@ -90,9 +90,13 @@ export function useProtocolExpressionTest() {
 /** 用服务端表达式解析器校验公式语法与变量绑定，失败时抛出服务端给出的原因。 */
 export async function validateProtocolExpression(
     expression: string,
-    aliases: readonly string[]
+    aliases: readonly string[],
+    signal?: AbortSignal
 ): Promise<void> {
-    await api.validateExpression({ expression, variables: [...new Set(aliases.filter(Boolean))] });
+    await api.validateExpression(
+        { expression, variables: [...new Set(aliases.filter(Boolean))] },
+        signal
+    );
 }
 
 export function protocolPointOptions(item: Protocol.Item): { value: string; label: string }[] {

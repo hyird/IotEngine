@@ -72,7 +72,11 @@ interface DerivedPointsEditorProps {
     onSave: (points: DerivedPointValue[]) => Promise<unknown>;
     validatePoint: (point: DerivedPointValue) => DerivedPointValidation;
     /** 校验公式语法与变量绑定，无效时抛出带原因的错误。 */
-    validateExpression: (expression: string, aliases: string[]) => Promise<void>;
+    validateExpression: (
+        expression: string,
+        aliases: string[],
+        signal?: AbortSignal
+    ) => Promise<void>;
     testExpression: (request: DerivedPointTestRequest) => Promise<DerivedPointTestResult>;
 }
 
@@ -180,19 +184,57 @@ export function DerivedPointsEditor({
             },
         },
     ];
-    const aliases = (inputs ?? [])
-        .map((input) => input?.alias)
-        .filter((alias): alias is string => Boolean(alias));
-    const aliasKey = aliases.join('\u0000');
-    const formulaVariables = useMemo(() => (aliasKey ? aliasKey.split('\u0000') : []), [aliasKey]);
-    const validateFormula = (expression: string) =>
-        validateExpression(expression, formulaVariables);
     const options = [
         ...sourceOptions,
         ...points
             .filter((point) => point.id !== currentId)
             .map((point) => ({ value: point.id, label: `${point.name}（派生）` })),
     ];
+    const variableEntries = Array.from(
+        new Map(
+            (inputs ?? [])
+                .filter((input) => Boolean(input?.alias))
+                .map((input) => {
+                    const point = options.find((option) => option.value === input.pointId);
+                    return [input.alias, point ? `输入点位：${point.label}` : '未选择输入点位'];
+                })
+        )
+    );
+    const variableKey = JSON.stringify(variableEntries);
+    const formulaVariables = useMemo(
+        () =>
+            (JSON.parse(variableKey) as [string, string][]).map(([name, description]) => ({
+                name,
+                description,
+            })),
+        [variableKey]
+    );
+    const validateFormula = (expression: string, signal: AbortSignal) =>
+        validateExpression(
+            expression,
+            formulaVariables.map((variable) => variable.name),
+            signal
+        );
+    const testFormula =
+        (part: 'expression' | 'condition') =>
+        async (expression: string, samples: DerivedPointTestRequest['inputs']) => {
+            const values: DerivedPointValue = form.getFieldsValue(true);
+            const whole = part === 'expression';
+            const result = await testExpression({
+                expression,
+                inputs: samples,
+                unit: whole ? (values.unit ?? '') : '',
+                unitRules:
+                    whole && values.unitMode === 'conditional' ? (values.unitRules ?? []) : [],
+            });
+            return {
+                value:
+                    !whole || values.valueType === 'boolean'
+                        ? String(result.value !== 0)
+                        : String(result.value),
+                unit: result.unit,
+            };
+        };
     const groupOptions = useMemo(
         () =>
             Array.from(
@@ -365,7 +407,7 @@ export function DerivedPointsEditor({
                         label="计算公式"
                         dependencies={['inputs']}
                         validateTrigger="onBlur"
-                        extra="支持 + - * / %、比较、&& || ! 和 if(条件, 真值, 假值)、min、max、abs、sqrt、round，输入时可补全变量与函数。例如 if(x > 10, x * 2, 0)。"
+                        extra="支持 + - * / %、比较、&& || ! 和 if(条件, 真值, 假值)、min、max、abs、sqrt、round，输入时可补全变量与函数，“展开编辑器”可查看说明、插入函数并试算。例如 if(x > 10, x * 2, 0)。"
                         rules={expressionRules}
                     >
                         <FormulaEditor
@@ -373,6 +415,7 @@ export function DerivedPointsEditor({
                             variables={formulaVariables}
                             disabled={!editable || saving}
                             validate={validateFormula}
+                            test={testFormula('expression')}
                         />
                     </Form.Item>
                 ) : (
@@ -456,6 +499,7 @@ export function DerivedPointsEditor({
                                                             singleLine
                                                             disabled={!editable || saving}
                                                             validate={validateFormula}
+                                                            test={testFormula('condition')}
                                                         />
                                                     </Form.Item>
                                                     <Form.Item

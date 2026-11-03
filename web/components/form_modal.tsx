@@ -14,7 +14,7 @@ const modalContainerStyle: CSSProperties = {
 const FORM_MODAL_WIDTH = 720;
 
 export function FormModal(props: ModalProps) {
-    const { styles, centered = true, ...rest } = props;
+    const { styles, centered = true, width = FORM_MODAL_WIDTH, ...rest } = props;
     const customStyles = typeof styles === 'function' ? undefined : styles;
     const { token } = theme.useToken();
     const modalBodyStyle: CSSProperties = {
@@ -42,7 +42,7 @@ export function FormModal(props: ModalProps) {
         <Modal
             {...rest}
             centered={centered}
-            width={FORM_MODAL_WIDTH}
+            width={width}
             styles={
                 {
                     ...customStyles,

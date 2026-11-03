@@ -53,8 +53,8 @@ export const testExpression = (data: ExpressionTestRequest) =>
         _silent: true,
     });
 
-export const validateExpression = (data: ExpressionValidateRequest) =>
-    request.post<void>('/v1/protocol/configs/validate-expression', data, { _silent: true });
+export const validateExpression = (data: ExpressionValidateRequest, signal?: AbortSignal) =>
+    request.post<void>('/v1/protocol/configs/validate-expression', data, { _silent: true, signal });
 
 export const previewMqtt = (data: MqttPreviewRequest) =>
     request.post<MqttPreviewResult>('/v1/protocol/configs/preview-mqtt', data, { _silent: true });

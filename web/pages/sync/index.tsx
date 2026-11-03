@@ -18,7 +18,7 @@ import {
     Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
 import { PageContainer } from '@/components/page_container';
@@ -63,7 +63,7 @@ const DEFAULT_RULE_VALUES: Partial<Sync.RuleDto> = {
     status: 'enabled',
 };
 const EXPRESSION_HELP =
-    'x 为源点位当前值；支持 + - * / %、比较运算、&& || !、if(条件, 值1, 值2)、min、max、abs、sqrt、round，输入时可补全。结果先按上下限截断，再按目标点位数据类型转换。';
+    'x 为源点位当前值；支持 + - * / %、比较运算、&& || !、if(条件, 值1, 值2)、min、max、abs、sqrt、round，输入时可补全，“展开编辑器”可查看函数说明并试算。结果先按上下限截断，再按目标点位数据类型转换。';
 const LIMIT_HELP = '可选；公式结果超出时截断为该值再写入，列表标记“已限幅”。留空表示不限。';
 const DEADBAND_HELP = '源值为数值时，与上次同步值的差值超过死区才写入；0 表示任意变化都写入。';
 
@@ -111,57 +111,6 @@ function renderPointOption(option: { label?: unknown; data: { point?: Sync.Point
     );
 }
 
-/** 测试值预览：用与后台相同的求值器计算 x 的公式结果（不含上下限与类型转换）。 */
-function FormulaPreview({ expression }: { expression?: string }) {
-    const [sample, setSample] = useState<number | null>(null);
-    const test = useProtocolExpressionTest();
-    const { run: schedule, cancel } = useDebounceFn((formula: string, value: number) => {
-        test.mutate({
-            expression: formula,
-            inputs: [{ alias: 'x', value }],
-            unit: '',
-            unitRules: [],
-        });
-    }, 300);
-    const formula = expression?.trim() || 'x';
-    const { reset } = test;
-    useEffect(() => {
-        if (sample === null) {
-            cancel();
-            reset();
-            return;
-        }
-        schedule(formula, sample);
-    }, [formula, sample, schedule, cancel, reset]);
-    return (
-        <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
-            <label htmlFor="sync-formula-sample" className="text-slate-500">
-                测试值 x =
-            </label>
-            <InputNumber
-                id="sync-formula-sample"
-                value={sample}
-                onChange={(value) => setSample(typeof value === 'number' ? value : null)}
-                className="w-40"
-                placeholder="输入源值"
-            />
-            <span aria-live="polite">
-                {sample === null ? (
-                    <Typography.Text type="secondary">输入测试值预览公式结果</Typography.Text>
-                ) : test.isPending ? (
-                    <Typography.Text type="secondary">计算中…</Typography.Text>
-                ) : test.isError ? (
-                    <Typography.Text type="danger">{test.error.message}</Typography.Text>
-                ) : test.data ? (
-                    <Typography.Text>
-                        公式结果：<Typography.Text code>{String(test.data.value)}</Typography.Text>
-                    </Typography.Text>
-                ) : null}
-            </span>
-        </div>
-    );
-}
-
 function SyncRuleModal({
     open,
     editing,
@@ -176,7 +125,9 @@ function SyncRuleModal({
     const save = useSyncRuleSave();
     const sourceDeviceId = Form.useWatch('source_device_id', form);
     const targetDeviceId = Form.useWatch('target_device_id', form);
-    const expression = Form.useWatch('expression', form);
+    const sourcePointId = Form.useWatch('source_point_id', form);
+    const targetPointId = Form.useWatch('target_point_id', form);
+    const expressionTest = useProtocolExpressionTest();
     const { data: devices = [], isLoading: devicesLoading } = useDeviceOptions({ enabled: open });
     const { data: sourcePoints = [], isFetching: sourcePointsLoading } = useSyncPoints(
         sourceDeviceId,
@@ -209,6 +160,24 @@ function SyncRuleModal({
         savedTarget
     );
 
+    const sourcePoint = sourcePoints.find((point) => point.id === sourcePointId);
+    const targetPoint = targetPoints.find((point) => point.id === targetPointId);
+    const formulaVariables = SYNC_FORMULA_VARIABLES.map((name) => ({
+        name,
+        description: sourcePoint
+            ? `源点位：${sourcePoint.name} · ${sourcePoint.data_type}${sourcePoint.unit ? ` · ${sourcePoint.unit}` : ''}`
+            : '源点位当前值',
+    }));
+    const testFormula = async (formula: string, inputs: { alias: string; value: number }[]) => {
+        const result = await expressionTest.mutateAsync({
+            expression: formula,
+            inputs,
+            unit: '',
+            unitRules: [],
+        });
+        // 结果按目标点位写入，单位即目标点位单位（不含上下限截断与类型转换）。
+        return { value: String(result.value), unit: targetPoint?.unit ?? '' };
+    };
     const clearPointOfChangedDevice = (changed: RuleFormValues) => {
         if ('source_device_id' in changed) form.setFieldValue('source_point_id', undefined);
         if ('target_device_id' in changed) form.setFieldValue('target_point_id', undefined);
@@ -307,12 +276,12 @@ function SyncRuleModal({
                 >
                     <FormulaEditor
                         label="公式"
-                        variables={SYNC_FORMULA_VARIABLES}
+                        variables={formulaVariables}
                         placeholder="x"
                         validate={validateSyncFormula}
+                        test={testFormula}
                     />
                 </Form.Item>
-                <FormulaPreview expression={expression} />
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item label="写入下限" name="lower_limit" extra={LIMIT_HELP}>
                         <InputNumber className="w-full" placeholder="不限" />

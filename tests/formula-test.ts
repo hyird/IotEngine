@@ -1,6 +1,15 @@
 import { expect, test } from 'bun:test';
 
-import { findFormulaIssue, formulaVariables } from '../web/utils/formula';
+import {
+    FORMULA_CONSTANTS,
+    FORMULA_FUNCTIONS,
+    FORMULA_OPERATORS,
+    findFormulaIssue,
+    formulaCallAt,
+    formulaFunctionSnippet,
+    formulaOperatorRank,
+    formulaVariables,
+} from '../web/utils/formula';
 
 const issue = (text: string, variables: readonly string[] = ['x']) => findFormulaIssue(text, variables);
 
@@ -46,4 +55,47 @@ test('复杂度上限与后端一致', () => {
     expect(issue(`${'('.repeat(24)}x${')'.repeat(24)}`)).toBeNull();
     expect(issue(`${'('.repeat(25)}x${')'.repeat(25)}`)?.message).toBe('公式嵌套过深（最多 24 层）');
     expect(issue('x'.repeat(513))?.message).toBe('公式不能超过 512 个字符');
+});
+
+test('函数目录的示例与参数个数与求值器一致', () => {
+    for (const fn of FORMULA_FUNCTIONS) {
+        expect(issue(fn.example)).toBeNull();
+        const args = fn.params.map(() => 'x');
+        expect(issue(`${fn.name}(${args.join(', ')})`)).toBeNull();
+        expect(issue(`${fn.name}(${[...args, 'x'].join(', ')})`)).not.toBeNull();
+        // snippet 的占位符替换成变量后即为合法调用。
+        const template = formulaFunctionSnippet(fn);
+        expect(template.endsWith(')${}')).toBe(true);
+        expect(issue(template.replace('${}', '').replace(/\$\{[^}]+\}/g, 'x'))).toBeNull();
+    }
+    expect(FORMULA_FUNCTIONS.map((fn) => fn.name).sort()).toEqual(
+        ['abs', 'if', 'max', 'min', 'round', 'sqrt']
+    );
+    for (const constant of FORMULA_CONSTANTS) expect(issue(constant.name)).toBeNull();
+});
+
+test('运算符目录的示例均合法且按优先级排列', () => {
+    for (const operator of FORMULA_OPERATORS) expect(issue(operator.example)).toBeNull();
+    const ranks = FORMULA_OPERATORS.map(formulaOperatorRank);
+    expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+    // 目录之外的运算符被拒绝。
+    expect(issue('x ** 2')).toMatchObject({ message: '此处需要数值、变量、函数或括号' });
+    expect(issue('x === 1')).not.toBeNull();
+});
+
+test('参数提示定位最内层函数调用与当前参数', () => {
+    const at = (text: string) => {
+        const position = text.indexOf('|');
+        const call = formulaCallAt(text.replace('|', ''), position);
+        return call && { name: call.fn.name, argument: call.argument, from: call.from };
+    };
+    expect(at('if(|')).toEqual({ name: 'if', argument: 0, from: 0 });
+    expect(at('if(x > 1, |')).toEqual({ name: 'if', argument: 1, from: 0 });
+    expect(at('1 + if(x, max(x, |), 0)')).toEqual({ name: 'max', argument: 1, from: 10 });
+    expect(at('1 + if(x, max(x, 2), |0)')).toEqual({ name: 'if', argument: 2, from: 4 });
+    expect(at('if(x, (1 + 2), |')).toEqual({ name: 'if', argument: 2, from: 0 });
+    expect(at('round (|x')).toEqual({ name: 'round', argument: 0, from: 0 });
+    expect(at('(x, |')).toBeNull();
+    expect(at('foo(|')).toBeNull();
+    expect(at('max(x, 1)|')).toBeNull();
 });
