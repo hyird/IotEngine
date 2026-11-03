@@ -4,6 +4,53 @@
 
 MQTT 页面与 Modbus、S7、SL651、MC、FINS、DLT645、外部 IO 页面提供同一派生值编辑器。计算公式与条件表达式使用共享公式编辑器（补全、参数提示、错误标注与“展开编辑器”弹窗试算，用法见 `docs/data_sync.md` 的“公式编辑器”）。派生值采用独立 UUID，仅支持读取；下发原生点位时使用设备原始值。MQTT 枚举仍支持双向映射，不为派生值自动推导控制公式。
 
+## 公式与函数库
+
+派生值（计算公式与条件单位的条件表达式）和数据同步规则共用 `service/utils/expression.h` 的公式语言；前端目录 `web/utils/formula.ts` 与其逐项一致。公式最长 512 字符、最多 128 个语法节点、嵌套不超过 24 层，可以跨行书写；数值为十进制（可带指数），只引用已绑定的变量。运算符按优先级从高到低为一元 `! - +`、`* / %`、`+ -`、`< > <= >=`、`== !=`、`&&`、`||`；比较与逻辑运算得 1 或 0，`&&`、`||`、`if` 只计算需要的分支。
+
+函数分两级：级别 1 为基础函数（任何支持派生点的边缘固件都能计算），级别 2 为扩展函数库。下表“级别”列为 2 的函数、常量 `pi` 以及 `round` 的两参数形式需要级别 2。角度均为弧度。
+
+|函数|级别|结果与定义域|
+|---|---|---|
+|`if(c, a, b)`|1|`c` 非 0 取 `a`，否则取 `b`|
+|`min(a, b)`、`max(a, b)`|1|较小值、较大值|
+|`abs(a)`|1|绝对值|
+|`sqrt(a)`|1|平方根；`a < 0` 报错|
+|`round(a)`|1|四舍五入为整数，.5 远离 0|
+|`round(a, n)`|2|`round(a × 10ⁿ) ÷ 10ⁿ`，.5 远离 0；`n` 须为 0–15 的整数；`a × 10ⁿ` 的绝对值不小于 2^52 时原样返回 `a`|
+|`true`、`false`|1|1、0|
+|`pi`|2|π（双精度）|
+|`pow(a, b)`|2|`a` 的 `b` 次幂；`a = 0` 且 `b < 0`、`a < 0` 且 `b` 非整数时报错；`pow(0, 0) = 1`|
+|`exp(a)`|2|e 的 `a` 次幂|
+|`ln(a)`、`log10(a)`|2|自然对数、常用对数；`a ≤ 0` 报错|
+|`floor(a)`、`ceil(a)`、`trunc(a)`|2|向下、向上、向 0 取整|
+|`sign(a)`|2|正数 1、负数 -1、0 得 0|
+|`sin(a)`、`cos(a)`、`tan(a)`|2|正弦、余弦、正切|
+|`asin(a)`、`acos(a)`|2|结果分别在 [-π/2, π/2]、[0, π]；`a` 超出 [-1, 1] 报错|
+|`atan(a)`、`atan2(y, x)`|2|反正切；`atan2` 为点 (x, y) 的方位角，范围 [-π, π]，`atan2(0, 0) = 0`|
+|`clamp(x, lo, hi)`|2|把 `x` 限制在 [lo, hi]；`lo > hi` 报错|
+|`scale(x, inLo, inHi, outLo, outHi)`|2|`outLo + (x − inLo) × (outHi − outLo) ÷ (inHi − inLo)`，超出输入范围按比例外推、不截断；`inLo = inHi` 报错|
+|`between(x, lo, hi)`|2|`lo ≤ x ≤ hi` 得 1，否则 0（`lo > hi` 恒为 0）|
+|`bit(x, n)`|2|`x` 第 `n` 位（0 为最低位）；`n` 须为 0–52|
+|`bitand(a, b)`、`bitor(a, b)`、`bitxor(a, b)`|2|按位与、或、异或|
+|`shl(a, n)`、`shr(a, n)`|2|左移、右移 `n` 位；`shl` 结果超过 2^53−1 报错，`shr` 在 `n > 52` 时为 0|
+|`bcd2dec(x)`|2|BCD 转十进制（`0x1234` 即 4660 得 1234）；任一半字节大于 9 报错|
+|`dec2bcd(x)`|2|十进制转 BCD（1234 得 4660）；结果超过 2^53−1 报错|
+
+位运算与 BCD 函数的每个参数都必须是 0 到 2^53−1（9007199254740991）的整数，否则报错。函数名不跟括号时按变量处理，因此 `sin` 可以作为输入别名；常量名 `true`、`false`、`pi` 是保留名，派生点输入变量名使用它们时前端表单与后端保存（`16004`）都会拒绝。
+
+计算报错（上表各项定义域错误、除数为 0、`sqrt` 负数）以及任何非有限结果（溢出、NaN）与原有 `sqrt(-1)` 处理相同：派生值本次结果质量为 `invalid`，不猜测单位；数据同步规则本次不写入并把原因记为 `FAILED`；试算接口返回 `16004` 与原因。数据同步写入值的类型转换规则不变，超出目标类型范围仍拒写。
+
+### 边缘计算的公式函数级别
+
+Collector 链路的派生值与数据同步规则由平台计算，可使用全部函数。边缘链路设备的派生点（设备型号、外部 IO 方案与设备级派生点）随配置下发到 EdgeNode 由固件计算（原文采集与外部 IO 由平台补算的同一批派生点也同样下发），受节点固件级别限制，按节点能力放行并在不满足时拒绝（fail closed），不降级、不跳过：
+
+- 能力上报：`CapabilityReport.derived_function_level = 13`（`uint32`）为固件实现的公式函数级别。已部署的 `0.3.44` 等旧固件不发送该字段（值为 0），在 `supports_derived_points = 10` 为真时视为级别 1；`supports_derived_points` 为假时级别为 0（不支持派生点）。只新增字段，已有字段编号和语义不变。平台把生效级别写入 `edge_node.capability.derivedFunctionLevel`，无需数据库迁移；平台升级前保存、尚无该键的节点记录按 `capability.derivedPoints` 推断（真为 1）。
+- 保存校验：新建、修改设备（包括切换设备型号、外部 IO 方案、设备级派生点、改变边缘连接或从 Collector 链路迁到边缘链路）在同一事务提交前复核设备全部派生点，超出所在节点级别时返回 `18002`（400）；修改设备型号或外部 IO 方案时复核引用它的全部边缘设备，超出级别返回 `16004`（400），节点完全不支持派生点仍为 `16009`（409）。消息指出设备、节点、派生点、所需函数与级别，并提示升级该节点固件。
+- 下发复核：配置构建再次按节点当前级别检查（固件降级、重新上报能力后同样生效）；不满足时整份配置被拒绝，原因写入节点配置状态，手动同步返回 `17012`。
+- 接口：`POST /v1/protocol/configs/validate-expression` 返回 `{requiredFunctionLevel}`，`test-expression` 结果增加 `requiredFunctionLevel`（含单位条件）；派生值编辑器据此及本地目录把级别 2 函数标注为“需新版边缘固件”，数据同步编辑器不标注。
+- 固件实现须与上表逐项一致（含 `round(a, n)` 的计算方式、整数参数范围与报错条件），才能上报级别 2。固件源码不在本仓库，平台只验证协议字段与门控行为。部署时先升级平台，再刷写支持级别 2 的固件；固件回退到旧版本前，先把该节点设备的派生点改回基础函数。
+
 ## 配置卡片与排序
 
 Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分组小卡片布局：左侧为设备类型卡片，右侧按分组区块展示点位小卡片（名称、地址、标签、备注及编辑 / 删除），宽屏多列、窄屏单列。派生值不再单独成区，与原生点位放在同一分组中，以紫色“派生值”标签区分，分组标题显示数量与派生值个数。SL651 以功能码为原生卡片，卡片内的请求 / 应答要素继续按要素自身分组展示与排序。字典、条件单位、MQTT 属性及消息草稿同样使用小卡片；数据解析预览仍使用表格。
@@ -84,3 +131,5 @@ Collector 内部版本化 Redis 快照的 `:devices`、`:elements` 从 Set 改�
 `tests/native-points-migration-integration.ts` 在事务临时表中验证 UUID 保留、表达式、小数舍入、MQTT 模板、重复转换、数据库约束及失败保护；`tests/mqtt-integration.ts` 验证原始 MQTT 采集值、派生值入库、原始控制值及设备回执。两者由 `ctest -L integration` 运行（见 `docs/build.md`）。原生解码和协议帧继续由 CTest 覆盖。
 
 `device-model-projection` CTest 验证七协议的缺省/null/显式值、精确整数 token、数组顺序、SL651 空函数与响应、完整实时点位、六协议 Protobuf 字段和同 revision SHA；`device-model-projection-integration` 通过真实 HTTP、PostgreSQL、Redis、SSE 和模拟节点 WebSocket 验证七协议配置投影、停用设备/模型/链路、模型修改和同 revision 断线重放。集成测试会区分接口允许的配置与 SQL 导入的历史缺省形状，不放宽管理 API 校验。运行方式为 `ctest --test-dir build -R device-model-projection --output-on-failure`（需 `docs/build.md` 中的本地测试数据库和 Redis）。
+
+公式函数库由 `expression` CTest 覆盖每个函数的取值、边界、定义域错误、参数个数与级别计算；`device-model-projection` 验证下发按节点级别拒绝；`tests/protocol-http-integration.ts` 对前端目录的每个示例、参数个数与级别调用 `validate-expression` / `test-expression` 比对；`tests/derived-function-level-integration.ts` 以模拟节点验证旧固件拒绝保存、级别 2 节点保存并下发、设备迁移与模型修改被拒、固件降级后拒绝下发；`tests/derived-points-integration.ts` 与 `tests/data-sync-integration.ts` 验证 Collector 链路和数据同步使用扩展函数的计算结果。

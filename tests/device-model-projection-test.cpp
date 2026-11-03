@@ -182,7 +182,7 @@ void testMqtt() {
     std::vector<pb::ConfigItem> items;
     bool rejected = false;
     try {
-        service::edge::ConfigService::appendConfiguredDevices(items, { model }, false);
+        service::edge::ConfigService::appendConfiguredDevices(items, { model }, 0);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -241,7 +241,7 @@ void testDisabledExternalIoProjection() {
         }
         const auto projectItems = [&] {
             std::vector<pb::ConfigItem> items;
-            service::edge::ConfigService::appendConfiguredDevices(items, { model }, true, true);
+            service::edge::ConfigService::appendConfiguredDevices(items, { model }, 1, true);
             return items;
         };
         const auto count = [](const auto& items, auto kind) {
@@ -262,6 +262,44 @@ void testDisabledExternalIoProjection() {
         const auto restored = projectItems();
         require(count(restored, pb::CONFIG_ITEM_EXTERNAL_IO) == 1 && count(restored, pb::CONFIG_ITEM_DERIVED_POINT) == 1, "re-enabled external IO and derived points must be restored");
     }
+}
+
+void testDerivedFunctionLevel() {
+    DeviceModel model;
+    model.device.protocol = "Modbus";
+    configureIdentity(model, 0);
+    service::common::DerivedPoint derived;
+    derived.id = "00000000-0000-4000-8000-000000000201";
+    derived.name = "scaled";
+    derived.kind = "expression";
+    derived.expression = "round(scale(x, 4, 20, 0, 100), 2)";
+    derived.valueType = "number";
+    derived.inputs.emplace_back("x", "00000000-0000-4000-8000-000000000202");
+    model.derivedPoints.push_back(derived);
+    const auto rejection = [&](unsigned level) {
+        std::vector<pb::ConfigItem> items;
+        try {
+            service::edge::ConfigService::appendConfiguredDevices(items, { model }, level);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string{};
+    };
+    require(rejection(0).find("尚不支持派生点") != std::string::npos, "firmware without derived points must be rejected");
+    const auto basic = rejection(1);
+    require(basic.find("scaled") != std::string::npos && basic.find("scale") != std::string::npos && basic.find("round(a, n)") != std::string::npos && basic.find("级别 2") != std::string::npos, "level 1 firmware must reject a level 2 formula naming the point and functions: " + basic);
+    std::vector<pb::ConfigItem> items;
+    service::edge::ConfigService::appendConfiguredDevices(items, { model }, 2);
+    const auto item = std::ranges::find_if(items, [](const auto& value) {
+        return value.kind() == pb::CONFIG_ITEM_DERIVED_POINT;
+    });
+    require(item != items.end() && item->derived_point().expression() == derived.expression, "level 2 firmware must receive the extended formula unchanged");
+    model.derivedPoints.front().expression = "round(x) + if(x > 1, x, 0)";
+    model.derivedPoints.front().unitRules = { { "between(x, 0, 1)", "low" } };
+    require(rejection(1).find("between") != std::string::npos, "unit conditions must count toward the function level");
+    model.derivedPoints.front().unitRules.clear();
+    require(rejection(1).empty(), "basic formulas must still reach level 1 firmware");
+    require(service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})")) == 1 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})")) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse("{}")) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})")) == 2 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})")) == 0, "capability level decoding changed");
 }
 
 void testNumericPointValues() {
@@ -484,7 +522,7 @@ std::string digest(std::string_view bytes) {
 
 std::vector<pb::ConfigItem> append(const std::vector<DeviceModel>& models) {
     std::vector<pb::ConfigItem> result;
-    service::edge::ConfigService::appendConfiguredDevices(result, models, false);
+    service::edge::ConfigService::appendConfiguredDevices(result, models, 0);
     return result;
 }
 
@@ -979,6 +1017,7 @@ int main() {
         testSl651(models.back());
         testMqtt();
         testDisabledExternalIoProjection();
+        testDerivedFunctionLevel();
         testNumericPointValues();
         testRealtimeReadModel();
         testEdgeProjectionAndDigest(models);

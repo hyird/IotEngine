@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -14,10 +16,11 @@
 #include <ruvia/web/model.h>
 
 #include "service/common/uuid.h"
+#include "service/utils/expression.h"
 
 namespace service::common {
 
-// 派生点配置契约：结构解码与依赖排序，不含字段业务校验（由写入方 protocol 模块负责）。
+// 派生点配置契约：结构解码、依赖排序与 EdgeNode 公式函数级别，不含字段业务校验（由写入方 protocol 模块负责）。
 struct DerivedPoint {
     struct UnitRule {
         std::string condition;
@@ -141,6 +144,50 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
         points.push_back(std::move(point));
     }
     return points;
+}
+
+// EdgeNode 计算派生点的公式函数级别：能力上报写入 edge_node.capability.derivedFunctionLevel；
+// 该键缺失的历史记录按 derivedPoints=true 视为级别 1。0 表示固件不支持派生点。
+inline unsigned derivedFunctionLevel(const ruvia::json_value& capability) {
+    if (const auto level = capability.get<ruvia::int64>("derivedFunctionLevel")) {
+        return level->value_ > 0 ? static_cast<unsigned>((std::min)(level->value_, std::int64_t{ 1024 })) : 0U;
+    }
+    const auto supported = capability.get<ruvia::bool_value>("derivedPoints");
+    return supported && static_cast<bool>(*supported) ? service::utils::Expression::kBasicFunctionLevel : 0U;
+}
+
+// 派生点公式与单位条件超出 EdgeNode 公式函数级别时的原因（指出派生点、所需函数与级别）；
+// 可以计算时为空。level 为 0 时固件不支持任何派生点。
+inline std::optional<std::string> derivedFunctionGap(const DerivedPoint& point, unsigned level) {
+    if (level == 0) {
+        return "固件尚不支持派生点";
+    }
+    unsigned required = service::utils::Expression::kBasicFunctionLevel;
+    std::vector<std::string_view> functions;
+    const auto collect = [&](std::string_view text) {
+        const service::utils::Expression expression(text);
+        required = (std::max)(required, expression.requiredFunctionLevel());
+        for (const auto name : expression.functionsAbove(level)) {
+            if (std::find(functions.begin(), functions.end(), name) == functions.end()) {
+                functions.push_back(name);
+            }
+        }
+    };
+    if (point.kind == "expression") {
+        collect(point.expression);
+    }
+    for (const auto& rule : point.unitRules) {
+        collect(rule.condition);
+    }
+    if (required <= level) {
+        return std::nullopt;
+    }
+    std::string names;
+    for (const auto name : functions) {
+        names += names.empty() ? "" : "、";
+        names += name;
+    }
+    return "派生点「" + point.name + "」使用的 " + names + " 需要公式函数级别 " + std::to_string(required) + "，固件仅支持级别 " + std::to_string(level);
 }
 
 // 按依赖拓扑排序；设备级配置可引用其他来源的采集点和派生点。

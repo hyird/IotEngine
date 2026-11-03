@@ -109,6 +109,22 @@ test('派生值结构校验把缺失公式、重复变量、窗口输入和单�
     expect(
         issuePaths({ ...point, inputs: [point.inputs[0], { ...point.inputs[0] }] })
     ).toEqual([['inputs']]);
+    // 公式常量名（true/false/pi）是保留名，不能作为输入变量名；函数名不跟括号时仍可作为变量。
+    for (const alias of ['true', 'false', 'pi'])
+        expect(issuePaths({ ...point, inputs: [{ ...point.inputs[0], alias }] })).toContainEqual([
+            'inputs',
+            0,
+            'alias',
+        ]);
+    expect(
+        derivedPointSchema.safeParse({
+            ...point,
+            expression: 'sin * 2',
+            unitMode: 'fixed',
+            unitRules: [],
+            inputs: [{ ...point.inputs[0], alias: 'sin' }],
+        }).success
+    ).toBe(true);
     expect(issuePaths({ ...point, unitRules: [] })).toEqual([['unitRules']]);
     expect(
         issuePaths({ ...point, kind: 'average', expression: undefined, windowSeconds: 60 })

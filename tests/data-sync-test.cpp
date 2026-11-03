@@ -242,6 +242,22 @@ void testLimits() {
     require(text.value == "RUN" && !text.clamped, "limits were applied to text");
 }
 
+// 同步规则由平台计算，可使用全部函数；定义域错误本次不写并给出原因。
+void testExtendedFunctions() {
+    using service::sync::sourceValueFromText;
+    require(convert("dec2bcd(x)", sourceValueFromText("1234"), "UINT16") == "4660", "dec2bcd result changed");
+    require(convert("round(scale(x, 4, 20, 0, 100), 1)", sourceValueFromText("12.34"), "DOUBLE") == "52.1", "scale/round result changed");
+    require(convert("bit(x, 3) + shl(bitand(x, 3), 4)", sourceValueFromText("11"), "INT16") == "49", "bit operations result changed");
+    require(rejected([] {
+                return write("bcd2dec(x)", sourceValueFromText("26"), element("INT16"));
+            }).starts_with("公式计算失败："),
+            "BCD domain error must fail the write with its reason");
+    require(rejected([] {
+                return write("ln(x)", sourceValueFromText("0"), element("DOUBLE"));
+            }).starts_with("公式计算失败："),
+            "logarithm domain error must fail the write with its reason");
+}
+
 void testIdentity() {
     using service::sync::idempotencyKey;
     const auto key = idempotencyKey("rule", "1", "message");
@@ -282,6 +298,7 @@ int main() {
         testConversion();
         testLimits();
         testIdentity();
+        testExtendedFunctions();
         testCycles();
         std::cout << "data sync rules passed\n";
         return 0;

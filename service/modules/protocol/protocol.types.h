@@ -29,9 +29,12 @@ inline constexpr auto kDefaultPageSize = RUVIA_DEFAULT(10){};
 RUVIA_MODEL(ExpressionTestInput, RUVIA_REQUIRED_FIELD(alias, ruvia::string, RUVIA_MIN(1, "变量名不能为空"), RUVIA_MAX(32, "变量名过长")), RUVIA_REQUIRED_FIELD(value, ruvia::double_value));
 RUVIA_MODEL(ExpressionTestUnitRule, RUVIA_REQUIRED_FIELD(condition, ruvia::string, RUVIA_MIN(1, "单位条件不能为空"), RUVIA_MAX(512, "单位条件过长")), RUVIA_REQUIRED_FIELD(unit, ruvia::string, RUVIA_MAX(32, "单位过长")));
 RUVIA_MODEL(ExpressionTestBody, RUVIA_REQUIRED_FIELD(expression, ruvia::string, RUVIA_MIN(1, "公式不能为空"), RUVIA_MAX(512, "公式过长")), RUVIA_REQUIRED_FIELD(inputs, ruvia::array<ExpressionTestInput>, RUVIA_MAX(16, "最多 16 个变量")), RUVIA_REQUIRED_FIELD(unit, ruvia::string, RUVIA_MAX(32, "单位过长")), RUVIA_REQUIRED_FIELD(unitRules, ruvia::array<ExpressionTestUnitRule>, RUVIA_MAX(8, "最多 8 条单位条件")));
-RUVIA_MODEL(ExpressionTestResult, RUVIA_REQUIRED_FIELD(value, ruvia::double_value), RUVIA_REQUIRED_FIELD(unit, ruvia::string), RUVIA_REQUIRED_FIELD(matchedRule, ruvia::int64));
+// requiredFunctionLevel：公式（含单位条件）所需的公式函数级别，1 为基础函数，2 为扩展函数库（边缘派生点需节点固件支持）。
+RUVIA_MODEL(ExpressionTestResult, RUVIA_REQUIRED_FIELD(value, ruvia::double_value), RUVIA_REQUIRED_FIELD(unit, ruvia::string), RUVIA_REQUIRED_FIELD(matchedRule, ruvia::int64), RUVIA_REQUIRED_FIELD(requiredFunctionLevel, ruvia::int64));
 RUVIA_MODEL(ExpressionTestResponse, RUVIA_REQUIRED_FIELD(code, ruvia::int64), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(data, ExpressionTestResult));
 RUVIA_MODEL(ExpressionValidateBody, RUVIA_REQUIRED_FIELD(expression, ruvia::string, RUVIA_MIN(1, "公式不能为空"), RUVIA_MAX(512, "公式过长")), RUVIA_REQUIRED_FIELD(variables, ruvia::array<ruvia::string>, RUVIA_MAX(16, "最多 16 个变量")));
+RUVIA_MODEL(ExpressionValidateResult, RUVIA_REQUIRED_FIELD(requiredFunctionLevel, ruvia::int64));
+RUVIA_MODEL(ExpressionValidateResponse, RUVIA_REQUIRED_FIELD(code, ruvia::int64), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(data, ExpressionValidateResult));
 
 // 协议配置数字 token 按 PostgreSQL numeric 语义精确判断：指数形式先规范化（1e3 即 1000），
 // 再按十进制比较，不经 double 舍入。Ruvia 整数/浮点字段无法表达此语义，故这些字段保留 JSON token。

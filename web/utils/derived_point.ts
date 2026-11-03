@@ -1,5 +1,9 @@
 import { z } from 'zod';
+import { FORMULA_CONSTANTS } from '@/utils/formula';
 import { normalizeGroupName } from '@/utils/group_key';
+
+/** 公式常量名为保留名，不能作为输入变量名（否则会被当作常量）。 */
+const RESERVED_NAMES = FORMULA_CONSTANTS.map((constant) => constant.name);
 
 export const derivedPointSchema = z
     .object({
@@ -28,8 +32,8 @@ export const derivedPointSchema = z
                         .string()
                         .regex(/^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/)
                         .refine(
-                            (value) => value !== 'true' && value !== 'false',
-                            '变量名不能使用 true 或 false'
+                            (value) => !RESERVED_NAMES.includes(value),
+                            `变量名不能使用公式保留名 ${RESERVED_NAMES.join('、')}`
                         ),
                     pointId: z.uuid(),
                 })

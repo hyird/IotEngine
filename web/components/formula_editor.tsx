@@ -26,6 +26,8 @@ interface FormulaEditorProps {
     test?: FormulaTest;
     /** Form.Item 注入的字段 id，供标签关联。 */
     id?: string;
+    /** 派生值编辑器：标注需新版边缘固件的扩展函数；数据同步等平台计算不标注。 */
+    edgeFirmwareNotice?: boolean;
 }
 
 /** 表单内嵌公式编辑器：代码编辑器 + 状态条上的“展开编辑器”弹窗。作为 AntD Form.Item 的受控子组件使用。 */
@@ -41,6 +43,7 @@ export function FormulaEditor({
     validate,
     test,
     id,
+    edgeFirmwareNotice = false,
 }: FormulaEditorProps) {
     const invalid = Form.Item.useStatus().status === 'error';
     const [session, setSession] = useState(0);
@@ -59,6 +62,7 @@ export function FormulaEditor({
                 id={id}
                 invalid={invalid}
                 onBlur={onBlur}
+                edgeFirmwareNotice={edgeFirmwareNotice}
                 actions={
                     <Button
                         size="small"
@@ -83,6 +87,7 @@ export function FormulaEditor({
                 singleLine={singleLine}
                 validate={validate}
                 test={test}
+                edgeFirmwareNotice={edgeFirmwareNotice}
                 onOk={(next) => {
                     setExpanded(false);
                     if (next !== value) onChange?.(next);

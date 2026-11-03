@@ -11,11 +11,14 @@ import {
 } from '@/components/formula_code_editor';
 import {
     FORMULA_CONSTANTS,
+    FORMULA_EDGE_FIRMWARE_NOTICE,
     FORMULA_FUNCTION_CATEGORIES,
     FORMULA_FUNCTIONS,
     FORMULA_OPERATORS,
+    type FormulaConstant,
     type FormulaFunction,
     type FormulaOperator,
+    formulaFunctionEdgeNotice,
     formulaFunctionSignature,
     formulaFunctionSnippet,
     formulaOperatorRank,
@@ -31,7 +34,7 @@ type CatalogItem =
     | { kind: 'function'; fn: FormulaFunction }
     | { kind: 'operator'; operator: FormulaOperator }
     | { kind: 'variable'; variable: FormulaVariable }
-    | { kind: 'constant'; name: string; description: string };
+    | { kind: 'constant'; constant: FormulaConstant };
 
 const itemKey = (item: CatalogItem) =>
     item.kind === 'function'
@@ -40,17 +43,31 @@ const itemKey = (item: CatalogItem) =>
           ? `o:${item.operator.symbol}:${item.operator.binding}`
           : item.kind === 'variable'
             ? `v:${item.variable.name}`
-            : `c:${item.name}`;
+            : `c:${item.constant.name}`;
 
-function describe(item: CatalogItem): { syntax: string; description: string; example?: string } {
+/** 派生值编辑器中扩展函数与常量的边缘固件标注；平台计算或基础函数为 undefined。 */
+function edgeNotice(item: CatalogItem, edge: boolean) {
+    if (!edge) return undefined;
+    if (item.kind === 'function') return formulaFunctionEdgeNotice(item.fn) ?? undefined;
+    if (item.kind === 'constant' && item.constant.level > 1) return FORMULA_EDGE_FIRMWARE_NOTICE;
+    return undefined;
+}
+
+function describe(
+    item: CatalogItem,
+    edge: boolean
+): { syntax: string; description: string; example?: string } {
+    const notice = edgeNotice(item, edge);
+    const suffix = notice ? `\n${notice}（边缘节点计算时需固件支持公式函数级别 2）` : '';
     switch (item.kind) {
         case 'function':
             return {
                 syntax: formulaFunctionSignature(item.fn),
-                description: [
-                    item.fn.description,
-                    ...item.fn.params.map((param) => `${param.name}：${param.description}`),
-                ].join('\n'),
+                description:
+                    [
+                        item.fn.description,
+                        ...item.fn.params.map((param) => `${param.name}：${param.description}`),
+                    ].join('\n') + suffix,
                 example: item.fn.example,
             };
         case 'operator':
@@ -68,7 +85,7 @@ function describe(item: CatalogItem): { syntax: string; description: string; exa
                 description: item.variable.description || '公式输入变量',
             };
         case 'constant':
-            return { syntax: item.name, description: item.description };
+            return { syntax: item.constant.name, description: item.constant.description + suffix };
     }
 }
 
@@ -84,7 +101,7 @@ function insertItem(view: EditorView, item: CatalogItem) {
                     : ` ${item.operator.symbol} `
                 : item.kind === 'variable'
                   ? item.variable.name
-                  : item.name;
+                  : item.constant.name;
         view.dispatch({
             changes: { from, to, insert: text },
             selection: { anchor: from + text.length },
@@ -103,6 +120,8 @@ interface FormulaEditorModalProps {
     singleLine?: boolean;
     validate?: FormulaValidate;
     test?: FormulaTest;
+    /** 派生值编辑器：目录与说明标注需新版边缘固件的扩展函数；数据同步等平台计算不标注。 */
+    edgeFirmwareNotice?: boolean;
     onOk: (value: string) => void;
     onCancel: () => void;
 }
@@ -120,6 +139,7 @@ export function FormulaEditorModal({
     singleLine,
     validate,
     test,
+    edgeFirmwareNotice = false,
     onOk,
     onCancel,
 }: FormulaEditorModalProps) {
@@ -231,9 +251,14 @@ export function FormulaEditorModal({
             label: '函数',
             children: FORMULA_FUNCTION_CATEGORIES.flatMap((category) => [
                 heading(category.label),
-                ...FORMULA_FUNCTIONS.filter((fn) => fn.category === category.key).map((fn) =>
-                    entry({ kind: 'function', fn }, formulaFunctionSignature(fn))
-                ),
+                ...FORMULA_FUNCTIONS.filter((fn) => fn.category === category.key).map((fn) => {
+                    const item: CatalogItem = { kind: 'function', fn };
+                    return entry(
+                        item,
+                        formulaFunctionSignature(fn),
+                        edgeNotice(item, edgeFirmwareNotice)
+                    );
+                }),
             ]),
         },
         {
@@ -255,9 +280,10 @@ export function FormulaEditorModal({
                     entry({ kind: 'variable', variable }, variable.name, variable.description)
                 ),
                 heading('常量'),
-                ...FORMULA_CONSTANTS.map((constant) =>
-                    entry({ kind: 'constant', ...constant }, constant.name)
-                ),
+                ...FORMULA_CONSTANTS.map((constant) => {
+                    const item: CatalogItem = { kind: 'constant', constant };
+                    return entry(item, constant.name, edgeNotice(item, edgeFirmwareNotice));
+                }),
             ],
         },
     ];
@@ -272,7 +298,7 @@ export function FormulaEditorModal({
             {children}
         </div>
     );
-    const doc = describe(selected);
+    const doc = describe(selected, edgeFirmwareNotice);
     return (
         <FormModal
             open={open}
@@ -303,6 +329,7 @@ export function FormulaEditorModal({
                         label={label}
                         singleLine={singleLine}
                         validate={validate}
+                        edgeFirmwareNotice={edgeFirmwareNotice}
                         minLines={wide ? 6 : 3}
                         autoFocus
                         onCreateEditor={(view) => {

@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 const db=new Bun.SQL(databaseUrl),redis=new Bun.RedisClient(redisUrl);
 const uuid=()=>crypto.randomUUID(), admin='00000000-0000-7000-8000-000000000002';
-const link=uuid(),target=uuid(),model=uuid(),device=uuid(),pressure=uuid(),mode=uuid(),derived=uuid(),average=uuid();
+const link=uuid(),target=uuid(),model=uuid(),device=uuid(),pressure=uuid(),mode=uuid(),derived=uuid(),average=uuid(),extended=uuid();
 const slLink=uuid(),slModel=uuid(),slDevice=uuid(),slFunc=uuid(),slFirst=uuid(),slSecond=uuid(),slDerived=uuid();
 const encode=(v:unknown)=>Buffer.from(JSON.stringify(v)).toString('base64url'), now=Math.floor(Date.now()/1000);
 const unsigned=`${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'derived-test',token_type:'access',iat:now,exp:now+3600})}`;
@@ -33,14 +33,16 @@ const latest=async()=>{
 try {
     const registers=[{id:pressure,name:'pressure',unit:'kPa',address:0},{id:mode,name:'unit mode',unit:'',address:1}].map(p=>({...p,registerType:'HOLDING_REGISTER',dataType:'UINT16',quantity:1}));
     const definition={id:derived,name:'normalized pressure',group:'计算指标',kind:'expression',valueType:'number',expression:'if(mode == 1, p / 1000, p)',inputs:[{alias:'p',pointId:pressure},{alias:'mode',pointId:mode}],unit:'kPa',unitMode:'conditional',unitRules:[{condition:'mode == 1',unit:'MPa'}],maxAgeSeconds:3,visible:true};
-    const config={storagePolicy:'report',readInterval:1,byteOrder:'BIG_ENDIAN',registers,derivedPoints:[definition,{...definition,id:average,name:'average',kind:'average',sourceAlias:'p',windowSeconds:2,unitMode:'fixed',unitRules:[],unit:'kPa',inputs:[{alias:'p',pointId:pressure}],maxAgeSeconds:10}],pointVisibility:{[pressure]:false}};
+    // Collector 链路由平台计算，扩展函数库不受边缘固件级别限制：scale(2500, 0, 3000, 0, 100) + bitand(2500, 15) = 87.333…
+    const extendedPoint={...definition,id:extended,name:'scaled percent',expression:'round(scale(p, 0, 3000, 0, 100) + bitand(p, 15), 2)',inputs:[{alias:'p',pointId:pressure}],unit:'%',unitMode:'fixed',unitRules:[],maxAgeSeconds:10};
+    const config={storagePolicy:'report',readInterval:1,byteOrder:'BIG_ENDIAN',registers,derivedPoints:[definition,{...definition,id:average,name:'average',kind:'average',sourceAlias:'p',windowSeconds:2,unitMode:'fixed',unitRules:[],unit:'kPa',inputs:[{alias:'p',pointId:pressure}],maxAgeSeconds:10},extendedPoint],pointVisibility:{[pressure]:false}};
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
     const endpoint={transport:'tcp',mode:'TCP Client',ip:'',port:0,targets:[{id:target,name:'derived fixture',ip:'127.0.0.1',port:server.port,status:'enabled'}]};
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${link},${link},'Modbus',${endpoint}::jsonb,'enabled','collector',${admin})`;
     const params={device_code:'1',target_id:target,modbus_mode:'TCP',slave_id:1};
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${device},${link},${model},${params}::jsonb,${admin})`;
     await http('PUT',`/v1/device/${device}/debug`,{enabled:true});
-    await until(async()=>{const points=await latest();return points[derived]?.value===2500 && points[derived]?.unit==='kPa' && points[average]?.value===2500;},'collector did not calculate initial derived values');
+    await until(async()=>{const points=await latest();return points[derived]?.value===2500 && points[derived]?.unit==='kPa' && points[average]?.value===2500 && points[extended]?.value===87.33;},'collector did not calculate initial derived values');
     unitMode=1;
     await until(async()=>{const points=await latest();return points[derived]?.value===2.5 && points[derived]?.unit==='MPa';},'value/unit snapshot did not change together');
     const histories=await db`SELECT data FROM device_data WHERE device_id=${device}`;

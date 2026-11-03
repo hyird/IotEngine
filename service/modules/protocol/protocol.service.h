@@ -315,6 +315,33 @@ class ProtocolService {
     }
 
   public:
+    // 边缘链路设备的派生点超出所在节点固件公式函数级别（level 0：不支持派生点）的原因。
+    struct EdgeDerivedGap {
+        unsigned level;
+        std::string message;
+    };
+
+    // 设备全部派生点（设备型号、外部 IO 方案、设备级）对所在边缘节点的第一个超出级别原因；
+    // 在设备写入后、提交前的同一事务内调用，非边缘链路设备为空。
+    static ruvia::task<std::optional<EdgeDerivedGap>> deviceEdgeDerivedGap(ruvia::db_transaction& transaction, std::pmr::memory_resource* resource, std::string_view deviceId) {
+        const auto rows = co_await edgeDerivedDevices(transaction, resource, deviceId, {});
+        for (const auto& row : rows) {
+            std::vector<service::common::DerivedPoint> points = service::common::decodeDerivedPoints(ruvia::json_value::parse(row[4].value().value_or("{}")));
+            const auto append = [&](std::optional<std::string_view> config) {
+                auto more = service::common::decodeDerivedPoints(ruvia::json_value::parse(config.value_or("{}")));
+                points.insert(points.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+            };
+            if (row[5].value() && row[5].value() != row[3].value()) {
+                append(row[6].value());
+            }
+            append(row[7].value());
+            if (auto gap = edgeDerivedGap(row, points)) {
+                co_return gap;
+            }
+        }
+        co_return std::nullopt;
+    }
+
     template <typename Database>
     static ruvia::task<void> requireExternalIoOutputs(Database& database, std::string_view nodeId, std::string_view deviceId, std::string_view schemeId, const ExternalIoConfig& model) {
         using Binding = service::device::entities::ExternalIoBindingEntity;
@@ -1016,6 +1043,9 @@ class ProtocolService {
                     service::common::fail(16004, "派生点字段无效: pointId", 400);
                 }
                 const std::string name(alias->view());
+                if (utils::Expression::reservedName(name)) {
+                    service::common::fail(16004, "派生点输入变量名不能使用公式保留名: " + name, 400);
+                }
                 const utils::Expression variable(name);
                 if (variable.variables() != std::vector<std::string>{ name } || !names.insert(name).second) {
                     service::common::fail(16004, "派生点输入绑定无效", 400);
@@ -1101,8 +1131,12 @@ class ProtocolService {
                     break;
                 }
             }
+            auto level = expression.requiredFunctionLevel();
+            for (const auto& condition : conditions) {
+                level = (std::max)(level, condition.requiredFunctionLevel());
+            }
             ExpressionTestResult result;
-            result.set<"value">(value).set<"unit">(unit).set<"matchedRule">(matched);
+            result.set<"value">(value).set<"unit">(unit).set<"matchedRule">(matched).set<"requiredFunctionLevel">(static_cast<std::int64_t>(level));
             return result;
         } catch (const std::invalid_argument& error) {
             common::fail(16004, error.what(), 400);
@@ -1111,7 +1145,7 @@ class ProtocolService {
         }
     }
 
-    static void validateExpression(const ExpressionValidateBody& body) {
+    static ExpressionValidateResult validateExpression(const ExpressionValidateBody& body) {
         try {
             const utils::Expression expression(body.get<"expression">().view());
             const auto& variables = body.get<"variables">();
@@ -1122,6 +1156,9 @@ class ProtocolService {
                     throw std::invalid_argument("未提供变量测试值：" + alias);
                 }
             }
+            ExpressionValidateResult result;
+            result.set<"requiredFunctionLevel">(static_cast<std::int64_t>(expression.requiredFunctionLevel()));
+            return result;
         } catch (const std::invalid_argument& error) {
             common::fail(16004, error.what(), 400);
         } catch (const std::domain_error& error) {
@@ -1405,7 +1442,7 @@ class ProtocolService {
                 co_await validateMqttDeviceProperties(transaction, c.pool(), id, mergedConfig);
             }
             if (validateDerivedPoints(mergedConfig)) {
-                co_await requireDerivedSupport(transaction, c.pool(), id);
+                co_await requireEdgeDerivedFunctions(transaction, c.pool(), id, mergedConfig);
             }
             if (protocol == "ExternalIO") {
                 validateConfig(protocol, mergedConfig, true);
@@ -1679,17 +1716,59 @@ class ProtocolService {
         return queryBuilder;
     }
 
-    static ruvia::task<void> requireDerivedSupport(ruvia::db_transaction& transaction, std::pmr::memory_resource* resource, std::string_view configId) {
-        const auto rows = co_await edgeNodeReferences(transaction, resource, configId).get_raw_many();
+    // 边缘链路设备及其所在节点、全部派生点来源（设备型号、外部 IO 方案、设备级）；
+    // 按 deviceId 或引用 configId（设备型号或外部 IO 方案）的设备筛选。
+    static ruvia::task<ruvia::db_rows> edgeDerivedDevices(ruvia::db_transaction& transaction, std::pmr::memory_resource* resource, std::string_view deviceId, std::string_view configId) {
+        using Device = service::device::entities::DeviceEntity;
+        using Source = service::device::entities::ExternalIoSourceEntity;
+        using Link = service::link::entities::LinkEntity;
+        using Node = service::edge_node::entities::EdgeNodeEntity;
+        using Model = entities::ProtocolConfigEntity;
+        using Op = ruvia::db_binary_operator;
+        ruvia::db_query query(resource);
+        const auto text = [&](ruvia::db_expression value) {
+            return query.cast(value, ruvia::db_data_type::text);
+        };
+        const auto uuid = [&](std::string_view value) {
+            return query.cast(query.value(value), ruvia::db_data_type::uuid);
+        };
+        auto builder = transaction.template repository<Device>().query_builder("d");
+        builder.select({ { "device", Device::column<"name">().expression(query, "d") }, { "node", query.coalesce({ query.null_if(Node::column<"name">().expression(query, "n"), query.value("")), Node::column<"imei">().expression(query, "n") }) }, { "capability", Node::column<"capability">().expression(query, "n") }, { "primary_id", text(Device::column<"protocol_config_id">().expression(query, "d")) }, { "primary_config", Model::column<"config">().expression(query, "p") }, { "io_id", text(Source::column<"protocol_config_id">().expression(query, "s")) }, { "io_config", Model::column<"config">().expression(query, "i") }, { "derived", Source::column<"derived_config">().expression(query, "s") } })
+            .template join<Link>(ruvia::db_join_type::inner, "l", query.binary(Link::column<"id">().expression(query, "l"), Op::equal, Device::column<"link_id">().expression(query, "d")))
+            .template join<Node>(ruvia::db_join_type::inner, "n", query.binary(Node::column<"id">().expression(query, "n"), Op::equal, Link::column<"edge_node_id">().expression(query, "l")))
+            .template join<Model>(ruvia::db_join_type::inner, "p", query.binary(Model::column<"id">().expression(query, "p"), Op::equal, Device::column<"protocol_config_id">().expression(query, "d")))
+            .template join<Source>(ruvia::db_join_type::left, "s", query.binary(Source::column<"device_id">().expression(query, "s"), Op::equal, Device::column<"id">().expression(query, "d")))
+            .template join<Model>(ruvia::db_join_type::left, "i", query.binary(Model::column<"id">().expression(query, "i"), Op::equal, Source::column<"protocol_config_id">().expression(query, "s")))
+            .where(query.unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().expression(query, "d")))
+            .and_where(query.binary(Link::column<"execution">().expression(query, "l"), Op::equal, query.value("edge")))
+            .and_where(query.unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">().expression(query, "l")))
+            .and_where(deviceId.empty() ? query.binary(query.binary(Device::column<"protocol_config_id">().expression(query, "d"), Op::equal, uuid(configId)), Op::or_value, query.binary(Source::column<"protocol_config_id">().expression(query, "s"), Op::equal, uuid(configId))) : query.binary(Device::column<"id">().expression(query, "d"), Op::equal, uuid(deviceId)));
+        co_return co_await builder.get_raw_many();
+    }
+
+    static std::optional<EdgeDerivedGap> edgeDerivedGap(const ruvia::db_row& row, const std::vector<service::common::DerivedPoint>& points) {
+        const auto level = service::common::derivedFunctionLevel(ruvia::json_value::parse(row[2].value().value_or("{}")));
+        for (const auto& point : points) {
+            if (const auto gap = service::common::derivedFunctionGap(point, level)) {
+                return EdgeDerivedGap{ level, "设备「" + std::string(row[0].value().value_or("")) + "」所在边缘节点「" + std::string(row[1].value().value_or("")) + "」" + *gap + "，请升级该节点固件" };
+            }
+        }
+        return std::nullopt;
+    }
+
+    // 设备型号或外部 IO 方案替换为 config 后，引用它的边缘设备所在节点必须能计算其派生点。
+    static ruvia::task<void> requireEdgeDerivedFunctions(ruvia::db_transaction& transaction, std::pmr::memory_resource* resource, std::string_view configId, const ruvia::json_value& config) {
+        const auto points = service::common::decodeDerivedPoints(config);
+        if (points.empty()) {
+            co_return;
+        }
+        const auto rows = co_await edgeDerivedDevices(transaction, resource, {}, configId);
         for (const auto& row : rows) {
-            const auto nodeId = row[0].value().value_or(std::string_view{});
-            ruvia::db_find_options nodeOptions;
-            nodeOptions.where_ = service::edge_node::entities::EdgeNodeEntity::column<"id">() == nodeId;
-            const auto node = co_await transaction.template repository<service::edge_node::entities::EdgeNodeEntity>().find_one(nodeOptions);
-            const auto capability = node ? ruvia::json_value::parse(node->template get<"capability">()) : std::optional<ruvia::json_value>{};
-            const auto supported = capability ? capability->template get<ruvia::bool_value>("derivedPoints") : std::optional<ruvia::bool_value>{};
-            if (!supported || !static_cast<bool>(*supported)) {
-                service::common::fail(16009, "关联边缘节点尚不支持派生点，请先升级固件", 409);
+            if (const auto gap = edgeDerivedGap(row, points)) {
+                if (gap->level == 0) {
+                    service::common::fail(16009, gap->message, 409);
+                }
+                service::common::fail(16004, gap->message, 400);
             }
         }
     }

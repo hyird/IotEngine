@@ -31,15 +31,19 @@ import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     FORMULA_CONSTANTS,
+    FORMULA_EDGE_FIRMWARE_NOTICE,
     FORMULA_FUNCTIONS,
     FORMULA_MAX_LENGTH,
     FORMULA_OPERATORS,
+    type FormulaConstant,
     type FormulaFunction,
     findFormulaFunction,
     findFormulaIssue,
     formulaCallAt,
+    formulaFunctionEdgeNotice,
     formulaFunctionSignature,
     formulaFunctionSnippet,
+    formulaLevel,
 } from '@/utils/formula';
 
 /** 公式可引用的变量；description 说明其对应的点位（名称、单位、类型）。 */
@@ -52,7 +56,8 @@ export interface FormulaVariable {
 export type FormulaValidate = (expression: string, signal: AbortSignal) => Promise<void>;
 
 type ValidationState =
-    | { status: 'empty' | 'checking' | 'valid' }
+    | { status: 'empty' | 'checking' }
+    | { status: 'valid'; extended: string[] }
     | { status: 'invalid'; message: string; line: number };
 
 const FUNCTION_NAMES = new Set(FORMULA_FUNCTIONS.map((item) => item.name));
@@ -102,14 +107,32 @@ function docNode(title: string, description: string, example?: string) {
     return root;
 }
 
-const functionDoc = (fn: FormulaFunction) =>
-    docNode(
+/** edge：派生值编辑器标注需新版边缘固件的扩展函数。 */
+const functionDoc = (fn: FormulaFunction, edge: boolean) => {
+    const notice = edge ? formulaFunctionEdgeNotice(fn) : null;
+    return docNode(
         formulaFunctionSignature(fn),
-        [fn.description, ...fn.params.map((param) => `${param.name}：${param.description}`)].join(
-            '\n'
-        ),
+        [
+            fn.description,
+            ...fn.params.map((param) => `${param.name}：${param.description}`),
+            ...(notice ? [`${notice}（边缘节点计算时需固件支持公式函数级别 2）`] : []),
+        ].join('\n'),
         fn.example
     );
+};
+
+const constantNotice = (constant: FormulaConstant, edge: boolean) =>
+    edge && constant.level > 1 ? FORMULA_EDGE_FIRMWARE_NOTICE : undefined;
+
+const constantDoc = (constant: FormulaConstant, edge: boolean) => {
+    const notice = constantNotice(constant, edge);
+    return docNode(
+        constant.name,
+        notice
+            ? `${constant.description}\n${notice}（边缘节点计算时需固件支持公式函数级别 2）`
+            : constant.description
+    );
+};
 
 const variableDoc = (variable: FormulaVariable) =>
     docNode(`变量 ${variable.name}`, variable.description || '公式输入变量');
@@ -118,6 +141,7 @@ function signatureNode(fn: FormulaFunction, argument: number) {
     const root = element('div', 'cm-formula-doc');
     const title = element('div', 'cm-formula-doc-title', `${fn.name}(`);
     fn.params.forEach((param, index) => {
+        if (param.optional) title.append('[');
         if (index > 0) title.append(', ');
         title.append(
             element(
@@ -126,6 +150,7 @@ function signatureNode(fn: FormulaFunction, argument: number) {
                 param.name
             )
         );
+        if (param.optional) title.append(']');
     });
     title.append(')');
     root.append(title);
@@ -134,7 +159,9 @@ function signatureNode(fn: FormulaFunction, argument: number) {
         element(
             'div',
             'cm-formula-doc-text',
-            current ? `${current.name}：${current.description}` : '参数过多'
+            current
+                ? `${current.name}${current.optional ? '（可选）' : ''}：${current.description}`
+                : '参数过多'
         )
     );
     return root;
@@ -171,7 +198,7 @@ const signatureHelp = StateField.define<{ focused: boolean; tooltip: Tooltip | n
     ],
 });
 
-function buildCompletions(variables: readonly FormulaVariable[]): Completion[] {
+function buildCompletions(variables: readonly FormulaVariable[], edge: boolean): Completion[] {
     return [
         ...variables.map((variable) => ({
             label: variable.name,
@@ -180,19 +207,23 @@ function buildCompletions(variables: readonly FormulaVariable[]): Completion[] {
             info: () => variableDoc(variable),
             boost: 2,
         })),
-        ...FORMULA_FUNCTIONS.map((fn) =>
-            snippetCompletion(formulaFunctionSnippet(fn), {
+        ...FORMULA_FUNCTIONS.map((fn) => {
+            const notice = edge ? formulaFunctionEdgeNotice(fn) : null;
+            return snippetCompletion(formulaFunctionSnippet(fn), {
                 label: fn.name,
                 type: 'function',
-                detail: formulaFunctionSignature(fn),
-                info: () => functionDoc(fn),
+                detail: notice
+                    ? `${formulaFunctionSignature(fn)} · ${notice}`
+                    : formulaFunctionSignature(fn),
+                info: () => functionDoc(fn, edge),
                 boost: 1,
-            })
-        ),
+            });
+        }),
         ...FORMULA_CONSTANTS.map((constant) => ({
             label: constant.name,
             type: 'constant',
-            info: () => docNode(constant.name, constant.description),
+            detail: constantNotice(constant, edge),
+            info: () => constantDoc(constant, edge),
         })),
     ];
 }
@@ -232,6 +263,8 @@ interface FormulaCodeEditorProps {
     onBlur?: () => void;
     /** 状态条右侧操作（如展开编辑器）。 */
     actions?: ReactNode;
+    /** 派生值编辑器：标注需新版边缘固件的扩展函数（公式函数级别 2）；平台计算的编辑器不标注。 */
+    edgeFirmwareNotice?: boolean;
 }
 
 /**
@@ -254,6 +287,7 @@ export function FormulaCodeEditor({
     onCreateEditor,
     onBlur,
     actions,
+    edgeFirmwareNotice = false,
 }: FormulaCodeEditorProps) {
     const { token } = theme.useToken();
     const [focused, setFocused] = useState(false);
@@ -266,7 +300,7 @@ export function FormulaCodeEditor({
     const extensions = useMemo(() => {
         const list = JSON.parse(variableKey) as FormulaVariable[];
         const names = list.map((variable) => variable.name);
-        const options = buildCompletions(list);
+        const options = buildCompletions(list, edgeFirmwareNotice);
         const complete = (context: CompletionContext): CompletionResult | null => {
             const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_]*/);
             if (!word && !context.explicit) return null;
@@ -285,11 +319,11 @@ export function FormulaCodeEditor({
             const variable = list.find((item) => item.name === word);
             const constant = FORMULA_CONSTANTS.find((item) => item.name === word);
             const dom = fn
-                ? functionDoc(fn)
+                ? functionDoc(fn, edgeFirmwareNotice)
                 : variable
                   ? variableDoc(variable)
                   : constant
-                    ? docNode(constant.name, constant.description)
+                    ? constantDoc(constant, edgeFirmwareNotice)
                     : null;
             if (!dom) return null;
             return { pos: line.from + start, end: line.from + end, create: () => ({ dom }) };
@@ -316,9 +350,10 @@ export function FormulaCodeEditor({
                     });
                     return [{ from, to, severity: 'error', message: issue.message }];
                 }
+                const extended = formulaLevel(text)?.extended ?? [];
                 const check = validateRef.current;
                 if (!check) {
-                    setValidation({ status: 'valid' });
+                    setValidation({ status: 'valid', extended });
                     return [];
                 }
                 const controller = new AbortController();
@@ -327,7 +362,7 @@ export function FormulaCodeEditor({
                 try {
                     await check(text.trim(), controller.signal);
                     if (controller.signal.aborted) return [];
-                    setValidation({ status: 'valid' });
+                    setValidation({ status: 'valid', extended });
                     return [];
                 } catch (error) {
                     if (controller.signal.aborted) return [];
@@ -379,7 +414,7 @@ export function FormulaCodeEditor({
                 })
             ),
         ];
-    }, [variableKey, label, singleLine, id, invalid]);
+    }, [variableKey, label, singleLine, id, invalid, edgeFirmwareNotice]);
     const lineHeight = Math.round(token.fontSize * 1.6);
     const editorTheme = useMemo(() => {
         const monospace = token.fontFamilyCode;
@@ -506,7 +541,18 @@ export function FormulaCodeEditor({
         ) : validation.status === 'checking' ? (
             <Typography.Text type="secondary">校验中…</Typography.Text>
         ) : validation.status === 'valid' ? (
-            <Typography.Text type="success">校验通过</Typography.Text>
+            edgeFirmwareNotice && validation.extended.length > 0 ? (
+                <Typography.Text
+                    type="warning"
+                    ellipsis={{
+                        tooltip: `边缘节点计算时需固件支持公式函数级别 2：${validation.extended.join('、')}`,
+                    }}
+                >
+                    校验通过 · {FORMULA_EDGE_FIRMWARE_NOTICE}（{validation.extended.join('、')}）
+                </Typography.Text>
+            ) : (
+                <Typography.Text type="success">校验通过</Typography.Text>
+            )
         ) : (
             <Typography.Text type="secondary">未输入</Typography.Text>
         );

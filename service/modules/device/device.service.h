@@ -687,6 +687,7 @@ class DeviceService {
         } else if (body.template get<"externalIo">()) {
             co_await saveExternalIo(c, transaction, id, linkId, protocolConfigId, *body.template get<"externalIo">());
         }
+        co_await requireEdgeDerivedFunctions(transaction, c.pool(), id);
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
         try {
@@ -1035,6 +1036,9 @@ return result
             }
             if (ioConfiguration && ioChanged) {
                 co_await saveExternalIo(c, transaction, id, targetLinkId, targetProtocolConfigId, *ioConfiguration);
+            }
+            if (ioChanged) {
+                co_await requireEdgeDerivedFunctions(transaction, c.pool(), id);
             }
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
             if (connectionChanged && currentExecution == "edge") {
@@ -1946,6 +1950,13 @@ return result
         auto builder = transaction.template repository<Source>().delete_builder();
         builder.where((Source::column<"device_id">() == id).expression(query));
         (void)co_await builder.execute();
+    }
+
+    // 写入后、提交前复核：设备所在边缘节点固件能计算其全部派生点（设备型号、外部 IO 方案、设备级）。
+    static ruvia::task<void> requireEdgeDerivedFunctions(ruvia::db_transaction& transaction, std::pmr::memory_resource* resource, std::string_view id) {
+        if (const auto gap = co_await service::protocol::ProtocolService::deviceEdgeDerivedGap(transaction, resource, id)) {
+            service::common::fail(18002, gap->message, 400);
+        }
     }
 
     template <typename Context>

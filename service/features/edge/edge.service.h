@@ -540,6 +540,12 @@ namespace service::edge {
 // Stateless: every operation receives the Worker context it runs on.
 class ConfigService final {
   public:
+    // 节点固件无法计算已配置的派生点（不支持派生点或公式函数级别不足）：整个配置被拒绝并记录原因，不降级下发。
+    class DerivedFunctionsUnsupported final : public std::runtime_error {
+      public:
+        using std::runtime_error::runtime_error;
+    };
+
     template <typename Context>
     static ruvia::task<void> storeDebugPacket(Context& c, std::string_view nodeId, const pb::RawPacket& packet) {
         if (!packet.debug() || packet.endpoint_id().size() != 16 || (packet.payload().empty() && packet.acquisition_state().empty() && !packet.has_parsed_value()) ||
@@ -929,7 +935,18 @@ class ConfigService final {
         auto fence = co_await service::configuration::lockAcquisition(c);
         const auto epoch = co_await service::configuration::acquisitionEpoch(fence, nodeId);
         std::map<std::string, service::configuration::DerivedConfiguration> calculations;
-        auto items = co_await loadItems(c, nodeId, &calculations);
+        std::vector<pb::ConfigItem> items;
+        std::optional<std::string> unsupported;
+        try {
+            items = co_await loadItems(c, nodeId, &calculations);
+        } catch (const DerivedFunctionsUnsupported& error) {
+            unsupported = error.what();
+        }
+        if (unsupported) {
+            co_await fence.commit();
+            co_await rejectBuild(c, nodeId, revision, *unsupported);
+            co_return std::nullopt;
+        }
         std::set<std::string> requiredProtocols;
         for (const auto& item : items) {
             if (!item.has_device()) {
@@ -1154,22 +1171,23 @@ class ConfigService final {
         const auto devices = co_await service::configuration::loadDeviceModels(database, selection);
         ruvia::db_query capability;
         auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
-        capabilityBuilder.select({ { "capability", config::detail::jsonText(capability, capability.column(persistence::EdgeNodeEntity::column_name<"capability">()), "derivedPoints") }, { "io", config::detail::jsonText(capability, config::detail::jsonGet(capability, capability.column(persistence::EdgeNodeEntity::column_name<"capability">()), "externalIo"), "supported") } }).where(capability.binary(capability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, capability.cast(capability.value(nodeId), ruvia::db_data_type::uuid)));
+        capabilityBuilder.select({ { "capability", capability.column(persistence::EdgeNodeEntity::column_name<"capability">()) }, { "io", config::detail::jsonText(capability, config::detail::jsonGet(capability, capability.column(persistence::EdgeNodeEntity::column_name<"capability">()), "externalIo"), "supported") } }).where(capability.binary(capability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, capability.cast(capability.value(nodeId), ruvia::db_data_type::uuid)));
         const auto supported = co_await capabilityBuilder.get_raw_many();
-        const bool derivedSupported = !supported.empty() && supported.front()[0].value().value_or("") == "true";
+        const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(ruvia::json_value::parse(supported.front()[0].value().value_or("{}")));
         const bool externalIoSupported = !supported.empty() && supported.front()[1].value().value_or("") == "true";
         if (calculations) {
             for (const auto& model : devices) {
                 (*calculations)[model.device.id] = externalIoSupported ? model.calculation : service::configuration::DerivedConfiguration{ model.device.calculationConfig, {} };
             }
         }
-        appendConfiguredDevices(items, devices, derivedSupported, externalIoSupported);
+        appendConfiguredDevices(items, devices, derivedFunctionLevel, externalIoSupported);
 
         co_return items;
     }
 
     // Edge 保留停用对象，显式发送 enabled=false；所有协议参数均来自 configuration。
-    static void appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, bool derivedSupported, bool externalIoSupported = false) {
+    // derivedFunctionLevel 为节点固件的公式函数级别（0 不支持派生点）；超出级别的派生点拒绝整个配置，不降级下发。
+    static void appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported = false) {
         std::set<std::string> endpoints;
         for (const auto& model : devices) {
             const auto& definition = model.device;
@@ -1292,8 +1310,11 @@ class ConfigService final {
                 if (!model.enabled && !model.externalIo.empty()) {
                     continue;
                 }
-                if (!derivedSupported) {
-                    throw std::runtime_error("边缘固件尚不支持派生点，请先升级固件");
+                if (derivedFunctionLevel == 0) {
+                    throw DerivedFunctionsUnsupported("边缘固件尚不支持派生点，请先升级固件");
+                }
+                if (const auto gap = service::common::derivedFunctionGap(point, derivedFunctionLevel)) {
+                    throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的" + *gap + "，请先升级边缘固件");
                 }
                 pb::ConfigItem item;
                 item.set_kind(pb::CONFIG_ITEM_DERIVED_POINT);

@@ -17,6 +17,7 @@ import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
 import { PointAccessFields } from '@/components/point_access_fields';
 import { SortableGroupList } from '@/components/sortable_group_list';
+import { FORMULA_BASIC_LEVEL, FORMULA_EDGE_FIRMWARE_NOTICE } from '@/utils/formula';
 import { normalizeGroupName } from '@/utils/group_key';
 
 export interface DerivedPointValue {
@@ -48,6 +49,8 @@ export interface DerivedPointTestResult {
     unit: string;
     /** 命中的单位条件序号（从 1 开始），0 表示使用默认单位。 */
     matchedRule: number;
+    /** 公式与单位条件所需的公式函数级别；大于 1 时边缘节点计算需新版固件。 */
+    requiredFunctionLevel: number;
 }
 
 /** 与 zod `safeParse` 结果同形，问题路径定位到表单字段。 */
@@ -154,12 +157,16 @@ export function DerivedPointsEditor({
             const resultValue =
                 values.valueType === 'boolean' ? String(result.value !== 0) : String(result.value);
             const unitResult = `${result.unit || '无单位'}${values.unitMode === 'conditional' ? (result.matchedRule ? `（命中条件 ${result.matchedRule}）` : '（默认单位）') : ''}`;
+            const level =
+                result.requiredFunctionLevel > FORMULA_BASIC_LEVEL
+                    ? `；使用扩展函数，${FORMULA_EDGE_FIRMWARE_NOTICE}（边缘节点计算时需固件支持公式函数级别 ${result.requiredFunctionLevel}）`
+                    : '';
             setTestResult({
                 ok: true,
                 text:
                     values.kind === 'expression'
-                        ? `校验通过，计算结果：${resultValue}；单位：${unitResult}`
-                        : `单位条件校验通过：${unitResult}。窗口统计结果由实际采样计算。`,
+                        ? `校验通过，计算结果：${resultValue}；单位：${unitResult}${level}`
+                        : `单位条件校验通过：${unitResult}${level}。窗口统计结果由实际采样计算。`,
             });
         } catch (error) {
             if (revision === testRevision.current)
@@ -407,7 +414,7 @@ export function DerivedPointsEditor({
                         label="计算公式"
                         dependencies={['inputs']}
                         validateTrigger="onBlur"
-                        extra="支持 + - * / %、比较、&& || ! 和 if(条件, 真值, 假值)、min、max、abs、sqrt、round，输入时可补全变量与函数，“展开编辑器”可查看说明、插入函数并试算。例如 if(x > 10, x * 2, 0)。"
+                        extra="输入时可补全变量与函数（数学、三角、工程、位运算、BCD 等），“展开编辑器”可查看函数库、插入函数并试算；标注“需新版边缘固件”的扩展函数在边缘链路上需节点固件支持。例如 if(x > 10, x * 2, 0)。"
                         rules={expressionRules}
                     >
                         <FormulaEditor
@@ -416,6 +423,7 @@ export function DerivedPointsEditor({
                             disabled={!editable || saving}
                             validate={validateFormula}
                             test={testFormula('expression')}
+                            edgeFirmwareNotice
                         />
                     </Form.Item>
                 ) : (
@@ -499,6 +507,7 @@ export function DerivedPointsEditor({
                                                             singleLine
                                                             disabled={!editable || saving}
                                                             validate={validateFormula}
+                                                            edgeFirmwareNotice
                                                             test={testFormula('condition')}
                                                         />
                                                     </Form.Item>

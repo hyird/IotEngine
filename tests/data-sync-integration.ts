@@ -312,13 +312,21 @@ try {
     assert.equal((await db`SELECT count(*)::int AS count FROM command_request WHERE device_id=${offline}`)[0].count, 0);
     console.log('PASS offline target records the failure without a retry storm');
 
+    // 同步公式由平台计算，可使用扩展函数库：scale(90, 0, 200, 0, 100) = 45，bitand(90, 3) = 2。
+    await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ expression: 'round(scale(x, 0, 200, 0, 100), 0) + bitand(x, 3)', deadband: 0 }));
+    const extendedSample = await send(90, 6500);
+    await until(async () => commands().length === 5, 'extended-function rule did not write');
+    assert.deepEqual(commandValue(commands()[4]), { element: pointB, value: '47' });
+    await until(async () => (await state(rule.id))?.message === extendedSample.recordId, 'extended-function sync state missing');
+    console.log('PASS sync formulas evaluate the extended function library');
+
     // 删除后不再写入。
     await ok('DELETE', `/v1/sync/rules/${rule.id}`);
     await ok('DELETE', `/v1/sync/rules/${offlineRule.id}`);
     await rejected('DELETE', `/v1/sync/rules/${rule.id}`, undefined, 404, 22002);
     const afterDelete = await send(200, 7000);
     await processed(afterDelete.recordId);
-    assert.equal(commands().length, 4, 'deleted rule wrote a command');
+    assert.equal(commands().length, 5, 'deleted rule wrote a command');
     assert.equal((await ok('GET', `/v1/sync/rules?keyword=${tag}`)).total, 0);
     console.log('PASS deleted rules stop synchronizing');
 } finally {

@@ -82,8 +82,10 @@ class ProtocolController final {
     }
 
     ruvia::task<ruvia::http_response> validateExpression(ruvia::context& c) {
-        ProtocolService::validateExpression(c.req().validated<ExpressionValidateBody>());
-        co_return c.json(service::common::operation(c, "校验通过"));
+        const auto result = ProtocolService::validateExpression(c.req().validated<ExpressionValidateBody>());
+        auto response = service::common::ok<ExpressionValidateResponse>(c, result);
+        response.set<"message">("校验通过");
+        co_return c.json(response);
     }
 
     ruvia::task<ruvia::http_response> previewMqtt(ruvia::context& c) {

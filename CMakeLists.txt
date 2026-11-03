@@ -334,6 +334,9 @@ iot_engine_add_test(base64
     SOURCES tests/base64-test.cpp
     LIBRARIES OpenSSL::Crypto)
 
+iot_engine_add_test(expression
+    SOURCES tests/expression-test.cpp)
+
 iot_engine_add_test(derived-point LARGE
     SOURCES tests/derived-point-test.cpp
     LIBRARIES ruvia::web OpenSSL::Crypto)
@@ -586,6 +589,7 @@ foreach(test_name
         collector-publication-integration
         current-device-model-integration
         data-sync-integration
+        derived-function-level-integration
         derived-points-integration
         device-endpoint-integration
         device-http-sse-integration

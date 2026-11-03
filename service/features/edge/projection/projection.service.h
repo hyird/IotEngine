@@ -40,6 +40,7 @@
 #include "service/features/telemetry/latest/latest.service.h"
 #include "service/features/telemetry/telemetry.service.h"
 #include "service/utils/crypto.h"
+#include "service/utils/expression.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
@@ -1445,9 +1446,12 @@ class ProjectionService final {
         auto dtuCapabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
         dtuCapabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), dtuCapability.call("jsonb_set", { dtuCapability.column(persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(dtuCapability, "{dtu}"), config::detail::toJsonb(dtuCapability, dtuCapability.cast(dtuCapability.value(report.supports_dtu()), ruvia::db_data_type::boolean)), dtuCapability.value(true) })).where(dtuCapability.binary(dtuCapability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, dtuCapability.cast(dtuCapability.value(nodeId), ruvia::db_data_type::uuid)));
         (void)co_await dtuCapabilityBuilder.execute();
+        // Firmware without the level field reports 0: derived support means level 1.
+        const std::int64_t derivedLevel = report.supports_derived_points() ? (std::max)(report.derived_function_level(), std::uint32_t{ service::utils::Expression::kBasicFunctionLevel }) : 0;
         ruvia::db_query derivedCapability;
         auto derivedCapabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
-        derivedCapabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), derivedCapability.call("jsonb_set", { derivedCapability.column(persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(derivedCapability, "{derivedPoints}"), config::detail::toJsonb(derivedCapability, derivedCapability.cast(derivedCapability.value(report.supports_derived_points()), ruvia::db_data_type::boolean)), derivedCapability.value(true) })).where(derivedCapability.binary(derivedCapability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, derivedCapability.cast(derivedCapability.value(nodeId), ruvia::db_data_type::uuid)));
+        const auto derivedPoints = derivedCapability.call("jsonb_set", { derivedCapability.column(persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(derivedCapability, "{derivedPoints}"), config::detail::toJsonb(derivedCapability, derivedCapability.cast(derivedCapability.value(report.supports_derived_points()), ruvia::db_data_type::boolean)), derivedCapability.value(true) });
+        derivedCapabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), derivedCapability.call("jsonb_set", { derivedPoints, config::detail::jsonPath(derivedCapability, "{derivedFunctionLevel}"), config::detail::toJsonb(derivedCapability, derivedCapability.cast(derivedCapability.value(derivedLevel), ruvia::db_data_type::integer)), derivedCapability.value(true) })).where(derivedCapability.binary(derivedCapability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, derivedCapability.cast(derivedCapability.value(nodeId), ruvia::db_data_type::uuid)));
         (void)co_await derivedCapabilityBuilder.execute();
         ExternalIoCapability io(ruvia::model_options{ .resource_ = context.pool() });
         ruvia::array<ExternalIoChannelCapability> channels(ruvia::model_options{ .resource_ = context.pool() });
