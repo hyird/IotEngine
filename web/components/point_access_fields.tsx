@@ -2,14 +2,12 @@ import { Form, Switch } from 'antd';
 
 interface PointAccessFieldsProps {
     showWritable?: boolean;
-    visibleName?: string | (string | number)[];
     initialVisible?: boolean;
 }
 
 /** 点位表单的“可写”“显示”开关，须放在 antd Form 内。 */
 export function PointAccessFields({
     showWritable = false,
-    visibleName = 'visible',
     initialVisible,
 }: PointAccessFieldsProps) {
     return (
@@ -25,7 +23,7 @@ export function PointAccessFields({
                 </Form.Item>
             )}
             <Form.Item
-                name={visibleName}
+                name="visible"
                 label="显示"
                 className="col-start-2"
                 valuePropName="checked"

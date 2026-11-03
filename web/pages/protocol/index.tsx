@@ -5918,35 +5918,55 @@ export function MqttConfigPage() {
                                                     },
                                                     {
                                                         title: '操作',
-                                                        width: 75,
+                                                        width: 130,
                                                         fixed: 'right',
                                                         render: (_, point) => (
-                                                            <Popconfirm
-                                                                title="删除此属性？相关消息引用需要同步修改。"
-                                                                onConfirm={() => {
-                                                                    form.setFieldValue(
-                                                                        'points',
-                                                                        form
-                                                                            .getFieldValue('points')
-                                                                            .filter(
-                                                                                (
-                                                                                    current: MqttPoint
-                                                                                ) =>
-                                                                                    current.id !==
-                                                                                    point.id
-                                                                            )
-                                                                    );
-                                                                    invalidatePreview();
-                                                                }}
-                                                            >
-                                                                <Button
-                                                                    size="small"
-                                                                    type="text"
-                                                                    danger
+                                                            <Space size={4}>
+                                                                <Tooltip title="显示：关闭后仅隐藏展示，仍继续采集、计算、存储和告警。">
+                                                                    <Form.Item
+                                                                        name={[
+                                                                            'pointVisibility',
+                                                                            point.id,
+                                                                        ]}
+                                                                        valuePropName="checked"
+                                                                        initialValue
+                                                                        noStyle
+                                                                    >
+                                                                        <Switch
+                                                                            size="small"
+                                                                            aria-label={`显示${point.name}`}
+                                                                        />
+                                                                    </Form.Item>
+                                                                </Tooltip>
+                                                                <Popconfirm
+                                                                    title="删除此属性？相关消息引用需要同步修改。"
+                                                                    onConfirm={() => {
+                                                                        form.setFieldValue(
+                                                                            'points',
+                                                                            form
+                                                                                .getFieldValue(
+                                                                                    'points'
+                                                                                )
+                                                                                .filter(
+                                                                                    (
+                                                                                        current: MqttPoint
+                                                                                    ) =>
+                                                                                        current.id !==
+                                                                                        point.id
+                                                                                )
+                                                                        );
+                                                                        invalidatePreview();
+                                                                    }}
                                                                 >
-                                                                    删除
-                                                                </Button>
-                                                            </Popconfirm>
+                                                                    <Button
+                                                                        size="small"
+                                                                        type="text"
+                                                                        danger
+                                                                    >
+                                                                        删除
+                                                                    </Button>
+                                                                </Popconfirm>
+                                                            </Space>
                                                         ),
                                                     },
                                                 ]}
@@ -5959,13 +5979,6 @@ export function MqttConfigPage() {
                                                             <div className="mb-3 break-all text-xs text-slate-500">
                                                                 属性 ID：{point.id}
                                                             </div>
-                                                            <PointAccessFields
-                                                                visibleName={[
-                                                                    'pointVisibility',
-                                                                    point.id,
-                                                                ]}
-                                                                initialVisible
-                                                            />
                                                             <Form.List
                                                                 name={[
                                                                     'points',
