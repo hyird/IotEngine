@@ -465,7 +465,8 @@ class ProjectionRuntime final {
 
     ruvia::task<void> maintainLeases(ruvia::web_worker_context& context, ProjectorStreamOwner current, ruvia::stop_token scopeStop) {
         const auto redis = context.redis();
-        const auto stop = ruvia::combine_stop_tokens(stop_, scopeStop);
+        const ruvia::stop_group leaseStop(stop_, scopeStop);
+        const auto stop = leaseStop.token();
         while (running_.load() && !stop.stop_requested()) {
             (void)co_await ruvia::sleep_for(context.worker(), kLeaseRenewInterval, stop);
             if (stop.stop_requested() || !running_.load()) {
@@ -520,16 +521,13 @@ class ProjectionRuntime final {
     }
 
     ruvia::task<void> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::int64_t deadline, std::shared_ptr<ruvia::stop_source> stop) {
-        const auto token = ruvia::combine_stop_tokens(
-            ruvia::combine_stop_tokens(stop_, leaseScope_->get_stop_token()),
-            stop->token()
-        );
+        const ruvia::stop_group expiryStop{ stop_, leaseScope_->get_stop_token(), stop->token() };
         (void)co_await ruvia::sleep_for(
             context.worker(),
             std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, deadline - service::message::utcNowMilliseconds())),
-            token
+            expiryStop.token()
         );
-        if (token.stop_requested() || !running_.load() || leaseLost_.load()) {
+        if (expiryStop.token().stop_requested() || !running_.load() || leaseLost_.load()) {
             co_return;
         }
         derivedExpiry_.erase(parsed.deviceId);

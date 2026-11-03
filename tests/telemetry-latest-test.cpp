@@ -35,8 +35,9 @@ void require(bool condition, const char* message) {
 
 ruvia::task<void> expectMessage(ruvia::redis_subscription& subscription, std::string_view channel, std::string_view ids) {
     const auto event = co_await subscription.read();
-    require(event && event->kind() == ruvia::redis_pubsub_event_kind::message, "live PubSub message expected");
-    require(event->channel() == channel && event->payload() == ids, "live PubSub channel or affected device ids differ");
+    const auto* message = event ? event->message() : nullptr;
+    require(message, "live PubSub message expected");
+    require(message->channel() == channel && message->payload() == ids, "live PubSub channel or affected device ids differ");
 }
 
 // A same-channel marker is ordered after all preceding transitions by Redis.
@@ -70,7 +71,8 @@ ruvia::task<void> verifyLatest(const ruvia::redis_handle& redis) {
     const std::string_view channels[]{ channel };
     co_await subscription.subscribe(channels);
     const auto confirmed = co_await subscription.read();
-    require(confirmed && confirmed->kind() == ruvia::redis_pubsub_event_kind::subscribed && confirmed->channel() == channel && confirmed->subscription_count() == 1, "realtime subscription was not confirmed before device transitions");
+    const auto* confirmation = confirmed ? confirmed->confirmation() : nullptr;
+    require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == channel && confirmation->subscription_count() == 1, "realtime subscription was not confirmed before device transitions");
 
     const auto now = service::message::utcNowMilliseconds();
     co_await latest::initializeDevice(redis, kChannels, "device-a", "code-device-a");

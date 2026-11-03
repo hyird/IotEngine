@@ -81,7 +81,7 @@ std::string timeoutSeconds(std::optional<std::chrono::milliseconds> timeout) {
 }
 
 PGconn *connect(const ruvia::db_config &config, std::stop_token stopToken) {
-    const std::string port = config.port_ ? std::to_string(*config.port_) : "5432";
+    const std::string port = config.port_ ? std::to_string(config.port_->value()) : "5432";
     const std::string connectTimeout = timeoutSeconds(config.connect_timeout_);
     const char *keywords[] = {"host", "port", "user", "password", "dbname", "application_name",
                               "connect_timeout", "keepalives_idle", "keepalives_interval",

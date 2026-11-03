@@ -572,20 +572,27 @@ class MediaProxyService final {
         if (upstream.status().value() < 200 || upstream.status().value() > 599) {
             service::common::fail(10002, "媒体服务返回了无效状态", 502);
         }
-        context.status(upstream.status());
+        context.draft().status(upstream.status());
         for (const auto& header : upstream.headers()) {
             if (forwardedResponseHeader(lower(std::string(header.name())))) {
-                context.header(header.name(), header.value());
+                context.draft().header(header.name(), header.value());
             }
         }
 
+        // Upstream failures before the head commits still become error responses.
         auto& writer = context.stream();
         if (upstreamPath.ends_with(".m3u8")) {
             const auto playlist = co_await upstream.body().read_all(2U * 1024U * 1024U);
             const std::string_view playlistText(reinterpret_cast<const char*>(playlist.bytes().data()), playlist.size());
             const auto rewritten = rewriteHlsPlaylist(playlistText, query);
+            if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
+                co_return;
+            }
             co_await writer.write(rewritten);
         } else {
+            if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
+                co_return;
+            }
             co_await upstream.body().pipe_to(writer);
         }
         if (!writer.aborted()) {

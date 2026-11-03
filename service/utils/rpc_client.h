@@ -49,7 +49,7 @@ inline std::string decodeReply(std::string_view reply) {
             reply.remove_prefix(statusEnd + 1);
             const auto codeEnd = reply.find('\n');
             if (status && *status >= 400 && *status <= 599 && codeEnd != std::string_view::npos) {
-                throw ruvia::http_error(ruvia::http_error_info_options{ .status_ = ruvia::http_status_code::from_value(static_cast<std::uint16_t>(*status)), .code_ = reply.substr(0, codeEnd), .message_ = reply.substr(codeEnd + 1) });
+                throw ruvia::http_error(ruvia::http_error_info_options{ .status_ = ruvia::http_status_code::from_value(*status), .code_ = reply.substr(0, codeEnd), .message_ = reply.substr(codeEnd + 1) });
             }
         }
     }
@@ -76,7 +76,7 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
             co_await notifications.subscribe(channels);
             bool confirmed = false;
             while (const auto event = co_await notifications.read()) {
-                if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed && event->channel() == replyKey) {
+                if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == replyKey) {
                     confirmed = true;
                     break;
                 }
@@ -109,7 +109,10 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
                     co_return std::string(*result);
                 }
                 const auto event = co_await notifications.read();
-                if (!event || event->kind() == ruvia::redis_pubsub_event_kind::unsubscribed) {
+                if (!event) {
+                    break;
+                }
+                if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
                     break;
                 }
             }
@@ -151,12 +154,13 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     const auto& worker = context.worker();
     ruvia::stop_source expired;
     ruvia::task_scope timer(worker);
-    const auto stop = ruvia::combine_stop_tokens(context.stop_token(), expired.token());
-    timer.spawn(rpc_detail::expireAtDeadline(worker, deadline, expired, ruvia::combine_stop_tokens(context.stop_token(), timer.get_stop_token())));
+    const ruvia::stop_group stop(context.stop_token(), expired.token());
+    const ruvia::stop_group timerStop(context.stop_token(), timer.get_stop_token());
+    timer.spawn(rpc_detail::expireAtDeadline(worker, deadline, expired, timerStop.token()));
     std::optional<std::string> response;
     std::exception_ptr failure;
     try {
-        response = co_await rpc_detail::waitForReply(context, worker, requestStream, id, replyKey, component, operation, std::move(payload), deadline, stop);
+        response = co_await rpc_detail::waitForReply(context, worker, requestStream, id, replyKey, component, operation, std::move(payload), deadline, stop.token());
     } catch (...) {
         failure = std::current_exception();
     }

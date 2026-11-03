@@ -33,7 +33,7 @@ class FirmwareDownloadRoutes final {
     ruvia::task<ruvia::http_response> download(ruvia::context& c) {
         // The response must keep its file after this local path is destroyed.
         const auto path = c.worker_state<std::filesystem::path>();
-        c.header("Content-Disposition", "attachment; filename=firmware.bin");
+        c.draft().header("Content-Disposition", "attachment; filename=firmware.bin");
         co_return c.file({ .path_ = path, .content_type_ = "application/octet-stream" });
     }
 };

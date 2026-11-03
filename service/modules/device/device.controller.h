@@ -247,7 +247,7 @@ class DeviceController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await historySnapshot(c, request);
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         co_return c.body(std::string_view(payload));
     }
 

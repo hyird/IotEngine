@@ -1328,8 +1328,8 @@ class ProtocolService {
 
         const std::array<ruvia::db_find_order, 1> findOrder1{ { { entities::ProtocolConfigEntity::column_name<"name">() } } };
         options.order_ = findOrder1;
-        options.take_ = static_cast<std::uint64_t>(pageSize);
-        options.skip_ = static_cast<std::uint64_t>((page - 1) * pageSize);
+        options.take_ = pageSize;
+        options.skip_ = (page - 1) * pageSize;
         const auto rows = co_await c.db().template repository<entities::ProtocolConfigEntity>().find(options);
         std::string result = "{\"list\":[";
         bool first = true;

@@ -224,13 +224,15 @@ class LiveSubscription final {
                             }
                             throw std::runtime_error("SSE subscription closed before confirmation");
                         }
-                        if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed) {
-                            const auto name = std::find(names.begin(), names.end(), event->channel());
-                            if (name != names.end()) {
-                                confirmed.insert(*name);
+                        if (const auto* confirmation = event->confirmation()) {
+                            if (confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
+                                const auto name = std::find(names.begin(), names.end(), confirmation->name());
+                                if (name != names.end()) {
+                                    confirmed.insert(*name);
+                                }
                             }
-                        } else if (event->kind() == ruvia::redis_pubsub_event_kind::message) {
-                            accept(*event);
+                        } else if (const auto* message = event->message()) {
+                            accept(*message);
                         }
                     }
                     // Queries already in flight may have repopulated the cache
@@ -244,9 +246,9 @@ class LiveSubscription final {
                     connected = true;
                     notify();
                     while (const auto event = co_await subscription.read()) {
-                        if (event->kind() == ruvia::redis_pubsub_event_kind::message) {
-                            accept(*event);
-                        } else if (event->kind() == ruvia::redis_pubsub_event_kind::unsubscribed) {
+                        if (const auto* message = event->message()) {
+                            accept(*message);
+                        } else if (event->confirmation()->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
                             throw std::runtime_error("SSE subscription was removed");
                         }
                     }
@@ -282,8 +284,8 @@ class LiveSubscription final {
   private:
     void notify() { (void)wake_.first.send(1); }
 
-    void accept(const ruvia::redis_pubsub_event& event) {
-        const auto found = std::find(channels_.begin(), channels_.end(), event.channel());
+    void accept(const ruvia::redis_pubsub_message& message) {
+        const auto found = std::find(channels_.begin(), channels_.end(), message.channel());
         if (found == channels_.end()) {
             return;
         }
@@ -291,7 +293,7 @@ class LiveSubscription final {
         if (topic == service::message::live::topic::kAuth || topic == service::message::live::topic::kAccess) {
             authorization.invalidate();
         }
-        pending_.add(topic, event.payload());
+        pending_.add(topic, message.payload());
         notify();
     }
 
@@ -312,7 +314,8 @@ ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std:
     LiveSubscription subscription(context, std::move(topics), std::move(cancellation));
     const auto stop = subscription.stop_token();
     ruvia::task_scope reader(context.worker(), { .resource_ = context.pool() });
-    reader.spawn(subscription.read(ruvia::combine_stop_tokens(reader.get_stop_token(), stop)));
+    const ruvia::stop_group readerStop(reader.get_stop_token(), stop);
+    reader.spawn(subscription.read(readerStop.token()));
     std::exception_ptr failure;
     try {
         while (!subscription.ready() && !stop.stop_requested()) {
@@ -426,9 +429,12 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
             }
         };
         checkToken();
-        context.header("X-Accel-Buffering", "no");
-        context.header("Cache-Control", "no-store");
+        context.draft().header("X-Accel-Buffering", "no");
+        context.draft().header("Cache-Control", "no-store");
         auto stream = context.stream_sse();
+        if (co_await stream.commit() == ruvia::stream_commit_result::completed) {
+            co_return;
+        }
         std::vector<std::optional<std::size_t>> sent(channels.size());
         bool initial = true;
         bool refresh = true;

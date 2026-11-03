@@ -293,7 +293,7 @@ int main() {
         ruvia::test_app app;
         app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>();
         app.on_error([](ruvia::context& context, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
-            context.status(error.status());
+            context.draft().status(error.status());
             std::pmr::string code(context.arena());
             code = std::to_string(service::middleware::requestErrorCode(context, error));
             co_return context.text(std::move(code));

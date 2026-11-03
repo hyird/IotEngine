@@ -101,7 +101,10 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia `79059651e0c264a711a9e789d41c8e12b2e003c0`，直接使用经 SHA-256 校验的上游归档（`f48499115a819d7d8ef9363f8ba867be53d92805abfddf35826e1549fd5d930c`），包含上游 MSVC 协程编译修复，不应用本地 Ruvia 补丁。
+当前固定 Ruvia `214e0e4f125f0cac6c423bebbb165fa2c287a5de`，直接使用经 SHA-256 校验的上游归档（`6785e22cdb99436e1c64189203478312fc39eec49ab3a2f1a2555eb6848ea1f9`），不应用本地 Ruvia 补丁。
+该版本起多源取消只由地址稳定的 `ruvia::stop_group` 组合，其寿命覆盖使用其 token 的等待与 join；句柄 `with_options` 提供的 token 替换而非累加上下文取消，需要保留请求或连接取消时显式组入同一 group。
+响应元数据经 `c.draft()` 写入下一次构造的响应；流式与 SSE 处理器在提交前设置首部，先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，提交前失败仍转为原 HTTP/JSON 错误。
+Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 `ports/vcpkg/asio` 固定官方稳定版 `1.38.2` 及归档 SHA-512，Linux 和 Windows 共用。
 该版本包含 HTTP/1 消息边界、请求与响应生命周期、取消注册、Redis 重连、SQL 表限定符作用域及公开 Redis Pub/Sub API 的修复和支持。每条实时连接和在途 RPC 独占订阅连接，不占普通命令池；订阅确认后才读取快照或发出请求，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端 protocol 5+ 的输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧；旧固件无序号协议保持原交互方式。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
@@ -140,7 +143,7 @@ SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；不安装已无调用的 `ngtcp2`。
 数据库连接池默认每个 Worker、每个数据库别名一条连接，迁移使用独立连接。
 独立 HTTP、PostgreSQL、Redis 客户端通过公开 `handle()` 获取并复用操作句柄；句柄及结果在所属客户端释放前销毁，
-客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。
+客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 
 ### Worker 装配与启动认领
 

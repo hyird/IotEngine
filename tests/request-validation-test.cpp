@@ -42,7 +42,7 @@ class ValidationRoutes final {
         if (snapshot.arena() == c.arena()) throw std::runtime_error("事件快照未隔离临时内存");
         CreatedResponse response(ruvia::model_options{ .resource_ = request.arena() });
         response.set<"created">(true).set<"name">(std::string(8192, 'x') + "设备\"一");
-        c.status(ruvia::http_status::created);
+        c.draft().status(ruvia::http_status::created);
         co_return c.json(response);
     }
 

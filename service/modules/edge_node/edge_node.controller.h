@@ -389,7 +389,7 @@ class EdgeManagementController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto result = service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, c.req().validated<EdgeIdParams>().get<"id">().view()));
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         co_return c.body(std::string_view(result));
     }
 
@@ -510,7 +510,7 @@ class EdgePublicController final {
         if (!std::filesystem::is_regular_file(path)) {
             service::common::fail(17009, "固件文件不存在", 404);
         }
-        c.header("Content-Disposition", "attachment; filename=firmware.bin");
+        c.draft().header("Content-Disposition", "attachment; filename=firmware.bin");
         co_return c.file(ruvia::file_response_options{
             .path_ = path,
             .content_type_ = "application/octet-stream",

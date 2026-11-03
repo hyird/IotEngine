@@ -62,7 +62,7 @@ class AccessAdminController final {
     ruvia::task<ruvia::http_response> devices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await devicesSnapshot(c, request);
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         co_return c.body(std::string_view(payload));
     }
 
@@ -73,7 +73,7 @@ class AccessAdminController final {
     ruvia::task<ruvia::http_response> keys(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await keysSnapshot(c, request);
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         co_return c.body(std::string_view(payload));
     }
 
@@ -85,7 +85,7 @@ class AccessAdminController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await webhooksSnapshot(c, request);
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         co_return c.body(std::string_view(payload));
     }
 
@@ -97,7 +97,7 @@ class AccessAdminController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await logsSnapshot(c, request);
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         co_return c.body(std::string_view(payload));
     }
 
@@ -206,6 +206,19 @@ class AccessController final {
         return false;
     }
 
+    // The SSE head commits with the first frame, so failures before it keep
+    // their HTTP/JSON contract. False means the response completed without a
+    // body (HEAD), which ends event production normally.
+    static ruvia::task<bool> openPublicStream(ruvia::context& context, std::optional<ruvia::sse_writer>& stream) {
+        if (stream) {
+            co_return true;
+        }
+        context.draft().header("X-Accel-Buffering", "no");
+        context.draft().header("Cache-Control", "no-store");
+        stream.emplace(context.stream_sse());
+        co_return co_await stream->commit() == ruvia::stream_commit_result::body;
+    }
+
     // Third-party snapshot/id/retry/expiry and JSON mode remain unchanged.
     // Every SSE owns its subscription and confirms it before querying. Idle
     // heartbeats are comments; authorization is reloaded only for real changes.
@@ -215,11 +228,11 @@ class AccessController final {
         if (context.req().header("Accept").value_or("").find("application/json") != std::string_view::npos) {
             co_await authorize();
             const auto snapshot = co_await query();
-            context.header("Content-Type", "application/json");
-            context.header("Cache-Control", "no-store");
-            context.header("Vary", "Accept");
-            context.header("X-Snapshot-Topic", service::message::live::topic::kAccess);
-            context.header("X-Snapshot-Coalesce-Ms", std::to_string(coalesceDelay.count()));
+            context.draft().header("Content-Type", "application/json");
+            context.draft().header("Cache-Control", "no-store");
+            context.draft().header("Vary", "Accept");
+            context.draft().header("X-Snapshot-Topic", service::message::live::topic::kAccess);
+            context.draft().header("X-Snapshot-Coalesce-Ms", std::to_string(coalesceDelay.count()));
             context.respond(context.body(std::string_view(snapshot)));
             co_return;
         }
@@ -238,10 +251,8 @@ class AccessController final {
             std::int64_t expiresAtMs = 0;
             while ((!stream || !stream->aborted()) && !subscription.stop_token().stop_requested() && std::chrono::steady_clock::now() < expires) {
                 if (expiresAtMs > 0 && expiresAtMs <= service::message::utcNowMilliseconds()) {
-                    if (!stream) {
-                        context.header("X-Accel-Buffering", "no");
-                        context.header("Cache-Control", "no-store");
-                        stream.emplace(context.stream_sse());
+                    if (!co_await openPublicStream(context, stream)) {
+                        co_return;
                     }
                     const auto error = service::middleware::modelJson(service::common::error(context, 19010, "AccessKey 已过期"));
                     co_await stream->write({ .data_ = error, .event_ = "error" });
@@ -301,10 +312,8 @@ class AccessController final {
                         refresh = true;
                         continue;
                     }
-                    if (!stream) {
-                        context.header("X-Accel-Buffering", "no");
-                        context.header("Cache-Control", "no-store");
-                        stream.emplace(context.stream_sse());
+                    if (!co_await openPublicStream(context, stream)) {
+                        co_return;
                     }
                     if (!error.empty()) {
                         co_await stream->write({ .data_ = error, .event_ = "error" });
@@ -324,6 +333,9 @@ class AccessController final {
                     co_return;
                 }
                 if (std::chrono::steady_clock::now() >= heartbeat) {
+                    if (!co_await openPublicStream(context, stream)) {
+                        co_return;
+                    }
                     co_await context.stream().write(": keepalive\n\n");
                     heartbeat = std::chrono::steady_clock::now() + 15s;
                 }

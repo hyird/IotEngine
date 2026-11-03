@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include <ruvia/core/blocking_pool.h>
+#include <ruvia/core/event_loop_pool.h>
 #include <ruvia/web/app.h>
 #include <ruvia/web/db/db.h>
 #include <ruvia/web/db/db_schema.h>
@@ -143,8 +145,11 @@ class CollectorWorkers final {
         }
         redis.pool_size_per_worker_ = 1;
         redis.command_timeout_ = std::nullopt;
+        // Standalone Redis clients resolve DNS hosts on their loop's blocking
+        // pool; these loops run no other blocking work.
+        hostLookups_.emplace(ruvia::blocking_pool_options{ .thread_count_ = 1 });
         pool_ = std::make_unique<ruvia::event_loop_pool>(
-            ruvia::event_loop_pool_options{ .loop_count_ = count, .queue_capacity_ = 8192 }
+            ruvia::event_loop_pool_options{ .loop_count_ = count, .queue_capacity_ = 8192, .blocking_pool_ = &*hostLookups_ }
         );
         try {
             pool_->start();
@@ -203,6 +208,12 @@ class CollectorWorkers final {
         }
         owners_.clear();
         pool_.reset();
+        try {
+            hostLookups_->join();
+        } catch (...) {
+            service::collector::logShutdownFailure("host_lookup_pool");
+        }
+        hostLookups_.reset();
     }
 
   private:
@@ -280,6 +291,7 @@ class CollectorWorkers final {
         co_return owner;
     }
 
+    std::optional<ruvia::blocking_pool> hostLookups_;
     std::unique_ptr<ruvia::event_loop_pool> pool_;
     std::vector<std::unique_ptr<Owner>> owners_;
 };
@@ -410,7 +422,7 @@ ruvia::task<ruvia::http_response> handleError(
     ruvia::context& c,
     ruvia::http_error_info info
 ) {
-    c.status(info.status());
+    c.draft().status(info.status());
     const auto message = info.message().empty() ? std::string_view("请求失败") : info.message();
     co_return c.json(service::common::error(c, service::middleware::requestErrorCode(c, info), message));
 }

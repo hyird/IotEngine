@@ -74,8 +74,8 @@ set(RUVIA_ENABLE_JWT ON CACHE BOOL "" FORCE)
 
 # Ruvia resolves its packages from this project's vcpkg manifest.
 FetchContent_Declare(ruvia
-    URL https://github.com/hyird/Ruvia/archive/79059651e0c264a711a9e789d41c8e12b2e003c0.tar.gz
-    URL_HASH SHA256=f48499115a819d7d8ef9363f8ba867be53d92805abfddf35826e1549fd5d930c)
+    URL https://github.com/hyird/Ruvia/archive/214e0e4f125f0cac6c423bebbb165fa2c287a5de.tar.gz
+    URL_HASH SHA256=6785e22cdb99436e1c64189203478312fc39eec49ab3a2f1a2555eb6848ea1f9)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb

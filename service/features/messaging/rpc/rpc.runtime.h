@@ -107,8 +107,8 @@ class RpcConsumerRuntime final {
                 if (handler == handlers_.end()) {
                     service::common::fail(10004, "Background component is unavailable", 503);
                 }
-                const auto token = ruvia::combine_stop_tokens(context.stop_token(), pending->stop.token());
-                result = service::message::rpc::Contract::success(co_await handler->second(context, message.get("operation"), message.get("payload"), token));
+                const ruvia::stop_group handlerStop(context.stop_token(), pending->stop.token());
+                result = service::message::rpc::Contract::success(co_await handler->second(context, message.get("operation"), message.get("payload"), handlerStop.token()));
             }
         } catch (const ruvia::http_error& error) {
             const auto info = error.info();
@@ -152,7 +152,7 @@ class RpcConsumerRuntime final {
                 co_await subscription.subscribe(channels);
                 bool confirmed = false;
                 while (auto event = co_await subscription.read()) {
-                    if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed) {
+                    if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
                         confirmed = true;
                         break;
                     }
@@ -184,11 +184,12 @@ class RpcConsumerRuntime final {
                     initialized = true;
                 }
                 while (auto event = co_await subscription.read()) {
-                    if (event->kind() != ruvia::redis_pubsub_event_kind::message) {
+                    const auto* message = event->message();
+                    if (!message) {
                         continue;
                     }
                     for (const auto& [entry, pending] : pending_) {
-                        if (pending->requestId == event->payload()) {
+                        if (pending->requestId == message->payload()) {
                             pending->stop.request_stop();
                         }
                     }

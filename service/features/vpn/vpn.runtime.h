@@ -53,7 +53,7 @@ class VpnHubRuntime final {
     static ruvia::task<void> readNotifications(ruvia::redis_subscription& subscription, ruvia::channel_sender<bool> sender, std::exception_ptr& failure) {
         try {
             while (const auto event = co_await subscription.read()) {
-                if (event->kind() == ruvia::redis_pubsub_event_kind::message) {
+                if (event->message()) {
                     // Wake coalescing is safe: all work identities and deadlines
                     // live in Redis, not in this bounded Worker-local channel.
                     (void)sender.send(true);
@@ -67,8 +67,8 @@ class VpnHubRuntime final {
 
     ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
         ruvia::task_scope reads(context.worker());
-        const auto readStop = ruvia::combine_stop_tokens(stop, reads.get_stop_token());
-        auto subscription = context.redis().with_options({ .stop_token_ = readStop }).subscription();
+        const ruvia::stop_group readStop(stop, reads.get_stop_token());
+        auto subscription = context.redis().with_options({ .stop_token_ = readStop.token() }).subscription();
         const auto channel = service_.scheduleChannel();
         const std::array<std::string_view, 1> channels{ channel };
         co_await subscription.subscribe(channels);
@@ -80,7 +80,7 @@ class VpnHubRuntime final {
             if (!event) {
                 co_return;
             }
-            if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed && event->channel() == channel) {
+            if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == channel) {
                 confirmed = true;
                 break;
             }

@@ -35,16 +35,16 @@ class WorkerReady final {
 template <typename Run>
 ruvia::task<void> runWorkerTask(ruvia::web_worker_context& context, std::shared_ptr<std::promise<void>> ready, std::shared_ptr<std::promise<void>> done, ruvia::stop_token stop, Run run) {
     WorkerReady signal(*ready);
-    const auto combined = ruvia::combine_stop_tokens(context.stop_token(), stop);
+    const ruvia::stop_group combined(context.stop_token(), stop);
     try {
-        co_await run(context, signal, combined);
+        co_await run(context, signal, combined.token());
         if (!signal.signalled()) {
             throw std::runtime_error("Worker task ended before becoming ready");
         }
     } catch (...) {
         if (!signal.signalled()) {
             ready->set_exception(std::current_exception());
-        } else if (!combined.stop_requested()) {
+        } else if (!combined.token().stop_requested()) {
             try {
                 throw;
             } catch (const std::exception& error) {

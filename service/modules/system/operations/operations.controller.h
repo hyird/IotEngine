@@ -31,7 +31,7 @@ class OperationsController final {
     ruvia::task<ruvia::http_response> ready(ruvia::context& context) {
         const auto result = co_await OperationsService::readiness(context);
         if (!result.ready)
-            context.status(ruvia::http_status::service_unavailable);
+            context.draft().status(ruvia::http_status::service_unavailable);
         std::pmr::string body(result.json, context.arena());
         auto response = context.body(std::move(body));
         response.header("Content-Type", "application/json; charset=UTF-8");

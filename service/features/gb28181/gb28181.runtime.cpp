@@ -529,7 +529,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
                 if (!event) {
                     throw std::runtime_error("GB28181 projection receipt subscription closed");
                 }
-                if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed) {
+                if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
                     break;
                 }
             }
@@ -560,7 +560,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
                 if (!event) {
                     throw std::runtime_error("GB28181 projection receipt subscription disconnected");
                 }
-                if (event->kind() != ruvia::redis_pubsub_event_kind::message) {
+                if (!event->message()) {
                     continue;
                 }
                 if (const auto done = co_await GbControlService::projectionReceipt(redis, projectionId)) {

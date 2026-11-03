@@ -28,7 +28,7 @@ class Connection final {
         return socket_.binary(wire, { .compress_ = true });
     }
 
-    ruvia::task<void> close(std::uint16_t code, std::string_view reason) {
+    ruvia::task<void> close(ruvia::websocket_close_code code, std::string_view reason) {
         return socket_.close(ruvia::websocket_close_options{ .code_ = code, .reason_ = reason });
     }
 
@@ -68,8 +68,8 @@ class GatewayTransport final {
         },
         .deflate_ = {
             .enabled_ = true,
-            .compression_level_ = 9,
             .context_takeover_ = true,
+            .deflater_ = { .compression_level_ = 9 },
         },
     };
     RUVIA_GET_WS("/connect", connect, webSocketOptions);

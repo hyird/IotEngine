@@ -55,13 +55,15 @@ ruvia::task<std::string> field(const ruvia::redis_handle& redis, std::string_vie
 ruvia::task<void> subscribe(ruvia::redis_subscription& subscription, std::string_view channel) {
     const std::string_view channels[]{ channel };
     co_await subscription.subscribe(channels);
-    const auto confirmation = co_await subscription.read();
-    require(confirmation && confirmation->kind() == ruvia::redis_pubsub_event_kind::subscribed && confirmation->channel() == channel && confirmation->subscription_count() == 1, "device state subscription was not confirmed before the transition");
+    const auto event = co_await subscription.read();
+    const auto* confirmation = event ? event->confirmation() : nullptr;
+    require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == channel && confirmation->subscription_count() == 1, "device state subscription was not confirmed before the transition");
 }
 
 ruvia::task<void> expectMessage(ruvia::redis_subscription& subscription, std::string_view channel, std::string_view ids) {
     const auto event = co_await subscription.read();
-    require(event && event->kind() == ruvia::redis_pubsub_event_kind::message && event->channel() == channel && event->payload() == ids, "device state notification channel or affected ids differ");
+    const auto* message = event ? event->message() : nullptr;
+    require(message && message->channel() == channel && message->payload() == ids, "device state notification channel or affected ids differ");
 }
 
 // Redis orders the marker after all preceding transitions on the same channel.
@@ -575,7 +577,8 @@ ruvia::task<void> subscribeSharedChannels(ruvia::redis_subscription& subscriptio
     co_await subscription.subscribe(names);
     for (std::size_t index = 0; index < names.size(); ++index) {
         const auto event = co_await subscription.read();
-        require(event && event->kind() == ruvia::redis_pubsub_event_kind::subscribed && event->channel() == names[index] && event->subscription_count() == static_cast<std::int64_t>(index + 1), "shared notification subscription was not confirmed");
+        const auto* confirmation = event ? event->confirmation() : nullptr;
+        require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == names[index] && confirmation->subscription_count() == static_cast<std::int64_t>(index + 1), "shared notification subscription was not confirmed");
     }
 }
 
@@ -638,9 +641,11 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
         co_await expectMessage(foreign, foreignChannels[2], "deadline-barrier");
         for (std::size_t count = 0; count < 2; ++count) {
             const auto firstEvent = co_await first.read();
-            require(firstEvent && firstEvent->kind() == ruvia::redis_pubsub_event_kind::message && firstEvent->channel() == channels[2], "claim or ACK failed to notify its own database");
+            const auto* firstMessage = firstEvent ? firstEvent->message() : nullptr;
+            require(firstMessage && firstMessage->channel() == channels[2], "claim or ACK failed to notify its own database");
             const auto peerEvent = co_await peer.read();
-            require(peerEvent && peerEvent->kind() == ruvia::redis_pubsub_event_kind::message && peerEvent->channel() == channels[2], "same-database peer missed claim or ACK notification");
+            const auto* peerMessage = peerEvent ? peerEvent->message() : nullptr;
+            require(peerMessage && peerMessage->channel() == channels[2], "same-database peer missed claim or ACK notification");
         }
         const auto pending = service::message::consumer::deadlineKey(stream, group);
         require(integer(co_await redis.command("XLEN", stream)) == 0 && integer(co_await redis.command("ZCARD", pending)) == 0, "scoped ACK retained delivered data or its recovery deadline");

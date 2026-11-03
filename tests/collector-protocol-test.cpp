@@ -207,7 +207,8 @@ ruvia::task<void> subscribeConfirmed(ruvia::redis_subscription& subscription, st
     const std::string_view channels[]{ channel };
     co_await subscription.subscribe(channels);
     const auto event = co_await subscription.read();
-    require(event && event->kind() == ruvia::redis_pubsub_event_kind::subscribed && event->channel() == channel && event->subscription_count() == 1, "PubSub subscription was not confirmed before the projection");
+    const auto* confirmation = event ? event->confirmation() : nullptr;
+    require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == channel && confirmation->subscription_count() == 1, "PubSub subscription was not confirmed before the projection");
 }
 
 ruvia::task<void> expectPubSub(
@@ -216,7 +217,8 @@ ruvia::task<void> expectPubSub(
     std::string_view payload
 ) {
     const auto event = co_await subscription.read();
-    require(event && event->kind() == ruvia::redis_pubsub_event_kind::message && event->channel() == channel && event->payload() == payload, "PubSub message channel or affected ids differ");
+    const auto* message = event ? event->message() : nullptr;
+    require(message && message->channel() == channel && message->payload() == payload, "PubSub message channel or affected ids differ");
 }
 
 template <typename Test>
@@ -2287,7 +2289,8 @@ void testAtomicStreamFinalizationContract() {
         co_await subscription.subscribe(channels);
         for (std::size_t index = 0; index < std::size(channels); ++index) {
             const auto event = co_await subscription.read();
-            require(event && event->kind() == ruvia::redis_pubsub_event_kind::subscribed, "finalization subscription was not confirmed before mutation");
+            const auto* confirmation = event ? event->confirmation() : nullptr;
+            require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed, "finalization subscription was not confirmed before mutation");
         }
 
         require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "foreign-consumer", "10-0", "test-process")), "foreign consumer finalized another consumer's pending entry");
@@ -2506,8 +2509,9 @@ void testEventPublicationNotifiesConsumers() {
         const auto id = replies.front().string();
         co_await expectPubSub(input, inputChannel, id);
         const auto wakeMessage = co_await wakes.read();
-        require(wakeMessage && wakeMessage->kind() == ruvia::redis_pubsub_event_kind::message && wakeMessage->channel() == wakeChannel, "event publication did not wake its Webhook consumer");
-        const auto wakeId = wakeMessage->payload();
+        const auto* wakeMessageValue = wakeMessage ? wakeMessage->message() : nullptr;
+        require(wakeMessageValue && wakeMessageValue->channel() == wakeChannel, "event publication did not wake its Webhook consumer");
+        const auto wakeId = wakeMessageValue->payload();
         const auto wakeRows = co_await redisCommand(redis, { "XRANGE", wake, "-", "+" });
         require(wakeRows.array().size() == 1 && wakeRows.array().front().array().front().string() == wakeId, "wake notification did not identify the durable task");
         co_await service::utils::redis::ensureGroup(redis, stream, "event-delivery");

@@ -79,8 +79,9 @@ namespace service::edge_node::debug {
 inline ruvia::task<void> confirmSubscription(ruvia::redis_subscription& subscription, std::string_view topic) {
     const std::array<std::string_view, 1> channels{ topic };
     co_await subscription.subscribe(channels);
-    const auto confirmation = co_await subscription.read();
-    if (!confirmation || confirmation->kind() != ruvia::redis_pubsub_event_kind::subscribed || confirmation->channel() != topic) {
+    const auto event = co_await subscription.read();
+    const auto* confirmation = event ? event->confirmation() : nullptr;
+    if (!confirmation || confirmation->kind() != ruvia::redis_pubsub_confirmation_kind::subscribed || confirmation->name() != topic) {
         throw std::runtime_error("edge debug subscription was not confirmed");
     }
 }
@@ -97,6 +98,20 @@ class EventContext final : public service::middleware::RequestContext {
     const Request& request;
     ConnectionResources& resources;
     std::any& state;
+
+    // Adds one connection resource's lifetime to this invocation's cancellation.
+    // The group lives with this context, which outlives every operation of the
+    // invocation that observes `stop`.
+    void bindLifetime(const ruvia::stop_source& lifetime) {
+        if (lifetimeStop_) {
+            throw std::logic_error("edge debug event is already bound to a resource lifetime");
+        }
+        lifetimeStop_.emplace(stop, lifetime.token());
+        stop = lifetimeStop_->token();
+    }
+
+  private:
+    std::optional<ruvia::stop_group> lifetimeStop_;
 };
 
 // Registry invoker of one typed event: decodes and validates the body in the
@@ -1571,7 +1586,7 @@ class EdgeService {
         const auto session = std::make_shared<debug::SerialSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId);
         const auto key = "serial:" + session->id;
         c.resources.emplace(key, session);
-        c.stop = ruvia::combine_stop_tokens(c.stop, session->lifetime.token());
+        c.bindLifetime(session->lifetime);
         std::exception_ptr failure;
         try {
             co_await requireNodeCapability(c, session->node, "serialDebug", "串口调试");
@@ -1619,7 +1634,7 @@ class EdgeService {
             throw debug::EventError(10001, "串口指令过大");
         }
         const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view());
-        c.stop = ruvia::combine_stop_tokens(c.stop, session->lifetime.token());
+        c.bindLifetime(session->lifetime);
         (void)co_await serialOperation(c, session->node, session->id, session->connection, "serial-command", [&command](service::message::serial_debug::Request& request) {
             request.set<"command">(*command);
         });
@@ -1628,7 +1643,7 @@ class EdgeService {
 
     ruvia::task<debug::EventResult> serialEvents(debug::EventContext& c, const NodeSerialSessionInput& body) {
         const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view());
-        c.stop = ruvia::combine_stop_tokens(c.stop, session->lifetime.token());
+        c.bindLifetime(session->lifetime);
         if (!c.state.has_value()) {
             c.state.emplace<std::int64_t>(0);
         }
@@ -1670,7 +1685,7 @@ class EdgeService {
         const auto session = std::make_shared<debug::TerminalSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId, static_cast<unsigned>(body.get<"columns">().value_), static_cast<unsigned>(body.get<"rows">().value_));
         const auto key = "terminal:" + session->id;
         c.resources.emplace(key, session);
-        c.stop = ruvia::combine_stop_tokens(c.stop, session->lifetime.token());
+        c.bindLifetime(session->lifetime);
         std::exception_ptr failure;
         try {
             ruvia::db_query query(c.pool());
@@ -2132,7 +2147,7 @@ class EdgeService {
         if (!session || session->owner != c.userId || session->node != body.template get<"id">().view() || session->lifetime.stop_requested()) {
             throw debug::EventError(17018, "终端已结束或不属于当前连接");
         }
-        c.stop = ruvia::combine_stop_tokens(c.stop, session->lifetime.token());
+        c.bindLifetime(session->lifetime);
         return session;
     }
 
@@ -3067,13 +3082,13 @@ inline ruvia::task<void> SerialSession::close(EventContext& c) {
 class DebugConnection final {
   public:
     DebugConnection(ruvia::context& context, const debug::EventRegistry<debug::EventContext>& registry)
-        : context_(context), socket_(context.websocket()), tasks_(context.worker(), { .resource_ = context.pool() }),
+        : context_(context), socket_(context.websocket()), tasks_(context.worker(), { .resource_ = context.pool() }), stop_(context.stop_token(), tasks_.get_stop_token()),
           registry_(registry),
           identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
 
     ruvia::task<void> run() {
         // Authorization loss fails closed; every connection owns its receiver.
-        auto authorization = context_.redis().with_options({ .stop_token_ = tasks_.get_stop_token() }).subscription();
+        auto authorization = context_.redis().with_options({ .stop_token_ = stop_.token() }).subscription();
         const auto authTopic = service::message::live::channel(context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAuth);
         co_await debug::confirmSubscription(authorization, authTopic);
         tasks_.spawn(watchResourceAuthorization(authorization));
@@ -3097,7 +3112,7 @@ class DebugConnection final {
         }
         tasks_.request_stop();
         try {
-            co_await socket_.close({ .code_ = static_cast<std::uint16_t>(malformed ? 1002 : 1000), .reason_ = "debug session ended" });
+            co_await socket_.close({ .code_ = malformed ? ruvia::websocket_close_code::from_value(1002) : ruvia::websocket_close_status::normal_closure, .reason_ = "debug session ended" });
         } catch (const std::exception& error) {
             LOG_DEBUG << "edge debug connection close handshake failed: " << error.what();
         }
@@ -3168,7 +3183,15 @@ class DebugConnection final {
     }
 
     ruvia::task<void> execute(std::shared_ptr<debug::Operation> operation) {
-        auto stop = operation->stop.token();
+        // Handle options replace, not accumulate, tokens: keep the connection's
+        // cancellation on every handle this operation derives from context_.
+        const ruvia::stop_group operationStop(operation->stop.token(), context_.stop_token());
+        auto stop = operationStop.token();
+        // Groups outlive every subscription, event context and wait using their
+        // token; a subscription keeps the lifetime its first result returned.
+        std::optional<ruvia::stop_group> resourceStop;
+        std::optional<ruvia::stop_group> resultStop;
+        ruvia::stop_token resultLifetime;
         const auto& request = operation->request;
         const bool subscription = request.event.ends_with(".subscribe");
         std::int64_t code = 0;
@@ -3187,7 +3210,8 @@ class DebugConnection final {
                     const auto prefix = request.event == "edge.terminal.events.subscribe" ? "terminal:" : "serial:";
                     const auto found = resources_.find(prefix + std::string(body->get<"sessionId">().view()));
                     if (found != resources_.end()) {
-                        stop = ruvia::combine_stop_tokens(stop, found->second->lifetime.token());
+                        resourceStop.emplace(stop, found->second->lifetime.token());
+                        stop = resourceStop->token();
                     }
                 }
             }
@@ -3221,7 +3245,13 @@ class DebugConnection final {
                         }
                     }
                     const auto result = co_await registry_.invoke(event);
-                    stop = ruvia::combine_stop_tokens(operation->stop.token(), result.lifetime);
+                    if (!resultStop) {
+                        resultLifetime = result.lifetime;
+                        resultStop.emplace(operationStop.token(), resultLifetime);
+                    } else if (result.lifetime != resultLifetime) {
+                        throw std::logic_error("edge debug subscription lifetime changed");
+                    }
+                    stop = resultStop->token();
                     if (stop.stop_requested()) {
                         break;
                     }
@@ -3326,7 +3356,7 @@ class DebugConnection final {
                 }
                 throw ruvia::redis_error(ruvia::redis_error::code_type::io_error, "edge debug subscription ended");
             }
-            if (event->kind() == ruvia::redis_pubsub_event_kind::message && event->channel() == topic) {
+            if (const auto* message = event->message(); message && message->channel() == topic) {
                 co_return;
             }
         }
@@ -3364,7 +3394,7 @@ class DebugConnection final {
                 if (!wake || stop.stop_requested()) {
                     break;
                 }
-                if (wake->kind() != ruvia::redis_pubsub_event_kind::message) {
+                if (!wake->message()) {
                     continue;
                 }
                 if (resources_.empty()) {
@@ -3373,7 +3403,7 @@ class DebugConnection final {
                 const auto revision = identity_.revision;
                 const debug::Request request;
                 std::any state;
-                debug::EventContext event(context_, identity_, request, stop, resources_, state);
+                debug::EventContext event(context_, identity_, request, stop_.token(), resources_, state);
                 bool denied = false;
                 try {
                     auto principal = service::middleware::authPort(event).verifyAccessToken(context_, identity_.accessToken);
@@ -3409,7 +3439,7 @@ class DebugConnection final {
         }
         if (!stop.stop_requested()) {
             co_await closeResources({});
-            co_await socket_.close({ .code_ = 1011, .reason_ = "authorization subscription ended" });
+            co_await socket_.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "authorization subscription ended" });
         }
     }
 
@@ -3435,6 +3465,8 @@ class DebugConnection final {
     ruvia::context& context_;
     ruvia::websocket& socket_;
     ruvia::task_scope tasks_;
+    // Connection and task cancellation for handles derived from context_.
+    const ruvia::stop_group stop_;
     const debug::EventRegistry<debug::EventContext>& registry_;
     debug::ConnectionResources resources_;
     debug::SessionIdentity identity_;

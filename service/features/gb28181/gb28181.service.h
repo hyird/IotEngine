@@ -1354,7 +1354,7 @@ class GbControlService final {
                 co_await notification.subscribe(channels);
                 bool confirmed = false;
                 while (const auto event = co_await notification.read()) {
-                    if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed && event->channel() == topic) {
+                    if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == topic) {
                         confirmed = true;
                         break;
                     }
@@ -1377,7 +1377,10 @@ class GbControlService final {
                         co_return result;
                     }
                     const auto event = co_await notification.read();
-                    if (!event || event->kind() == ruvia::redis_pubsub_event_kind::unsubscribed) {
+                    if (!event) {
+                        break;
+                    }
+                    if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
                         break;
                     }
                 }
@@ -1445,13 +1448,14 @@ class GbControlService final {
         };
         ruvia::stop_source expired;
         ruvia::task_scope timer(context.worker());
-        const auto timerStop = ruvia::combine_stop_tokens(stop, context.stop_token());
-        const auto operationStop = ruvia::combine_stop_tokens(timerStop, expired.token());
-        timer.spawn(cancelControlAtDeadline(context.worker(), deadline, expired, ruvia::combine_stop_tokens(timerStop, timer.get_stop_token())));
+        const ruvia::stop_group timerStop(stop, context.stop_token());
+        const ruvia::stop_group operationStop(timerStop.token(), expired.token());
+        const ruvia::stop_group deadlineStop(timerStop.token(), timer.get_stop_token());
+        timer.spawn(cancelControlAtDeadline(context.worker(), deadline, expired, deadlineStop.token()));
         std::optional<ControlResultRecord> response;
         std::exception_ptr failure;
         try {
-            response = co_await readControlReply(context, replyTopic, resultKey, controlKey, ownerKey, ownerToken, fields, operationStop);
+            response = co_await readControlReply(context, replyTopic, resultKey, controlKey, ownerKey, ownerToken, fields, operationStop.token());
         } catch (...) {
             failure = std::current_exception();
         }
@@ -1468,7 +1472,7 @@ class GbControlService final {
             if (failure) {
                 std::rethrow_exception(failure);
             }
-            throw std::runtime_error(timerStop.stop_requested() ? "GB28181 operation was cancelled" : "GB28181 Collector did not reply before deadline");
+            throw std::runtime_error(timerStop.token().stop_requested() ? "GB28181 operation was cancelled" : "GB28181 Collector did not reply before deadline");
         }
         const auto& status = response->status;
         const auto& result = response->payload;

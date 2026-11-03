@@ -47,17 +47,20 @@ class GatewayRuntime final {
         std::shared_ptr<ruvia::stop_source> commandProbeStop;
     };
 
+    static constexpr auto kProtocolError = ruvia::websocket_close_code::from_value(1002);
+    static constexpr auto kPolicyViolation = ruvia::websocket_close_code::from_value(1008);
+
   public:
     static ruvia::task<void> runConnection(ruvia::context& c, transport::Connection& socket) {
         const auto workerIndex = c.worker_state<std::optional<service::common::WorkerIdentity>>().value().index;
         auto first = co_await socket.read();
         if (!first || !first->binary()) {
-            co_await socket.close(1002, "binary hello required");
+            co_await socket.close(kProtocolError, "binary hello required");
             co_return;
         }
         pb::Envelope input;
         if (!GatewayProtocol::decodeHello(first->payload(), input)) {
-            co_await socket.close(1002, "invalid hello");
+            co_await socket.close(kProtocolError, "invalid hello");
             co_return;
         }
         const auto enrollment = co_await gateway::GatewayService::acceptHello(
@@ -67,7 +70,7 @@ class GatewayRuntime final {
             input.hello().imei()
         );
         if (!enrollment) {
-            co_await socket.close(1008, "worker lease unavailable");
+            co_await socket.close(kPolicyViolation, "worker lease unavailable");
             co_return;
         }
         const std::string imei(input.hello().imei());
@@ -91,7 +94,7 @@ class GatewayRuntime final {
             while (auto message = co_await socket.read()) {
                 if (!message->binary() ||
                     !GatewayProtocol::decodePendingHeartbeat(message->payload(), input, session, supportsCommandStartBefore)) {
-                    co_await socket.close(1002, "invalid pending heartbeat");
+                    co_await socket.close(kProtocolError, "invalid pending heartbeat");
                     co_return;
                 }
                 session.inboundSequence = input.sequence();
@@ -121,7 +124,7 @@ class GatewayRuntime final {
                         LOG_ERROR << "pending edge heartbeat database time sample failed: " << error.what();
                     }
                     if (!sampleAvailable) {
-                        co_await socket.close(1011, "database time sample unavailable");
+                        co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
                         co_return;
                     }
                 }
@@ -145,7 +148,7 @@ class GatewayRuntime final {
         const auto opened = co_await gateway::GatewayService::openSession(c, identity);
         if (opened != gateway::IngressStatus::Accepted) {
             co_await socket.close(
-                1008,
+                kPolicyViolation,
                 opened == gateway::IngressStatus::SessionReplaced
                     ? "session replaced"
                     : "worker lease lost"
@@ -167,7 +170,7 @@ class GatewayRuntime final {
             }
             if (!sampleAvailable) {
                 co_await gateway::GatewayService::closeSession(c, identity);
-                co_await socket.close(1011, "database time sample unavailable");
+                co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
                 co_return;
             }
         }
@@ -214,7 +217,7 @@ class GatewayRuntime final {
             requestFlush(live);
             while (auto message = co_await socket.read()) {
                 if (!message->binary() || !GatewayProtocol::decodeInbound(message->payload(), input, session)) {
-                    co_await socket.close(1002, "invalid envelope");
+                    co_await socket.close(kProtocolError, "invalid envelope");
                     break;
                 }
                 const auto telemetry = GatewayProtocol::telemetryDecision(session, input, service::message::utcNowMilliseconds());
@@ -227,7 +230,7 @@ class GatewayRuntime final {
                 );
                 if (accepted != gateway::IngressStatus::Accepted) {
                     co_await socket.close(
-                        1008,
+                        kPolicyViolation,
                         accepted == gateway::IngressStatus::SessionReplaced
                             ? "session replaced"
                             : "worker lease lost"
@@ -391,11 +394,8 @@ class GatewayRuntime final {
         std::uint64_t nonce,
         std::shared_ptr<ruvia::stop_source> stop
     ) {
-        const auto result = co_await ruvia::sleep_for(
-            live->context->worker(),
-            std::chrono::seconds(8),
-            ruvia::combine_stop_tokens(live->scope->get_stop_token(), stop->token())
-        );
+        const ruvia::stop_group probeStop(live->scope->get_stop_token(), stop->token());
+        const auto result = co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(8), probeStop.token());
         if (result == ruvia::timer_sleep_result::elapsed && live->active &&
             live->commandProbeNonce == nonce) {
             live->active = false;
@@ -486,7 +486,7 @@ class GatewayRuntime final {
         if (failure) {
             live->active = false;
             try {
-                co_await socket.close(1011, "edge egress failed");
+                co_await socket.close(ruvia::websocket_close_status::internal_error, "edge egress failed");
             } catch (...) {
                 socket.abort();
             }
@@ -671,7 +671,8 @@ class FirmwareCleanupRuntime final {
                 wake_ = std::make_unique<ruvia::stop_source>();
                 const auto wait = due ? std::max(*due - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero())
                                       : std::chrono::steady_clock::duration::max();
-                (void)co_await ruvia::sleep_for(context.worker(), wait, ruvia::combine_stop_tokens(stop, wake_->token()));
+                const ruvia::stop_group wakeStop(stop, wake_->token());
+                (void)co_await ruvia::sleep_for(context.worker(), wait, wakeStop.token());
                 wake_.reset();
                 if (stop.stop_requested()) {
                     break;

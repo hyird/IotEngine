@@ -50,7 +50,7 @@ class ProtocolController final {
         const auto& protocolValue = query.get<"protocol">();
         const auto protocol = protocolValue ? std::optional<std::string>(protocolValue->view()) : std::nullopt;
         const auto data = co_await ProtocolService::instance().list(request, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), protocol);
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         const auto payload = service::middleware::dataJson(data);
         co_return c.body(std::string_view(payload));
     }
@@ -63,7 +63,7 @@ class ProtocolController final {
             service::common::fail(16003, "protocol 不能为空", 400);
         }
         const auto data = co_await ProtocolService::instance().options(request, std::string(protocol->view()), static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()));
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         const auto payload = service::middleware::dataJson(data);
         co_return c.body(std::string_view(payload));
     }
@@ -71,7 +71,7 @@ class ProtocolController final {
     ruvia::task<ruvia::http_response> detail(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto data = co_await ProtocolService::instance().detail(request, id(c));
-        c.header("Content-Type", "application/json");
+        c.draft().header("Content-Type", "application/json");
         const auto payload = service::middleware::dataJson(data);
         co_return c.body(std::string_view(payload));
     }

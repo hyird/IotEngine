@@ -372,7 +372,7 @@ ruvia::task<void> forwardConsumerNotifications(
                     }
                     throw std::runtime_error("consumer subscription closed before confirmation");
                 }
-                if (event->kind() == ruvia::redis_pubsub_event_kind::subscribed) {
+                if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
                     ++confirmed;
                 }
             }
@@ -393,7 +393,7 @@ ruvia::task<void> forwardConsumerNotifications(
                     }
                     throw std::runtime_error("consumer subscription disconnected");
                 }
-                if (event->kind() == ruvia::redis_pubsub_event_kind::message) {
+                if (event->message()) {
                     (void)sender.send(1); // Capacity one coalesces notifications, not data.
                 }
             }
@@ -446,11 +446,11 @@ ruvia::task<void> withConsumerNotifications(
     auto [sender, receiver] = ruvia::make_channel<std::uint8_t>(worker, { .capacity_ = 1 });
     auto [ready, initialized] = ruvia::make_one_shot<std::exception_ptr>(worker);
     ruvia::task_scope tasks(worker);
-    const auto combined = ruvia::combine_stop_tokens(stop, tasks.get_stop_token());
-    tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), std::move(sender), std::move(ready), combined));
+    const ruvia::stop_group combined(stop, tasks.get_stop_token());
+    tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), std::move(sender), std::move(ready), combined.token()));
     std::exception_ptr failure;
     try {
-        auto result = co_await initialized.wait(combined);
+        auto result = co_await initialized.wait(combined.token());
         if (!result.has_value()) {
             throw std::runtime_error("consumer subscription startup interrupted");
         }
