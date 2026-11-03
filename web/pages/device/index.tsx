@@ -2025,7 +2025,7 @@ const DeviceHistoryModal = ({
     device: Device.Overview;
     onClose: () => void;
 }) => {
-    const [mode, setMode] = useState<HistoryViewMode>('chart');
+    const [mode, setMode] = useState<HistoryViewMode>('table');
     // 窄屏用简洁分页，保证分页条单行，不把表格挤出弹窗。
     const compactPagination = !(Grid.useBreakpoint().sm ?? true);
     const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
