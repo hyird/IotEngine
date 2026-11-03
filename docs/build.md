@@ -101,7 +101,7 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia `214e0e4f125f0cac6c423bebbb165fa2c287a5de`，直接使用经 SHA-256 校验的上游归档（`6785e22cdb99436e1c64189203478312fc39eec49ab3a2f1a2555eb6848ea1f9`），不应用本地 Ruvia 补丁。
+当前固定 Ruvia `df867de5a545b5ef6bb31effcdbad6584eb3d906`，直接使用经 SHA-256 校验的上游归档（`d5ef4742d30f7bc6e8c9240b6a8a324021658143d57cdf64bd287f2787415531`），不应用本地 Ruvia 补丁。
 该版本起多源取消只由地址稳定的 `ruvia::stop_group` 组合，其寿命覆盖使用其 token 的等待与 join；句柄 `with_options` 提供的 token 替换而非累加上下文取消，需要保留请求或连接取消时显式组入同一 group。
 响应元数据经 `c.draft()` 写入下一次构造的响应；流式与 SSE 处理器在提交前设置首部，先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，提交前失败仍转为原 HTTP/JSON 错误。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
