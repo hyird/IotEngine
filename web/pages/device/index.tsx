@@ -23,6 +23,7 @@ import {
     Empty,
     Flex,
     Form,
+    Grid,
     Input,
     InputNumber,
     Modal,
@@ -31,9 +32,11 @@ import {
     Popover,
     Radio,
     Result,
+    Segmented,
     Select,
     Skeleton,
     Space,
+    Spin,
     Switch,
     Table,
     Tag,
@@ -43,6 +46,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
+import { format } from 'echarts/core';
 import type { CSSProperties, Dispatch, ReactNode, SetStateAction } from 'react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceCardItem } from '@/components/device_card';
@@ -54,6 +58,7 @@ import { JsonEditor } from '@/components/json_editor';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PacketDebugPanel } from '@/components/packet_debug_panel';
 import { PageContainer } from '@/components/page_container';
+import { TimeSeriesChart, type TimeSeriesChartOption } from '@/components/time_series_chart';
 import { VirtualGrid } from '@/components/virtual_grid';
 import { usePermissions } from '@/hooks/use_permission';
 import { useAuthStore } from '@/store/auth_store';
@@ -74,8 +79,15 @@ import {
     saveDeviceSchema,
 } from './device.schema';
 import {
+    buildHistoryChartSeries,
+    buildHistoryPointColumns,
+    formatHistoryValue,
+    getDefaultHistoryChartKeys,
     getDeviceCardElements,
     getExternalIoDerivedStart,
+    getHistoryChartPoints,
+    getHistoryChartValue,
+    getHistoryPoint,
     isDeviceOnline,
     summarizeDeviceCommandResult,
     useDeviceCommand,
@@ -89,6 +101,7 @@ import {
     useDeviceGroupShareTargets,
     useDeviceGroupTreeWithCount,
     useDeviceHistory,
+    useDeviceHistoryRange,
     useDeviceList,
     useDeviceRealtimeSnapshot,
     useDeviceSave,
@@ -1812,163 +1825,201 @@ const getHistoryTimePresets = () => [
         value: [dayjs().subtract(7, 'day').startOf('day'), dayjs()] as [Dayjs, Dayjs],
     },
 ];
-const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null && !Array.isArray(value);
-const normalizeHistoryPoint = (point: unknown, fallbackName?: string): Device.HistoryPointValue => {
-    if (!isPlainRecord(point)) return { name: fallbackName, value: point };
+type HistoryViewMode = 'chart' | 'table';
+const HISTORY_VIEW_OPTIONS: Array<{ label: string; value: HistoryViewMode }> = [
+    { label: '曲线', value: 'chart' },
+    { label: '表格', value: 'table' },
+];
+const HISTORY_CHART_AXIS_OFFSET = 56;
+/** 超过该采样总数时关闭动画，保证大批量记录首屏与缩放流畅。 */
+const HISTORY_CHART_ANIMATION_LIMIT = 5000;
+/** 点位按其在可绘制点位中的位置取色，增减勾选时已显示曲线的颜色不变。 */
+const HISTORY_CHART_COLORS = [
+    '#5070dd',
+    '#b6d634',
+    '#505372',
+    '#ff994d',
+    '#0ca8df',
+    '#ffd10a',
+    '#fb628b',
+    '#785db0',
+    '#3fbe95',
+];
+const HISTORY_TABLE_MIN_BODY_HEIGHT = 120;
+const EMPTY_HISTORY_RECORDS: Device.HistoryRecord[] = [];
+const buildHistoryChartOption = (
+    { axes, series }: Device.HistoryChart,
+    colors: Map<string, string>
+): TimeSeriesChartOption => {
+    const sampleCount = series.reduce((count, item) => count + item.data.length, 0);
     return {
-        name: typeof point.name === 'string' && point.name.trim() ? point.name : fallbackName,
-        value: Object.hasOwn(point, 'value') ? point.value : point,
-        unit: typeof point.unit === 'string' ? point.unit : undefined,
+        animation: sampleCount <= HISTORY_CHART_ANIMATION_LIMIT,
+        grid: {
+            left: 8,
+            right: 8,
+            top: 80,
+            bottom: 56,
+            outerBoundsMode: 'same',
+            outerBoundsContain: 'all',
+        },
+        // 图例占第一行（横向滚动），工具栏在第二行右侧：图例布局只取 left/right 其一，无法为工具栏预留宽度。
+        legend: { type: 'scroll', top: 0, left: 0 },
+        toolbox: {
+            top: 26,
+            right: 0,
+            feature: {
+                dataZoom: { yAxisIndex: 'none' },
+                restore: {},
+                saveAsImage: {},
+            },
+        },
+        tooltip: {
+            trigger: 'axis',
+            confine: true,
+            // 降采样后各曲线保留的时刻不同，ECharts 只列出与指针最近时刻重合的曲线；
+            // 这里按指针所在上报时间从完整序列中取全部勾选点位的值。
+            formatter: (params) => {
+                const [first] = Array.isArray(params) ? params : [params];
+                const time = Number((first as { axisValue?: number } | undefined)?.axisValue);
+                const rows = series.map(({ point, data }) => {
+                    const sample = getHistoryChartValue(data, time);
+                    const text = sample ? formatHistoryValue({ value: sample[1] }, point) : '-';
+                    return `${format.getTooltipMarker(colors.get(point.key) ?? '')}${format.encodeHTML(point.label)}：${format.encodeHTML(text)}`;
+                });
+                return [format.encodeHTML(formatDateTime(time)), ...rows].join('<br/>');
+            },
+        },
+        xAxis: { type: 'time', axisLabel: { hideOverlap: true } },
+        yAxis: axes.map((axis, index) => ({
+            type: 'value',
+            name: axis.kind === 'boolean' ? '开关量' : (axis.unit ?? '数值'),
+            position: index % 2 ? 'right' : 'left',
+            offset: Math.floor(index / 2) * HISTORY_CHART_AXIS_OFFSET,
+            axisLine: { show: true },
+            splitLine: { show: index === 0 },
+            ...(axis.kind === 'boolean' ? { min: 0, max: 1, interval: 1 } : { scale: true }),
+        })),
+        dataZoom: [
+            { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+            { type: 'slider', xAxisIndex: 0, filterMode: 'none', height: 20, bottom: 8 },
+        ],
+        series: series.map(({ point, axisIndex, data }) => ({
+            id: point.key,
+            type: 'line',
+            name: point.label,
+            color: colors.get(point.key),
+            yAxisIndex: axisIndex,
+            data,
+            showSymbol: false,
+            connectNulls: false,
+            lineStyle: { width: 1.5 },
+            ...(point.kind === 'boolean'
+                ? { step: 'end' as const }
+                : { sampling: 'lttb' as const }),
+        })),
     };
 };
-const parseHistoryBitLabels = (
-    value: unknown,
-    dictConfig: NonNullable<Device.Element['dictConfig']>
-) => {
-    const textValue = typeof value === 'string' ? value.trim() : '';
-    const numeric =
-        typeof value === 'number'
-            ? value
-            : textValue
-              ? Number.parseInt(
-                    textValue,
-                    textValue.startsWith('0x') || /[A-Fa-f]/.test(textValue) ? 16 : 10
-                )
-              : Number.NaN;
-    if (!Number.isFinite(numeric)) return [];
-    return dictConfig.items
-        .filter((item) => {
-            const bitIndex = Number.parseInt(item.key, 10);
-            if (!Number.isInteger(bitIndex) || bitIndex < 0 || bitIndex > 31) return false;
-            const bitValue = (numeric >> bitIndex) & 1;
-            const triggerValue = item.value || '1';
-            return (
-                (triggerValue === '1' && bitValue === 1) || (triggerValue === '0' && bitValue === 0)
-            );
-        })
-        .map((item) => item.label)
-        .filter(Boolean);
-};
-const formatHistoryValue = (
-    point: Device.HistoryPointValue | undefined,
-    meta?: Pick<Device.Element, 'decimals' | 'scale' | 'dictConfig' | 'unit'>
-) => {
-    if (!point) return '-';
-    const value = point.value;
-    if (value === null || value === undefined || value === '') return '-';
-    if (meta?.dictConfig?.mapType === 'VALUE') {
-        const mapped = meta.dictConfig.items.find((item) => item.key === String(value))?.label;
-        if (mapped) return mapped;
-    }
-    if (meta?.dictConfig?.mapType === 'BIT') {
-        const labels = parseHistoryBitLabels(value, meta.dictConfig);
-        if (labels.length) return labels.join('、');
-    }
-    const numeric = typeof value === 'number' ? value : Number(value);
-    let formatted =
-        Number.isFinite(numeric) && meta?.decimals !== undefined && meta.decimals >= 0
-            ? numeric.toFixed(meta.decimals)
-            : typeof value === 'object'
-              ? JSON.stringify(value)
-              : String(value);
-    if (
-        typeof value === 'number' &&
-        Number.isFinite(value) &&
-        (meta?.decimals === undefined || meta.decimals < 0) &&
-        meta?.scale !== undefined &&
-        Number.isFinite(meta.scale) &&
-        meta.scale !== 0
-    ) {
-        const [coefficient, exponent = '0'] = Math.abs(meta.scale).toString().split('e');
-        const decimals = Math.max(0, (coefficient.split('.')[1]?.length ?? 0) - Number(exponent));
-        if (decimals <= 15) {
-            const rounded = Number(value.toFixed(decimals));
-            const tolerance = Number.EPSILON * Math.abs(value);
-            if (Math.abs(value - rounded) <= tolerance) formatted = String(rounded);
-        }
-    }
-    const unit = point.unit ?? meta?.unit;
-    return unit ? `${formatted} ${unit}` : formatted;
-};
-interface HistoryPointColumn {
-    key: string;
-    keys: string[];
-    label: string;
-    order: number;
-    unit?: string;
-    decimals?: number;
-    scale?: number;
-    dictConfig?: Device.Element['dictConfig'];
-}
-const buildHistoryPointColumns = (
-    device: Device.Overview,
-    records: Device.HistoryRecord[]
-): HistoryPointColumn[] => {
-    const configuredByKey = new Map<string, HistoryPointColumn>();
-    const configuredByName = new Map<string, HistoryPointColumn>();
-    device.elements?.forEach((element, index) => {
-        if (element.visible === false) return;
-        const label = element.name?.trim();
-        const key = element.id?.trim() || label || `configured_${index}`;
-        const meta: HistoryPointColumn = {
-            key,
-            keys: [key],
-            label: label || key,
-            order: index,
-            unit: element.unit,
-            decimals: element.decimals,
-            scale: element.scale,
-            dictConfig: element.dictConfig,
-        };
-        configuredByKey.set(key, meta);
-        if (label) configuredByName.set(label, meta);
-    });
-    const columns = new Map<string, HistoryPointColumn>();
-    let fallbackOrder = device.elements?.length ?? 0;
-    for (const record of records) {
-        for (const [pointKey, rawPoint] of Object.entries(record.values ?? {})) {
-            if (
-                device.elements?.some(
-                    (element) => element.id === pointKey && element.visible === false
-                )
-            )
-                continue;
-            const point = normalizeHistoryPoint(rawPoint, pointKey);
-            const label = point.name?.trim();
-            const configured =
-                configuredByKey.get(pointKey) || (label ? configuredByName.get(label) : undefined);
-            const key = configured?.key ?? pointKey;
-            const existing = columns.get(key);
-            if (existing) {
-                if (!existing.keys.includes(pointKey)) existing.keys.push(pointKey);
-                continue;
-            }
-            columns.set(key, {
-                ...(configured ?? {
-                    key,
-                    keys: [pointKey],
-                    label: label || pointKey,
-                    order: fallbackOrder++,
-                }),
-                keys: Array.from(new Set([...(configured?.keys ?? []), pointKey])),
-                unit: point.unit ?? configured?.unit,
-            });
-        }
-    }
-    return [...columns.values()].sort(
-        (a, b) => a.order - b.order || a.label.localeCompare(b.label)
+const DeviceHistoryChart = ({
+    device,
+    range,
+}: {
+    device: Device.Overview;
+    range: Device.HistoryRange;
+}) => {
+    const { data, error, isFetching } = useDeviceHistoryRange(device.id, range);
+    const records = data?.list ?? EMPTY_HISTORY_RECORDS;
+    const points = useMemo(
+        () => getHistoryChartPoints(records, buildHistoryPointColumns(device, records)),
+        [device, records]
     );
-};
-const getHistoryPoint = (record: Device.HistoryRecord, column: HistoryPointColumn) => {
-    for (const key of column.keys) {
-        if (Object.hasOwn(record.values ?? {}, key)) {
-            return normalizeHistoryPoint(record.values[key], column.label);
-        }
+    // null 表示用户尚未调整，按默认勾选；用户勾选的点位在切换时间范围后仍保留。
+    const [selection, setSelection] = useState<string[] | null>(null);
+    const selectedKeys = useMemo(() => {
+        if (selection === null) return getDefaultHistoryChartKeys(points);
+        const available = new Set(points.map((point) => point.key));
+        const kept = selection.filter((key) => available.has(key));
+        return kept.length || !selection.length ? kept : getDefaultHistoryChartKeys(points);
+    }, [points, selection]);
+    const option = useMemo(() => {
+        const selected = new Set(selectedKeys);
+        const colors = new Map(
+            points.map((point, index) => [
+                point.key,
+                HISTORY_CHART_COLORS[index % HISTORY_CHART_COLORS.length],
+            ])
+        );
+        return buildHistoryChartOption(
+            buildHistoryChartSeries(
+                records,
+                points.filter((point) => selected.has(point.key))
+            ),
+            colors
+        );
+    }, [records, points, selectedKeys]);
+    const pointOptions = useMemo(
+        () =>
+            points.map((point) => ({
+                value: point.key,
+                label:
+                    point.kind === 'boolean'
+                        ? `${point.label}（开关量）`
+                        : point.unit
+                          ? `${point.label}（${point.unit}）`
+                          : point.label,
+            })),
+        [points]
+    );
+    let content: ReactNode;
+    if (error) {
+        content = <Result status="warning" title="无法加载曲线" subTitle={error.message} />;
+    } else if (!data) {
+        content = null;
+    } else if (!records.length) {
+        content = <Empty description="当前时间范围暂无历史数据" />;
+    } else if (!points.length) {
+        content = <Empty description="当前时间范围没有可绘制的数值或开关量点位" />;
+    } else if (!selectedKeys.length) {
+        content = <Empty description="请选择要显示的点位" />;
+    } else {
+        content = (
+            <TimeSeriesChart
+                key={`${range.startTime}/${range.endTime}`}
+                option={option}
+                className="h-full w-full"
+            />
+        );
     }
-    return Object.entries(record.values ?? {})
-        .map(([key, point]) => normalizeHistoryPoint(point, key))
-        .find((point) => point.name === column.label);
+    return (
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <Flex align="center" gap={8} wrap className="shrink-0">
+                <Select
+                    mode="multiple"
+                    allowClear
+                    maxTagCount="responsive"
+                    placeholder="选择要显示的点位"
+                    optionFilterProp="label"
+                    options={pointOptions}
+                    value={selectedKeys}
+                    onChange={setSelection}
+                    disabled={!points.length}
+                    className="min-w-0 flex-1"
+                />
+                {data && (
+                    <Typography.Text type="secondary" className="shrink-0">
+                        共 {data.total} 条
+                    </Typography.Text>
+                )}
+            </Flex>
+            <Spin
+                spinning={isFetching}
+                wrapperClassName="min-h-0 flex-1 [&>.ant-spin-container]:h-full"
+            >
+                <div className="flex h-full min-h-[240px] items-center justify-center">
+                    {content}
+                </div>
+            </Spin>
+        </div>
+    );
 };
 const DeviceHistoryModal = ({
     device,
@@ -1977,18 +2028,37 @@ const DeviceHistoryModal = ({
     device: Device.Overview;
     onClose: () => void;
 }) => {
+    const [mode, setMode] = useState<HistoryViewMode>('chart');
+    // 窄屏用简洁分页，保证分页条单行，不把表格挤出弹窗。
+    const compactPagination = !(Grid.useBreakpoint().sm ?? true);
     const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
     const [range, setRange] = useState<[Dayjs, Dayjs]>(createDefaultHistoryRange);
-    const query = useMemo<Device.HistoryRecordQuery>(
-        () => ({
-            ...pagination,
-            startTime: range[0].toISOString(),
-            endTime: range[1].toISOString(),
-        }),
-        [pagination, range]
+    const historyRange = useMemo<Device.HistoryRange>(
+        () => ({ startTime: range[0].toISOString(), endTime: range[1].toISOString() }),
+        [range]
     );
-    const { data, isLoading, isFetching } = useDeviceHistory(device.id, query);
-    const records = data?.list ?? [];
+    const query = useMemo<Device.HistoryRecordQuery>(
+        () => ({ ...pagination, ...historyRange }),
+        [pagination, historyRange]
+    );
+    const { data, isLoading, isFetching } = useDeviceHistory(device.id, query, mode === 'table');
+    // 表体高度取自表格所在弹性区域：工具栏在窄屏换行时表格随之收缩，弹窗内只有表体一个滚动区域。
+    const [tableBodyHeight, setTableBodyHeight] = useState<number>();
+    const observeTableArea = useCallback((element: HTMLDivElement | null) => {
+        if (!element) return;
+        const observer = new ResizeObserver(() => {
+            const header = element.querySelector<HTMLElement>('.ant-table-header');
+            setTableBodyHeight(
+                Math.max(
+                    HISTORY_TABLE_MIN_BODY_HEIGHT,
+                    element.clientHeight - (header?.offsetHeight ?? 0)
+                )
+            );
+        });
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, []);
+    const records = data?.list ?? EMPTY_HISTORY_RECORDS;
     const pointColumns = useMemo(
         () => buildHistoryPointColumns(device, records),
         [device, records]
@@ -2048,18 +2118,31 @@ const DeviceHistoryModal = ({
             }}
         >
             <div className="flex h-full min-h-0 flex-col">
-                <Flex justify="space-between" align="center" gap={12} wrap className="mb-3">
-                    <DatePicker.RangePicker
-                        showTime
-                        allowClear={false}
-                        value={range}
-                        presets={getHistoryTimePresets()}
-                        onChange={(value) => {
-                            if (!value?.[0] || !value[1]) return;
-                            setRange([value[0], value[1]]);
-                            setPagination((current) => ({ ...current, page: 1 }));
-                        }}
-                    />
+                <Flex
+                    justify="space-between"
+                    align="center"
+                    gap={12}
+                    wrap
+                    className="mb-3 shrink-0"
+                >
+                    <Flex align="center" gap={12} wrap className="min-w-0">
+                        <Segmented<HistoryViewMode>
+                            options={HISTORY_VIEW_OPTIONS}
+                            value={mode}
+                            onChange={setMode}
+                        />
+                        <DatePicker.RangePicker
+                            showTime
+                            allowClear={false}
+                            value={range}
+                            presets={getHistoryTimePresets()}
+                            onChange={(value) => {
+                                if (!value?.[0] || !value[1]) return;
+                                setRange([value[0], value[1]]);
+                                setPagination((current) => ({ ...current, page: 1 }));
+                            }}
+                        />
+                    </Flex>
                     <Button
                         onClick={() => {
                             setRange(createDefaultHistoryRange());
@@ -2069,28 +2152,37 @@ const DeviceHistoryModal = ({
                         重置
                     </Button>
                 </Flex>
-                <div className="min-h-0 flex-1">
-                    <Table
-                        rowKey="id"
-                        size="small"
-                        sticky
-                        pagination={false}
-                        columns={columns}
-                        dataSource={records}
-                        loading={isLoading || isFetching}
-                        scroll={{ x: tableWidth, y: 'calc(75vh - 150px)' }}
-                        locale={{ emptyText: <Empty description="当前时间范围暂无历史数据" /> }}
-                    />
-                </div>
-                <Flex justify="flex-end" className="mt-3 shrink-0">
-                    <Pagination
-                        {...pagination}
-                        total={data?.total ?? 0}
-                        showSizeChanger
-                        showTotal={(total) => `共 ${total} 条`}
-                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
-                    />
-                </Flex>
+                {mode === 'chart' ? (
+                    <DeviceHistoryChart device={device} range={historyRange} />
+                ) : (
+                    <>
+                        <div ref={observeTableArea} className="min-h-0 flex-1 overflow-hidden">
+                            <Table
+                                rowKey="id"
+                                size="small"
+                                sticky
+                                pagination={false}
+                                columns={columns}
+                                dataSource={records}
+                                loading={isLoading || isFetching}
+                                scroll={{ x: tableWidth, y: tableBodyHeight }}
+                                locale={{
+                                    emptyText: <Empty description="当前时间范围暂无历史数据" />,
+                                }}
+                            />
+                        </div>
+                        <Flex justify="flex-end" className="mt-3 shrink-0">
+                            <Pagination
+                                {...pagination}
+                                total={data?.total ?? 0}
+                                simple={compactPagination}
+                                showSizeChanger={!compactPagination}
+                                showTotal={(total) => `共 ${total} 条`}
+                                onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                            />
+                        </Flex>
+                    </>
+                )}
             </div>
         </Modal>
     );

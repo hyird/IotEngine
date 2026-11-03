@@ -16,8 +16,8 @@
 
 namespace service::device {
 
-inline constexpr auto kDefaultPage = RUVIA_DEFAULT(1){};
-inline constexpr auto kDefaultPageSize = RUVIA_DEFAULT(20){};
+// 不分页历史查询（按时间范围取全部记录）的记录数上限，超过时拒绝并要求缩小时间范围。
+inline constexpr std::int64_t kHistoryRangeRecordLimit{ 50000 };
 
 RUVIA_MODEL(DeviceCardPoint, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(field, ruvia::string), RUVIA_OPTIONAL_FIELD(visible, ruvia::bool_value));
 RUVIA_MODEL(DeviceMqttCardConfiguration, RUVIA_REQUIRED_FIELD(points, ruvia::array<DeviceCardPoint>), RUVIA_OPTIONAL_FIELD(reports, ruvia::array<service::common::MqttReport>), RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::array<DeviceCardPoint>), RUVIA_OPTIONAL_FIELD(pointVisibility, ruvia::json_object));
@@ -191,7 +191,8 @@ RUVIA_MODEL(UpdateDeviceGroupBody, RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUV
 
 RUVIA_MODEL(DeviceGroupItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("parent_id", parentId, ruvia::string), RUVIA_OPTIONAL_FIELD(status, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("sort_order", sortOrder, ruvia::int64), RUVIA_OPTIONAL_FIELD(remark, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("deviceCount", deviceCount, ruvia::int64), RUVIA_OPTIONAL_FIELD_NAME("created_at", createdAt, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("updated_at", updatedAt, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("can_share", canShare, ruvia::bool_value));
 
-RUVIA_MODEL(DeviceHistoryQuery, RUVIA_REQUIRED_FIELD(startTime, ruvia::string, RUVIA_MIN(1, "startTime 不能为空")), RUVIA_REQUIRED_FIELD(endTime, ruvia::string, RUVIA_MIN(1, "endTime 不能为空")), RUVIA_OPTIONAL_FIELD(page, ruvia::int64, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, ruvia::int64, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")));
+// page 与 pageSize 同时传入为分页查询，同时省略为按时间范围取全部记录；只传其一由 Service 拒绝。
+RUVIA_MODEL(DeviceHistoryQuery, RUVIA_REQUIRED_FIELD(startTime, ruvia::string, RUVIA_MIN(1, "startTime 不能为空")), RUVIA_REQUIRED_FIELD(endTime, ruvia::string, RUVIA_MIN(1, "endTime 不能为空")), RUVIA_OPTIONAL_FIELD(page, ruvia::int64, RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, ruvia::int64, RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")));
 
 RUVIA_MODEL(DeviceDebugPacketsResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, ruvia::boxed_array<DeviceDebugAcquisitionDto>));
 RUVIA_MODEL(DeviceSharesResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, ruvia::boxed_array<DeviceShareItemDto>));

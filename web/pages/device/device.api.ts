@@ -60,6 +60,16 @@ export const getDeviceHistory = (
         `/v1/device/${deviceIdSchema.parse(id)}/history`,
         { params: { ...query }, signal }
     );
+/** 不分页：按上报时间升序返回范围内全部记录；超出服务端上限时以 400 拒绝，错误由曲线视图就地展示。 */
+export const getDeviceHistoryRange = (
+    id: string,
+    range: Device.HistoryRange,
+    signal?: AbortSignal
+) =>
+    request.get<PaginatedResult<Device.HistoryRecord>>(
+        `/v1/device/${deviceIdSchema.parse(id)}/history`,
+        { params: { startTime: range.startTime, endTime: range.endTime }, signal, _silent: true }
+    );
 export const createDevice = (data: Device.CreateDto) =>
     request.post<void>('/v1/device', saveDeviceSchema.parse(data));
 export const updateDevice = (id: string, data: Device.UpdateDto) =>

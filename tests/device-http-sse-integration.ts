@@ -169,7 +169,53 @@ try {
     assert.equal((await detail()).device_code, `MB-${tag}`);
     await request('PUT', `/v1/device/${device}`, {online_timeout:0}, 10001);
     const history = await request('GET', `/v1/device/${device}/history?startTime=2026-01-01T00%3A00%3A00Z&endTime=2026-01-02T00%3A00%3A00Z`);
-    assert(Array.isArray(history.list));
+    assert.deepEqual(history, {list:[], total:0, page:1, pageSize:0, totalPages:0}, 'an empty unpaged range is one empty page');
+    console.log('device integration: history range and pagination');
+    const historyAt = (minute: number) => new Date(Date.UTC(2026, 1, 1, 0, minute)).toISOString();
+    const insertHistory = (reportTime: string, values: unknown) => db`INSERT INTO device_data(id,device_id,link_id,protocol,data,report_time,connection_id,source,occurred_at)
+        VALUES(${crypto.randomUUID()},${device},${link},'Modbus',${{values}}::jsonb,${reportTime},${crypto.randomUUID()},'collector',${reportTime})`;
+    // Inserted out of order; one sample lies outside the range and one has no values object.
+    for (const minute of [2, 0, 1]) await insertHistory(historyAt(minute), {level:{value:minute, value_type:'number'}, pump:{value:minute % 2 === 0, value_type:'boolean'}});
+    await insertHistory(historyAt(30), {level:{value:30, value_type:'number'}});
+    await db`INSERT INTO device_data(id,device_id,link_id,protocol,data,report_time,connection_id,source,occurred_at)
+        VALUES(${crypto.randomUUID()},${device},${link},'Modbus','{"values":[]}'::jsonb,${historyAt(1)},${crypto.randomUUID()},'collector',${historyAt(1)})`;
+    const historyRange = `startTime=${encodeURIComponent(historyAt(0))}&endTime=${encodeURIComponent(historyAt(10))}`;
+    const historyPath = `/v1/device/${device}/history?${historyRange}`;
+    const unpaged = await request('GET', historyPath);
+    assert.deepEqual(unpaged.list.map((row: {reportTime:string}) => Date.parse(row.reportTime)), [0, 1, 2].map(minute => Date.parse(historyAt(minute))), 'an unpaged range returns every record in ascending report time');
+    assert.deepEqual([unpaged.total, unpaged.page, unpaged.pageSize, unpaged.totalPages], [3, 1, 3, 1]);
+    assert.deepEqual(unpaged.list.map((row: {values:{pump:{value:number}}}) => row.values.pump.value), [1, 0, 1], 'booleans keep the 0/1 history normalization');
+    const firstPage = await request('GET', `${historyPath}&page=1&pageSize=2`);
+    assert.deepEqual(firstPage.list.map((row: {reportTime:string}) => Date.parse(row.reportTime)), [2, 1].map(minute => Date.parse(historyAt(minute))), 'paging keeps the newest-first order');
+    assert.deepEqual([firstPage.total, firstPage.page, firstPage.pageSize, firstPage.totalPages], [3, 1, 2, 2]);
+    const secondPage = await request('GET', `${historyPath}&page=2&pageSize=2`);
+    assert.deepEqual(secondPage.list.map((row: {reportTime:string}) => Date.parse(row.reportTime)), [Date.parse(historyAt(0))]);
+    for (const partial of ['page=1', 'pageSize=20', 'page=0&pageSize=20', 'page=1&pageSize=101']) await request('GET', `${historyPath}&${partial}`, undefined, 10001);
+    await request('GET', `/v1/device/${device}/history?startTime=bad&endTime=${encodeURIComponent(historyAt(10))}`, undefined, 18002);
+    await request('GET', historyPath, undefined, 11004, null);
+    await request('GET', `/v1/device/${crypto.randomUUID()}/history?${historyRange}`, undefined, 18001);
+    // One record over the limit rejects the unpaged range instead of truncating it; paging the same range still works.
+    const bulkStart = new Date(Date.UTC(2026, 2, 1));
+    await db`INSERT INTO device_data(id,device_id,link_id,protocol,data,report_time,connection_id,source,occurred_at)
+        SELECT gen_random_uuid(), ${device}::uuid, ${link}::uuid, 'Modbus', '{"values":{"level":{"value":1,"value_type":"number"}}}'::jsonb,
+               ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(), 'collector', ${bulkStart}::timestamptz + n * interval '1 second'
+        FROM generate_series(1, 50001) AS n`;
+    const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(new Date(bulkStart.getTime() + 86400000).toISOString())}`;
+    const overLimit = await fetch(`${apiBase}/v1/device/${device}/history?${bulkRange}`, {headers: {Accept:'application/json', Authorization:`Bearer ${token(admin)}`}, signal: AbortSignal.timeout(15000)});
+    const overLimitBody = await overLimit.json();
+    assert.equal(overLimit.status, 400);
+    assert.equal(overLimitBody.code, 18002);
+    assert.match(overLimitBody.message, /50000/);
+    const bulkPage = await request('GET', `/v1/device/${device}/history?${bulkRange}&page=1&pageSize=100`);
+    assert.deepEqual([bulkPage.total, bulkPage.list.length], [50001, 100]);
+    await db`DELETE FROM device_data WHERE device_id=${device} AND report_time >= ${bulkStart}`;
+    await db`INSERT INTO device_data(id,device_id,link_id,protocol,data,report_time,connection_id,source,occurred_at)
+        SELECT gen_random_uuid(), ${device}::uuid, ${link}::uuid, 'Modbus', '{"values":{}}'::jsonb,
+               ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(), 'collector', ${bulkStart}::timestamptz + n * interval '1 second'
+        FROM generate_series(1, 50000) AS n`;
+    const atLimit = await request('GET', `/v1/device/${device}/history?${bulkRange}`);
+    assert.deepEqual([atLimit.total, atLimit.list.length, atLimit.pageSize], [50000, 50000, 50000], 'exactly the limit is returned in full');
+    await db`DELETE FROM device_data WHERE device_id=${device} AND report_time >= ${bulkStart}`;
     await request('PUT', `/v1/device/${device}/debug`, {enabled:true});
     assert.equal((await detail()).debug_enabled, true);
     const debug = await subscribe(`/v1/device/events?debugDeviceId=${device}`);
@@ -232,18 +278,22 @@ try {
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:device:query","iot:device:edit","iot:device:delete","iot:device:share","iot:device-group:query","iot:device-group:share"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await request('GET', `/v1/device/${device}`, undefined, 18001, user);
+    await request('GET', historyPath, undefined, 18001, user);
     assert((await request('GET', `/v1/device/${device}/share-targets`)).some((row: {subject_id:string}) => row.subject_id === user));
     await request('PUT', `/v1/device/${device}/shares`, {shares:[{subject_type:'user',subject_id:user,access_level:'view'}]});
     assert.equal((await request('GET', `/v1/device/${device}/shares`)).length, 1);
+    assert.equal((await request('GET', historyPath, undefined, 0, user)).total, 3, 'a view share grants unpaged history');
     const shared = await subscribe('/v1/device/events', user);
     assert((await snapshot(shared, 'devices')).list.some((row: {id:string}) => row.id === device));
     await request('PUT', `/v1/device/${device}`, {name:'forbidden'}, 18005, user);
     await request('PUT', `/v1/device/${device}`, {parameters:{address:'forbidden'}}, 18005, user);
     await request('DELETE', `/v1/device/${device}`, undefined, 18005, user);
     await request('PUT', `/v1/device/${device}/shares`, {shares:[]});
+    await request('GET', historyPath, undefined, 18001, user);
     assert(!(await snapshot(shared, 'devices')).list.some((row: {id:string}) => row.id === device));
     await request('PUT', `/v1/device/groups/${group}/shares`, {shares:[{subject_type:'user',subject_id:user,access_level:'view'}]});
     assert.equal((await request('GET', `/v1/device/${device}`, undefined, 0, user)).id, device);
+    assert.equal((await request('GET', `${historyPath}&page=1&pageSize=1`, undefined, 0, user)).total, 3, 'a group view share grants paged history');
     await request('PUT', `/v1/device/groups/${group}/shares`, {shares:[]});
     // Each channel enforces its own permission without terminating authorized channels.
     await db`UPDATE sys_role SET permissions='["iot:device:query"]'::jsonb WHERE id=${role}`;
@@ -260,6 +310,7 @@ try {
     assert.equal(initialChannels.get('packets').code, 11007);
     assert.equal(initialChannels.get('commands').code, 11007);
     await db`UPDATE sys_role SET permissions='["iot:device-group:query"]'::jsonb WHERE id=${role}`;
+    await request('GET', historyPath, undefined, 11007, user);
     console.log('device integration: permission replacement');
     const revokedChannels = new Map<string, any>();
     while (revokedChannels.size < 3) {
@@ -289,6 +340,7 @@ try {
     } finally {
         await db`DELETE FROM device WHERE link_id=${link} AND name LIKE ${bulkTag+'%'}`;
     }
+    await db`DELETE FROM device_data WHERE device_id=${device}`;
     await request('DELETE', `/v1/device/${device}`);
     await request('DELETE', `/v1/device/groups/${group}`);
     await request('GET', `/v1/device/${device}`, undefined, 18001);
@@ -300,7 +352,7 @@ try {
     for (const stream of streams) await stream.close();
 
     if (device) await redis.send('DEL', [`iot:v2:runtime:device:${device}`]);
-    if (device) { await db`DELETE FROM device_access_grant WHERE device_id=${device}`; await db`DELETE FROM device WHERE id=${device}`; }
+    if (device) { await db`DELETE FROM device_data WHERE device_id=${device}`; await db`DELETE FROM device_access_grant WHERE device_id=${device}`; await db`DELETE FROM device WHERE id=${device}`; }
     if (group) { await db`DELETE FROM device_group_access_grant WHERE group_id=${group}`; await db`DELETE FROM device_group WHERE id=${group}`; }
     if (link) await db`DELETE FROM link WHERE id=${link}`;
     if (model) await db`DELETE FROM protocol_config WHERE id=${model}`;

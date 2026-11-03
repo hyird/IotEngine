@@ -430,11 +430,14 @@ export interface CommandStatusesResult {
     complete: boolean;
     statuses: CommandStatusResult[];
 }
+/** 采集入库时记录的测点值类型；历史接口返回时布尔值已规范化为 0/1 */
+export type HistoryValueType = 'number' | 'boolean' | 'string' | 'null' | 'json' | 'media';
 /** 数据库存储的单个历史测点值 */
 export interface HistoryPointValue {
     name?: string;
     value: unknown;
     unit?: string;
+    value_type?: HistoryValueType;
 }
 /** 单次设备上报的历史记录 */
 export interface HistoryRecord {
@@ -446,12 +449,46 @@ export interface HistoryRecord {
     values: Record<string, HistoryPointValue>;
     rawPayloadHex: string[];
 }
-/** 管理端历史记录查询参数 */
-export interface DeviceHistoryQuery {
-    page: number;
-    pageSize: number;
+/** 管理端历史记录时间范围；不带分页参数时接口按上报时间升序返回范围内全部记录 */
+export interface DeviceHistoryRange {
     startTime: string;
     endTime: string;
+}
+/** 管理端历史记录分页查询参数 */
+export interface DeviceHistoryQuery extends DeviceHistoryRange {
+    page: number;
+    pageSize: number;
+}
+/** 历史表格列与曲线共用的点位元数据（名称、单位、可见性与展示精度） */
+export interface HistoryPointColumn {
+    key: string;
+    keys: string[];
+    label: string;
+    order: number;
+    unit?: string;
+    decimals?: number;
+    scale?: number;
+    dictConfig?: DeviceElement['dictConfig'];
+}
+/** 曲线点位类型：数值画折线，布尔量（0/1）画阶梯线 */
+export type HistoryChartKind = 'number' | 'boolean';
+export interface HistoryChartPoint extends HistoryPointColumn {
+    kind: HistoryChartKind;
+}
+export interface HistoryChartAxis {
+    key: string;
+    kind: HistoryChartKind;
+    unit?: string;
+}
+export interface HistoryChartSeries {
+    point: HistoryChartPoint;
+    axisIndex: number;
+    /** [上报时间毫秒, 值]；值为 null 表示该次上报缺失此点位的值，曲线在此断开 */
+    data: Array<[number, number | null]>;
+}
+export interface HistoryChart {
+    axes: HistoryChartAxis[];
+    series: HistoryChartSeries[];
 }
 type DeviceCommandOperation = CommandOperation;
 type DeviceCommandOperationElement = CommandOperationElement;
@@ -464,6 +501,14 @@ type DeviceCommandStatusesResult = CommandStatusesResult;
 type DeviceHistoryRecord = HistoryRecord;
 type DeviceHistoryPointValue = HistoryPointValue;
 type DeviceHistoryRecordQuery = DeviceHistoryQuery;
+type DeviceHistoryRecordRange = DeviceHistoryRange;
+type DeviceHistoryValueType = HistoryValueType;
+type DeviceHistoryPointColumn = HistoryPointColumn;
+type DeviceHistoryChartKind = HistoryChartKind;
+type DeviceHistoryChartPoint = HistoryChartPoint;
+type DeviceHistoryChartAxis = HistoryChartAxis;
+type DeviceHistoryChartSeries = HistoryChartSeries;
+type DeviceHistoryChart = HistoryChart;
 /** 设备模块命名空间 */
 export namespace Device {
     export type Option = DeviceOption;
@@ -484,4 +529,12 @@ export namespace Device {
     export type HistoryRecord = DeviceHistoryRecord;
     export type HistoryPointValue = DeviceHistoryPointValue;
     export type HistoryRecordQuery = DeviceHistoryRecordQuery;
+    export type HistoryRange = DeviceHistoryRecordRange;
+    export type HistoryValueType = DeviceHistoryValueType;
+    export type HistoryPointColumn = DeviceHistoryPointColumn;
+    export type HistoryChartKind = DeviceHistoryChartKind;
+    export type HistoryChartPoint = DeviceHistoryChartPoint;
+    export type HistoryChartAxis = DeviceHistoryChartAxis;
+    export type HistoryChartSeries = DeviceHistoryChartSeries;
+    export type HistoryChart = DeviceHistoryChart;
 }

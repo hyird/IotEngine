@@ -564,24 +564,32 @@ class DeviceService {
 
     template <typename Context>
     ruvia::task<std::string> history(Context& c, std::string_view id, const DeviceHistoryQuery& body) {
+        const auto& requestedPage = body.template get<"page">();
+        const auto& requestedPageSize = body.template get<"pageSize">();
+        if (static_cast<bool>(requestedPage) != static_cast<bool>(requestedPageSize)) {
+            service::common::fail(service::common::kValidationErrorCode, "page 与 pageSize 须同时传入；同时省略时按时间范围返回全部记录", 400);
+        }
         (void)co_await DeviceAccessService::instance().require(c, id, DeviceAccessLevel::view, c.userId);
         const auto start = body.template get<"startTime">().view();
         const auto end = body.template get<"endTime">().view();
-        const auto requestedPage = static_cast<std::int64_t>(*body.template get<"page">());
-        const auto requestedPageSize = static_cast<std::int64_t>(*body.template get<"pageSize">());
-        const auto page = requestedPage > 0 ? requestedPage : std::int64_t{ 1 };
-        const auto pageSize =
-            requestedPageSize < 1 ? std::int64_t{ 20 }
-                                  : std::min<std::int64_t>(requestedPageSize, 100);
-        const auto offset = (page - 1) * pageSize;
+        const auto page = requestedPage ? std::optional<HistoryPage>(HistoryPage{ .page = static_cast<std::int64_t>(*requestedPage), .pageSize = static_cast<std::int64_t>(*requestedPageSize) })
+                                        : std::nullopt;
 
+        std::string payload{ "{\"list\":[],\"total\":0}" };
+        std::int64_t total = 0;
         try {
-            const auto rows = co_await historyQuery(c.db(), c.pool(), id, start, end, pageSize, offset, page).get_raw_many();
-            co_return rows.empty() ? std::string{ "{\"list\":[],\"total\":0}" }
-                                   : std::string{ rows.front()[0].value().value_or(std::string_view{}) };
+            const auto rows = co_await historyQuery(c.db(), c.pool(), id, start, end, page).get_raw_many();
+            if (!rows.empty()) {
+                payload = std::string{ rows.front()[0].value().value_or(std::string_view{}) };
+                total = toInt(rows.front()[1].value().value_or(std::string_view{}));
+            }
         } catch (const std::exception&) {
             service::common::fail(18002, "时间范围格式错误", 400);
         }
+        if (!page && total > kHistoryRangeRecordLimit) {
+            service::common::fail(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
+        }
+        co_return payload;
     }
 
     template <typename Context>
@@ -1244,27 +1252,47 @@ return result
         return parseDouble(value).value_or(fallback);
     }
 
+    struct HistoryPage {
+        std::int64_t page;
+        std::int64_t pageSize;
+    };
+
+    // 分页：按上报时间倒序取一页，total 为范围内全部记录数。
+    // 不分页：按上报时间升序取范围内全部记录；total 至多数到 kHistoryRangeRecordLimit + 1，
+    // 超过上限时不聚合任何记录，由调用方按 total 拒绝。计数与记录在同一语句快照内取得。
     template <typename Database>
-    static auto historyQuery(Database&& database, std::pmr::memory_resource* resource, std::string_view deviceId, std::string_view start, std::string_view end, std::int64_t pageSize, std::int64_t offset, std::int64_t page) {
-        const auto timestamp = [](ruvia::db_query& query, std::string_view value) {
-            return query.cast(query.value(value), ruvia::db_data_type::timestamp_tz);
+    static auto historyQuery(Database&& database, std::pmr::memory_resource* resource, std::string_view deviceId, std::string_view start, std::string_view end, std::optional<HistoryPage> page) {
+        using DeviceData = service::device::entities::DeviceDataEntity;
+        const auto inRange = [&](ruvia::db_query& query) {
+            const auto reportTime = query.column(DeviceData::column_name<"report_time">(), "record");
+            const auto timestamp = [&](std::string_view value) {
+                return query.cast(query.value(value), ruvia::db_data_type::timestamp_tz);
+            };
+            return db::andAll(query, query.binary(query.column(DeviceData::column_name<"device_id">(), "record"), ruvia::db_binary_operator::equal, db::uuid(query, deviceId)), query.binary(reportTime, ruvia::db_binary_operator::greater_equal, timestamp(start)), query.binary(reportTime, ruvia::db_binary_operator::less_equal, timestamp(end)), query.binary(query.call("jsonb_typeof", { db::jsonValue(query, query.column(DeviceData::column_name<"data">(), "record"), "values") }), ruvia::db_binary_operator::equal, query.value("object")));
         };
+        const auto direction = page ? ruvia::db_order_direction::desc : ruvia::db_order_direction::asc;
+
         ruvia::db_query counted(resource);
-        const auto countedData = counted.column(service::device::entities::DeviceDataEntity::column_name<"data">(), "record");
-        counted.select(counted.aggregate("count", { counted.star() }))
-            .from(service::device::entities::DeviceDataEntity::table_name(), "record")
-            .where(db::andAll(counted, counted.binary(counted.column(service::device::entities::DeviceDataEntity::column_name<"device_id">(), "record"), ruvia::db_binary_operator::equal, db::uuid(counted, deviceId)), counted.binary(counted.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "record"), ruvia::db_binary_operator::greater_equal, timestamp(counted, start)), counted.binary(counted.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "record"), ruvia::db_binary_operator::less_equal, timestamp(counted, end)), counted.binary(counted.call("jsonb_typeof", { db::jsonValue(counted, countedData, "values") }), ruvia::db_binary_operator::equal, counted.value("object"))));
+        if (page) {
+            counted.select(counted.aggregate("count", { counted.star() })).from(DeviceData::table_name(), "record").where(inRange(counted));
+        } else {
+            ruvia::db_query bounded(resource);
+            bounded.select(db::integer(bounded, 1)).from(DeviceData::table_name(), "record").where(inRange(bounded)).limit(static_cast<std::uint64_t>(kHistoryRangeRecordLimit + 1));
+            counted.select(counted.aggregate("count", { counted.star() })).from(bounded, "bounded");
+        }
 
         ruvia::db_query filtered(resource);
-        const auto filteredData = filtered.column(service::device::entities::DeviceDataEntity::column_name<"data">(), "record");
         filtered
-            .select({ filtered.column(service::device::entities::DeviceDataEntity::column_name<"id">(), "record"), filtered.column(service::device::entities::DeviceDataEntity::column_name<"protocol">(), "record"), filtered.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "record"), filtered.column(service::device::entities::DeviceDataEntity::column_name<"source">(), "record"), filtered.column(service::device::entities::DeviceDataEntity::column_name<"raw_payload_hex">(), "record"), filteredData })
-            .from(service::device::entities::DeviceDataEntity::table_name(), "record")
-            .where(db::andAll(filtered, filtered.binary(filtered.column(service::device::entities::DeviceDataEntity::column_name<"device_id">(), "record"), ruvia::db_binary_operator::equal, db::uuid(filtered, deviceId)), filtered.binary(filtered.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "record"), ruvia::db_binary_operator::greater_equal, timestamp(filtered, start)), filtered.binary(filtered.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "record"), ruvia::db_binary_operator::less_equal, timestamp(filtered, end)), filtered.binary(filtered.call("jsonb_typeof", { db::jsonValue(filtered, filteredData, "values") }), ruvia::db_binary_operator::equal, filtered.value("object"))))
-            .order_by(filtered.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "record"), ruvia::db_order_direction::desc)
-            .add_order_by(filtered.column(service::device::entities::DeviceDataEntity::column_name<"id">(), "record"), ruvia::db_order_direction::desc)
-            .limit(static_cast<std::uint64_t>(pageSize))
-            .offset(static_cast<std::uint64_t>(offset));
+            .select({ filtered.column(DeviceData::column_name<"id">(), "record"), filtered.column(DeviceData::column_name<"protocol">(), "record"), filtered.column(DeviceData::column_name<"report_time">(), "record"), filtered.column(DeviceData::column_name<"source">(), "record"), filtered.column(DeviceData::column_name<"raw_payload_hex">(), "record"), filtered.column(DeviceData::column_name<"data">(), "record") })
+            .from(DeviceData::table_name(), "record")
+            .where(inRange(filtered))
+            .order_by(filtered.column(DeviceData::column_name<"report_time">(), "record"), direction)
+            .add_order_by(filtered.column(DeviceData::column_name<"id">(), "record"), direction);
+        if (page) {
+            filtered.limit(static_cast<std::uint64_t>(page->pageSize)).offset(static_cast<std::uint64_t>((page->page - 1) * page->pageSize));
+        } else {
+            filtered.and_where(filtered.binary(filtered.subquery(counted), ruvia::db_binary_operator::less_equal, db::integer(filtered, kHistoryRangeRecordLimit)));
+        }
 
         ruvia::db_query normalized(resource);
         ruvia::db_query normalizedValues(resource);
@@ -1332,21 +1360,21 @@ return result
             "jsonb_build_object",
             { db::text(query, "id"), query.column(service::device::entities::DeviceDataEntity::column_name<"id">(), "normalized"), db::text(query, "protocol"), query.column(service::device::entities::DeviceDataEntity::column_name<"protocol">(), "normalized"), db::text(query, "reportTime"), query.call("iot_utc_timestamp", { query.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "normalized") }), db::text(query, "source"), query.column(service::device::entities::DeviceDataEntity::column_name<"source">(), "normalized"), db::text(query, "functionCode"), db::jsonText(query, query.column(service::device::entities::DeviceDataEntity::column_name<"data">(), "normalized"), "function_code"), db::text(query, "values"), query.column(kNormalizedValuesColumn, "normalized"), db::text(query, "rawPayloadHex"), query.coalesce({ query.column(service::device::entities::DeviceDataEntity::column_name<"raw_payload_hex">(), "normalized"), query.cast(query.value("[]"), ruvia::db_data_type::jsonb) }) }
         );
-        const std::array<ruvia::db_order_term, 2> historyOrder{ { ruvia::db_order_term{ query.column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "normalized"),
-                                                                                        ruvia::db_order_direction::desc,
-                                                                                        ruvia::db_nulls_order::default_value },
-                                                                  ruvia::db_order_term{ query.column(service::device::entities::DeviceDataEntity::column_name<"id">(), "normalized"),
-                                                                                        ruvia::db_order_direction::desc,
-                                                                                        ruvia::db_nulls_order::default_value } } };
+        const std::array<ruvia::db_order_term, 2> historyOrder{ { ruvia::db_order_term{ query.column(DeviceData::column_name<"report_time">(), "normalized"), direction, ruvia::db_nulls_order::default_value },
+                                                                  ruvia::db_order_term{ query.column(DeviceData::column_name<"id">(), "normalized"), direction, ruvia::db_nulls_order::default_value } } };
         const auto list = query.coalesce(
             { query.aggregate("jsonb_agg", { item }, false, historyOrder),
               query.cast(query.value("[]"), ruvia::db_data_type::jsonb) }
         );
-        const auto totalPages = query.cast(
-            query.call("ceil", { query.binary(query.cast(total, ruvia::db_data_type::numeric), ruvia::db_binary_operator::divide, query.cast(query.value(pageSize), ruvia::db_data_type::numeric)) }),
-            ruvia::db_data_type::big_int
-        );
-        queryBuilder.select({ { "value0", query.cast(query.call("jsonb_build_object", { db::text(query, "list"), list, db::text(query, "total"), total, db::text(query, "page"), query.cast(query.value(page), ruvia::db_data_type::big_int), db::text(query, "pageSize"), query.cast(query.value(pageSize), ruvia::db_data_type::big_int), db::text(query, "totalPages"), totalPages }), ruvia::db_data_type::text) } }).from_cte("normalized");
+        // 不分页时整个范围即唯一一页：page 为 1，pageSize 等于返回条数，totalPages 为 0（无记录）或 1。
+        const auto bigint = [&](std::int64_t value) {
+            return query.cast(query.value(value), ruvia::db_data_type::big_int);
+        };
+        const auto pageNumber = page ? bigint(page->page) : bigint(1);
+        const auto pageSize = page ? bigint(page->pageSize) : total;
+        const auto totalPages = page ? query.cast(query.call("ceil", { query.binary(query.cast(total, ruvia::db_data_type::numeric), ruvia::db_binary_operator::divide, query.cast(pageSize, ruvia::db_data_type::numeric)) }), ruvia::db_data_type::big_int)
+                                     : query.least({ total, bigint(1) });
+        queryBuilder.select({ { "value0", query.cast(query.call("jsonb_build_object", { db::text(query, "list"), list, db::text(query, "total"), total, db::text(query, "page"), pageNumber, db::text(query, "pageSize"), pageSize, db::text(query, "totalPages"), totalPages }), ruvia::db_data_type::text) }, { "value1", total } }).from_cte("normalized");
         return queryBuilder;
     }
 
