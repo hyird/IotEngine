@@ -62,8 +62,6 @@ const DEFAULT_RULE_VALUES: Partial<Sync.RuleDto> = {
     upper_limit: null,
     status: 'enabled',
 };
-const EXPRESSION_HELP =
-    'x 为源点位当前值；支持 + - * / %、比较运算、&& || !、if(条件, 值1, 值2)、min、max、abs、sqrt、round，输入时可补全，“展开编辑器”可查看函数说明并试算。结果先按上下限截断，再按目标点位数据类型转换。';
 const LIMIT_HELP = '可选；公式结果超出时截断为该值再写入，列表标记“已限幅”。留空表示不限。';
 const DEADBAND_HELP = '源值为数值时，与上次同步值的差值超过死区才写入；0 表示任意变化都写入。';
 
@@ -264,7 +262,6 @@ function SyncRuleModal({
                 <Form.Item
                     label="公式"
                     name="expression"
-                    extra={EXPRESSION_HELP}
                     rules={[
                         {
                             validator: async (_, value?: string) => {
