@@ -34,18 +34,15 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { APP_NAME } from '@/config/app';
 import { usePermissions } from '@/hooks/use_permission';
 import {
-    getNavigationGroupKey,
+    expandedMenuKeys,
     getVisibleNavigationGroups,
     type NavigationFeatures,
     navigationGroups,
     type NavigationIcon,
-    withActiveGroupOpen,
 } from '@/routes/navigation';
 import type { SessionUser } from '@/types/session';
 
 const { Header, Sider, Content } = Layout;
-
-const SIDER_BACKGROUND = '#001529';
 
 const navigationIcons: Record<NavigationIcon, ReactNode> = {
     link: <LinkOutlined />,
@@ -72,23 +69,8 @@ export interface AdminLayoutProps {
 
 export default function AdminLayout({ user, userLoading, features, onLogout }: AdminLayoutProps) {
     const [collapsed, setCollapsed] = useState(false);
-    // 窄屏（< lg）侧栏为覆盖式抽屉：不占内容宽度，带遮罩，跳转后收起。
-    const [narrow, setNarrow] = useState(false);
     const navigate = useNavigate();
     const location = useLocation();
-    const activeGroupKey = getNavigationGroupKey(location.pathname);
-    const [openKeys, setOpenKeys] = useState<string[]>(() =>
-        withActiveGroupOpen([], activeGroupKey)
-    );
-    const [openedFor, setOpenedFor] = useState(location.pathname);
-    if (openedFor !== location.pathname) {
-        setOpenedFor(location.pathname);
-        setOpenKeys((keys) => withActiveGroupOpen(keys, activeGroupKey));
-    }
-    // 折叠时子菜单以弹出层显示，弹出状态独立于展开的分组，展开侧栏后恢复原展开状态。
-    const [popupKeys, setPopupKeys] = useState<string[]>([]);
-    // 折叠时深色菜单中选中分组的标题与普通项对比度不足，用主色标出当前页所在分组的图标。
-    const highlightGroup = collapsed && !narrow;
     const { has } = usePermissions();
     const gb28181Enabled = features.gb28181;
     const { token } = theme.useToken();
@@ -159,27 +141,28 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
               },
           ];
 
-    const menuItems = useMemo<NonNullable<MenuProps['items']>>(
-        () =>
-            visibleGroups.map((group) => ({
-                key: group.key,
-                icon:
-                    highlightGroup && group.key === activeGroupKey ? (
-                        <span style={{ color: token.colorPrimary }}>
-                            {navigationIcons[group.icon]}
-                        </span>
-                    ) : (
-                        navigationIcons[group.icon]
-                    ),
-                label: group.title,
-                children: group.pages.map((page) => ({
-                    key: page.path,
-                    label: page.title,
-                    icon: page.icon ? navigationIcons[page.icon] : undefined,
-                })),
-            })),
-        [visibleGroups, highlightGroup, activeGroupKey, token.colorPrimary]
-    );
+    const menuItems = useMemo(() => {
+        const items: NonNullable<MenuProps['items']> = [];
+        for (const group of visibleGroups) {
+            const children = group.pages.map((page) => ({
+                key: page.path,
+                label: page.title,
+                icon: page.icon ? navigationIcons[page.icon] : undefined,
+            }));
+            if (group.menuKey) {
+                items.push({
+                    key: group.menuKey,
+                    icon: navigationIcons[group.icon],
+                    label: group.title,
+                    children,
+                });
+            } else {
+                items.push(...children);
+            }
+        }
+        return items;
+    }, [visibleGroups]);
+
     if (userLoading && !user) {
         return (
             <div className="flex h-screen items-center justify-center">
@@ -190,40 +173,18 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
 
     return (
         <Layout className="h-screen overflow-hidden" style={{ background: '#f5f5f5' }}>
-            {narrow && !collapsed && (
-                <div
-                    aria-hidden="true"
-                    data-testid="sider-mask"
-                    className="fixed inset-0"
-                    style={{ background: token.colorBgMask, zIndex: token.zIndexPopupBase - 1 }}
-                    onClick={() => setCollapsed(true)}
-                />
-            )}
             <Sider
                 theme="dark"
                 width={236}
-                collapsedWidth={narrow ? 0 : 72}
+                collapsedWidth={72}
                 collapsible
                 collapsed={collapsed}
                 trigger={null}
                 breakpoint="lg"
-                onBreakpoint={(broken) => {
-                    setNarrow(broken);
-                    setCollapsed(broken);
-                }}
+                onBreakpoint={(broken) => setCollapsed(broken)}
                 style={{
-                    background: SIDER_BACKGROUND,
-                    borderInlineEnd:
-                        collapsed && narrow ? 'none' : '1px solid rgba(255, 255, 255, 0.1)',
-                    ...(narrow
-                        ? {
-                              position: 'fixed',
-                              insetBlock: 0,
-                              insetInlineStart: 0,
-                              zIndex: token.zIndexPopupBase,
-                              boxShadow: collapsed ? undefined : token.boxShadowSecondary,
-                          }
-                        : {}),
+                    background: '#001529',
+                    borderInlineEnd: '1px solid rgba(255, 255, 255, 0.1)',
                 }}
             >
                 <div className="flex h-full flex-col overflow-hidden">
@@ -272,18 +233,11 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                         theme="dark"
                         mode="inline"
                         selectedKeys={[location.pathname]}
-                        openKeys={collapsed ? popupKeys : openKeys}
-                        onOpenChange={(keys) =>
-                            collapsed ? setPopupKeys(keys) : setOpenKeys(keys)
-                        }
+                        defaultOpenKeys={expandedMenuKeys}
                         items={menuItems}
-                        onClick={({ key }) => {
-                            setPopupKeys([]);
-                            if (narrow) setCollapsed(true);
-                            navigate(key);
-                        }}
-                        className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-none py-1 [scrollbar-color:rgba(255,255,255,0.3)_transparent] [scrollbar-width:thin]"
-                        style={{ background: SIDER_BACKGROUND }}
+                        onClick={({ key }) => navigate(key)}
+                        className="min-h-0 flex-1 overflow-y-auto border-none py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                        style={{ background: '#001529' }}
                     />
                 </div>
             </Sider>
