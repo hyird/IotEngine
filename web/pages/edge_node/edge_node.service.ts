@@ -887,17 +887,8 @@ export function useTerminalSession(nodeId: string | undefined, screen: Edge.Term
                     return;
                 }
                 outputBytes -= item.bytes.length;
-                if (item.sequence > 0) {
-                    lastRenderedSequence = item.sequence;
-                    acknowledgeOutput(item.sequence);
-                } else {
-                    void Promise.resolve()
-                        .then(() => {
-                            rendering = false;
-                            renderOutput();
-                        })
-                        .catch(fail);
-                }
+                lastRenderedSequence = item.sequence;
+                acknowledgeOutput(item.sequence);
             });
         }
         function receive(value: unknown) {
@@ -924,19 +915,17 @@ export function useTerminalSession(nodeId: string | undefined, screen: Edge.Term
                         );
                         if (
                             bytes.length > TERMINAL_CHUNK_BYTES ||
-                            (event.sequence > 0 && event.sequence > lastReceivedSequence + 1)
+                            event.sequence > lastReceivedSequence + 1
                         )
                             throw new Error('终端数据顺序无效，请重新连接');
-                        if (event.sequence > 0) {
-                            if (event.sequence <= lastReceivedSequence) {
-                                // A resubscription replays retained frames, including pending writes.
-                                // Only completed renders can safely repeat the cumulative ACK.
-                                if (event.sequence <= lastRenderedSequence)
-                                    acknowledgeOutput(lastRenderedSequence);
-                                continue;
-                            }
-                            lastReceivedSequence = event.sequence;
+                        if (event.sequence <= lastReceivedSequence) {
+                            // A resubscription replays retained frames, including pending writes.
+                            // Only completed renders can safely repeat the cumulative ACK.
+                            if (event.sequence <= lastRenderedSequence)
+                                acknowledgeOutput(lastRenderedSequence);
+                            continue;
                         }
+                        lastReceivedSequence = event.sequence;
                         if (outputBytes + bytes.length > TERMINAL_OUTPUT_LIMIT)
                             throw new Error('终端输出超过处理能力，连接已关闭，请重新连接');
                         outputQueue.push({ bytes, sequence: event.sequence });

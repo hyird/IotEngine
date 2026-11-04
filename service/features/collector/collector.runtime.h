@@ -119,8 +119,6 @@ class CollectorWorker final {
             ? std::optional{ std::chrono::steady_clock::now() + *owned.nextLeaseWait }
             : std::nullopt;
         auto snapshot = std::move(owned.snapshot);
-        co_await CollectorStateService::eraseLegacyRoutes(redis_, identity_.channels, snapshot, identity_.instanceId);
-        co_await CollectorStateService::eraseLegacyLinkSnapshots(redis_, snapshot, identity_.instanceId);
         engine_.reload(snapshot);
         tcp_.reload(snapshot);
         replaceLoadedSnapshot(std::move(snapshot));
@@ -521,8 +519,6 @@ class CollectorWorker final {
         auto snapshot = std::move(owned.snapshot);
         bool changed = false;
         if (version != loadedConfigVersion_ || config::signature(snapshot) != loadedSignature_) {
-            co_await CollectorStateService::eraseLegacyRoutes(redis_, identity_.channels, snapshot, identity_.instanceId);
-            co_await CollectorStateService::eraseLegacyLinkSnapshots(redis_, snapshot, identity_.instanceId);
             const auto plan = engine_.planReconcile(loadedSnapshot_, snapshot);
             tcp_.reconcile(snapshot, plan);
             engine_.reloadRetainingSessions(snapshot);

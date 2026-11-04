@@ -74,18 +74,13 @@ class GatewayRuntime final {
             co_return;
         }
         const std::string imei(input.hello().imei());
-        const bool sparseHeartbeat = input.hello().supports_sparse_heartbeat();
-        const bool statusReporting = input.hello().supports_status_reporting();
-        const bool supportsCommandStartBefore = input.hello().supports_command_start_before();
         std::string nodeId = enrollment->nodeId;
         bool approved = enrollment->approved;
         auto session = GatewayProtocol::makeSession(
             nodeId,
-            input.protocol_version(),
             input.platform_id(),
             workerIndex,
-            GatewayService::newSessionEpoch(),
-            std::chrono::steady_clock::now()
+            GatewayService::newSessionEpoch()
         );
         if (!approved) {
             co_await sendEnrollment(c, socket, session);
@@ -93,12 +88,11 @@ class GatewayRuntime final {
             session.inboundSequence = input.sequence();
             while (auto message = co_await socket.read()) {
                 if (!message->binary() ||
-                    !GatewayProtocol::decodePendingHeartbeat(message->payload(), input, session, supportsCommandStartBefore)) {
+                    !GatewayProtocol::decodePendingHeartbeat(message->payload(), input, session)) {
                     co_await socket.close(kProtocolError, "invalid pending heartbeat");
                     co_return;
                 }
                 session.inboundSequence = input.sequence();
-                session.lastInbound = std::chrono::steady_clock::now();
 
                 const auto refreshed = co_await gateway::GatewayService::loadEnrollment(c, imei, nodeId);
                 nodeId = refreshed.nodeId;
@@ -113,20 +107,18 @@ class GatewayRuntime final {
                 if (input.heartbeat().has_nonce()) {
                     heartbeatAck->set_nonce(input.heartbeat().nonce());
                 }
-                if (supportsCommandStartBefore) {
-                    bool sampleAvailable = false;
-                    try {
-                        heartbeatAck->set_database_time_ms(
-                            co_await gateway::GatewayService::databaseTimeMilliseconds(c)
-                        );
-                        sampleAvailable = true;
-                    } catch (const std::exception& error) {
-                        LOG_ERROR << "pending edge heartbeat database time sample failed: " << error.what();
-                    }
-                    if (!sampleAvailable) {
-                        co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
-                        co_return;
-                    }
+                bool sampleAvailable = false;
+                try {
+                    heartbeatAck->set_database_time_ms(
+                        co_await gateway::GatewayService::databaseTimeMilliseconds(c)
+                    );
+                    sampleAvailable = true;
+                } catch (const std::exception& error) {
+                    LOG_ERROR << "pending edge heartbeat database time sample failed: " << error.what();
+                }
+                if (!sampleAvailable) {
+                    co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
+                    co_return;
                 }
                 co_await send(socket, heartbeat);
             }
@@ -136,14 +128,10 @@ class GatewayRuntime final {
             session = GatewayProtocol::approveSession(
                 session,
                 nodeId,
-                GatewayService::newSessionEpoch(),
-                std::chrono::steady_clock::now()
+                GatewayService::newSessionEpoch()
             );
         }
 
-        session.sparseHeartbeat = sparseHeartbeat;
-        session.statusReporting = statusReporting;
-        session.supportsCommandStartBefore = supportsCommandStartBefore;
         const auto identity = connectionIdentity(session);
         const auto opened = co_await gateway::GatewayService::openSession(c, identity);
         if (opened != gateway::IngressStatus::Accepted) {
@@ -158,21 +146,19 @@ class GatewayRuntime final {
         auto ack = makeEnvelope(c, session);
         GatewayProtocol::helloAcknowledgement(session, input, ack, service::message::utcNowMilliseconds());
         auto* helloAck = ack.mutable_hello_ack();
-        if (supportsCommandStartBefore) {
-            bool sampleAvailable = false;
-            try {
-                helloAck->set_database_time_ms(
-                    co_await gateway::GatewayService::databaseTimeMilliseconds(c)
-                );
-                sampleAvailable = true;
-            } catch (const std::exception& error) {
-                LOG_ERROR << "edge hello database time sample failed: " << error.what();
-            }
-            if (!sampleAvailable) {
-                co_await gateway::GatewayService::closeSession(c, identity);
-                co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
-                co_return;
-            }
+        bool sampleAvailable = false;
+        try {
+            helloAck->set_database_time_ms(
+                co_await gateway::GatewayService::databaseTimeMilliseconds(c)
+            );
+            sampleAvailable = true;
+        } catch (const std::exception& error) {
+            LOG_ERROR << "edge hello database time sample failed: " << error.what();
+        }
+        if (!sampleAvailable) {
+            co_await gateway::GatewayService::closeSession(c, identity);
+            co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
+            co_return;
         }
         co_await send(socket, ack);
         std::exception_ptr sessionFailure;
@@ -238,7 +224,6 @@ class GatewayRuntime final {
                     break;
                 }
                 session.inboundSequence = input.sequence();
-                session.lastInbound = std::chrono::steady_clock::now();
                 if (live->active && input.has_pong() && live->commandProbeNonce != 0 &&
                     input.pong().nonce() == live->commandProbeNonce) {
                     live->commandProbeNonce = 0;
@@ -250,7 +235,7 @@ class GatewayRuntime final {
                     }
                 }
                 if (telemetry.acknowledge) {
-                    co_await handle(c, session, input, telemetry.publish);
+                    co_await handle(c, session, input);
                 }
                 requestFlush(live);
             }
@@ -304,11 +289,9 @@ class GatewayRuntime final {
     static ruvia::task<void> sendSessionEnvelope(
         ruvia::context& c,
         transport::Connection& socket,
-        GatewayProtocol::Session& session,
         pb::Envelope& envelope
     ) {
-        if (envelope.has_heartbeat_ack() && session.supportsCommandStartBefore &&
-            envelope.heartbeat_ack().has_nonce()) {
+        if (envelope.has_heartbeat_ack() && envelope.heartbeat_ack().has_nonce()) {
             if (envelope.heartbeat_ack().nonce() == 0) {
                 throw std::runtime_error("correlated heartbeat nonce is invalid");
             }
@@ -340,45 +323,19 @@ class GatewayRuntime final {
     }
 
     static ruvia::task<void> maintainSession(std::shared_ptr<LiveSession> live) {
-        // 旧固件按真实应用消息维护时序；新固件明确声明状态上报能力后，
-        // 由原生 WS 探活维护连接，本任务只续租 Worker 的路由记录。
-        const auto probeInterval = (live->session->statusReporting || live->session->sparseHeartbeat)
-            ? std::chrono::seconds(300)
-            : std::chrono::seconds(20);
-        const auto idleTimeout = live->session->sparseHeartbeat
-            ? std::chrono::seconds(900)
-            : std::chrono::seconds(60);
         try {
             while (live->active && !live->scope->stop_requested()) {
-                (void)co_await ruvia::sleep_for(live->context->worker(), probeInterval, live->scope->get_stop_token());
+                (void)co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(300), live->scope->get_stop_token());
                 if (!live->active || live->scope->stop_requested()) {
                     break;
                 }
-                if (live->session->statusReporting) {
-                    // Native WebSocket Ping/Pong owns transport liveness. Refresh
-                    // this Worker's routing lease without sending application traffic.
-                    if (!co_await gateway::GatewayService::renewSession(
-                            *live->context,
-                            connectionIdentity(*live->session)
-                        )) {
-                        live->socket->abort();
-                        break;
-                    }
-                    continue;
-                }
-                const auto idle = std::chrono::steady_clock::now() - live->session->lastInbound;
-                if (idle >= idleTimeout) {
+                if (!co_await gateway::GatewayService::renewSession(
+                        *live->context,
+                        connectionIdentity(*live->session)
+                    )) {
                     live->socket->abort();
                     break;
                 }
-                // 新固件主动心跳并接收确认；此任务仅检查超时，不主动发送应用 Ping。
-                if (live->session->sparseHeartbeat) {
-                    continue;
-                }
-                auto keepalive = makeEnvelope(*live->context, *live->session);
-                keepalive.mutable_ping()->set_nonce(keepalive.sequence());
-                GatewayProtocol::enqueue(*live->session, keepalive);
-                requestFlush(live);
             }
         } catch (const std::exception& error) {
             LOG_ERROR << "edge session maintenance failed: " << error.what();
@@ -437,7 +394,7 @@ class GatewayRuntime final {
                         if (!envelope) {
                             break;
                         }
-                        co_await sendSessionEnvelope(c, socket, session, *envelope);
+                        co_await sendSessionEnvelope(c, socket, *envelope);
                         ++replies;
                     }
                     const auto configs =
@@ -505,7 +462,7 @@ class GatewayRuntime final {
         GatewayProtocol::bindQueuedEnvelope(session, envelope);
         std::exception_ptr failure;
         try {
-            co_await sendSessionEnvelope(c, socket, session, envelope);
+            co_await sendSessionEnvelope(c, socket, envelope);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -521,8 +478,7 @@ class GatewayRuntime final {
             auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
                 c,
                 connectionIdentity(session),
-                key,
-                session.supportsCommandStartBefore
+                key
             );
             if (!item) {
                 break;
@@ -537,10 +493,10 @@ class GatewayRuntime final {
     }
 
     static gateway::ConnectionIdentity connectionIdentity(const GatewayProtocol::Session& session) {
-        return { session.nodeId, session.epoch, session.protocolVersion, session.workerIndex };
+        return { session.nodeId, session.epoch, session.workerIndex };
     }
 
-    static ruvia::task<void> handle(ruvia::context& c, GatewayProtocol::Session& session, const pb::Envelope& input, bool freshTelemetry) {
+    static ruvia::task<void> handle(ruvia::context& c, GatewayProtocol::Session& session, const pb::Envelope& input) {
         co_await gateway::GatewayService::acceptPayload(
             c,
             connectionIdentity(session),
@@ -551,12 +507,6 @@ class GatewayRuntime final {
         if (input.has_firmware_chunk_request()) {
             co_await sendFirmwareChunk(c, session, input.firmware_chunk_request());
             co_return;
-        }
-        if (GatewayProtocol::needsLegacyStatus(session, input, freshTelemetry)) {
-            auto statusRequest = makeEnvelope(c, session);
-            statusRequest.mutable_heartbeat_ack()->set_request_device_status(true);
-            statusRequest.mutable_heartbeat_ack()->set_platform_time_ms(service::message::utcNowMilliseconds());
-            GatewayProtocol::enqueue(session, statusRequest);
         }
         pb::Envelope reply;
         if (GatewayProtocol::acknowledgePayload(session, input, reply, service::message::utcNowMilliseconds())) {
@@ -575,7 +525,7 @@ class GatewayRuntime final {
         GatewayProtocol::Session& session,
         const pb::FirmwareChunkRequest& request
     ) {
-        if (session.protocolVersion < 6 || request.request_id().size() != 16) {
+        if (request.request_id().size() != 16) {
             co_return;
         }
         auto chunk = co_await gateway::GatewayService::firmwareChunk(

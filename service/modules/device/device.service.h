@@ -712,110 +712,10 @@ class DeviceService {
     ruvia::task<ruvia::boxed_array<DeviceDebugAcquisitionDto>> debugPackets(Context& c, std::string_view id) {
         (void)co_await DeviceAccessService::instance().require(c, id, DeviceAccessLevel::owner, c.userId);
         co_await touchDebug(c.redis(), id);
-        // 有界 ZSET 索引与报文 Hash 的一致性读取需要 Lua，ORM 无原子跨键读取接口。
-        const auto key = service::message::packet_log::deviceIndexKey(id);
-        static constexpr std::string_view readPackets = R"lua(
-local result={}
-local count=0
-for _,acquisition in ipairs(redis.call('ZREVRANGE',KEYS[1],0,99)) do
-    local round='iot:debug:v4:acquisition:'..acquisition
-    local metadata=redis.call('HGETALL',round)
-    if #metadata==0 then
-        redis.call('ZREM',KEYS[1],acquisition)
-    else
-        local ids=redis.call('ZRANGE',round..':packets',0,-1)
-        if count+#ids>4096 then break end
-        local packets={}
-        for _,id in ipairs(ids) do
-            local fields=redis.call('HGETALL','iot:debug:v4:packet:'..id)
-            if #fields>0 then packets[#packets+1]={id,fields} end
-        end
-        result[#result+1]={acquisition,metadata,packets}
-        count=count+#packets
-    end
-end
-return result
-)lua";
-        const std::vector<std::string_view> keys{ key };
-        const std::vector<std::string_view> args;
-        const auto reply = co_await c.redis().eval(readPackets, keys, args);
-        if (reply.kind() != ruvia::redis_value::kind_type::array) {
-            service::utils::redis::throwValue("read debug packets", reply);
-        }
-        ruvia::boxed_array<DeviceDebugAcquisitionDto> result(ruvia::model_options{ .resource_ = c.arena() });
-        for (const auto& row : reply.array()) {
-            if (row.kind() != ruvia::redis_value::kind_type::array || row.array().size() != 3) {
-                continue;
-            }
-            auto& acquisition = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
-            acquisition.template set<"id">(row.array()[0].string());
-            const auto metadata = row.array()[1].array();
-            for (std::size_t index = 0; index + 1 < metadata.size(); index += 2) {
-                const auto field = metadata[index].string();
-                const auto value = metadata[index + 1].string();
-                if (field == "started_at_ms") {
-                    acquisition.template set<"startedAtMs">(value);
-                }
-                if (field == "finished_at_ms") {
-                    acquisition.template set<"finishedAtMs">(value);
-                }
-                if (field == "last_packet_at_ms") {
-                    acquisition.template set<"lastPacketAtMs">(value);
-                }
-                if (field == "state") {
-                    acquisition.template set<"state">(value);
-                }
-                if (field == "device_id") {
-                    acquisition.template set<"deviceId">(value);
-                }
-            }
-            ruvia::boxed_array<DeviceDebugPacketDto> packets(ruvia::model_options{ .resource_ = c.arena() });
-            for (const auto& packetRow : row.array()[2].array()) {
-                const auto fields = packetRow.array()[1].array();
-                std::string eventId(packetRow.array()[0].string());
-                auto& packet = packets.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
-                packet.template set<"id">(eventId);
-                for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
-                    const auto name = fields[index].string();
-                    const auto value = fields[index + 1].string();
-                    if (name == "acquisition_id") {
-                        packet.template set<"acquisitionId">(value);
-                    } else if (name == "device_id") {
-                        packet.template set<"deviceId">(value);
-                    } else if (name == "direction") {
-                        packet.template set<"direction">(value);
-                    } else if (name == "source") {
-                        packet.template set<"source">(value);
-                    } else if (name == "address") {
-                        packet.template set<"address">(value);
-                    } else if (name == "edge_node_id") {
-                        packet.template set<"edgeNodeId">(value);
-                    } else if (name == "edge_node_name") {
-                        packet.template set<"edgeNodeName">(value);
-                    } else if (name == "payload_hex") {
-                        packet.template set<"payloadHex">(value);
-                    } else if (name == "time_ms") {
-                        packet.template set<"timeMs">(value);
-                    } else if (name == "transport_status") {
-                        packet.template set<"transportStatus">(value);
-                    } else if (name == "response_status") {
-                        packet.template set<"responseStatus">(value);
-                    } else if (name == "parse_status") {
-                        packet.template set<"parseStatus">(value);
-                    } else if (name == "revision") {
-                        packet.template set<"revision">(value);
-                    } else if (name == "reply_to_packet_id") {
-                        packet.template set<"replyToPacketId">(value);
-                    } else if (name == "reason") {
-                        packet.template set<"reason">(value);
-                    } else if (name == "parsed_json") {
-                        packet.template set<"parsedJson">(value);
-                    }
-                }
-            }
-            acquisition.template set<"packets">(std::move(packets));
-        }
-        co_return result;
+        co_return co_await service::link::LinkService::readDebugPackets<DeviceDebugAcquisitionDto, DeviceDebugPacketDto>(
+            c,
+            service::message::packet_log::deviceIndexKey(id)
+        );
     }
 
     template <typename Context>
@@ -2633,34 +2533,7 @@ class DeviceShareService {
             .from(service::device::entities::DeviceEntity::table_name())
             .where(owner.binary(owner.column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(owner, deviceId)))
             .limit(1);
-        ruvia::db_query users(c.pool());
-        users.select({ db::text(users, users.value("user")), db::text(users, users.column(service::user::entities::UserEntity::column_name<"id">(), "target")), users.coalesce({ users.null_if(users.column(service::user::entities::UserEntity::column_name<"nickname">(), "target"), users.value("")), users.column(service::user::entities::UserEntity::column_name<"username">(), "target") }) })
-            .from(service::user::entities::UserEntity::table_name(), "target")
-            .where(db::andAll(users, users.binary(users.column(service::user::entities::UserEntity::column_name<"status">(), "target"), ruvia::db_binary_operator::equal, users.value("enabled")), users.unary(ruvia::db_unary_operator::is_null, users.column(service::user::entities::UserEntity::column_name<"deleted_at">(), "target")), users.binary(users.column(service::user::entities::UserEntity::column_name<"id">(), "target"), ruvia::db_binary_operator::not_equal, users.subquery(owner))));
-        ruvia::db_query departments(c.pool());
-        departments.select({ db::text(departments, departments.value("department")), db::text(departments, departments.column(service::dept::entities::DeptEntity::column_name<"id">(), "department")), departments.column(service::dept::entities::DeptEntity::column_name<"name">(), "department") })
-            .from(service::dept::entities::DeptEntity::table_name(), "department")
-            .where(db::andAll(departments, departments.binary(departments.column(service::dept::entities::DeptEntity::column_name<"status">(), "department"), ruvia::db_binary_operator::equal, departments.value("enabled")), departments.unary(ruvia::db_unary_operator::is_null, departments.column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department"))));
-        users.combine(ruvia::db_set_operation::union_all, departments);
-        ruvia::db_query query(c.pool());
-
-        const std::array<ruvia::borrowed_text, 3> sourceColumns10{ { "subject_type", "subject_id", "subject_name" } };
-        auto queryBuilder = c.db().template repository<service::user::entities::UserEntity>().query_builder("share_target");
-        queryBuilder.with("share_target", users, { .columns_ = sourceColumns10 })
-            .select({ { "subject_type", query.column("subject_type", "share_target") }, { "subject_id", query.column("subject_id", "share_target") }, { "subject_name", query.column("subject_name", "share_target") } })
-            .from_cte("share_target")
-            .order_by(query.column(kSubjectTypeColumn, "share_target"))
-            .add_order_by(query.column(kSubjectNameColumn, "share_target"))
-            .add_order_by(query.column(kSubjectIdColumn, "share_target"));
-        const auto rows = co_await queryBuilder.get_raw_many();
-        ruvia::boxed_array<DeviceShareTargetDto> result(
-            ruvia::model_options{ .resource_ = c.arena() }
-        );
-        for (const auto& row : rows) {
-            auto& item = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
-            item.template set<"subjectType">(row[0].value().value_or(std::string_view{})).template set<"subjectId">(row[1].value().value_or(std::string_view{})).template set<"subjectName">(row[2].value().value_or(std::string_view{}));
-        }
-        co_return result;
+        co_return co_await loadShareTargets(c, owner);
     }
 
     template <typename Context>
@@ -2756,34 +2629,7 @@ class DeviceShareService {
             .from(service::device::entities::DeviceGroupEntity::table_name())
             .where(owner.binary(owner.column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(owner, groupId)))
             .limit(1);
-        ruvia::db_query users(c.pool());
-        users.select({ db::text(users, users.value("user")), db::text(users, users.column(service::user::entities::UserEntity::column_name<"id">(), "target")), users.coalesce({ users.null_if(users.column(service::user::entities::UserEntity::column_name<"nickname">(), "target"), users.value("")), users.column(service::user::entities::UserEntity::column_name<"username">(), "target") }) })
-            .from(service::user::entities::UserEntity::table_name(), "target")
-            .where(db::andAll(users, users.binary(users.column(service::user::entities::UserEntity::column_name<"status">(), "target"), ruvia::db_binary_operator::equal, users.value("enabled")), users.unary(ruvia::db_unary_operator::is_null, users.column(service::user::entities::UserEntity::column_name<"deleted_at">(), "target")), users.binary(users.column(service::user::entities::UserEntity::column_name<"id">(), "target"), ruvia::db_binary_operator::not_equal, users.subquery(owner))));
-        ruvia::db_query departments(c.pool());
-        departments.select({ db::text(departments, departments.value("department")), db::text(departments, departments.column(service::dept::entities::DeptEntity::column_name<"id">(), "department")), departments.column(service::dept::entities::DeptEntity::column_name<"name">(), "department") })
-            .from(service::dept::entities::DeptEntity::table_name(), "department")
-            .where(db::andAll(departments, departments.binary(departments.column(service::dept::entities::DeptEntity::column_name<"status">(), "department"), ruvia::db_binary_operator::equal, departments.value("enabled")), departments.unary(ruvia::db_unary_operator::is_null, departments.column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department"))));
-        users.combine(ruvia::db_set_operation::union_all, departments);
-        ruvia::db_query query(c.pool());
-
-        const std::array<ruvia::borrowed_text, 3> sourceColumns11{ { "subject_type", "subject_id", "subject_name" } };
-        auto queryBuilder = c.db().template repository<service::user::entities::UserEntity>().query_builder("share_target");
-        queryBuilder.with("share_target", users, { .columns_ = sourceColumns11 })
-            .select({ { "subject_type", query.column("subject_type", "share_target") }, { "subject_id", query.column("subject_id", "share_target") }, { "subject_name", query.column("subject_name", "share_target") } })
-            .from_cte("share_target")
-            .order_by(query.column(kSubjectTypeColumn, "share_target"))
-            .add_order_by(query.column(kSubjectNameColumn, "share_target"))
-            .add_order_by(query.column(kSubjectIdColumn, "share_target"));
-        const auto rows = co_await queryBuilder.get_raw_many();
-        ruvia::boxed_array<DeviceShareTargetDto> result(
-            ruvia::model_options{ .resource_ = c.arena() }
-        );
-        for (const auto& row : rows) {
-            auto& item = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
-            item.template set<"subjectType">(row[0].value().value_or(std::string_view{})).template set<"subjectId">(row[1].value().value_or(std::string_view{})).template set<"subjectName">(row[2].value().value_or(std::string_view{}));
-        }
-        co_return result;
+        co_return co_await loadShareTargets(c, owner);
     }
 
     template <typename Context>
@@ -2831,6 +2677,37 @@ class DeviceShareService {
     }
 
   private:
+    template <typename Context>
+    static ruvia::task<ruvia::boxed_array<DeviceShareTargetDto>> loadShareTargets(Context& c, const ruvia::db_query& owner) {
+        ruvia::db_query users(c.pool());
+        users.select({ db::text(users, users.value("user")), db::text(users, users.column(service::user::entities::UserEntity::column_name<"id">(), "target")), users.coalesce({ users.null_if(users.column(service::user::entities::UserEntity::column_name<"nickname">(), "target"), users.value("")), users.column(service::user::entities::UserEntity::column_name<"username">(), "target") }) })
+            .from(service::user::entities::UserEntity::table_name(), "target")
+            .where(db::andAll(users, users.binary(users.column(service::user::entities::UserEntity::column_name<"status">(), "target"), ruvia::db_binary_operator::equal, users.value("enabled")), users.unary(ruvia::db_unary_operator::is_null, users.column(service::user::entities::UserEntity::column_name<"deleted_at">(), "target")), users.binary(users.column(service::user::entities::UserEntity::column_name<"id">(), "target"), ruvia::db_binary_operator::not_equal, users.subquery(owner))));
+        ruvia::db_query departments(c.pool());
+        departments.select({ db::text(departments, departments.value("department")), db::text(departments, departments.column(service::dept::entities::DeptEntity::column_name<"id">(), "department")), departments.column(service::dept::entities::DeptEntity::column_name<"name">(), "department") })
+            .from(service::dept::entities::DeptEntity::table_name(), "department")
+            .where(db::andAll(departments, departments.binary(departments.column(service::dept::entities::DeptEntity::column_name<"status">(), "department"), ruvia::db_binary_operator::equal, departments.value("enabled")), departments.unary(ruvia::db_unary_operator::is_null, departments.column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department"))));
+        users.combine(ruvia::db_set_operation::union_all, departments);
+        ruvia::db_query query(c.pool());
+        const std::array<ruvia::borrowed_text, 3> sourceColumns{ { "subject_type", "subject_id", "subject_name" } };
+        auto queryBuilder = c.db().template repository<service::user::entities::UserEntity>().query_builder("share_target");
+        queryBuilder.with("share_target", users, { .columns_ = sourceColumns })
+            .select({ { "subject_type", query.column("subject_type", "share_target") }, { "subject_id", query.column("subject_id", "share_target") }, { "subject_name", query.column("subject_name", "share_target") } })
+            .from_cte("share_target")
+            .order_by(query.column(kSubjectTypeColumn, "share_target"))
+            .add_order_by(query.column(kSubjectNameColumn, "share_target"))
+            .add_order_by(query.column(kSubjectIdColumn, "share_target"));
+        const auto rows = co_await queryBuilder.get_raw_many();
+        ruvia::boxed_array<DeviceShareTargetDto> result(
+            ruvia::model_options{ .resource_ = c.arena() }
+        );
+        for (const auto& row : rows) {
+            auto& item = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            item.template set<"subjectType">(row[0].value().value_or(std::string_view{})).template set<"subjectId">(row[1].value().value_or(std::string_view{})).template set<"subjectName">(row[2].value().value_or(std::string_view{}));
+        }
+        co_return result;
+    }
+
     struct NormalizedShare final {
         std::string subjectType;
         std::string subjectId;

@@ -19,8 +19,8 @@
 
 namespace service::live {
 
-// Durable runtime-config relay and Edge lease deadline driver. API subscribers
-// own their Pub/Sub connections; this runtime never reads their notifications.
+// Durable runtime-config relay. API subscribers own their Pub/Sub connections;
+// this runtime never reads their notifications.
 class LiveChangeRuntime final {
   public:
     explicit LiveChangeRuntime(std::size_t collectorWorkerCount)
@@ -36,9 +36,6 @@ class LiveChangeRuntime final {
             service::utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
                 return run(context, ready, stop);
             });
-            service::utils::startWorkerTask(worker, stop_->token(), leasesStopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-                return expireSessions(context, ready, stop);
-            });
         } catch (...) {
             this->stop();
             throw;
@@ -50,33 +47,12 @@ class LiveChangeRuntime final {
             return;
         }
         service::utils::stopWorkerTask(*stop_, stopped_);
-        service::utils::stopWorkerTask(*stop_, leasesStopped_);
         stop_.reset();
     }
 
     ~LiveChangeRuntime() { stop(); }
 
   private:
-    ruvia::task<void> expireSessions(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-        ready.set_value();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
-        while (!stop.stop_requested()) {
-            std::chrono::milliseconds wait;
-            try {
-                wait = co_await expireDueSessions(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
-            } catch (const std::exception& error) {
-                if (stop.stop_requested()) {
-                    break;
-                }
-                LOG_ERROR << "edge session deadline: " << error.what();
-                wait = std::chrono::seconds(1);
-            }
-            if (wait.count() > 0) {
-                (void)co_await ruvia::sleep_for(context.worker(), wait, stop);
-            }
-        }
-    }
-
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto redis = context.redis().with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ std::string(service::message::live::kChanges) };
@@ -116,7 +92,6 @@ class LiveChangeRuntime final {
 
     std::unique_ptr<ruvia::stop_source> stop_;
     std::future<void> stopped_;
-    std::future<void> leasesStopped_;
     std::size_t collectorWorkerCount_;
 };
 

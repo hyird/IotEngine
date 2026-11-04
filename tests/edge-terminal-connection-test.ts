@@ -297,17 +297,14 @@ test('replay tolerance still fails a genuine output gap and cancels pending ACK 
     }
 });
 
-test('legacy sequence-zero frames retain repeated output without sequence ACKs', async () => {
+test('sequence-zero output frames are rejected as invalid', async () => {
     const terminal = await terminalFixture();
     try {
-        terminal.receive([{ kind: 'ready' }, output(0, 'legacy'), output(0, 'legacy')]);
-        terminal.rendered();
-        await settle();
-        terminal.rendered();
-        await settle();
-        expect(terminal.writes).toEqual(['legacy', 'legacy']);
+        terminal.receive([{ kind: 'ready' }, output(0, 'invalid')]);
+        expect(terminal.writes).toEqual([]);
         expect(terminal.acknowledgements).toHaveLength(0);
-        expect(terminal.closed).toBe(0);
+        expect(terminal.closed).toBe(1);
+        expect(terminal.requests.filter(event => event === 'edge.terminal.close')).toHaveLength(1);
     } finally {
         await terminal.cleanup();
     }

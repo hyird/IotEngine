@@ -89,7 +89,7 @@ try {
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect'); socket.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('Hello timeout')), 10000);
-        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, '0.3.44')])));
+        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, '0.3.70')])));
         socket!.onerror = () => reject(Error('Node WebSocket error'));
         socket!.onmessage = event => {
             const acknowledged = hasHelloAck(Buffer.from(event.data as ArrayBuffer));

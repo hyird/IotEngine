@@ -79,7 +79,7 @@ try {
     socket=new WebSocket(apiBase.replace('http:','ws:')+'/edge/v1/connect');socket.binaryType='arraybuffer';
     await new Promise<void>((resolve,reject)=>{
         const timer=setTimeout(()=>reject(Error('Hello timeout')),10000);
-        socket!.onopen=()=>socket!.send(envelope(20,Buffer.concat([field(1,identity),field(2,'fixture'),field(3,'0.3.46'),field(23,1),field(36,1)])));
+        socket!.onopen=()=>socket!.send(envelope(20,Buffer.concat([field(1,identity),field(2,'fixture'),field(3,'0.3.70'),field(23,1),field(36,1)])));
         socket!.onerror=()=>reject(Error('WebSocket error'));
         socket!.onmessage=event=>{
             const message=decode(Buffer.from(event.data as ArrayBuffer));
@@ -111,7 +111,7 @@ try {
         'HeartbeatAck database_time_ms was not sampled from the configured PostgreSQL clock');
     socket.send(envelope(26,field(7,Buffer.from([1,2,3,4,5,6]))));
     await until(async()=> (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->'protocols' ? 'FINS' AND capability->>'commandStartBefore'='true'`).length>0,'capabilities not persisted');
-    let legacyFixture:{device:string;link:string}|undefined;
+    let mcFixture:{device:string;link:string}|undefined;
     for(const [protocol,number] of [['MC',4],['FINS',5],['DLT645',6]] as const){
         received.clear();const link=crypto.randomUUID(),device=crypto.randomUUID(),point=crypto.randomUUID(),name=crypto.randomUUID();
         const config={storagePolicy:'report',readInterval:1,connection:protocol==='MC'?{frame:'4E',network:2}:protocol==='FINS'?{sourceNode:10,destinationNode:20}:{version:'2007',wakeupBytes:2,writePassword:'00123456',operatorCode:'00000001'},points:[{id:point,name:'edge point',unit:'kWh',writable:true,dataType:protocol==='DLT645'?'BCD':'UINT16',...(protocol==='DLT645'?{identifier:'00000000',length:4,digits:2}:{area:'D',address:100,bit:0,byteOrder:protocol==='MC'?'LITTLE_ENDIAN':'BIG_ENDIAN'})}]};
@@ -146,13 +146,6 @@ try {
         const record=Buffer.concat([field(1,bytes(report)),field(2,bytes(device)),field(3,bytes(link)),field(4,number),field(5,'POLL'),field(7,'UP'),field(8,Date.now()),field(9,Buffer.concat([field(1,point),field(2,'edge point'),field(3,'kWh'),field(4,scalar)])),field(14,Buffer.from([1,2])),field(15,bytes(report)),field(17,1),field(18,bytes(crypto.randomUUID()))]);
         socket.send(envelope(40,field(1,record)));
         await until(async()=> (await db`SELECT 1 FROM device_data WHERE device_id=${device}`).length>0,`${protocol} edge telemetry not persisted`);
-        if(protocol==='MC'){
-            await until(async()=>(received.get(25)??[]).some(payload=>decode(payload).get(3)===1n),
-                'telemetry status request did not produce its unsolicited HeartbeatAck');
-            const unsolicited=decode((received.get(25)??[]).find(payload=>decode(payload).get(3)===1n)!);
-            assert.equal(unsolicited.has(6),false,'unsolicited HeartbeatAck unexpectedly had a correlating nonce');
-            assert.equal(unsolicited.has(7),false,'unsolicited HeartbeatAck was exposed as a database time sample');
-        }
         const [persisted]=await db`SELECT data->'values'->${point}->>'value' AS value FROM device_data WHERE device_id=${device}`;
         assert.equal(persisted.value,protocol==='DLT645'?'12345678901234.56':'42');
         const accepted=await request(`/v1/device/${device}/commands`,{idempotency_key:crypto.randomUUID(),elements:[{elementId:point,value:protocol==='DLT645'?'13.25':'13'}]});
@@ -265,7 +258,7 @@ try {
             await until(async()=>Number(await redis.send('LLEN',[commandQueue]))===0,'duplicate command was not consumed');
             await Bun.sleep(100);
             assert.equal(received.get(50)?.length??0,observedCount,'claimed command was resent');
-            legacyFixture={device,link};
+            mcFixture={device,link};
         }
         if(protocol!=='MC'){
             await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
@@ -273,48 +266,11 @@ try {
         }
         console.log(`PASS ${protocol} edge capability, configuration, precise telemetry and command dispatch`);
     }
-    assert(legacyFixture,'MC fixture was not retained for the legacy session test');
+    assert(mcFixture,'MC fixture was not retained for the command probe test');
     const closed=new Promise<void>(resolve=>socket!.addEventListener('close',()=>resolve(),{once:true}));
     socket.close();await closed;
     await until(async()=>Number(await redis.send('EXISTS',[`iot:edge:session:${node}`]))===0,'closed edge session retained its lease');
-    const legacy=await enqueueDatabaseCommand(legacyFixture.device,'MC',node);
-    received.clear();let legacySequence=1n,legacyEpoch=0n;
-    const legacyEnvelope=(tag:number,payload:Buffer)=>Buffer.concat([field(1,6),field(2,bytes(crypto.randomUUID())),field(3,bytes(node)),field(4,bytes(platform)),field(5,legacyEpoch),field(6,Date.now()),field(8,legacySequence++),field(tag,payload)]);
-    let legacyHelloAck:Map<number,bigint|Buffer>|undefined;
-    socket=new WebSocket(apiBase.replace('http:','ws:')+'/edge/v1/connect');socket.binaryType='arraybuffer';
-    await new Promise<void>((resolve,reject)=>{
-        const timer=setTimeout(()=>reject(Error('legacy-compatible Hello timeout')),10000);
-        socket!.onopen=()=>socket!.send(legacyEnvelope(20,Buffer.concat([field(1,identity),field(2,'fixture'),field(3,'0.3.44'),field(23,1)])));
-        socket!.onerror=()=>reject(Error('legacy-compatible WebSocket error'));
-        socket!.onmessage=event=>{
-            const message=decode(Buffer.from(event.data as ArrayBuffer));
-            if(message.has(21)){legacyHelloAck=decode(message.get(21) as Buffer);legacyEpoch=message.get(5) as bigint;clearTimeout(timer);resolve();}
-            if(message.has(80))socket!.send(legacyEnvelope(81,message.get(80) as Buffer));
-            for(const tag of [25,50])if(message.has(tag)){const queue=received.get(tag)??[];queue.push(message.get(tag) as Buffer);received.set(tag,queue);}
-        };
-    });
-    assert(legacyHelloAck,'legacy HelloAck was not captured');
-    assert.equal(legacyHelloAck.has(7),false,'0.3.44-compatible HelloAck included the new time field');
-    socket.send(legacyEnvelope(24,Buffer.alloc(0)));
-    await until(async()=>(received.get(25)?.length??0)>0,'legacy HeartbeatAck was not sent');
-    const legacyHeartbeatAck=decode(received.get(25)![0]);
-    assert.equal(legacyHeartbeatAck.has(1),true,'legacy platform_time_ms was removed');
-    assert.equal(legacyHeartbeatAck.has(6),false,'legacy HeartbeatAck unexpectedly included a nonce');
-    assert.equal(legacyHeartbeatAck.has(7),false,'legacy HeartbeatAck included the new database time field');
-    await until(async()=> (received.get(50)?.length??0)>0,'legacy command was not delivered');
-    const legacyCommand=decode(received.get(50)![0]);
-    assert.equal(legacyCommand.has(8),false,'legacy Hello unexpectedly enabled the optional deadline field');
-    assert.equal(legacyCommand.get(4),5000n,'0.3.44-compatible timeout_ms changed');
-    const [legacyClaim]=await db`SELECT sent_at IS NOT NULL AS sent,
-        floor(extract(epoch FROM deadline)*1000)::bigint::text AS deadline_ms
-        FROM command_attempt WHERE operation_id=${legacy.commandId}`;
-    assert.equal(legacyClaim.sent,true,'legacy command send claim was not persisted');
-    assert.equal(BigInt(legacyClaim.deadline_ms),BigInt(legacy.deadlineMs),'legacy attempt deadline changed during send claim');
-
-    const legacyClosed=new Promise<void>(resolve=>socket!.addEventListener('close',()=>resolve(),{once:true}));
-    socket.close();await legacyClosed;
-    await until(async()=>Number(await redis.send('EXISTS',[`iot:edge:session:${node}`]))===0,'legacy session did not close');
-    const recovery=await enqueueDatabaseCommand(legacyFixture.device,'MC',node);
+    const recovery=await enqueueDatabaseCommand(mcFixture.device,'MC',node);
     let recoverySequence=1n,recoveryEpoch=0n,probe:Buffer|undefined;
     const attempted:Buffer[]=[];
     const recoveryEnvelope=(tag:number,payload:Buffer)=>Buffer.concat([
@@ -381,7 +337,7 @@ try {
         };
     });
     const replayedResult=Buffer.concat([field(1,bytes(recovery.commandId)),field(2,3),field(3,'readback verified'),
-        field(6,Date.now()),field(7,bytes(legacyFixture.device))]);
+        field(6,Date.now()),field(7,bytes(mcFixture.device))]);
     socket.send(recoveryEnvelope(52,replayedResult));
     await until(async()=>(await db`SELECT status FROM command_operation WHERE id=${recovery.commandId}`)[0]?.status==='SUCCEEDED',
         'replayed command result was not persisted after reconnect');
@@ -391,9 +347,9 @@ try {
     assert.equal((await db`SELECT status FROM command_operation WHERE id=${recovery.commandId}`)[0]?.status,'SUCCEEDED');
     console.log('PASS command waits for the matching Pong, survives an unresponsive connection and accepts a replayed result without resending the physical command');
 
-    await db`UPDATE device SET deleted_at=NOW() WHERE id=${legacyFixture.device}`;
-    await db`UPDATE link SET deleted_at=NOW(),status='disabled' WHERE id=${legacyFixture.link}`;
-    console.log('PASS persisted command deadline milliseconds, one-time send claim and 0.3.44-compatible wire behavior');
+    await db`UPDATE device SET deleted_at=NOW() WHERE id=${mcFixture.device}`;
+    await db`UPDATE link SET deleted_at=NOW(),status='disabled' WHERE id=${mcFixture.link}`;
+    console.log('PASS persisted command deadline milliseconds and one-time send claim');
     socket.send(recoveryEnvelope(26,Buffer.alloc(0)));
     await until(async()=> (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->'protocols'='[]'::jsonb`).length>0,'legacy capability did not clear new protocols');
 } finally {

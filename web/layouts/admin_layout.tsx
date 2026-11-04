@@ -37,8 +37,8 @@ import {
     expandedMenuKeys,
     getVisibleNavigationGroups,
     type NavigationFeatures,
-    navigationGroups,
     type NavigationIcon,
+    navigationGroups,
 } from '@/routes/navigation';
 import type { SessionUser } from '@/types/session';
 

@@ -16,7 +16,6 @@
 #include <map>
 #include <memory>
 #include <openssl/evp.h>
-#include <openssl/rand.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -145,7 +144,6 @@ class TerminalSession final : public ConnectionResource {
     const std::string connection;
     unsigned columns;
     unsigned rows;
-    unsigned protocolVersion{};
     std::uint64_t inputSequence{};
     bool writing{};
     std::weak_ptr<std::string> outputSubscription;
@@ -1202,7 +1200,7 @@ class EdgeService {
             service::common::fail(17001, "边缘节点不存在", 404);
         }
         // 链路列表展示边缘连接所属节点名称；节点模块不读取链路表，名称实际变化时通知链路查询。
-        co_await service::system::OutboxService::enqueueQueryChange(transaction, "link", "link", service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueQueryChange(transaction, "link", "", service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
     }
 
@@ -1233,7 +1231,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> queueNetwork(Context& c, std::string_view nodeId, const NetworkBody& body) {
-        const auto networkConfigVersion = co_await requireNetworkManagement(c, nodeId);
+        (void)co_await requireNetworkManagement(c, nodeId);
         const auto& configs = body.get<"interfaces">();
         if (configs.empty()) {
             service::common::fail(17003, "至少配置一个网络接口", 400);
@@ -1274,13 +1272,6 @@ class EdgeService {
                 if (operation != "upsert" || previousName == name ||
                     previousName == "loopback") {
                     service::common::fail(17003, "原逻辑接口名称无效", 400);
-                }
-                if (networkConfigVersion < 3) {
-                    service::common::fail(
-                        17004,
-                        "节点代理版本过旧，请先升级后再修改逻辑接口名称",
-                        409
-                    );
                 }
                 if (!previousNames.emplace(previousName).second) {
                     service::common::fail(
@@ -1344,7 +1335,7 @@ class EdgeService {
         const std::string firmwareIdText(firmwareId);
         ruvia::db_query query(c.pool());
         auto queryBuilder = transaction.template repository<entities::EdgeFirmwareEntity>().query_builder("firmware");
-        queryBuilder.select({ { "sha256", query.column(entities::EdgeFirmwareEntity::column_name<"sha256">(), "firmware") }, { "size_bytes", query.column(entities::EdgeFirmwareEntity::column_name<"size_bytes">(), "firmware") }, { "download_token", query.column(entities::EdgeFirmwareEntity::column_name<"download_token">(), "firmware") }, { "capability", booleanText(query, db::jsonText(query, query.column(entities::EdgeNodeEntity::column_name<"capability">(), "node"), "firmwareStream")) } }).template join<entities::EdgeNodeEntity>(ruvia::db_join_type::inner, "node", query.binary(query.column(entities::EdgeNodeEntity::column_name<"id">(), "node"), ruvia::db_binary_operator::equal, query.cast(query.value(nodeId), ruvia::db_data_type::uuid))).where(query.binary(query.column(entities::EdgeFirmwareEntity::column_name<"id">(), "firmware"), ruvia::db_binary_operator::equal, query.cast(query.value(firmwareIdText), ruvia::db_data_type::uuid))).limit(1);
+        queryBuilder.select({ { "sha256", query.column(entities::EdgeFirmwareEntity::column_name<"sha256">(), "firmware") }, { "size_bytes", query.column(entities::EdgeFirmwareEntity::column_name<"size_bytes">(), "firmware") } }).template join<entities::EdgeNodeEntity>(ruvia::db_join_type::inner, "node", query.binary(query.column(entities::EdgeNodeEntity::column_name<"id">(), "node"), ruvia::db_binary_operator::equal, query.cast(query.value(nodeId), ruvia::db_data_type::uuid))).where(query.binary(query.column(entities::EdgeFirmwareEntity::column_name<"id">(), "firmware"), ruvia::db_binary_operator::equal, query.cast(query.value(firmwareIdText), ruvia::db_data_type::uuid))).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(17009, "固件不存在", 404);
@@ -1357,27 +1348,17 @@ class EdgeService {
             service::common::fail(17010, "固件请求 ID 无效", 500);
         }
         const auto requestId = binary(bytes, 16);
-        std::string download;
-        if (row[3].value().value_or(std::string_view{}) != "t") {
-            auto baseUrl = c.template worker_state<FirmwareStorageConfig>().publicBaseUrl;
-            while (baseUrl.ends_with('/')) {
-                baseUrl.pop_back();
-            }
-            download = baseUrl +
-                "/edge/v1/firmware/" + firmwareIdText + "/download?token=" +
-                std::string(row[2].value().value_or(std::string_view{}));
-        }
         if (!hex(row[0].value().value_or(std::string_view{}), bytes, 32)) {
             service::common::fail(17010, "固件摘要无效", 500);
         }
         const auto size = static_cast<std::uint64_t>(
             integer(row[1].value().value_or(std::string_view{}))
         );
-        if (download.size() > 512 || size == 0) {
+        if (size == 0) {
             service::common::fail(17010, "固件请求元数据无效", 500);
         }
         request.set_request_id(requestId);
-        request.set_download_url(download);
+        request.set_download_url("");
         request.set_sha256(binary(bytes, 32));
         request.set_size_bytes(size);
         request.set_keep_settings(keepSettings);
@@ -1514,13 +1495,12 @@ class EdgeService {
                 stored = true;
                 // 提交结果不确定时保留文件，由后台在确认无引用且超过保留期后回收。
                 const auto fileName = std::filesystem::path(std::string(body.get<"fileName">().view())).filename().string();
-                const auto token = randomToken();
                 const auto storagePath = destination.string();
                 ruvia::db_query query(c.pool());
                 const std::array<std::string_view, 8> queryColumns{ entities::EdgeFirmwareEntity::column_name<"id">(), entities::EdgeFirmwareEntity::column_name<"version">(), entities::EdgeFirmwareEntity::column_name<"file_name">(), entities::EdgeFirmwareEntity::column_name<"storage_path">(), entities::EdgeFirmwareEntity::column_name<"sha256">(), entities::EdgeFirmwareEntity::column_name<"size_bytes">(), entities::EdgeFirmwareEntity::column_name<"download_token">(), entities::EdgeFirmwareEntity::column_name<"created_by">() };
                 auto queryBuilder = transaction.template repository<entities::EdgeFirmwareEntity>().insert_builder();
                 ruvia::db_values_builder queryValues(queryColumns);
-                queryValues.row({ query.cast(query.value(storageId), Type::uuid), query.value(""), query.value(fileName), query.value(storagePath), query.value(hash), query.cast(query.value(bytes), Type::big_int), query.value(token), query.cast(query.value(c.userId), Type::uuid) });
+                queryValues.row({ query.cast(query.value(storageId), Type::uuid), query.value(""), query.value(fileName), query.value(storagePath), query.value(hash), query.cast(query.value(bytes), Type::big_int), query.value(""), query.cast(query.value(c.userId), Type::uuid) });
                 queryBuilder.insert_from(queryColumns, queryValues.query());
                 (void)co_await queryBuilder.execute();
             }
@@ -1538,25 +1518,6 @@ class EdgeService {
         if (failure) {
             std::rethrow_exception(failure);
         }
-    }
-
-    template <typename Context>
-    ruvia::task<std::pair<std::filesystem::path, std::string>> firmwareDownload(
-        Context& c,
-        std::string_view id,
-        std::string_view token
-    ) {
-        ruvia::db_query query(c.pool());
-        auto queryBuilder = c.db().template repository<entities::EdgeFirmwareEntity>().query_builder();
-        queryBuilder.select({ { "storage_path", query.column(entities::EdgeFirmwareEntity::column_name<"storage_path">()) }, { "file_name", query.column(entities::EdgeFirmwareEntity::column_name<"file_name">()) } }).where(query.binary(query.column(entities::EdgeFirmwareEntity::column_name<"id">()), ruvia::db_binary_operator::equal, query.cast(query.value(id), ruvia::db_data_type::uuid))).and_where(query.binary(query.column(entities::EdgeFirmwareEntity::column_name<"download_token">()), ruvia::db_binary_operator::equal, query.value(token))).limit(1);
-        const auto rows = co_await queryBuilder.get_raw_many();
-        if (rows.empty()) {
-            service::common::fail(17009, "固件不存在或下载凭据无效", 404);
-        }
-        co_return std::pair<std::filesystem::path, std::string>{
-            std::filesystem::path(std::string(rows.front()[0].value().value_or(std::string_view{}))),
-            std::string(rows.front()[1].value().value_or(std::string_view{}))
-        };
     }
 
     // Edge debug WebSocket events. The controller registers these handlers;
@@ -1712,11 +1673,9 @@ class EdgeService {
                     throw debug::EventError(17018, "终端打开已取消或响应无效");
                 }
             }();
-            const auto version = parsed.get<"protocolVersion">().value_;
-            if (c.stop.stop_requested() || parsed.get<"id">().view() != session->id || version < 1 || version > 100) {
+            if (c.stop.stop_requested() || parsed.get<"id">().view() != session->id) {
                 throw debug::EventError(17018, "终端打开已取消或响应无效");
             }
-            session->protocolVersion = static_cast<unsigned>(version);
             co_return debug::EventResult{ "{\"id\":" + service::utils::jsonQuoted(session->id) + "}" };
         } catch (...) {
             failure = std::current_exception();
@@ -2053,7 +2012,7 @@ class EdgeService {
         co_return result;
     }
 
-    // Terminal input in 4 KiB chunks. Protocol 5+ waits for the node's input
+    // Terminal input in 4 KiB chunks. Waits for the node's input
     // acknowledgement of each chunk before sending the next one.
     ruvia::task<void> writeTerminalInput(debug::EventContext& c, debug::TerminalSession& session, std::string_view encoded) {
         std::string bytes;
@@ -2067,17 +2026,11 @@ class EdgeService {
                 service::common::fail(17018, "终端输入已取消", 409);
             }
             const auto part = std::string_view(bytes).substr(offset, std::min<std::size_t>(4096, bytes.size() - offset));
-            const auto next = session.protocolVersion >= 5 ? ++session.inputSequence : 0;
+            const auto next = ++session.inputSequence;
             if (next > 9007199254740991ULL) {
                 service::common::fail(17018, "终端输入序号已耗尽", 409);
             }
             const auto content = service::utils::encode_base64(part);
-            if (session.protocolVersion < 5) {
-                (void)co_await terminalOperation(c, session.node, session.id, session.connection, "terminal-write", [&content](service::message::terminal::Request& request) {
-                    request.set<"content">(content).set<"sequence">(0);
-                });
-                continue;
-            }
             co_await writeTerminalChunk(c, session, content, next);
         }
     }
@@ -2519,7 +2472,7 @@ class EdgeService {
             return query.column(name, "firmware");
         };
         auto queryBuilder = database.template repository<entities::EdgeNodeEntity>().query_builder("node");
-        queryBuilder.select({ { "value0", query.cast(nodeId, Type::text) }, { "imei", nodeColumn(entities::EdgeNodeEntity::column_name<"imei">()) }, { "name", textDefault(query, nodeColumn(entities::EdgeNodeEntity::column_name<"name">())) }, { "model", nodeColumn(entities::EdgeNodeEntity::column_name<"model">()) }, { "software_version", nodeColumn(entities::EdgeNodeEntity::column_name<"software_version">()) }, { "hostname", nodeColumn(entities::EdgeNodeEntity::column_name<"hostname">()) }, { "architecture", nodeColumn(entities::EdgeNodeEntity::column_name<"architecture">()) }, { "openwrt_release", nodeColumn(entities::EdgeNodeEntity::column_name<"openwrt_release">()) }, { "enrollment_status", nodeColumn(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "value9", query.cast(query.value(false), Type::boolean) }, { "last_seen_at", textDefault(query, query.call("iot_utc_timestamp", { nodeColumn(entities::EdgeNodeEntity::column_name<"last_seen_at">()) })) }, { "created_at", query.call("iot_utc_timestamp", { nodeColumn(entities::EdgeNodeEntity::column_name<"created_at">()) }) }, { "value12", safeBigInt(query, db::jsonText(query, config, "activeVersion"), 0) }, { "value13", safeBigInt(query, db::jsonText(query, config, "desiredVersion"), 0) }, { "value14", textDefault(query, db::jsonText(query, config, "state"), "idle") }, { "value15", textDefault(query, db::jsonText(query, config, "message")) }, { "value16", safeBigInt(query, db::jsonText(query, outbox, "records"), 0) }, { "value17", safeBigInt(query, db::jsonText(query, outbox, "bytes"), 0) }, { "value18", textDefault(query, db::jsonText(query, db::jsonValue(query, status, "log"), "level"), "info") }, { "value19", booleanText(query, db::jsonText(query, capability, "networkConfig")) }, { "value20", safeBigInt(query, db::jsonText(query, capability, "networkConfigVersion"), 0) }, { "value21", booleanText(query, db::jsonText(query, capability, "firmwareUpdate")) }, { "value22", booleanText(query, db::jsonText(query, capability, "deviceConfig")) }, { "value23", booleanText(query, db::jsonText(query, capability, "modemControl")) }, { "value24", booleanText(query, db::jsonText(query, capability, "terminal")) }, { "value25", booleanText(query, db::jsonText(query, capability, "logs")) }, { "value26", booleanText(query, db::jsonText(query, mobile, "available")) }, { "value27", textDefault(query, db::jsonText(query, mobile, "simState"), "unknown") }, { "value28", textDefault(query, db::jsonText(query, mobile, "iccid")) }, { "value29", safeBigInt(query, db::jsonText(query, signal, "csq"), 99) }, { "value30", safeBigInt(query, db::jsonText(query, signal, "rssiDbm"), -1) }, { "value31", safeBigInt(query, db::jsonText(query, signal, "percent"), 0) }, { "value32", booleanText(query, db::jsonText(query, mobile, "registered")) }, { "value33", safeBigInt(query, db::jsonText(query, mobile, "registrationStatus"), -1) }, { "value34", textDefault(query, db::jsonText(query, mobile, "apn")) }, { "value35", textDefault(query, db::jsonText(query, mobile, "operator")) }, { "value36", booleanText(query, db::jsonText(query, mobile, "connected")) }, { "value37", textDefault(query, db::jsonText(query, mobile, "ipv4")) }, { "status", textDefault(query, firmwareColumn(entities::EdgeTaskEntity::column_name<"status">())) }, { "value39", safeBigInt(query, firmwareColumn(kProgressPercentColumn), 0) }, { "value40", safeBigInt(query, firmwareColumn(kDownloadedBytesColumn), 0) }, { "value41", safeBigInt(query, firmwareColumn(kTotalBytesColumn), 0) }, { "value42", textDefault(query, firmwareColumn(kMessageColumn)) }, { "value43", booleanText(query, db::jsonText(query, vpnCapability, "supportsVpn")) }, { "value44", textDefault(query, db::jsonText(query, vpnCapability, "wireguardVersion")) }, { "value45", textDefault(query, db::jsonText(query, vpnCapability, "agentVersion")) }, { "value46", textDefault(query, db::jsonText(query, vpnCapability, "publicKey")) }, { "group_id", textDefault(query, query.cast(nodeColumn(entities::EdgeNodeEntity::column_name<"group_id">()), Type::text)) }, { "value48", textDefault(query, query.column(entities::EdgeNodeGroupEntity::column_name<"name">(), "group_item")) }, { "value49", textDefault(query, query.subquery(vpn)) }, { "value50", booleanText(query, db::jsonText(query, capability, "serialDebug")) }, { "value51", db::jsonText(query, tcpTraffic, "uploadBytes") }, { "value52", db::jsonText(query, tcpTraffic, "downloadBytes") }, { "value53", db::jsonText(query, tcpTraffic, "intervalMs") }, { "value54", db::jsonText(query, tcpTraffic, "sampleId") }, { "value55", db::jsonText(query, tcpTraffic, "month") }, { "value56", db::jsonText(query, tcpTraffic, "monthlyUploadBytes") }, { "value57", db::jsonText(query, tcpTraffic, "monthlyDownloadBytes") }, { "value58", db::jsonText(query, tcpTraffic, "day") }, { "value59", db::jsonText(query, tcpTraffic, "dailyUploadBytes") }, { "value60", db::jsonText(query, tcpTraffic, "dailyDownloadBytes") }, { "value61", db::jsonText(query, vpnTraffic, "uploadBytes") }, { "value62", db::jsonText(query, vpnTraffic, "downloadBytes") }, { "value63", db::jsonText(query, vpnTraffic, "intervalMs") }, { "value64", db::jsonText(query, vpnTraffic, "sampleId") }, { "value65", db::jsonText(query, vpnTraffic, "month") }, { "value66", db::jsonText(query, vpnTraffic, "monthlyUploadBytes") }, { "value67", db::jsonText(query, vpnTraffic, "monthlyDownloadBytes") }, { "value68", db::jsonText(query, vpnTraffic, "day") }, { "value69", db::jsonText(query, vpnTraffic, "dailyUploadBytes") }, { "value70", db::jsonText(query, vpnTraffic, "dailyDownloadBytes") }, { "value71", db::jsonValue(query, capability, "externalIo") }, { "value72", booleanText(query, db::jsonText(query, capability, "nodeIoControl")) }, { "value73", db::jsonValue(query, capability, "protocols") } }).template join<entities::EdgeNodeGroupEntity>(ruvia::db_join_type::left, "group_item", query.binary(nodeColumn(entities::EdgeNodeEntity::column_name<"group_id">()), Op::equal, query.column(entities::EdgeNodeGroupEntity::column_name<"id">(), "group_item"))).join(ruvia::db_join_type::left, latestBuilder, "firmware", query.cast(query.value(true), Type::boolean), { .lateral_ = true });
+        queryBuilder.select({ { "value0", query.cast(nodeId, Type::text) }, { "imei", nodeColumn(entities::EdgeNodeEntity::column_name<"imei">()) }, { "name", textDefault(query, nodeColumn(entities::EdgeNodeEntity::column_name<"name">())) }, { "model", nodeColumn(entities::EdgeNodeEntity::column_name<"model">()) }, { "software_version", nodeColumn(entities::EdgeNodeEntity::column_name<"software_version">()) }, { "hostname", nodeColumn(entities::EdgeNodeEntity::column_name<"hostname">()) }, { "architecture", nodeColumn(entities::EdgeNodeEntity::column_name<"architecture">()) }, { "openwrt_release", nodeColumn(entities::EdgeNodeEntity::column_name<"openwrt_release">()) }, { "enrollment_status", nodeColumn(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "last_seen_at", textDefault(query, query.call("iot_utc_timestamp", { nodeColumn(entities::EdgeNodeEntity::column_name<"last_seen_at">()) })) }, { "created_at", query.call("iot_utc_timestamp", { nodeColumn(entities::EdgeNodeEntity::column_name<"created_at">()) }) }, { "value11", safeBigInt(query, db::jsonText(query, config, "activeVersion"), 0) }, { "value12", safeBigInt(query, db::jsonText(query, config, "desiredVersion"), 0) }, { "value13", textDefault(query, db::jsonText(query, config, "state"), "idle") }, { "value14", textDefault(query, db::jsonText(query, config, "message")) }, { "value15", safeBigInt(query, db::jsonText(query, outbox, "records"), 0) }, { "value16", safeBigInt(query, db::jsonText(query, outbox, "bytes"), 0) }, { "value17", textDefault(query, db::jsonText(query, db::jsonValue(query, status, "log"), "level"), "info") }, { "value18", booleanText(query, db::jsonText(query, capability, "networkConfig")) }, { "value19", safeBigInt(query, db::jsonText(query, capability, "networkConfigVersion"), 0) }, { "value20", booleanText(query, db::jsonText(query, capability, "firmwareUpdate")) }, { "value21", booleanText(query, db::jsonText(query, capability, "deviceConfig")) }, { "value22", booleanText(query, db::jsonText(query, capability, "modemControl")) }, { "value23", booleanText(query, db::jsonText(query, capability, "terminal")) }, { "value24", booleanText(query, db::jsonText(query, capability, "logs")) }, { "value25", booleanText(query, db::jsonText(query, mobile, "available")) }, { "value26", textDefault(query, db::jsonText(query, mobile, "simState"), "unknown") }, { "value27", textDefault(query, db::jsonText(query, mobile, "iccid")) }, { "value28", safeBigInt(query, db::jsonText(query, signal, "csq"), 99) }, { "value29", safeBigInt(query, db::jsonText(query, signal, "rssiDbm"), -1) }, { "value30", safeBigInt(query, db::jsonText(query, signal, "percent"), 0) }, { "value31", booleanText(query, db::jsonText(query, mobile, "registered")) }, { "value32", safeBigInt(query, db::jsonText(query, mobile, "registrationStatus"), -1) }, { "value33", textDefault(query, db::jsonText(query, mobile, "apn")) }, { "value34", textDefault(query, db::jsonText(query, mobile, "operator")) }, { "value35", booleanText(query, db::jsonText(query, mobile, "connected")) }, { "value36", textDefault(query, db::jsonText(query, mobile, "ipv4")) }, { "status", textDefault(query, firmwareColumn(entities::EdgeTaskEntity::column_name<"status">())) }, { "value38", safeBigInt(query, firmwareColumn(kProgressPercentColumn), 0) }, { "value39", safeBigInt(query, firmwareColumn(kDownloadedBytesColumn), 0) }, { "value40", safeBigInt(query, firmwareColumn(kTotalBytesColumn), 0) }, { "value41", textDefault(query, firmwareColumn(kMessageColumn)) }, { "value42", booleanText(query, db::jsonText(query, vpnCapability, "supportsVpn")) }, { "value43", textDefault(query, db::jsonText(query, vpnCapability, "wireguardVersion")) }, { "value44", textDefault(query, db::jsonText(query, vpnCapability, "agentVersion")) }, { "value45", textDefault(query, db::jsonText(query, vpnCapability, "publicKey")) }, { "group_id", textDefault(query, query.cast(nodeColumn(entities::EdgeNodeEntity::column_name<"group_id">()), Type::text)) }, { "value47", textDefault(query, query.column(entities::EdgeNodeGroupEntity::column_name<"name">(), "group_item")) }, { "value48", textDefault(query, query.subquery(vpn)) }, { "value49", booleanText(query, db::jsonText(query, capability, "serialDebug")) }, { "value50", db::jsonText(query, tcpTraffic, "uploadBytes") }, { "value51", db::jsonText(query, tcpTraffic, "downloadBytes") }, { "value52", db::jsonText(query, tcpTraffic, "intervalMs") }, { "value53", db::jsonText(query, tcpTraffic, "sampleId") }, { "value54", db::jsonText(query, tcpTraffic, "month") }, { "value55", db::jsonText(query, tcpTraffic, "monthlyUploadBytes") }, { "value56", db::jsonText(query, tcpTraffic, "monthlyDownloadBytes") }, { "value57", db::jsonText(query, tcpTraffic, "day") }, { "value58", db::jsonText(query, tcpTraffic, "dailyUploadBytes") }, { "value59", db::jsonText(query, tcpTraffic, "dailyDownloadBytes") }, { "value60", db::jsonText(query, vpnTraffic, "uploadBytes") }, { "value61", db::jsonText(query, vpnTraffic, "downloadBytes") }, { "value62", db::jsonText(query, vpnTraffic, "intervalMs") }, { "value63", db::jsonText(query, vpnTraffic, "sampleId") }, { "value64", db::jsonText(query, vpnTraffic, "month") }, { "value65", db::jsonText(query, vpnTraffic, "monthlyUploadBytes") }, { "value66", db::jsonText(query, vpnTraffic, "monthlyDownloadBytes") }, { "value67", db::jsonText(query, vpnTraffic, "day") }, { "value68", db::jsonText(query, vpnTraffic, "dailyUploadBytes") }, { "value69", db::jsonText(query, vpnTraffic, "dailyDownloadBytes") }, { "value70", db::jsonValue(query, capability, "externalIo") }, { "value71", booleanText(query, db::jsonText(query, capability, "nodeIoControl")) }, { "value72", db::jsonValue(query, capability, "protocols") } }).template join<entities::EdgeNodeGroupEntity>(ruvia::db_join_type::left, "group_item", query.binary(nodeColumn(entities::EdgeNodeEntity::column_name<"group_id">()), Op::equal, query.column(entities::EdgeNodeGroupEntity::column_name<"id">(), "group_item"))).join(ruvia::db_join_type::left, latestBuilder, "firmware", query.cast(query.value(true), Type::boolean), { .lateral_ = true });
         return queryBuilder;
     }
 
@@ -2533,147 +2486,147 @@ class EdgeService {
     static ruvia::task<void> fillNode(Context& c, EdgeNodeDto& node, const Row& row) {
         NodeStatusDto status(ruvia::model_options{ .resource_ = c.arena() });
         ConfigStatusDto config(ruvia::model_options{ .resource_ = c.arena() });
-        config.template set<"activeVersion">(integer(row[12].value().value_or(std::string_view{})));
-        config.template set<"desiredVersion">(integer(row[13].value().value_or(std::string_view{})));
-        config.template set<"state">(row[14].value().value_or(std::string_view{}));
-        config.template set<"message">(row[15].value().value_or(std::string_view{}));
+        config.template set<"activeVersion">(integer(row[11].value().value_or(std::string_view{})));
+        config.template set<"desiredVersion">(integer(row[12].value().value_or(std::string_view{})));
+        config.template set<"state">(row[13].value().value_or(std::string_view{}));
+        config.template set<"message">(row[14].value().value_or(std::string_view{}));
         OutboxStatusDto outbox(ruvia::model_options{ .resource_ = c.arena() });
-        outbox.template set<"records">(integer(row[16].value().value_or(std::string_view{})));
-        outbox.template set<"bytes">(integer(row[17].value().value_or(std::string_view{})));
+        outbox.template set<"records">(integer(row[15].value().value_or(std::string_view{})));
+        outbox.template set<"bytes">(integer(row[16].value().value_or(std::string_view{})));
         LogStatusDto log(ruvia::model_options{ .resource_ = c.arena() });
-        log.template set<"level">(row[18].value().value_or(std::string_view{}));
+        log.template set<"level">(row[17].value().value_or(std::string_view{}));
         const auto session = co_await c.redis().get(
             service::message::edge::sessionKey(row[0].value().value_or(std::string_view{}))
         );
         status.template set<"online">(row[8].value().value_or(std::string_view{}) == "approved" && session.has_value());
-        status.template set<"lastSeenAt">(row[10].value().value_or(std::string_view{}));
+        status.template set<"lastSeenAt">(row[9].value().value_or(std::string_view{}));
         status.template set<"config">(std::move(config));
         status.template set<"outbox">(std::move(outbox));
         status.template set<"log">(std::move(log));
-        if (row[51].value() || row[56].value() || row[57].value() || row[59].value() || row[60].value()) {
+        if (row[50].value() || row[55].value() || row[56].value() || row[58].value() || row[59].value()) {
             TcpTrafficDto traffic(ruvia::model_options{ .resource_ = c.arena() });
+            if (row[50].value()) {
+                traffic.template set<"uploadBytes">(*row[50].value());
+            }
             if (row[51].value()) {
-                traffic.template set<"uploadBytes">(*row[51].value());
+                traffic.template set<"downloadBytes">(*row[51].value());
             }
             if (row[52].value()) {
-                traffic.template set<"downloadBytes">(*row[52].value());
+                traffic.template set<"intervalMs">(*row[52].value());
             }
             if (row[53].value()) {
-                traffic.template set<"intervalMs">(*row[53].value());
+                traffic.template set<"sampleId">(*row[53].value());
             }
             if (row[54].value()) {
-                traffic.template set<"sampleId">(*row[54].value());
+                traffic.template set<"month">(*row[54].value());
             }
             if (row[55].value()) {
-                traffic.template set<"month">(*row[55].value());
+                traffic.template set<"monthlyUploadBytes">(*row[55].value());
             }
             if (row[56].value()) {
-                traffic.template set<"monthlyUploadBytes">(*row[56].value());
+                traffic.template set<"monthlyDownloadBytes">(*row[56].value());
             }
             if (row[57].value()) {
-                traffic.template set<"monthlyDownloadBytes">(*row[57].value());
+                traffic.template set<"day">(*row[57].value());
             }
             if (row[58].value()) {
-                traffic.template set<"day">(*row[58].value());
+                traffic.template set<"dailyUploadBytes">(*row[58].value());
             }
             if (row[59].value()) {
-                traffic.template set<"dailyUploadBytes">(*row[59].value());
-            }
-            if (row[60].value()) {
-                traffic.template set<"dailyDownloadBytes">(*row[60].value());
+                traffic.template set<"dailyDownloadBytes">(*row[59].value());
             }
             status.template set<"tcpTraffic">(std::move(traffic));
         }
-        if (row[61].value() || row[66].value() || row[67].value() || row[69].value() || row[70].value()) {
+        if (row[60].value() || row[65].value() || row[66].value() || row[68].value() || row[69].value()) {
             TcpTrafficDto vpn(ruvia::model_options{ .resource_ = c.arena() });
+            if (row[60].value()) {
+                vpn.template set<"uploadBytes">(*row[60].value());
+            }
             if (row[61].value()) {
-                vpn.template set<"uploadBytes">(*row[61].value());
+                vpn.template set<"downloadBytes">(*row[61].value());
             }
             if (row[62].value()) {
-                vpn.template set<"downloadBytes">(*row[62].value());
+                vpn.template set<"intervalMs">(*row[62].value());
             }
             if (row[63].value()) {
-                vpn.template set<"intervalMs">(*row[63].value());
+                vpn.template set<"sampleId">(*row[63].value());
             }
             if (row[64].value()) {
-                vpn.template set<"sampleId">(*row[64].value());
+                vpn.template set<"month">(*row[64].value());
             }
             if (row[65].value()) {
-                vpn.template set<"month">(*row[65].value());
+                vpn.template set<"monthlyUploadBytes">(*row[65].value());
             }
             if (row[66].value()) {
-                vpn.template set<"monthlyUploadBytes">(*row[66].value());
+                vpn.template set<"monthlyDownloadBytes">(*row[66].value());
             }
             if (row[67].value()) {
-                vpn.template set<"monthlyDownloadBytes">(*row[67].value());
+                vpn.template set<"day">(*row[67].value());
             }
             if (row[68].value()) {
-                vpn.template set<"day">(*row[68].value());
+                vpn.template set<"dailyUploadBytes">(*row[68].value());
             }
             if (row[69].value()) {
-                vpn.template set<"dailyUploadBytes">(*row[69].value());
-            }
-            if (row[70].value()) {
-                vpn.template set<"dailyDownloadBytes">(*row[70].value());
+                vpn.template set<"dailyDownloadBytes">(*row[69].value());
             }
             status.template set<"vpnTraffic">(std::move(vpn));
         }
 
         CapabilityDto capability(ruvia::model_options{ .resource_ = c.arena() });
-        capability.template set<"networkConfig">(row[19].value().value_or(std::string_view{}) == "t");
+        capability.template set<"networkConfig">(row[18].value().value_or(std::string_view{}) == "t");
         capability.template set<"networkConfigVersion">(
-            integer(row[20].value().value_or(std::string_view{}))
+            integer(row[19].value().value_or(std::string_view{}))
         );
-        capability.template set<"firmwareUpdate">(row[21].value().value_or(std::string_view{}) == "t");
-        capability.template set<"deviceConfig">(row[22].value().value_or(std::string_view{}) == "t");
-        capability.template set<"modemControl">(row[23].value().value_or(std::string_view{}) == "t");
-        capability.template set<"terminal">(row[24].value().value_or(std::string_view{}) == "t");
-        capability.template set<"logs">(row[25].value().value_or(std::string_view{}) == "t");
-        capability.template set<"serialDebug">(row[50].value().value_or(std::string_view{}) == "t");
+        capability.template set<"firmwareUpdate">(row[20].value().value_or(std::string_view{}) == "t");
+        capability.template set<"deviceConfig">(row[21].value().value_or(std::string_view{}) == "t");
+        capability.template set<"modemControl">(row[22].value().value_or(std::string_view{}) == "t");
+        capability.template set<"terminal">(row[23].value().value_or(std::string_view{}) == "t");
+        capability.template set<"logs">(row[24].value().value_or(std::string_view{}) == "t");
+        capability.template set<"serialDebug">(row[49].value().value_or(std::string_view{}) == "t");
         VpnCapabilityDto vpn(ruvia::model_options{ .resource_ = c.arena() });
-        vpn.template set<"supportsVpn">(row[43].value().value_or(std::string_view{}) == "t");
-        vpn.template set<"wireguardVersion">(row[44].value().value_or(std::string_view{}));
-        vpn.template set<"agentVersion">(row[45].value().value_or(std::string_view{}));
-        vpn.template set<"publicKey">(row[46].value().value_or(std::string_view{}));
+        vpn.template set<"supportsVpn">(row[42].value().value_or(std::string_view{}) == "t");
+        vpn.template set<"wireguardVersion">(row[43].value().value_or(std::string_view{}));
+        vpn.template set<"agentVersion">(row[44].value().value_or(std::string_view{}));
+        vpn.template set<"publicKey">(row[45].value().value_or(std::string_view{}));
         capability.template set<"vpn">(std::move(vpn));
-        capability.template set<"externalIo">(ruvia::from_json<ExternalIoCapabilityDto>(row[71].value().value_or("{}")));
-        capability.template set<"nodeIoControl">(row[72].value().value_or("") == "t");
-        capability.template set<"protocols">(ruvia::from_json<ruvia::array<ruvia::string>>(row[73].value().value_or("[]"), { .resource_ = c.arena() }));
+        capability.template set<"externalIo">(ruvia::from_json<ExternalIoCapabilityDto>(row[70].value().value_or("{}")));
+        capability.template set<"nodeIoControl">(row[71].value().value_or("") == "t");
+        capability.template set<"protocols">(ruvia::from_json<ruvia::array<ruvia::string>>(row[72].value().value_or("[]"), { .resource_ = c.arena() }));
 
         SignalDto signal(ruvia::model_options{ .resource_ = c.arena() });
-        signal.template set<"csq">(integer(row[29].value().value_or(std::string_view{})));
-        signal.template set<"rssiDbm">(integer(row[30].value().value_or(std::string_view{})));
-        signal.template set<"percent">(integer(row[31].value().value_or(std::string_view{})));
+        signal.template set<"csq">(integer(row[28].value().value_or(std::string_view{})));
+        signal.template set<"rssiDbm">(integer(row[29].value().value_or(std::string_view{})));
+        signal.template set<"percent">(integer(row[30].value().value_or(std::string_view{})));
         MobileDto mobile(ruvia::model_options{ .resource_ = c.arena() });
-        mobile.template set<"available">(row[26].value().value_or(std::string_view{}) == "t");
-        mobile.template set<"simState">(row[27].value().value_or(std::string_view{}));
-        mobile.template set<"iccid">(row[28].value().value_or(std::string_view{}));
+        mobile.template set<"available">(row[25].value().value_or(std::string_view{}) == "t");
+        mobile.template set<"simState">(row[26].value().value_or(std::string_view{}));
+        mobile.template set<"iccid">(row[27].value().value_or(std::string_view{}));
         mobile.template set<"signal">(std::move(signal));
-        mobile.template set<"registered">(row[32].value().value_or(std::string_view{}) == "t");
+        mobile.template set<"registered">(row[31].value().value_or(std::string_view{}) == "t");
         mobile.template set<"registrationStatus">(
-            integer(row[33].value().value_or(std::string_view{}))
+            integer(row[32].value().value_or(std::string_view{}))
         );
-        mobile.template set<"apn">(row[34].value().value_or(std::string_view{}));
-        mobile.template set<"operatorName">(row[35].value().value_or(std::string_view{}));
-        mobile.template set<"connected">(row[36].value().value_or(std::string_view{}) == "t");
-        mobile.template set<"ipv4">(row[37].value().value_or(std::string_view{}));
+        mobile.template set<"apn">(row[33].value().value_or(std::string_view{}));
+        mobile.template set<"operatorName">(row[34].value().value_or(std::string_view{}));
+        mobile.template set<"connected">(row[35].value().value_or(std::string_view{}) == "t");
+        mobile.template set<"ipv4">(row[36].value().value_or(std::string_view{}));
 
         FirmwareStatusDto firmware(ruvia::model_options{ .resource_ = c.arena() });
-        firmware.template set<"state">(row[38].value().value_or(std::string_view{}));
+        firmware.template set<"state">(row[37].value().value_or(std::string_view{}));
         firmware.template set<"progressPercent">(
-            integer(row[39].value().value_or(std::string_view{}))
+            integer(row[38].value().value_or(std::string_view{}))
         );
         firmware.template set<"downloadedBytes">(
-            integer(row[40].value().value_or(std::string_view{}))
+            integer(row[39].value().value_or(std::string_view{}))
         );
-        firmware.template set<"totalBytes">(integer(row[41].value().value_or(std::string_view{})));
-        firmware.template set<"message">(row[42].value().value_or(std::string_view{}));
+        firmware.template set<"totalBytes">(integer(row[40].value().value_or(std::string_view{})));
+        firmware.template set<"message">(row[41].value().value_or(std::string_view{}));
 
         node.template set<"id">(row[0].value().value_or(std::string_view{}));
         node.template set<"imei">(row[1].value().value_or(std::string_view{}));
         node.template set<"name">(row[2].value().value_or(std::string_view{}));
-        node.template set<"groupId">(row[47].value().value_or(std::string_view{}));
-        node.template set<"groupName">(row[48].value().value_or(std::string_view{}));
+        node.template set<"groupId">(row[46].value().value_or(std::string_view{}));
+        node.template set<"groupName">(row[47].value().value_or(std::string_view{}));
         node.template set<"model">(row[3].value().value_or(std::string_view{}));
         node.template set<"softwareVersion">(row[4].value().value_or(std::string_view{}));
         node.template set<"hostname">(row[5].value().value_or(std::string_view{}));
@@ -2687,13 +2640,13 @@ class EdgeService {
         ruvia::boxed_array<ruvia::string> virtualCidrs(
             ruvia::model_options{ .resource_ = c.arena() }
         );
-        for (const auto& cidr : split(row[49].value().value_or(std::string_view{}))) {
+        for (const auto& cidr : split(row[48].value().value_or(std::string_view{}))) {
             if (!cidr.empty()) {
                 virtualCidrs.emplace_back(cidr, ruvia::model_options{ .resource_ = c.arena() });
             }
         }
         node.template set<"vpnVirtualCidrs">(std::move(virtualCidrs));
-        node.template set<"createdAt">(row[11].value().value_or(std::string_view{}));
+        node.template set<"createdAt">(row[10].value().value_or(std::string_view{}));
     }
 
     static std::vector<std::string> split(std::string_view value) {
@@ -2992,7 +2945,7 @@ class EdgeService {
             service::common::fail(17004, "网络配置不可用", 409);
         }
         const auto version = rows.front()[2].template as<std::int64_t>().value_or(0);
-        if (version < 2) {
+        if (version < 3) {
             service::common::fail(17004, "节点代理版本过旧，请先升级后再管理网络", 409);
         }
         co_return version;
@@ -3011,21 +2964,6 @@ class EdgeService {
             output[index] = static_cast<std::uint8_t>((high << 4U) | low);
         }
         return true;
-    }
-
-    static std::string randomToken() {
-        std::array<unsigned char, 32> bytes{};
-        if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
-            throw std::runtime_error("cannot generate firmware token");
-        }
-        constexpr char digits[] = "0123456789abcdef";
-        std::string output;
-        output.reserve(64);
-        for (const auto byte : bytes) {
-            output.push_back(digits[byte >> 4U]);
-            output.push_back(digits[byte & 0x0fU]);
-        }
-        return output;
     }
 
     template <typename Context>

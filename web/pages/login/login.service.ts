@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
 import { useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { HttpRequestError } from '@/lib/http';
 import { useAuthStore } from '@/store/auth_store';
-import { fetchCurrentUser, login, observeCurrentUser, logout, refreshToken } from './login.api';
+import { fetchCurrentUser, login, logout, observeCurrentUser, refreshToken } from './login.api';
 
 const loginKeys = {
     currentUser: ['auth', 'currentUser'] as const,

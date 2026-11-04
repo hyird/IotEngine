@@ -122,7 +122,6 @@ class GatewayService final {
                 worker.channels,
                 identity.nodeId,
                 identity.epoch,
-                identity.protocolVersion,
                 identity.workerIndex,
                 worker.instanceId
             )) {
@@ -144,7 +143,6 @@ class GatewayService final {
             worker.channels,
             identity.nodeId,
             identity.epoch,
-            identity.protocolVersion,
             identity.workerIndex,
             worker.instanceId
         );
@@ -157,7 +155,6 @@ class GatewayService final {
             worker.channels,
             identity.nodeId,
             identity.epoch,
-            identity.protocolVersion,
             identity.workerIndex,
             worker.instanceId
         );
@@ -200,7 +197,6 @@ class GatewayService final {
         const terminal_state::ConnectionIdentity terminalIdentity{
             identity.nodeId,
             identity.epoch,
-            identity.protocolVersion,
             identity.workerIndex
         };
         switch (input.payload_case()) {
@@ -225,7 +221,7 @@ class GatewayService final {
                 co_await serial_debug::Service::saveEvent(
                     c,
                     identity.nodeId,
-                    session_state::value(identity.epoch, identity.protocolVersion, identity.workerIndex, c.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId),
+                    session_state::value(identity.epoch, identity.workerIndex, c.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId),
                     input.serial_debug_event()
                 );
                 break;
@@ -259,7 +255,7 @@ class GatewayService final {
     ) {
         return !(envelope.has_serial_debug_request() || (envelope.has_command_request() && !envelope.command_request().node_io_channel().empty())) ||
             (envelope.session_epoch() == identity.epoch &&
-             envelope.protocol_version() == identity.protocolVersion &&
+             envelope.protocol_version() == service::message::edge::kProtocolVersion &&
              envelope.created_at_ms() <= now && now - envelope.created_at_ms() <= 15000);
     }
 
@@ -278,8 +274,7 @@ class GatewayService final {
     static ruvia::task<std::optional<QueuedEnvelope>> takeQueuedEnvelope(
         ruvia::context& c,
         const ConnectionIdentity& identity,
-        std::string_view key,
-        bool supportsCommandStartBefore
+        std::string_view key
     ) {
         auto wire = co_await c.redis().lpop(key);
         if (!wire) {
@@ -307,7 +302,7 @@ class GatewayService final {
             if (!deadlineMs) {
                 co_return result;
             }
-            applyCommandDeadline(*result.envelope.mutable_command_request(), supportsCommandStartBefore, deadlineMs);
+            applyCommandDeadline(*result.envelope.mutable_command_request(), deadlineMs);
         }
         result.deliver = true;
         co_return result;
@@ -465,13 +460,7 @@ class GatewayService final {
         co_return milliseconds;
     }
 
-    static void applyCommandDeadline(pb::CommandRequest& request, bool supportsCommandStartBefore, std::optional<std::int64_t> deadlineMs) {
-        if (!supportsCommandStartBefore) {
-            if (request.has_start_before_ms()) {
-                throw std::invalid_argument("command start deadline was not negotiated");
-            }
-            return;
-        }
+    static void applyCommandDeadline(pb::CommandRequest& request, std::optional<std::int64_t> deadlineMs) {
         if (request.has_start_before_ms()) {
             throw std::invalid_argument("command start deadline must come from its persisted attempt");
         }

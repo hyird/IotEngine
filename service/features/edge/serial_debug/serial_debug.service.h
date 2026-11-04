@@ -207,7 +207,7 @@ class Service final {
     template <typename Context>
     static ruvia::task<bool> registerSession(Context& c, const SerialTargetRecord& ticket, std::string_view id) {
         const auto parsed = session_state::parse(ticket.nodeSession);
-        if (!parsed || parsed->protocolVersion < 5) {
+        if (!parsed) {
             co_return false;
         }
         const SessionRecord record{ ticket.nodeSession };
@@ -233,7 +233,6 @@ class Service final {
         request.set_session_id(bytes.data(), bytes.size());
         auto envelope = protocol::outbound(service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, ticket.nodeId);
         envelope.set_session_epoch(parsed->epoch);
-        envelope.set_protocol_version(parsed->protocolVersion);
         *envelope.mutable_serial_debug_request() = std::move(request);
         const auto encoded = protocol::encode(envelope);
         const auto currentKey = service::message::edge::sessionKey(ticket.nodeId);

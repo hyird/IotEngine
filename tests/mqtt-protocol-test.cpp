@@ -181,8 +181,6 @@ void testBatchPathsAndRetries() {
     require(actions.size() == 4 && actions[0].deviceId == "0" && actions[2].deviceId == "1", "nested batch route failed");
     require(actions[0].parsed.acquisitionId != actions[2].parsed.acquisitionId, "batch records share a history identity");
     require(fixture.session->parsedPublished(actions[0].publicationToken).empty(), "batch acknowledged before all devices were published");
-    const auto retry = fixture.session->consume(input);
-    require(retry[0].parsed.acquisitionId == actions[0].parsed.acquisitionId && retry[2].publicationToken == actions[2].publicationToken, "Redis retry advanced MQTT state");
     const auto ack = fixture.session->parsedPublished(actions[2].publicationToken);
     require(ack.front().bytes == mqtt::Bytes({ 0x40, 2, 0, 7 }), "batch did not acknowledge after publication");
     require(fixture.session->parsedPublished(actions[2].publicationToken).front().bytes == ack.front().bytes, "ack publication retry lost acknowledgement");

@@ -1,7 +1,7 @@
 import { HttpRequestError } from './http';
 import type { LiveContext, LiveSink, LiveTransport } from './live_subscriptions';
-import { consumeServerSentEvents } from './sse';
 import type { SnapshotDelta } from './snapshot_stream';
+import { consumeServerSentEvents } from './sse';
 
 /** One fetch-based SSE connection per URL; named events are the channels of that source. */
 export class SseTransport implements LiveTransport<string> {

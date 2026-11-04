@@ -172,18 +172,13 @@ class VpnRuntimeService final {
 
     // Ownership of the host's kernel interface: kVpnReconciliation held by a
     // transaction on the Worker-local "vpn-coordination" connection, so business
-    // queries keep their ordinary connection without pool self-deadlock. With
-    // wait=false the claim fails immediately when another owner holds it.
+    // queries keep their ordinary connection without pool self-deadlock.
     // Committing (or destroying) the returned transaction releases ownership.
     template <typename Context>
-    static ruvia::task<std::optional<ruvia::db_transaction>> claimHub(Context& context, bool wait, ruvia::stop_token stop = {}) {
+    static ruvia::task<ruvia::db_transaction> claimHub(Context& context, ruvia::stop_token stop = {}) {
         auto ownership = co_await context.db("vpn-coordination").with_options({ .stop_token_ = stop }).begin_transaction();
-        if (wait) {
-            co_await ownership.advisory_lock(service::message::lock::kVpnReconciliation);
-        } else if (!co_await ownership.try_advisory_lock(service::message::lock::kVpnReconciliation)) {
-            co_return std::nullopt;
-        }
-        co_return std::optional<ruvia::db_transaction>(std::move(ownership));
+        co_await ownership.advisory_lock(service::message::lock::kVpnReconciliation);
+        co_return ownership;
     }
 
     template <typename Transaction>
@@ -298,9 +293,6 @@ class VpnRuntimeService final {
 // computation; the row is the shared source for every Worker and instance.
 class VpnHubKeyService final {
   public:
-    static constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
-    static constexpr std::string_view kDefaultNetworkName{ "iot-server" };
-
     static bool derivePublicKey(std::string_view privateKey, std::string& publicKey) {
         const auto privateBytes = service::common::wireguard::decodeKey(privateKey);
         if (!privateBytes) {
@@ -338,7 +330,7 @@ class VpnHubKeyService final {
         co_await transaction.advisory_lock(service::message::lock::kVpnDefaultNetwork);
         ruvia::db_query network;
         auto networkBuilder = transaction.template repository<persistence::VpnNetworkEntity>().query_builder();
-        networkBuilder.select({ { "hub_private_key", network.column(Network::column_name<"hub_private_key">()) }, { "hub_public_key", network.column(Network::column_name<"hub_public_key">()) }, { "hub_endpoint", network.column(Network::column_name<"hub_endpoint">()) }, { "hub_listen_port", network.column(Network::column_name<"hub_listen_port">()) } }).and_where(network.binary(network.column(Network::column_name<"id">()), ruvia::db_binary_operator::equal, network.cast(network.value(kDefaultNetworkId), ruvia::db_data_type::uuid))).and_where(network.binary(network.column(Network::column_name<"name">()), ruvia::db_binary_operator::equal, network.value(kDefaultNetworkName))).and_where(network.binary(network.column(Network::column_name<"status">()), ruvia::db_binary_operator::equal, network.value("enabled"))).and_where(network.unary(ruvia::db_unary_operator::is_null, network.column(Network::column_name<"deleted_at">()))).limit(1).set_lock({ .mode_ = ruvia::db_row_lock::update });
+        networkBuilder.select({ { "hub_private_key", network.column(Network::column_name<"hub_private_key">()) }, { "hub_public_key", network.column(Network::column_name<"hub_public_key">()) }, { "hub_endpoint", network.column(Network::column_name<"hub_endpoint">()) }, { "hub_listen_port", network.column(Network::column_name<"hub_listen_port">()) } }).and_where(network.binary(network.column(Network::column_name<"id">()), ruvia::db_binary_operator::equal, network.cast(network.value(service::message::vpn::kDefaultNetworkId), ruvia::db_data_type::uuid))).and_where(network.binary(network.column(Network::column_name<"name">()), ruvia::db_binary_operator::equal, network.value(service::message::vpn::kDefaultNetworkName))).and_where(network.binary(network.column(Network::column_name<"status">()), ruvia::db_binary_operator::equal, network.value("enabled"))).and_where(network.unary(ruvia::db_unary_operator::is_null, network.column(Network::column_name<"deleted_at">()))).limit(1).set_lock({ .mode_ = ruvia::db_row_lock::update });
         const auto rows = co_await networkBuilder.get_raw_many();
         if (rows.empty()) {
             co_await transaction.commit();
@@ -385,7 +377,7 @@ class VpnHubKeyService final {
         if (persist) {
             ruvia::db_query update;
             auto updateBuilder = transaction.template repository<persistence::VpnNetworkEntity>().update_builder();
-            updateBuilder.set(Network::column_name<"hub_private_key">(), update.value(config.privateKey)).set(Network::column_name<"hub_public_key">(), update.value(config.publicKey)).set(Network::column_name<"hub_endpoint">(), update.value(config.endpoint)).set(Network::column_name<"hub_listen_port">(), update.value(static_cast<int>(config.listenPort))).set(Network::column_name<"updated_at">(), update.call("now")).and_where(update.binary(update.column(Network::column_name<"id">()), ruvia::db_binary_operator::equal, update.cast(update.value(kDefaultNetworkId), ruvia::db_data_type::uuid)));
+            updateBuilder.set(Network::column_name<"hub_private_key">(), update.value(config.privateKey)).set(Network::column_name<"hub_public_key">(), update.value(config.publicKey)).set(Network::column_name<"hub_endpoint">(), update.value(config.endpoint)).set(Network::column_name<"hub_listen_port">(), update.value(static_cast<int>(config.listenPort))).set(Network::column_name<"updated_at">(), update.call("now")).and_where(update.binary(update.column(Network::column_name<"id">()), ruvia::db_binary_operator::equal, update.cast(update.value(service::message::vpn::kDefaultNetworkId), ruvia::db_data_type::uuid)));
             (void)co_await updateBuilder.execute();
         }
         co_await transaction.commit();
@@ -481,7 +473,7 @@ class VpnEdgeService final {
     // is optional for background projection: in that case the VPN network owner
     // is used so edge_task.created_by remains a valid audit subject.
     template <typename Context>
-    static ruvia::task<void> queueEdgeConfig(Context& c, std::string_view peerId, std::string_view actorId = {}, std::string_view platformId = {}) {
+    static ruvia::task<void> queueEdgeConfig(Context& c, std::string_view peerId, std::string_view actorId = {}) {
         using Op = ruvia::db_binary_operator;
         using PeerRow = persistence::VpnPeerEntity;
         using Network = persistence::VpnNetworkEntity;
@@ -516,12 +508,6 @@ class VpnEdgeService final {
             co_return;
         }
         auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
-        if (!platformId.empty()) {
-            std::uint8_t platformBytes[16]{};
-            if (service::common::uuidBytes(platformId, platformBytes)) {
-                envelope.set_platform_id(service::edge::protocol::bytes(platformBytes, sizeof(platformBytes)));
-            }
-        }
         auto* request = envelope.mutable_vpn_config_request();
         request->set_request_id(service::edge::protocol::bytes(requestBytes, sizeof(requestBytes)));
         const auto nextVersion = feature_detail::integer(feature_detail::rowText(rows.front(), 4)) + 1;
@@ -794,8 +780,8 @@ class VpnEdgeService final {
 // Hub business operations are independent of the worker task driving deadlines.
 class VpnHubService final {
   public:
-    VpnHubService(wireguard::HubConfig fallback, std::string platformId, std::string instanceId, bool hubEnabled = true)
-        : fallback_(std::move(fallback)), platformId_(std::move(platformId)), instanceId_(std::move(instanceId)), hubEnabled_(hubEnabled) {}
+    VpnHubService(wireguard::HubConfig fallback, std::string instanceId, bool hubEnabled = true)
+        : fallback_(std::move(fallback)), instanceId_(std::move(instanceId)), hubEnabled_(hubEnabled) {}
 
     [[nodiscard]] std::string scheduleChannel() const {
         return service::message::vpn::hubScheduleChannel(instanceId_);
@@ -851,7 +837,7 @@ class VpnHubService final {
             if (!request || !service::common::isUuid(request->first) || !service::common::isUuid(request->second)) {
                 service::common::fail(10002, "VPN Edge 配置请求无效", 400);
             }
-            co_await VpnEdgeService::queueEdgeConfig(context, request->first, request->second, platformId_);
+            co_await VpnEdgeService::queueEdgeConfig(context, request->first, request->second);
             co_return "{}";
         }
 
@@ -955,11 +941,11 @@ class VpnHubService final {
     // The host interface and address allocator remain serialized for the entire
     // snapshot application, including removal of keys before address reuse.
     ruvia::task<wireguard::RuntimeStatus> reconcile(ruvia::web_worker_context& context, ruvia::stop_token stop = {}) {
-        auto ownership = co_await VpnRuntimeService::claimHub(context, true, stop);
+        auto ownership = co_await VpnRuntimeService::claimHub(context, stop);
         // Persist the attempt while holding ownership: a crash or exception
         // cannot lose the retry or overwrite a newer reconciliation's schedule.
         co_await updateSchedule(context, "attempt");
-        co_await VpnRuntimeService::lockAddressAllocation(*ownership);
+        co_await VpnRuntimeService::lockAddressAllocation(ownership);
         const auto demand = co_await VpnEdgeService::synchronizeEdgeDemand(context);
         wireguard::RuntimeStatus result{ .supported = false,
                                          .configured = false,
@@ -973,7 +959,7 @@ class VpnHubService final {
         // the hub. Only an actual failed application creates a retry deadline.
         const bool retry = hubEnabled_ && result.supported && !result.configured && result.code != "hub_config_missing";
         co_await updateSchedule(context, retry ? "failed" : "complete", demand.nextExpiryMs);
-        co_await ownership->commit();
+        co_await ownership.commit();
         co_return result;
     }
 
@@ -982,7 +968,7 @@ class VpnHubService final {
         if (!service::common::wireguard::validKey(publicKey)) {
             service::common::fail(10002, "WireGuard Peer 公钥无效", 400);
         }
-        auto ownership = co_await VpnRuntimeService::claimHub(context, true);
+        auto ownership = co_await VpnRuntimeService::claimHub(context);
         const auto config = co_await VpnHubKeyService::loadOrInitialize(context, fallback_);
         if (config) {
             const auto result = wireguard::controller().removePeer(*config, publicKey);
@@ -990,7 +976,7 @@ class VpnHubService final {
                 service::common::fail(21005, "VPN Hub peer removal failed: " + result.message, 503);
             }
         }
-        co_await ownership->commit();
+        co_await ownership.commit();
     }
 
     static void appendList(std::string_view text, std::vector<std::string>& output) {
@@ -1124,7 +1110,6 @@ class VpnHubService final {
     }
 
     const wireguard::HubConfig fallback_;
-    const std::string platformId_;
     const std::string instanceId_;
     const bool hubEnabled_{ true };
 };

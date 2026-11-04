@@ -156,7 +156,7 @@ if changed then redis.call('HINCRBY',packet,'revision',1) end
 redis.call('PEXPIREAT',packet,expires)
 end
 redis.call('HSET',round,'acquisition_id',acquisition,'created_ms',created)
-local state=string.sub(acquisition,1,7)=='legacy:' and 'unreported' or fields.acquisition_state
+local state=fields.acquisition_state
 local previousState=redis.call('HGET',round,'state')
 if state and state~='' and (not previousState or previousState=='running') then
     redis.call('HSET',round,'state',state)
@@ -254,7 +254,50 @@ return changed and 1 or 0
             const auto acquisitionState = status == "acquisition_success" ? "success" : status == "acquisition_partial" ? "partial"
                 : status == "acquisition_failed"                                                                        ? "failed"
                                                                                                                         : "running";
-            std::vector<std::string_view> args{ "acquisition_prefix", DebugAcquisitionStorage::prefix, std::tuple_element_t<DebugAcquisitionHash::column_index<"acquisition_id">(), DebugAcquisitionHash::columns_type>::name.view(), acquisitionId, std::tuple_element_t<DebugPacketHash::column_index<"link_id">(), DebugPacketHash::columns_type>::name.view(), linkId, std::tuple_element_t<DebugPacketHash::column_index<"device_id">(), DebugPacketHash::columns_type>::name.view(), deviceId, std::tuple_element_t<DebugPacketHash::column_index<"direction">(), DebugPacketHash::columns_type>::name.view(), direction, std::tuple_element_t<DebugPacketHash::column_index<"source">(), DebugPacketHash::columns_type>::name.view(), source, std::tuple_element_t<DebugPacketHash::column_index<"address">(), DebugPacketHash::columns_type>::name.view(), address, std::tuple_element_t<DebugPacketHash::column_index<"edge_node_id">(), DebugPacketHash::columns_type>::name.view(), edgeNodeId, std::tuple_element_t<DebugPacketHash::column_index<"edge_node_name">(), DebugPacketHash::columns_type>::name.view(), edgeNodeName, std::tuple_element_t<DebugPacketHash::column_index<"payload_hex">(), DebugPacketHash::columns_type>::name.view(), hex, std::tuple_element_t<DebugPacketHash::column_index<"time_ms">(), DebugPacketHash::columns_type>::name.view(), timestamp, std::tuple_element_t<DebugPacketHash::column_index<"offset">(), DebugPacketHash::columns_type>::name.view(), offsetText, std::tuple_element_t<DebugPacketHash::column_index<"event_id">(), DebugPacketHash::columns_type>::name.view(), stableId, std::tuple_element_t<DebugPacketHash::column_index<"transport_status">(), DebugPacketHash::columns_type>::name.view(), transportStatus, std::tuple_element_t<DebugPacketHash::column_index<"response_status">(), DebugPacketHash::columns_type>::name.view(), responseStatus, std::tuple_element_t<DebugPacketHash::column_index<"parse_status">(), DebugPacketHash::columns_type>::name.view(), parseStatus, std::tuple_element_t<DebugPacketHash::column_index<"reason">(), DebugPacketHash::columns_type>::name.view(), reason, std::tuple_element_t<DebugPacketHash::column_index<"reply_to_packet_id">(), DebugPacketHash::columns_type>::name.view(), replyToPacketId, std::tuple_element_t<DebugPacketHash::column_index<"parsed_json">(), DebugPacketHash::columns_type>::name.view(), parsedJson, "acquisition_state", acquisitionState, "update_only", updateOnly ? "1" : "0" };
+            std::vector<std::string_view> args{
+                "acquisition_prefix",
+                DebugAcquisitionStorage::prefix,
+                columnName<DebugAcquisitionHash, "acquisition_id">(),
+                acquisitionId,
+                columnName<DebugPacketHash, "link_id">(),
+                linkId,
+                columnName<DebugPacketHash, "device_id">(),
+                deviceId,
+                columnName<DebugPacketHash, "direction">(),
+                direction,
+                columnName<DebugPacketHash, "source">(),
+                source,
+                columnName<DebugPacketHash, "address">(),
+                address,
+                columnName<DebugPacketHash, "edge_node_id">(),
+                edgeNodeId,
+                columnName<DebugPacketHash, "edge_node_name">(),
+                edgeNodeName,
+                columnName<DebugPacketHash, "payload_hex">(),
+                hex,
+                columnName<DebugPacketHash, "time_ms">(),
+                timestamp,
+                columnName<DebugPacketHash, "offset">(),
+                offsetText,
+                columnName<DebugPacketHash, "event_id">(),
+                stableId,
+                columnName<DebugPacketHash, "transport_status">(),
+                transportStatus,
+                columnName<DebugPacketHash, "response_status">(),
+                responseStatus,
+                columnName<DebugPacketHash, "parse_status">(),
+                parseStatus,
+                columnName<DebugPacketHash, "reason">(),
+                reason,
+                columnName<DebugPacketHash, "reply_to_packet_id">(),
+                replyToPacketId,
+                columnName<DebugPacketHash, "parsed_json">(),
+                parsedJson,
+                "acquisition_state",
+                acquisitionState,
+                "update_only",
+                updateOnly ? "1" : "0"
+            };
             for (const auto& field : parsedFields) {
                 args.push_back(field);
             }
@@ -268,6 +311,12 @@ return changed and 1 or 0
             changedIds.emplace_back(deviceId);
         }
         co_await service::live::publish(redis, scope, service::message::live::topic::kPacketDebug, changedIds);
+    }
+
+  private:
+    template <typename Entity, ruvia::fixed_string Name>
+    static constexpr std::string_view columnName() noexcept {
+        return std::tuple_element_t<Entity::template column_index<Name>(), typename Entity::columns_type>::name.view();
     }
 };
 } // namespace service::packet_log

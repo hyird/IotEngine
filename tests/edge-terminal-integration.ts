@@ -54,7 +54,8 @@ async function pubsubClients() {
 type TerminalEvent = { kind: string; content?: string; sequence?: number; reason?: string };
 try {
     await until(async () => (await fetch(apiBase + '/internal/health/ready')).status === 200, 'workers not ready');
-    for (const version of [6, 3]) {
+    {
+        const version = 6;
         const node = crypto.randomUUID(), identity = imei();
         let socket: WebSocket | undefined, release: (() => void) | undefined;
         try {
@@ -87,14 +88,13 @@ try {
             const open=commands.find(c=>c.tag===70)!.fields;
             assert.equal(open.get(3),100n);assert.equal(open.get(4),30n);
             assert((open.get(1) as Buffer).equals(bytes(opened.id)));
-            if(version===3)assert.equal((open.get(2) as Buffer).toString(),opened.id,'legacy open ticket missing');
             const events:TerminalEvent[]=[];
             let subscriptionFailure:unknown;
             const existingSubscribers = await pubsubClients();
             release=channel.subscribe<{events:TerminalEvent[]}>('edge.terminal.events.subscribe',session,{
                 next: data=>events.push(...data.events),error:error=>{subscriptionFailure=error;},
             });
-            if(version>=5)socket.send(envelope(76,field(1,bytes(opened.id))));
+            socket.send(envelope(76,field(1,bytes(opened.id))));
             await until(async()=>events.some(e=>e.kind==='ready'),'ready not pushed');
             const outputSubscribers = [...await pubsubClients()].filter(id => !existingSubscribers.has(id));
             assert.equal(outputSubscribers.length, 1, 'terminal output must own one dedicated subscription');
@@ -110,28 +110,23 @@ try {
                 await until(async()=>commands.filter(c=>c.tag===71).length>index,'terminal input chunk missing');
                 const chunk=commands.filter(c=>c.tag===71)[index].fields;
                 assert((chunk.get(2) as Buffer).equals(payload.subarray(index*4096,(index+1)*4096)));
-                if(version>=5){
-                    assert.equal(chunk.get(3),BigInt(index+1));
-                    assert.equal(writeFinished,false,'write acknowledged before device accepted input');
-                    assert.equal(commands.filter(c=>c.tag===71).length,index+1,'next chunk bypassed device backpressure');
-                    socket.send(envelope(77,Buffer.concat([field(1,bytes(opened.id)),field(2,index+1)])));
-                }
+                assert.equal(chunk.get(3),BigInt(index+1));
+                assert.equal(writeFinished,false,'write acknowledged before device accepted input');
+                assert.equal(commands.filter(c=>c.tag===71).length,index+1,'next chunk bypassed device backpressure');
+                socket.send(envelope(77,Buffer.concat([field(1,bytes(opened.id)),field(2,index+1)])));
             }
             await write;
             const emit=(seq:number)=>socket!.send(envelope(71,Buffer.concat([field(1,bytes(opened.id)),field(2,Buffer.from([0,255,128,10])),field(3,seq)])));
-            emit(version>=5?1:0);
+            emit(1);
             await until(async()=>events.filter(e=>e.kind==='data').length===1,'terminal output missing');
             assert.equal(events.find(e=>e.kind==='data')!.content,'AP+ACg==');
-            if(version>=5){
-                assert.equal(commands.filter(c=>c.tag===77).length,0,'server acknowledged output before browser consumption');
-                await channel.request('edge.terminal.output.ack',{...session,sequence:1});
-                await until(async()=>commands.some(c=>c.tag===77&&c.fields.get(2)===1n),'output acknowledgement missing');
-            }
-            // Legacy frames intentionally have identical bytes and sequence zero.
+            assert.equal(commands.filter(c=>c.tag===77).length,0,'server acknowledged output before browser consumption');
+            await channel.request('edge.terminal.output.ack',{...session,sequence:1});
+            await until(async()=>commands.some(c=>c.tag===77&&c.fields.get(2)===1n),'output acknowledgement missing');
             assert.equal(await redis.send('CLIENT', ['KILL', 'ID', outputSubscribers[0]]), 1);
-            emit(version>=5?2:0);
-            await until(async()=>events.filter(e=>e.kind==='data').length===2,'identical legacy output was deduplicated');
-            if(version>=5)await channel.request('edge.terminal.output.ack',{...session,sequence:2});
+            emit(2);
+            await until(async()=>events.filter(e=>e.kind==='data').length===2,'terminal output after subscriber reconnect was lost');
+            await channel.request('edge.terminal.output.ack',{...session,sequence:2});
             await channel.request('edge.terminal.resize',{...session,columns:132,rows:43});
             await channel.request('edge.terminal.keepalive',session);
             await until(async()=>commands.some(c=>c.tag===72&&c.fields.get(2)===132n&&c.fields.get(3)===43n),'resize not delivered');
@@ -142,8 +137,8 @@ try {
             await until(async()=>commands.some(c=>c.tag===73&&(c.fields.get(1) as Buffer).equals(bytes(opened.id))),'explicit close not delivered');
             await rejected(channel.request('edge.terminal.write',{...session,content:'AA=='}),17018);
             const backlog=await channel.request<{id:string}>('edge.terminal.open',{id:node,columns:80,rows:24});
-            if(version>=5)socket.send(envelope(76,field(1,bytes(backlog.id))));
-            for(let i=1;i<=40;i++)socket.send(envelope(71,Buffer.concat([field(1,bytes(backlog.id)),field(2,Buffer.from('same')),field(3,version>=5?i:0)])));
+            socket.send(envelope(76,field(1,bytes(backlog.id))));
+            for(let i=1;i<=40;i++)socket.send(envelope(71,Buffer.concat([field(1,bytes(backlog.id)),field(2,Buffer.from('same')),field(3,i)])));
             await until(async()=>Number(await redis.send('LLEN',[`iot:edge:terminal:out:${node}:${backlog.id}`]))===41,'terminal backlog was not saved');
             const backlogEvents:TerminalEvent[]=[];
             release=channel.subscribe<{events:TerminalEvent[]}>('edge.terminal.events.subscribe',{id:node,sessionId:backlog.id},{
@@ -151,33 +146,31 @@ try {
             });
             await until(async()=>backlogEvents.filter(e=>e.kind==='data').length===40,'known backlog stalled after first batch');
             assert.equal(backlogEvents[0].kind,'ready');
-            if(version>=5)assert.deepEqual(backlogEvents.filter(e=>e.kind==='data').map(e=>e.sequence),Array.from({length:40},(_,i)=>i+1));
+            assert.deepEqual(backlogEvents.filter(e=>e.kind==='data').map(e=>e.sequence),Array.from({length:40},(_,i)=>i+1));
             assert.equal(subscriptionFailure,undefined);
             release();release=undefined;
             await channel.request('edge.terminal.close',{id:node,sessionId:backlog.id});
-            if (version >= 5) {
-                const replay = await channel.request<{id:string}>('edge.terminal.open', {id:node,columns:80,rows:24});
-                const replaySession = {id:node,sessionId:replay.id};
-                socket.send(envelope(76, field(1, bytes(replay.id))));
-                socket.send(envelope(71, Buffer.concat([field(1, bytes(replay.id)), field(2, Buffer.from('retained')), field(3, 1)])));
-                const delivered: TerminalEvent[] = [];
-                release = channel.subscribe<{events:TerminalEvent[]}>('edge.terminal.events.subscribe', replaySession, {
-                    next:data=>delivered.push(...data.events), error:error=>{subscriptionFailure=error;},
-                });
-                await until(async()=>delivered.some(event=>event.kind==='data'), 'retained terminal data not delivered');
-                release(); release = undefined;
-                await channel.request('edge.terminal.keepalive', replaySession);
-                assert.equal(Number(await redis.send('LLEN', [`iot:edge:terminal:out:${node}:${replay.id}`])), 2, 'unacknowledged output was consumed');
-                delivered.length = 0;
-                release = channel.subscribe<{events:TerminalEvent[]}>('edge.terminal.events.subscribe', replaySession, {
-                    next:data=>delivered.push(...data.events), error:error=>{subscriptionFailure=error;},
-                });
-                await until(async()=>delivered.some(event=>event.kind==='data'&&event.sequence===1), 'unacknowledged output did not replay');
-                await channel.request('edge.terminal.output.ack', {...replaySession,sequence:1});
-                assert.equal(Number(await redis.send('LLEN', [`iot:edge:terminal:out:${node}:${replay.id}`])), 1, 'browser ACK did not release retained output');
-                release(); release = undefined;
-                await channel.request('edge.terminal.close', replaySession);
-            }
+            const replay = await channel.request<{id:string}>('edge.terminal.open', {id:node,columns:80,rows:24});
+            const replaySession = {id:node,sessionId:replay.id};
+            socket.send(envelope(76, field(1, bytes(replay.id))));
+            socket.send(envelope(71, Buffer.concat([field(1, bytes(replay.id)), field(2, Buffer.from('retained')), field(3, 1)])));
+            const delivered: TerminalEvent[] = [];
+            release = channel.subscribe<{events:TerminalEvent[]}>('edge.terminal.events.subscribe', replaySession, {
+                next:data=>delivered.push(...data.events), error:error=>{subscriptionFailure=error;},
+            });
+            await until(async()=>delivered.some(event=>event.kind==='data'), 'retained terminal data not delivered');
+            release(); release = undefined;
+            await channel.request('edge.terminal.keepalive', replaySession);
+            assert.equal(Number(await redis.send('LLEN', [`iot:edge:terminal:out:${node}:${replay.id}`])), 2, 'unacknowledged output was consumed');
+            delivered.length = 0;
+            release = channel.subscribe<{events:TerminalEvent[]}>('edge.terminal.events.subscribe', replaySession, {
+                next:data=>delivered.push(...data.events), error:error=>{subscriptionFailure=error;},
+            });
+            await until(async()=>delivered.some(event=>event.kind==='data'&&event.sequence===1), 'unacknowledged output did not replay');
+            await channel.request('edge.terminal.output.ack', {...replaySession,sequence:1});
+            assert.equal(Number(await redis.send('LLEN', [`iot:edge:terminal:out:${node}:${replay.id}`])), 1, 'browser ACK did not release retained output');
+            release(); release = undefined;
+            await channel.request('edge.terminal.close', replaySession);
             const disconnected=await channel.request<{id:string}>('edge.terminal.open',{id:node,columns:80,rows:24});
             channel.reset();
             await until(async()=>commands.some(c=>c.tag===73&&(c.fields.get(1) as Buffer).equals(bytes(disconnected.id))),'disconnect did not close terminal');

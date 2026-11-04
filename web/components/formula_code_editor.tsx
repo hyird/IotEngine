@@ -26,7 +26,7 @@ import CodeMirror, {
     tooltips,
     type ViewUpdate,
 } from '@uiw/react-codemirror';
-import { theme, Typography } from 'antd';
+import { Typography, theme } from 'antd';
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {

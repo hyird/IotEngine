@@ -490,32 +490,4 @@ class EdgeManagementController final {
     }
 };
 
-class EdgePublicController final {
-  public:
-    RUVIA_CONTROLLER_GROUP("/edge/v1/firmware")
-    RUVIA_ROUTES_BEGIN(EdgePublicController)
-    RUVIA_GET("/:id/download", download, ruvia::path_model<EdgeIdParams>, ruvia::query_model<FirmwareDownloadQuery>);
-    RUVIA_ROUTES_END
-
-  private:
-    ruvia::task<ruvia::http_response> download(ruvia::context& c) {
-
-        const auto& id = c.req().validated<EdgeIdParams>();
-        const auto& query = c.req().validated<FirmwareDownloadQuery>();
-        auto [path, fileName] = co_await EdgeService::instance().firmwareDownload(
-            c,
-            id.get<"id">().view(),
-            query.get<"token">().view()
-        );
-        if (!std::filesystem::is_regular_file(path)) {
-            service::common::fail(17009, "固件文件不存在", 404);
-        }
-        c.draft().header("Content-Disposition", "attachment; filename=firmware.bin");
-        co_return c.file(ruvia::file_response_options{
-            .path_ = path,
-            .content_type_ = "application/octet-stream",
-        });
-    }
-};
-
 } // namespace service::edge_node

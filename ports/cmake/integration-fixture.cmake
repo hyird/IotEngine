@@ -115,7 +115,6 @@ function(fixture_write_configuration index)
         "COLLECTOR_WORKERS=1"
         "GB28181_ENABLED=false"
         "VPN_HUB_ENABLED=false"
-        "EDGE_PUBLIC_BASE_URL=http://127.0.0.1:${port}"
         "EDGE_PLATFORM_ID=${fixture_platform_id}"
         "PACKET_LOG_DIRECTORY=${directory}/logs")
     if(NOT db_password STREQUAL "")

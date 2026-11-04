@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -18,6 +19,7 @@
 #include "service/common/uuid.h"
 #include "service/features/edge/session/session.entity.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/utils/number.h"
 
 namespace service::edge::session_state {
 
@@ -108,10 +110,37 @@ ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
     co_return score;
 }
 
+// Session deadlines can only be inserted at now + 930s. After atomically
+// expiring due sessions it is safe to sleep to the earliest remaining deadline,
+// capped by that lease duration, without periodic scans.
 template <typename Redis>
-ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view script, std::string_view nodeId, std::uint64_t epoch, std::uint32_t protocolVersion, std::size_t workerIndex, std::string_view instance) {
+ruvia::task<std::chrono::milliseconds> expireDueSessions(const Redis& redis, const service::message::RedisChannelScope& scope) {
+    constexpr std::chrono::milliseconds lifetime{ 930000 };
+    co_await expireSessions(redis, scope);
+    const auto deadline = co_await nextDeadline(redis);
+    if (!deadline) {
+        co_return lifetime;
+    }
+    const std::string_view args[]{ "TIME" };
+    const auto clock = co_await redis.command(args);
+    if (clock.kind() != ruvia::redis_value::kind_type::array || clock.array().size() != 2 ||
+        clock.array()[0].kind() != ruvia::redis_value::kind_type::string ||
+        clock.array()[1].kind() != ruvia::redis_value::kind_type::string) {
+        service::utils::redis::throwValue("read Redis clock", clock);
+    }
+    const auto seconds = service::utils::parseInt64(std::optional<std::string_view>{ clock.array()[0].string() });
+    const auto microseconds = service::utils::parseInt64(std::optional<std::string_view>{ clock.array()[1].string() });
+    if (!seconds || !microseconds) {
+        throw std::runtime_error("invalid Redis clock");
+    }
+    const auto now = *seconds * 1000 + *microseconds / 1000;
+    co_return std::chrono::milliseconds(std::clamp<std::int64_t>(*deadline - now, 0, lifetime.count()));
+}
+
+template <typename Redis>
+ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view script, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
     const auto sessionKey = service::message::edge::sessionKey(nodeId);
-    const auto expected = value(epoch, protocolVersion, workerIndex, instance);
+    const auto expected = value(epoch, workerIndex, instance);
     const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdge);
     const std::string_view keys[]{ sessionKey, kDeadlines, channel };
     const std::string_view args[]{ expected, nodeId };
@@ -123,20 +152,19 @@ ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChanne
 }
 
 template <typename Redis>
-ruvia::task<bool> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::uint32_t protocolVersion, std::size_t workerIndex, std::string_view instance) {
-    co_return co_await mutate(redis, scope, kClaimScript, nodeId, epoch, protocolVersion, workerIndex, instance);
+ruvia::task<bool> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+    co_return co_await mutate(redis, scope, kClaimScript, nodeId, epoch, workerIndex, instance);
 }
 
 template <typename Redis>
-ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::uint32_t protocolVersion, std::size_t workerIndex, std::string_view instance) {
-    co_return co_await mutate(redis, scope, kRefreshScript, nodeId, epoch, protocolVersion, workerIndex, instance);
+ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+    co_return co_await mutate(redis, scope, kRefreshScript, nodeId, epoch, workerIndex, instance);
 }
 
 template <typename Redis>
-ruvia::task<bool> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::uint32_t protocolVersion, std::size_t workerIndex, std::string_view instance) {
-    co_return co_await mutate(redis, scope, kReleaseScript, nodeId, epoch, protocolVersion, workerIndex, instance);
+ruvia::task<bool> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+    co_return co_await mutate(redis, scope, kReleaseScript, nodeId, epoch, workerIndex, instance);
 }
-
 } // namespace service::edge::session_state
 
 namespace service::edge::dispatch {

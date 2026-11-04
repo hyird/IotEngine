@@ -311,7 +311,7 @@ async function connect() {
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect'); socket.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('edge Hello timeout')), 10000);
-        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'projection-fixture'), field(3, '0.3.65'), field(23, 1), field(37, 1)])));
+        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'projection-fixture'), field(3, '0.3.70'), field(23, 1), field(37, 1)])));
         socket!.onerror = () => { socketFailure = Error('edge WebSocket error'); clearTimeout(timer); reject(socketFailure); };
         socket!.onclose = () => { socketFailure = Error('edge WebSocket closed unexpectedly'); clearTimeout(timer); reject(socketFailure); };
         socket!.onmessage = event => {
@@ -619,7 +619,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
         }
         const edgePrepared = await http('POST', `/v1/device/${fixture.edge}/commands`, { idempotency_key: crypto.randomUUID(), elements: requested });
         assert.equal(edgePrepared.command_ids.length, 1);
-        const [edgeAttempt] = await db`SELECT queue_kind,payload FROM command_attempt WHERE operation_id=${edgePrepared.command_ids[0]}`;
+        const [edgeAttempt] = await db`SELECT queue_kind,payload,floor(extract(epoch FROM deadline)*1000)::bigint::text AS deadline_ms FROM command_attempt WHERE operation_id=${edgePrepared.command_ids[0]}`;
         assert.equal(edgeAttempt.queue_kind, 'list');
         const queuedEnvelope = decode(Buffer.from(edgeAttempt.payload[0], 'hex'));
         const queuedCommand = queuedEnvelope.get(50) as Buffer;
@@ -634,7 +634,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             return { elementId: text(input, 1), value: text(expected, 6) };
         }), requested, 'edge command must preserve original IDs and request order');
         await until(async () => edgeCommands.has(bytes(edgePrepared.command_ids[0]).toString('hex')), 'edge command was not delivered to captured WebSocket');
-        assert.deepEqual(edgeCommands.get(bytes(edgePrepared.command_ids[0]).toString('hex')), queuedCommand);
+        assert.deepEqual(edgeCommands.get(bytes(edgePrepared.command_ids[0]).toString('hex')), Buffer.concat([queuedCommand, field(8, BigInt(edgeAttempt.deadline_ms))]));
     } finally {
         peer?.destroy();
     }

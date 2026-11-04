@@ -79,7 +79,7 @@ async function connect(node: Node, level?: number) {
     node.socket = socket;
     const hello = Promise.withResolvers<void>();
     const timer = setTimeout(() => hello.reject(Error('Hello timeout')), 10000);
-    socket.onopen = () => socket.send(envelope(node, 20, Buffer.concat([field(1, node.imei), field(2, 'Ebyte T113-I ECM30'), field(3, '0.3.44'), field(11, 1), field(23, 1)])));
+    socket.onopen = () => socket.send(envelope(node, 20, Buffer.concat([field(1, node.imei), field(2, 'Ebyte T113-I ECM30'), field(3, '0.3.70'), field(11, 1), field(23, 1)])));
     socket.onerror = () => hello.reject(Error('WebSocket error'));
     socket.onmessage = (event) => {
         const message = decode(Buffer.from(event.data as ArrayBuffer));

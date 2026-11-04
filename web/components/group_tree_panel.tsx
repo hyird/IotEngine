@@ -9,7 +9,7 @@ import type { MenuProps, TreeProps } from 'antd';
 import { App, Button, Dropdown, Popover, Space, Spin, Tree } from 'antd';
 import type { DataNode } from 'antd/es/tree';
 import { type ReactNode, useMemo, useState } from 'react';
-import { type GroupFormValues, GroupFormModal, type GroupTreeNode } from './group_form_modal';
+import { GroupFormModal, type GroupFormValues, type GroupTreeNode } from './group_form_modal';
 
 /** 选择「未分组」时 `onSelect` 收到的值。 */
 export const UNGROUPED_SELECTION = 'ungrouped';

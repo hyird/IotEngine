@@ -1,24 +1,25 @@
-import { createQueryKeys } from '@/utils/query';
 import { useQuery } from '@tanstack/react-query';
 import { useMutationWithMessage } from '@/hooks/use_mutation';
+import { createQueryKeys } from '@/utils/query';
 import {
     createKey,
     createMqtt,
-    deleteMqtt,
-    getMqtt,
-    updateMqtt,
     createWebhook,
     deleteKey,
+    deleteMqtt,
     deleteWebhook,
     getDevices,
     getKeys,
     getLogs,
+    getMqtt,
     getWebhooks,
     rotateKey,
     updateKey,
+    updateMqtt,
     updateWebhook,
 } from './open_access.api';
 import type { Access } from './open_access.types';
+
 const keys = createQueryKeys('open-access');
 const accessQueryKeys = {
     ...keys,

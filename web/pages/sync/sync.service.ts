@@ -1,8 +1,8 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useMutationWithMessage, useSaveMutation } from '@/hooks/use_mutation';
 import { HttpRequestError } from '@/lib/http';
-import { validateProtocolExpression } from '../protocol/protocol.service';
 import { createQueryKeys } from '@/utils/query';
+import { validateProtocolExpression } from '../protocol/protocol.service';
 import * as syncApi from './sync.api';
 import { SYNC_FORMULA_VARIABLES } from './sync.schema';
 import type { Sync } from './sync.types';

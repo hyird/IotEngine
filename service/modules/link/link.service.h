@@ -42,6 +42,7 @@
 #include "service/modules/system/user/user.entity.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
+#include "service/utils/network.h"
 #include "service/utils/number.h"
 #include "service/utils/payload.h"
 #include "service/utils/redis.h"
@@ -360,8 +361,13 @@ class LinkService {
             co_await DebugIdle::touch(c.redis(), debugKeys(id));
         }
         co_await leaseTransaction.commit();
+        co_return co_await readDebugPackets(c, service::message::packet_log::linkIndexKey(id));
+    }
+
+    template <typename AcquisitionDto = LinkDebugAcquisitionDto, typename PacketDto = LinkDebugPacketDto, typename Context>
+    static ruvia::task<ruvia::boxed_array<AcquisitionDto>> readDebugPackets(Context& c, std::string_view indexKey, const std::optional<std::string>& deviceFilter = std::nullopt) {
+        (void)deviceFilter;
         // 有界 ZSET 索引与报文 Hash 的一致性读取需要 Lua，ORM 无原子跨键读取接口。
-        const auto key = service::message::packet_log::linkIndexKey(id);
         static constexpr std::string_view readPackets = R"lua(
 local result={}
 local count=0
@@ -384,84 +390,84 @@ for _,acquisition in ipairs(redis.call('ZREVRANGE',KEYS[1],0,99)) do
 end
 return result
 )lua";
-        const std::vector<std::string_view> keys{ key };
+        const std::vector<std::string_view> keys{ indexKey };
         const std::vector<std::string_view> args;
         const auto reply = co_await c.redis().eval(readPackets, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::array) {
             service::utils::redis::throwValue("read debug packets", reply);
         }
-        ruvia::boxed_array<LinkDebugAcquisitionDto> result(ruvia::model_options{ .resource_ = c.arena() });
+        ruvia::boxed_array<AcquisitionDto> result(ruvia::model_options{ .resource_ = c.arena() });
         for (const auto& row : reply.array()) {
             if (row.kind() != ruvia::redis_value::kind_type::array || row.array().size() != 3) {
                 continue;
             }
             auto& acquisition = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
-            acquisition.set<"id">(row.array()[0].string());
+            acquisition.template set<"id">(row.array()[0].string());
             const auto metadata = row.array()[1].array();
             for (std::size_t index = 0; index + 1 < metadata.size(); index += 2) {
                 const auto field = metadata[index].string();
                 const auto value = metadata[index + 1].string();
                 if (field == "started_at_ms") {
-                    acquisition.set<"startedAtMs">(value);
+                    acquisition.template set<"startedAtMs">(value);
                 }
                 if (field == "finished_at_ms") {
-                    acquisition.set<"finishedAtMs">(value);
+                    acquisition.template set<"finishedAtMs">(value);
                 }
                 if (field == "last_packet_at_ms") {
-                    acquisition.set<"lastPacketAtMs">(value);
+                    acquisition.template set<"lastPacketAtMs">(value);
                 }
                 if (field == "state") {
-                    acquisition.set<"state">(value);
+                    acquisition.template set<"state">(value);
                 }
                 if (field == "device_id") {
-                    acquisition.set<"deviceId">(value);
+                    acquisition.template set<"deviceId">(value);
                 }
             }
-            ruvia::boxed_array<LinkDebugPacketDto> packets(ruvia::model_options{ .resource_ = c.arena() });
+            ruvia::boxed_array<PacketDto> packets(ruvia::model_options{ .resource_ = c.arena() });
             for (const auto& packetRow : row.array()[2].array()) {
                 const auto fields = packetRow.array()[1].array();
                 std::string eventId(packetRow.array()[0].string());
                 auto& packet = packets.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
-                packet.set<"id">(eventId);
+                packet.template set<"id">(eventId);
                 for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
                     const auto name = fields[index].string();
                     const auto value = fields[index + 1].string();
                     if (name == "acquisition_id") {
-                        packet.set<"acquisitionId">(value);
+                        packet.template set<"acquisitionId">(value);
                     } else if (name == "device_id") {
-                        packet.set<"deviceId">(value);
+                        packet.template set<"deviceId">(value);
                     } else if (name == "direction") {
-                        packet.set<"direction">(value);
+                        packet.template set<"direction">(value);
                     } else if (name == "source") {
-                        packet.set<"source">(value);
+                        packet.template set<"source">(value);
                     } else if (name == "address") {
-                        packet.set<"address">(value);
+                        packet.template set<"address">(value);
                     } else if (name == "edge_node_id") {
-                        packet.set<"edgeNodeId">(value);
+                        packet.template set<"edgeNodeId">(value);
                     } else if (name == "edge_node_name") {
-                        packet.set<"edgeNodeName">(value);
+                        packet.template set<"edgeNodeName">(value);
                     } else if (name == "payload_hex") {
-                        packet.set<"payloadHex">(value);
+                        packet.template set<"payloadHex">(value);
                     } else if (name == "time_ms") {
-                        packet.set<"timeMs">(value);
+                        packet.template set<"timeMs">(value);
                     } else if (name == "transport_status") {
-                        packet.set<"transportStatus">(value);
+                        packet.template set<"transportStatus">(value);
                     } else if (name == "response_status") {
-                        packet.set<"responseStatus">(value);
+                        packet.template set<"responseStatus">(value);
                     } else if (name == "parse_status") {
-                        packet.set<"parseStatus">(value);
+                        packet.template set<"parseStatus">(value);
                     } else if (name == "revision") {
-                        packet.set<"revision">(value);
+                        packet.template set<"revision">(value);
                     } else if (name == "reply_to_packet_id") {
-                        packet.set<"replyToPacketId">(value);
+                        packet.template set<"replyToPacketId">(value);
                     } else if (name == "reason") {
-                        packet.set<"reason">(value);
+                        packet.template set<"reason">(value);
                     } else if (name == "parsed_json") {
-                        packet.set<"parsedJson">(value);
+                        packet.template set<"parsedJson">(value);
                     }
                 }
             }
-            acquisition.set<"packets">(std::move(packets));
+            acquisition.template set<"packets">(std::move(packets));
         }
         co_return result;
     }
@@ -973,34 +979,7 @@ return result
     }
 
     static bool isIpv4(std::string_view value) {
-        int parts = 0;
-        std::size_t start = 0;
-        while (start < value.size()) {
-            const auto end = value.find('.', start);
-            const auto part = value.substr(
-                start,
-                end == std::string_view::npos ? value.size() - start : end - start
-            );
-            if (part.empty() || part.size() > 3) {
-                return false;
-            }
-            int number = 0;
-            for (const char ch : part) {
-                if (!std::isdigit(static_cast<unsigned char>(ch))) {
-                    return false;
-                }
-                number = number * 10 + (ch - '0');
-            }
-            if (number > 255) {
-                return false;
-            }
-            ++parts;
-            if (end == std::string_view::npos) {
-                break;
-            }
-            start = end + 1;
-        }
-        return parts == 4;
+        return service::utils::network::parseIpv4(value).has_value();
     }
 
     static DebugIdleKeys debugKeys(std::string_view id) {
@@ -1291,23 +1270,8 @@ return result
                 co_return status;
             }
             const auto pattern = service::message::collector::linkRuntimePrefix(id) + std::string(owner->data(), owner->size()) + ":*";
-            std::string cursor = "0";
-            std::set<std::string> keys;
-            do {
-                const std::array<std::string_view, 6> scanArgs{ "SCAN", cursor, "MATCH", pattern, "COUNT", "100" };
-                const auto page = co_await c.redis().command(scanArgs);
-                if (page.kind() != ruvia::redis_value::kind_type::array || page.array().size() != 2 ||
-                    page.array()[0].kind() != ruvia::redis_value::kind_type::string ||
-                    page.array()[1].kind() != ruvia::redis_value::kind_type::array) {
-                    break;
-                }
-                cursor.assign(page.array()[0].string());
-                for (const auto& value : page.array()[1].array()) {
-                    if (value.kind() == ruvia::redis_value::kind_type::string) {
-                        keys.emplace(value.string());
-                    }
-                }
-            } while (cursor != "0");
+            const auto matchedKeys = co_await service::utils::redis::keysMatching(c.redis(), pattern);
+            const std::set<std::string> keys(matchedKeys.begin(), matchedKeys.end());
 
             std::int64_t connectionCount = 0;
             std::int64_t lastActivityAt = 0;

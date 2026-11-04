@@ -5,7 +5,7 @@ import { usePermission } from '@/hooks/use_permission';
 import { useGb28181Health } from '@/pages/gb28181/gb28181.service';
 import { useCurrentUser, useLogout } from '@/pages/login/login.service';
 import { useAuthStore } from '@/store/auth_store';
-import { DEFAULT_MANAGEMENT_PATH, managementPages, type ManagementPageId } from './navigation';
+import { DEFAULT_MANAGEMENT_PATH, type ManagementPageId, managementPages } from './navigation';
 
 const LoginPage = lazy(() => import('@/pages/login'));
 const AdminLayout = lazy(() => import('@/layouts/admin_layout'));

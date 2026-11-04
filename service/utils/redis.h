@@ -588,31 +588,6 @@ readGroup(const Redis& redis, std::string_view stream, std::string_view group, s
     co_return std::move(batches.front().messages);
 }
 
-template <typename Redis>
-ruvia::task<std::vector<service::message::StreamMessage>>
-readGroupBlockingUntil(const Redis& redis, std::string_view stream, std::string_view group, std::string_view consumer, ruvia::stop_token stopToken, std::optional<std::chrono::milliseconds> timeout, std::size_t count = 100) {
-    const std::vector<std::string> streams{ std::string(stream) };
-    auto batches = co_await readGroupManyBlockingUntil(
-        redis,
-        streams,
-        group,
-        consumer,
-        std::move(stopToken),
-        timeout,
-        count
-    );
-    if (batches.empty()) {
-        co_return std::vector<service::message::StreamMessage>{};
-    }
-    co_return std::move(batches.front().messages);
-}
-
-template <typename Redis>
-ruvia::task<std::vector<service::message::StreamMessage>>
-readGroupBlocking(const Redis& redis, std::string_view stream, std::string_view group, std::string_view consumer, ruvia::stop_token stopToken, std::size_t count = 100) {
-    co_return co_await readGroupBlockingUntil(redis, stream, group, consumer, std::move(stopToken), std::nullopt, count);
-}
-
 inline constexpr std::string_view kAcknowledgeScript = R"lua(
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 redis.call('ZREM', KEYS[2], ARGV[2])

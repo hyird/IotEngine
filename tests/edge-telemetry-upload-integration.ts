@@ -151,7 +151,7 @@ try {
         socket.binaryType = 'arraybuffer';
         await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(() => reject(Error('Hello timeout')), 10000);
-        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, imei), field(2, 'fixture'), field(3, '0.3.46'), field(23, 1)])));
+        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, imei), field(2, 'fixture'), field(3, '0.3.70'), field(23, 1)])));
         socket!.onerror = () => { clearTimeout(timeout); reject(Error('WebSocket failed')); };
         socket!.onclose = () => { clearTimeout(timeout); reject(Error('WebSocket closed before Hello')); };
         socket!.onmessage = event => {

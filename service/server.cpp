@@ -372,7 +372,6 @@ ApplicationComponents createComponents(
         );
         workerComponents.vpnHubService = std::make_shared<service::vpn::VpnHubService>(
             vpn.hub,
-            components.edge.platformId,
             components.instanceId,
             vpn.enabled
         );
@@ -618,8 +617,8 @@ void configureServer(
             }
         )
         .use_worker_state<service::edge_node::FirmwareStorageConfig>(
-            [url = components.edge.publicBaseUrl, directory = components.edge.firmwareDirectory] {
-                return service::edge_node::FirmwareStorageConfig{ url, directory };
+            [directory = components.edge.firmwareDirectory] {
+                return service::edge_node::FirmwareStorageConfig{ directory };
             }
         )
         .use_worker_state<service::edge::gateway::transport::ConnectionDriver>([] {

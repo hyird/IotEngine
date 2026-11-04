@@ -58,16 +58,6 @@ class RuntimeDiagnostics final {
         gauges_.insert_or_assign(std::string(name), value);
     }
 
-    void setCounter(std::string_view name, std::uint64_t value) {
-        std::lock_guard lock(mutex_);
-        const auto previous = counters_.find(name);
-        if (previous != counters_.end() && previous->second == value) {
-            return;
-        }
-        ++revision_;
-        counters_.insert_or_assign(std::string(name), value);
-    }
-
     bool setAlertState(std::string name, bool active, std::string detail = {}) {
         std::lock_guard lock(mutex_);
         const auto current = alerts_.find(name);
@@ -88,15 +78,7 @@ class RuntimeDiagnostics final {
 
     [[nodiscard]] bool areComponentsReady() const {
         std::lock_guard lock(mutex_);
-        if (components_.empty()) {
-            return false;
-        }
-        for (const auto& [_, component] : components_) {
-            if (component.state != ComponentState::Ready) {
-                return false;
-            }
-        }
-        return true;
+        return areAllComponentsReadyLocked();
     }
 
     [[nodiscard]] std::string healthJson() const {

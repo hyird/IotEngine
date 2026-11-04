@@ -13,7 +13,7 @@ export const terminalEventsSchema = z.object({
                 z.object({
                     kind: z.literal('data'),
                     content: z.string().max(21848),
-                    sequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+                    sequence: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
                 }),
                 z.object({ kind: z.literal('close'), reason: z.string().max(4096) }),
             ])

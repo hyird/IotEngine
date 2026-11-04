@@ -243,7 +243,7 @@ inline bool needsConfigurationReplay(std::uint64_t desiredRevision, std::uint64_
         return false;
     }
     const auto protocol = message.substr(kMissingProtocolMessage.size());
-    return protocol == "MC" || protocol == "FINS" || protocol == "DLT645";
+    return protocol == "MC" || protocol == "FINS" || protocol == "DLT645" || protocol == "ExternalIO";
 }
 
 inline ruvia::db_expression capabilityEnabled(ruvia::db_query& query, std::string_view table) {
@@ -598,8 +598,7 @@ class ConfigService final {
         }
         std::string parsedJson;
         if (packet.has_parsed_value()) {
-            if (packet.direction() != "RX" || packet.packet_id().size() != 16 ||
-                packet.parsed_value().ByteSizeLong() > 12288 || deviceId.empty()) {
+            if (packet.direction() != "RX" || packet.parsed_value().ByteSizeLong() > 12288 || deviceId.empty()) {
                 co_return;
             }
             pb::TelemetryRecord decoded;
@@ -611,7 +610,7 @@ class ConfigService final {
             decoded.set_protocol(pb::PROTOCOL_SL651); // Allows existing binary-value formatting; no wire decoding.
             parsedJson = protocol::TelemetryValues::telemetryJson(decoded);
         }
-        co_await packet_log::DebugPacketService::recordPacket(c.redis(), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, packet.packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()) : std::string{}, packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, links.front()[1].value().value_or(""));
+        co_await packet_log::DebugPacketService::recordPacket(c.redis(), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, links.front()[1].value().value_or(""));
     }
 
     static ruvia::task<std::uint64_t> queueSnapshot(ruvia::web_worker_context& c, std::string_view nodeId, std::string_view actorId) {
@@ -767,7 +766,8 @@ class ConfigService final {
             }
             snapshot.wires.push_back(std::move(wire));
         }
-        if (hex(digestList(itemDigests)) != digest) {
+        const auto listDigest = digestList(itemDigests);
+        if (service::utils::hexEncode(listDigest.data(), listDigest.size()) != digest) {
             throw std::runtime_error("edge snapshot digest mismatch");
         }
         for (const auto& calculation : document.get<"calculations">()) {
@@ -922,17 +922,6 @@ class ConfigService final {
         return output;
     }
 
-    static std::string hex(const std::array<std::uint8_t, 32>& value) {
-        constexpr char digits[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(64);
-        for (const auto byte : value) {
-            result.push_back(digits[byte >> 4U]);
-            result.push_back(digits[byte & 0x0fU]);
-        }
-        return result;
-    }
-
     static void appendWire(std::vector<std::string>& output, const pb::Envelope& envelope) {
         auto wire = protocol::encode(envelope);
         if (wire.empty()) {
@@ -1015,7 +1004,7 @@ class ConfigService final {
         Snapshot snapshot;
         snapshot.revision = revision;
         snapshot.epoch = epoch;
-        snapshot.digest = hex(snapshotDigest);
+        snapshot.digest = service::utils::hexEncode(snapshotDigest.data(), snapshotDigest.size());
         snapshot.itemCount = items.size();
         snapshot.items = items;
         snapshot.calculations = std::move(calculations);
@@ -1140,18 +1129,22 @@ class ConfigService final {
     static ruvia::task<std::vector<pb::ConfigItem>>
     loadItems(Context& c, std::string_view nodeId, std::map<std::string, service::configuration::DerivedConfiguration>* calculations = nullptr) {
         std::vector<pb::ConfigItem> items;
+        ruvia::db_query capability;
+        auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
+        capabilityBuilder.select({ { "capability", capability.column(persistence::EdgeNodeEntity::column_name<"capability">()) } }).where(capability.binary(capability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, capability.cast(capability.value(nodeId), ruvia::db_data_type::uuid)));
+        const auto supported = co_await capabilityBuilder.get_raw_many();
+        const auto capabilityJson = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].value().value_or("{}"));
+        const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu");
+        const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(capabilityJson);
+        const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo");
+        const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported") : std::nullopt;
+        const bool externalIoSupported = externalIoSupportedValue && static_cast<bool>(*externalIoSupportedValue);
         ruvia::db_query dtu;
         auto dtuBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeDtuEntity>().query_builder();
         dtuBuilder.select({ { "wire_hex", dtu.column(persistence::EdgeDtuEntity::column_name<"wire_hex">()) } }).where(dtu.binary(dtu.column(persistence::EdgeDtuEntity::column_name<"node_id">()), ruvia::db_binary_operator::equal, dtu.cast(dtu.value(nodeId), ruvia::db_data_type::uuid))).order_by(dtu.column(persistence::EdgeDtuEntity::column_name<"channel_id">()));
         const auto channels = co_await dtuBuilder.get_raw_many();
-        if (!channels.empty()) {
-            ruvia::db_query capability;
-            auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
-            capabilityBuilder.select({ { "capability", config::detail::jsonText(capability, capability.column(persistence::EdgeNodeEntity::column_name<"capability">()), "dtu") } }).where(capability.binary(capability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, capability.cast(capability.value(nodeId), ruvia::db_data_type::uuid)));
-            const auto supported = co_await capabilityBuilder.get_raw_many();
-            if (supported.empty() || supported.front()[0].value().value_or("") != "true") {
-                throw std::runtime_error("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
-            }
+        if (!channels.empty() && (!dtuSupported || !static_cast<bool>(*dtuSupported))) {
+            throw std::runtime_error("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
         }
         for (const auto& row : channels) {
             const auto encoded = row[0].value().value_or("");
@@ -1180,12 +1173,6 @@ class ConfigService final {
             .and_where(selectionExpressions.unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">().expression(selectionExpressions, "l")))
             .and_where(selectionExpressions.unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">().expression(selectionExpressions, "p")));
         const auto devices = co_await service::configuration::loadDeviceModels(database, selection);
-        ruvia::db_query capability;
-        auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
-        capabilityBuilder.select({ { "capability", capability.column(persistence::EdgeNodeEntity::column_name<"capability">()) }, { "io", config::detail::jsonText(capability, config::detail::jsonGet(capability, capability.column(persistence::EdgeNodeEntity::column_name<"capability">()), "externalIo"), "supported") } }).where(capability.binary(capability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, capability.cast(capability.value(nodeId), ruvia::db_data_type::uuid)));
-        const auto supported = co_await capabilityBuilder.get_raw_many();
-        const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(ruvia::json_value::parse(supported.front()[0].value().value_or("{}")));
-        const bool externalIoSupported = !supported.empty() && supported.front()[1].value().value_or("") == "true";
         if (calculations) {
             for (const auto& model : devices) {
                 (*calculations)[model.device.id] = externalIoSupported ? model.calculation : service::configuration::DerivedConfiguration{ model.device.calculationConfig, {} };
@@ -1516,7 +1503,6 @@ class EdgeControlService final {
                 service::common::fail(10002, "Node IO task or session changed", 409);
             }
             envelope.set_session_epoch(session->epoch);
-            envelope.set_protocol_version(session->protocolVersion);
             *envelope.mutable_command_request() = std::move(command);
         } else if (operation == "queue-firmware") {
             pb::FirmwareUpdateRequest request;

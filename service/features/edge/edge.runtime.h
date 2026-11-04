@@ -15,6 +15,7 @@
 #include "service/common/message.h"
 #include "service/common/worker.h"
 #include "service/features/edge/edge.service.h"
+#include "service/features/edge/session/session.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/worker_task.h"
@@ -37,19 +38,48 @@ class DispatcherRuntime final {
             throw std::runtime_error("edge dispatcher requires service workers");
         }
         stop_ = std::make_unique<ruvia::stop_source>();
-        utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
-            return run(context, ready, stop);
-        });
+        try {
+            utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+                return run(context, ready, stop);
+            });
+            utils::startWorkerTask(worker, stop_->token(), leasesStopped_, [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+                return expireSessions(context, ready, stop);
+            });
+        } catch (...) {
+            stop();
+            throw;
+        }
     }
 
     void stop() noexcept {
         if (stop_) {
             utils::stopWorkerTask(*stop_, stopped_);
+            utils::stopWorkerTask(*stop_, leasesStopped_);
             stop_.reset();
         }
     }
 
   private:
+    ruvia::task<void> expireSessions(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+        ready.set_value();
+        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        while (!stop.stop_requested()) {
+            std::chrono::milliseconds wait;
+            try {
+                wait = co_await session_state::expireDueSessions(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
+            } catch (const std::exception& error) {
+                if (stop.stop_requested()) {
+                    break;
+                }
+                LOG_ERROR << "edge session deadline: " << error.what();
+                wait = std::chrono::seconds(1);
+            }
+            if (wait.count() > 0) {
+                (void)co_await ruvia::sleep_for(context.worker(), wait, stop);
+            }
+        }
+    }
+
     ruvia::task<void> run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         auto& dispatcher = context.worker_state<SessionDispatcher>();
@@ -115,6 +145,7 @@ class DispatcherRuntime final {
 
     std::unique_ptr<ruvia::stop_source> stop_;
     std::future<void> stopped_;
+    std::future<void> leasesStopped_;
 };
 
 } // namespace service::edge

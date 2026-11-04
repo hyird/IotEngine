@@ -42,14 +42,6 @@ try {
     await write('empty','metadata',{payload_hex:''});
     assert.equal(Number(await redis.send('EXISTS',[key('acquisition','empty')])),1);
     assert.equal(Number(await redis.send('EXISTS',[key('packet','metadata')])),0);
-    const legacyRound=`legacy:${identity('old-packet')}`;
-    for(const suffix of ['',':packets',':retired'])cleanup.add('iot:debug:v4:acquisition:'+legacyRound+suffix);
-    await write('ignored','old-packet',{acquisition_id:legacyRound});
-    assert.equal(await redis.send('HGET',['iot:debug:v4:acquisition:'+legacyRound,'state']),'unreported');
-    await write('ignored','old-packet',{acquisition_id:legacyRound,update_only:'1',payload_hex:'',parsed_json:'{"values":{"level":2}}'});
-    assert.equal(await redis.send('HGET',[key('packet','old-packet'),'acquisition_id']),legacyRound);
-    assert.equal(await redis.send('HGET',['iot:debug:v4:acquisition:'+legacyRound,'parsed_json']),null);
-    await assert.rejects(write('ignored','old-packet',{acquisition_id:legacyRound,update_only:'1',device_id:'other-device'}));
     assert.equal(await write('history','one',{update_only:'1'}),0);
     assert.equal(await redis.send('HGET',[key('packet','one'),'acquisition_id']),identity('round'));
     for(let index=0;index<101;index++)await write(`retained-${index}`,`packet-${index}`);

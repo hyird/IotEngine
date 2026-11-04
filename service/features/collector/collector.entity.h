@@ -189,12 +189,6 @@ return redis.call('DEL', KEYS[1])
 
 // 链路快照保留事件携带的动态字段；消息 ID 和创建时间不属于存储快照。
 struct CollectorLinkRecord final {
-    static constexpr std::string_view eraseLegacyScript = R"lua(
-local owner = redis.call('GET', KEYS[2])
-if owner ~= ARGV[1] or owner == ARGV[2] then return 0 end
-if redis.call('PTTL', KEYS[1]) ~= -1 then return 0 end
-return redis.call('DEL', KEYS[1])
-)lua";
     std::vector<message::StreamField> fields;
 
     static CollectorLinkRecord fromEvent(const message::StreamMessage& event, std::int64_t updatedAtMs) {
@@ -228,16 +222,15 @@ if redis.call('GET', KEYS[4]) ~= ARGV[7] then return 0 end
 local current = redis.call('HMGET', KEYS[1], 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch')
 if current[1] == ARGV[7] and current[2] == ARGV[3] and current[3] == ARGV[9] and current[4] == ARGV[4]
   and tonumber(current[5] or '0') > tonumber(ARGV[5]) then return 0 end
-local previous_worker = redis.call('HGET', KEYS[1], 'worker_id') or redis.call('HGET', KEYS[2], 'worker_id') or ''
-local previous_instance = redis.call('HGET', KEYS[1], 'instance_id') or redis.call('HGET', KEYS[2], 'instance_id') or ''
-local previous_connection = redis.call('HGET', KEYS[1], 'connection_id') or redis.call('HGET', KEYS[2], 'connection_id') or ''
+local previous_worker = current[2] or ''
+local previous_instance = current[1] or ''
+local previous_connection = current[4] or ''
 redis.call('HSET', KEYS[1], 'device_id', ARGV[1], 'device_code', ARGV[2],
   'worker_id', ARGV[3], 'connection_id', ARGV[4], 'session_epoch', ARGV[5],
   'instance_id', ARGV[7], 'link_id', ARGV[8], 'worker_instance_id', ARGV[9])
 redis.call('PEXPIRE', KEYS[1], ARGV[10])
 local now = redis.call('TIME')
 redis.call('ZADD', KEYS[5], tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + tonumber(ARGV[10]), ARGV[1])
-redis.call('HDEL', KEYS[2], 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch', 'link_id')
 redis.call('HSET', KEYS[2], 'updated_at_ms', ARGV[6])
 if previous_connection ~= ARGV[4] then redis.call('PUBLISH', KEYS[3], ARGV[1]) end
 return {previous_worker, previous_connection, previous_instance}
@@ -264,18 +257,6 @@ if not redis.call('HGET', KEYS[2], 'last_report_at_ms') then
 end
 redis.call('HSET', KEYS[2], 'updated_at_ms', ARGV[7])
 redis.call('PUBLISH', KEYS[3], ARGV[8])
-return 1
-)lua";
-
-    static constexpr std::string_view eraseLegacyScript = R"lua(
-if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-local connection = redis.call('HGET', KEYS[1], 'connection_id')
-if not connection or connection == '' then return 0 end
-local link = redis.call('HGET', KEYS[1], 'link_id')
-if link and link ~= '' and link ~= ARGV[2] then return 0 end
-redis.call('HDEL', KEYS[1], 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch', 'link_id')
-redis.call('HSET', KEYS[1], 'updated_at_ms', ARGV[3])
-redis.call('PUBLISH', KEYS[3], ARGV[4])
 return 1
 )lua";
 };

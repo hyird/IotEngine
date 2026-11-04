@@ -21,10 +21,15 @@ class OutboxService final {
         event.set<"id">(eventId);
         event.set<"event_type">("query.changed");
         event.set<"aggregate_type">(topic);
-        event.set<"aggregate_id">(aggregateId);
+        event.set<"aggregate_id">(aggregateId == "link" ? std::string_view{} : aggregateId);
         event.set<"action">("UPDATE");
-        event.set<"schema_version">(1);
+        event.set<"schema_version">(2);
         (void)co_await database.template repository<OutboxEventEntity>().insert(event);
+    }
+
+    template <typename Database>
+    static ruvia::task<void> enqueueQueryChange(Database& database, std::string_view topic, std::string_view eventId) {
+        co_await enqueueQueryChange(database, topic, std::string_view{}, eventId);
     }
 
     template <typename Database>

@@ -75,7 +75,7 @@ try {
     socket.binaryType = 'arraybuffer';
     await new Promise<void>((accept, reject) => {
         const timer = setTimeout(() => reject(Error('Device hello timed out')), 10000);
-        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, '0.3.49'), field(15, 1), field(34, 1)])));
+        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, '0.3.70'), field(15, 1), field(34, 1)])));
         socket!.onerror = () => { clearTimeout(timer); reject(Error('Device connection failed')); };
         socket!.onmessage = event => {
             const frame = decode(Buffer.from(event.data));
@@ -128,19 +128,6 @@ try {
     assert.equal((await db`SELECT count(*)::int AS count FROM edge_firmware WHERE created_by=${user}`)[0].count,0);
     console.log('PASS permission revoked during upload prevents registration and removes staged file');
 
-    await db`UPDATE edge_node SET software_version='0.3.44',capability=jsonb_set(capability,'{firmwareStream}','false'::jsonb) WHERE id=${node}`;
-    const legacyContent = Uint8Array.from([0, 255, 13, 10, 128]);
-    await upload('legacy-firmware.bin',legacyContent,legacyContent.length,0,false);
-    const [legacy] = await db`SELECT id,storage_path,download_token FROM edge_firmware WHERE file_name='legacy-firmware.bin'`;
-    firmware.push(legacy);
-    const download = `${apiBase}/edge/v1/firmware/${legacy.id}/download?token=${legacy.download_token}`;
-    const legacyResponse = await fetch(download);
-    assert.equal(legacyResponse.status,200);
-    assert.deepEqual(new Uint8Array(await legacyResponse.arrayBuffer()),legacyContent);
-    assert.equal((await fetch(`${apiBase}/edge/v1/firmware/${legacy.id}/download?token=invalid`)).status,404);
-    await until(async () => commands.length === 2,'Legacy firmware command missing');
-    assert.equal((commands[1].get(2) as Buffer).toString(),download);
-    console.log('PASS legacy firmware capability retains tokenized download, rejects invalid token and queues one task');
 
 } finally {
     socket?.close();

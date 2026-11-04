@@ -20,9 +20,8 @@ struct Enrollment final {
 };
 
 struct ConnectionIdentity final {
-    std::string_view nodeId;
+    std::string nodeId;
     std::uint64_t epoch{};
-    std::uint32_t protocolVersion{};
     std::size_t workerIndex{};
 };
 

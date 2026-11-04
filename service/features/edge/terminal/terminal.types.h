@@ -2,16 +2,17 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
+#include <string>
 
 namespace service::edge::terminal_state {
 
-enum class InputAckStatus { Pending, Acknowledged, OwnershipLost };
+enum class InputAckStatus { Pending,
+                            Acknowledged,
+                            OwnershipLost };
 
 struct ConnectionIdentity final {
-    std::string_view nodeId;
+    std::string nodeId;
     std::uint64_t epoch{};
-    std::uint32_t protocolVersion{};
     std::size_t workerIndex{};
 };
 

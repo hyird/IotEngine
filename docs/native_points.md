@@ -45,7 +45,7 @@ MQTT 页面与 Modbus、S7、SL651、MC、FINS、DLT645、外部 IO 页面提供
 
 Collector 链路的派生值与数据同步规则由平台计算，可使用全部函数。边缘链路设备的派生点（设备型号、外部 IO 方案与设备级派生点）随配置下发到 EdgeNode 由固件计算（原文采集与外部 IO 由平台补算的同一批派生点也同样下发），受节点固件级别限制，按节点能力放行并在不满足时拒绝（fail closed），不降级、不跳过：
 
-- 能力上报：`CapabilityReport.derived_function_level = 13`（`uint32`）为固件实现的公式函数级别。已部署的 `0.3.44` 等旧固件不发送该字段（值为 0），在 `supports_derived_points = 10` 为真时视为级别 1；`supports_derived_points` 为假时级别为 0（不支持派生点）。只新增字段，已有字段编号和语义不变。平台把生效级别写入 `edge_node.capability.derivedFunctionLevel`，无需数据库迁移；平台升级前保存、尚无该键的节点记录按 `capability.derivedPoints` 推断（真为 1）。
+- 能力上报：`CapabilityReport.derived_function_level = 13`（`uint32`）为固件实现的公式函数级别。已部署的 `0.3.70` 等固件不发送该字段（值为 0），在 `supports_derived_points = 10` 为真时视为级别 1；`supports_derived_points` 为假时级别为 0（不支持派生点）。只新增字段，已有字段编号和语义不变。平台把生效级别写入 `edge_node.capability.derivedFunctionLevel`，无需数据库迁移；平台升级前保存、尚无该键的节点记录按 `capability.derivedPoints` 推断（真为 1）。
 - 保存校验：新建、修改设备（包括切换设备型号、外部 IO 方案、设备级派生点、改变边缘连接或从 Collector 链路迁到边缘链路）在同一事务提交前复核设备全部派生点，超出所在节点级别时返回 `18002`（400）；修改设备型号或外部 IO 方案时复核引用它的全部边缘设备，超出级别返回 `16004`（400），节点完全不支持派生点仍为 `16009`（409）。消息指出设备、节点、派生点、所需函数与级别，并提示升级该节点固件。
 - 下发复核：配置构建再次按节点当前级别检查（固件降级、重新上报能力后同样生效）；不满足时整份配置被拒绝，原因写入节点配置状态，手动同步返回 `17012`。
 - 接口：`POST /v1/protocol/configs/validate-expression` 返回 `{requiredFunctionLevel}`，`test-expression` 结果增加 `requiredFunctionLevel`（含单位条件）；派生值编辑器据此及本地目录把级别 2 函数标注为“需新版边缘固件”，数据同步编辑器不标注。
@@ -138,7 +138,7 @@ SL651 采集和响应先按收到帧的 function_code / direction / response 选
 
 Collector 内部版本化 Redis 快照的 `:devices`、`:elements` 从 Set 改为 List；同一现有 element Hash 的字段增加 occurrence ordinal 前缀（例如 `0:id`、`3:function_code`），Redis key 字符串不变。`ordered-device-model-occurrences-v1` 参与内容签名，确保旧 Set / 无 ordinal Hash 版本绝不被复用；这属于同一次已批准配置重载内的内部格式变更。相同内容后续继续去重。共享 Redis 的所有旧进程停止后统一切换，各新进程必须在启动 Collector 前完成初始化认领与新快照投影；不支持新旧二进制混跑或把 active 指针恢复到旧格式。投影全部写完才切换 active，失败前旧指针保持不动且新 Collector 不启动；已完成的旧版本只按原 grace 窗口清理，不是读取回退来源。旧二进制回退需要恢复同次数据库/Redis 备份或在旧进程接入前重新生成旧格式快照，不能只切换二进制。
 
-证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；本机 `/root/flexedge/node` 属于网站反代节点而非 IoT 固件，历史 IoT 固件构建主机当前不可达。因此这里不宣称完成了真实固件源码或实机验证；保留现有 `0.3.44` 线协议和兼容路径，不从缺失固件推断新能力。
+证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；本机 `/root/flexedge/node` 属于网站反代节点而非 IoT 固件，历史 IoT 固件构建主机当前不可达。因此这里不宣称完成了真实固件源码或实机验证；保留现有 `0.3.70` 线协议和兼容路径，不从缺失固件推断新能力。
 
 
 ## 升级迁移

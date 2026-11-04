@@ -29,8 +29,8 @@
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/device.types.h"
-#include "service/modules/protocol/protocol.types.h"
 #include "service/modules/protocol/protocol.entity.h"
+#include "service/modules/protocol/protocol.types.h"
 #include "service/utils/json.h"
 #include "service/utils/payload.h"
 #include "service/utils/rpc_client.h"
@@ -105,7 +105,7 @@ class CommandService final {
                 service::common::fail(18012, "Invalid command ID list", 400);
             }
             auto result = co_await readCommandStatus(context, id);
-            complete = complete && commandTerminalState(result.template get<"status">()->view());
+            complete = complete && service::message::command::terminalState(result.template get<"status">()->view());
             statuses.emplace_back(std::move(result));
             if (end == std::string_view::npos) {
                 break;
@@ -120,12 +120,26 @@ class CommandService final {
   private:
     template <typename Context>
     static ruvia::task<service::device::DeviceCommandStatusDto> readCommandStatus(Context& context, std::string_view commandId) {
-        const auto fields =
-            co_await loadCommandStatus(context, commandId);
-        if (fields.empty()) {
+        ruvia::db_query statusQuery(context.pool());
+        const auto createdAtMs = statusQuery.cast(
+            statusQuery.binary(statusQuery.extract(ruvia::db_date_part::epoch, statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"created_at">())), ruvia::db_binary_operator::multiply, statusQuery.value(std::int64_t{ 1000 })),
+            ruvia::db_data_type::big_int
+        );
+        const auto completedAtMs = statusQuery.cast(
+            statusQuery.binary(statusQuery.extract(ruvia::db_date_part::epoch, statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"completed_at">())), ruvia::db_binary_operator::multiply, statusQuery.value(std::int64_t{ 1000 })),
+            ruvia::db_data_type::big_int
+        );
+        auto statusQueryBuilder = context.db().template repository<service::command::entities::CommandOperationEntity>().query_builder();
+        statusQueryBuilder.select({ { "device_id", statusQuery.cast(statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"device_id">()), ruvia::db_data_type::text) }, { "device_code", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"device_code">()) }, { "protocol", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"protocol">()) }, { "status", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"status">()) }, { "reason", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"reason">()) }, { "value5", statusQuery.cast(createdAtMs, ruvia::db_data_type::text) }, { "value6", statusQuery.coalesce({ statusQuery.cast(completedAtMs, ruvia::db_data_type::text), statusQuery.value("0") }) } }).where(statusQuery.binary(statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"id">()), ruvia::db_binary_operator::equal, statusQuery.cast(statusQuery.value(commandId), ruvia::db_data_type::uuid)));
+        const auto rows = co_await statusQueryBuilder.get_raw_many();
+        if (rows.empty()) {
             service::common::fail(18012, "下发记录不存在", 404);
         }
-        const auto deviceId = commandField(fields, "device_id");
+        const auto& row = rows.front();
+        const auto cell = [&](std::size_t index) {
+            return row[index].value().value_or(std::string_view{});
+        };
+        const auto deviceId = cell(0);
         if (deviceId.empty()) {
             service::common::fail(18012, "下发状态数据无效", 500);
         }
@@ -137,113 +151,48 @@ class CommandService final {
         );
 
         service::device::DeviceCommandStatusDto result(ruvia::model_options{ .resource_ = context.arena() });
-        fillCommandStatus(result, commandId, fields);
-        co_return result;
-    }
-
-    static std::string commandActualValueField(std::size_t index, std::string_view name) {
-        return "actual_value_" + std::to_string(index) + "_" + std::string(name);
-    }
-
-    static void fillCommandStatus(service::device::DeviceCommandStatusDto& result, std::string_view commandId, const std::vector<message::StreamField>& fields) {
         result.template set<"commandId">(commandId)
-            .template set<"deviceId">(commandField(fields, "device_id"))
-            .template set<"deviceCode">(commandField(fields, "device_code"))
-            .template set<"protocol">(commandField(fields, "protocol"))
-            .template set<"status">(commandField(fields, "status"));
-        const auto reason = commandField(fields, "reason");
-        if (!reason.empty()) {
+            .template set<"deviceId">(deviceId)
+            .template set<"deviceCode">(cell(1))
+            .template set<"protocol">(cell(2))
+            .template set<"status">(cell(3));
+        if (const auto reason = cell(4); !reason.empty()) {
             result.template set<"reason">(reason);
         }
-        const auto createdAt = commandInteger(fields, "created_at_ms");
-        if (createdAt != 0) {
+        if (const auto createdAt = service::utils::parseInt64(cell(5)).value_or(0); createdAt != 0) {
             result.template set<"createdAtMs">(createdAt);
         }
-        const auto completedAt = commandInteger(fields, "completed_at_ms");
-        if (completedAt != 0) {
+        if (const auto completedAt = service::utils::parseInt64(cell(6)).value_or(0); completedAt != 0) {
             result.template set<"completedAtMs">(completedAt);
         }
-        const auto actualCount =
-            std::clamp<std::int64_t>(commandInteger(fields, "actual_value_count"), 0, 8);
-        if (actualCount != 0) {
-            ruvia::boxed_array<service::device::DeviceCommandActualValueDto> actualValues(
-                ruvia::model_options{ .resource_ = result.resource() }
-            );
-            for (std::int64_t index = 0; index < actualCount; ++index) {
-                auto& actual = actualValues.emplace_back();
-                actual.template set<"elementId">(
-                          commandField(fields, commandActualValueField(index, "element_id"))
-                )
-                    .template set<"name">(commandField(fields, commandActualValueField(index, "name")))
-                    .template set<"kind">(commandField(fields, commandActualValueField(index, "kind")))
-                    .template set<"value">(commandField(fields, commandActualValueField(index, "value")))
-                    .template set<"unit">(commandField(fields, commandActualValueField(index, "unit")));
-            }
-            result.template set<"actualValues">(std::move(actualValues));
-        }
-    }
 
-    static std::string_view commandField(const std::vector<message::StreamField>& fields, std::string_view name) {
-        for (const auto& value : fields) {
-            if (value.name == name) {
-                return value.value;
-            }
-        }
-        return {};
-    }
-
-    static bool commandTerminalState(std::string_view state) {
-        return state == "SUCCEEDED" || state == "REJECTED" || state == "UNKNOWN" ||
-            state == "READBACK_MISMATCH" || state == "FAILED";
-    }
-
-    template <typename Context>
-    static ruvia::task<std::vector<message::StreamField>> loadCommandStatus(Context& context, std::string_view id) {
-        ruvia::db_query statusQuery(context.pool());
-        const auto createdAtMs = statusQuery.cast(
-            statusQuery.binary(statusQuery.extract(ruvia::db_date_part::epoch, statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"created_at">())), ruvia::db_binary_operator::multiply, statusQuery.value(std::int64_t{ 1000 })),
-            ruvia::db_data_type::big_int
-        );
-        const auto completedAtMs = statusQuery.cast(
-            statusQuery.binary(statusQuery.extract(ruvia::db_date_part::epoch, statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"completed_at">())), ruvia::db_binary_operator::multiply, statusQuery.value(std::int64_t{ 1000 })),
-            ruvia::db_data_type::big_int
-        );
-        auto statusQueryBuilder = context.db().template repository<service::command::entities::CommandOperationEntity>().query_builder();
-        statusQueryBuilder.select({ { "device_id", statusQuery.cast(statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"device_id">()), ruvia::db_data_type::text) }, { "device_code", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"device_code">()) }, { "protocol", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"protocol">()) }, { "status", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"status">()) }, { "reason", statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"reason">()) }, { "value5", statusQuery.cast(createdAtMs, ruvia::db_data_type::text) }, { "value6", statusQuery.coalesce({ statusQuery.cast(completedAtMs, ruvia::db_data_type::text), statusQuery.value("0") }) } }).where(statusQuery.binary(statusQuery.column(service::command::entities::CommandOperationEntity::column_name<"id">()), ruvia::db_binary_operator::equal, statusQuery.cast(statusQuery.value(id), ruvia::db_data_type::uuid)));
-        const auto rows = co_await statusQueryBuilder.get_raw_many();
-        std::vector<message::StreamField> fields;
-        if (rows.empty()) {
-            co_return fields;
-        }
-        const std::string_view names[]{ "device_id", "device_code", "protocol", "status", "reason", "created_at_ms", "completed_at_ms" };
-        for (std::size_t index = 0; index < 7; ++index) {
-            fields.push_back({ std::string(names[index]), std::string(rows.front()[index].value().value_or(std::string_view{})) });
-        }
         ruvia::db_query actualQuery(context.pool());
         const auto jsonKey = [&](std::string_view key) {
             return actualQuery.cast(actualQuery.value(key), ruvia::db_data_type::text);
         };
         auto actualQueryBuilder = context.db().template repository<service::command::entities::CommandOperationEntity>().query_builder("operation");
-
         const std::array<ruvia::db_source_column, 2> sourceColumns1{ { { .name_ = "value" }, { .name_ = "idx" } } };
-        actualQueryBuilder.select({ { "value", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("elementId")) }, { "value1", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("name")) }, { "value2", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("kind")) }, { "value3", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("value")) }, { "value4", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("unit")) } }).join_function(ruvia::db_join_type::cross, actualQuery.call("jsonb_array_elements", { actualQuery.column(service::command::entities::CommandOperationEntity::column_name<"actual_values">(), "operation") }), "a", {}, { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 }).where(actualQuery.binary(actualQuery.column(service::command::entities::CommandOperationEntity::column_name<"id">(), "operation"), ruvia::db_binary_operator::equal, actualQuery.cast(actualQuery.value(id), ruvia::db_data_type::uuid))).order_by(actualQuery.column("idx", "a"));
+        actualQueryBuilder.select({ { "value", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("elementId")) }, { "value1", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("name")) }, { "value2", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("kind")) }, { "value3", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("value")) }, { "value4", actualQuery.binary(actualQuery.column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("unit")) } }).join_function(ruvia::db_join_type::cross, actualQuery.call("jsonb_array_elements", { actualQuery.column(service::command::entities::CommandOperationEntity::column_name<"actual_values">(), "operation") }), "a", {}, { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 }).where(actualQuery.binary(actualQuery.column(service::command::entities::CommandOperationEntity::column_name<"id">(), "operation"), ruvia::db_binary_operator::equal, actualQuery.cast(actualQuery.value(commandId), ruvia::db_data_type::uuid))).order_by(actualQuery.column("idx", "a"));
         const auto actual = co_await actualQueryBuilder.get_raw_many();
-        fields.push_back({ "actual_value_count", std::to_string(actual.size()) });
-        const std::string_view actualNames[]{ "element_id", "name", "kind", "value", "unit" };
-        for (std::size_t index = 0; index < actual.size(); ++index) {
-            for (std::size_t col = 0; col < 5; ++col) {
-                fields.push_back({ "actual_value_" + std::to_string(index) + "_" + std::string(actualNames[col]), std::string(actual[index][col].value().value_or(std::string_view{})) });
+        const auto actualCount = std::min<std::size_t>(actual.size(), 8);
+        if (actualCount != 0) {
+            ruvia::boxed_array<service::device::DeviceCommandActualValueDto> actualValues(
+                ruvia::model_options{ .resource_ = result.resource() }
+            );
+            for (std::size_t index = 0; index < actualCount; ++index) {
+                const auto actualCell = [&](std::size_t col) {
+                    return actual[index][col].value().value_or(std::string_view{});
+                };
+                auto& item = actualValues.emplace_back();
+                item.template set<"elementId">(actualCell(0))
+                    .template set<"name">(actualCell(1))
+                    .template set<"kind">(actualCell(2))
+                    .template set<"value">(actualCell(3))
+                    .template set<"unit">(actualCell(4));
             }
+            result.template set<"actualValues">(std::move(actualValues));
         }
-        co_return fields;
-    }
-
-    static std::int64_t commandInteger(const std::vector<message::StreamField>& fields, std::string_view name) {
-        const auto value = commandField(fields, name);
-        std::int64_t result = 0;
-        const auto [end, error] =
-            std::from_chars(value.data(), value.data() + value.size(), result);
-        return error == std::errc{} && end == value.data() + value.size() ? result : 0;
+        co_return result;
     }
 
   public:
@@ -567,9 +516,13 @@ class CommandService final {
             for (const auto& row : co_await ioBuilder.get_raw_many()) {
                 const std::string pointId(row[0].value().value_or(""));
                 const auto config = ruvia::from_json<service::protocol::ExternalIoConfig>(row[1].value().value_or("{}"));
-                if (!config.template get<"points">()) continue;
+                if (!config.template get<"points">()) {
+                    continue;
+                }
                 for (const auto& point : *config.template get<"points">()) {
-                    if (point.template get<"id">().view() != pointId) continue;
+                    if (point.template get<"id">().view() != pointId) {
+                        continue;
+                    }
                     ElementData element;
                     element.id = pointId;
                     element.name = point.template get<"name">().view();
@@ -648,7 +601,7 @@ class CommandService final {
                 continue;
             }
             ruvia::boxed_array<service::device::DeviceCommandOperationDto> operations(ruvia::model_options{ .resource_ = c.arena() });
-            service::utils::JsonValueTemplate::Tokens allowed{ "$deviceCode", "$deviceId", "$commandId" };
+            service::utils::JsonValueTemplate::Tokens allowed{};
             for (const auto& point : *config.template get<"points">()) {
                 allowed.emplace("$point:" + std::string(point.template get<"name">().view()));
             }
@@ -694,41 +647,11 @@ class CommandService final {
     static auto deviceRemoteControlQuery(Database&& database, std::pmr::memory_resource* resource, std::string_view deviceId) {
         ruvia::db_query query(resource);
         const auto protocolParams = query.column(service::device::entities::DeviceEntity::column_name<"protocol_params">());
-        const auto remoteControlKey = query.cast(
-            query.value("remote_control"),
-            ruvia::db_data_type::text
-        );
-        const auto hasRemoteControl = query.binary(
-            protocolParams,
-            ruvia::db_binary_operator::json_has_key,
-            remoteControlKey
-        );
-        const auto remoteControl = query.binary(
-            protocolParams,
-            ruvia::db_binary_operator::json_get_text,
-            remoteControlKey
-        );
-        const auto normalizedRemoteControl = query.call(
-            "lower",
-            { query.coalesce({ remoteControl, query.value("") }) }
-        );
-        const auto enabled = query.case_when(
-            { { query.binary(normalizedRemoteControl, ruvia::db_binary_operator::equal, query.value("true")),
-                query.cast(query.value(true), ruvia::db_data_type::boolean) },
-              { query.binary(normalizedRemoteControl, ruvia::db_binary_operator::equal, query.value("t")),
-                query.cast(query.value(true), ruvia::db_data_type::boolean) },
-              { query.binary(normalizedRemoteControl, ruvia::db_binary_operator::equal, query.value("1")),
-                query.cast(query.value(true), ruvia::db_data_type::boolean) },
-              { query.binary(normalizedRemoteControl, ruvia::db_binary_operator::equal, query.value("yes")),
-                query.cast(query.value(true), ruvia::db_data_type::boolean) },
-              { query.binary(normalizedRemoteControl, ruvia::db_binary_operator::equal, query.value("y")),
-                query.cast(query.value(true), ruvia::db_data_type::boolean) },
-              { query.binary(normalizedRemoteControl, ruvia::db_binary_operator::equal, query.value("on")),
-                query.cast(query.value(true), ruvia::db_data_type::boolean) } },
-            query.cast(query.value(false), ruvia::db_data_type::boolean)
-        );
         auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder();
-        queryBuilder.select({ { "value0", query.case_when({ { hasRemoteControl, enabled } }, query.cast(query.value(true), ruvia::db_data_type::boolean)) } }).where(query.binary(query.column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, query.cast(query.value(deviceId), ruvia::db_data_type::uuid))).and_where(query.unary(ruvia::db_unary_operator::is_null, query.column(service::device::entities::DeviceEntity::column_name<"deleted_at">()))).limit(1);
+        queryBuilder.select({ { "value0", service::device::DeviceAccessService::remoteControlEnabled(query, protocolParams) } })
+            .where(query.binary(query.column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, query.cast(query.value(deviceId), ruvia::db_data_type::uuid)))
+            .and_where(query.unary(ruvia::db_unary_operator::is_null, query.column(service::device::entities::DeviceEntity::column_name<"deleted_at">())))
+            .limit(1);
         return queryBuilder;
     }
 

@@ -48,12 +48,10 @@ if ARGV[4] ~= 'close' and redis.call('EXISTS',KEYS[4]) == 1 then return 0 end
 if redis.call('LLEN',KEYS[5]) >= 4096 then return 0 end
 local sequence=tonumber(ARGV[5])
 if ARGV[4] == 'input' then
- if redis.call('EXISTS',KEYS[10]) == 0 then return 0 end
- if sequence > 0 then
-  local previous=tonumber(redis.call('GET',KEYS[6]) or '0')
-  if sequence ~= previous + 1 or tonumber(redis.call('GET',KEYS[7]) or '0') ~= previous then return 0 end
-  redis.call('SET',KEYS[6],ARGV[5],'EX',120)
- end
+ if redis.call('EXISTS',KEYS[10]) == 0 or sequence <= 0 then return 0 end
+ local previous=tonumber(redis.call('GET',KEYS[6]) or '0')
+ if sequence ~= previous + 1 or tonumber(redis.call('GET',KEYS[7]) or '0') ~= previous then return 0 end
+ redis.call('SET',KEYS[6],ARGV[5],'EX',120)
 elseif ARGV[4] == 'ack' then
  local previous=tonumber(redis.call('GET',KEYS[8]) or '0')
  if sequence <= previous then return 1 end
@@ -206,7 +204,7 @@ class TerminalService final {
             const auto [columns, rows] = dimensions();
             const auto current = co_await c.redis().get(nodeKey);
             const auto state = current ? session_state::parse(*current) : std::nullopt;
-            if (!state || !protocol::supportsProtocolVersion(state->protocolVersion)) {
+            if (!state) {
                 service::common::fail(17019, "节点当前离线", 409);
             }
             const TerminalBrowserRecord binding{ user, connection, node, std::string(*current) };
@@ -222,18 +220,9 @@ class TerminalService final {
             message->set_terminal_id(terminalBytes);
             message->set_columns(columns);
             message->set_rows(rows);
-            if (state->protocolVersion <= 3) {
-                message->set_ticket(id);
-            }
             co_await enqueueBrowserInput(c, binding, id, open);
-            if (state->protocolVersion <= 3) {
-                co_await c.redis().set(readyKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
-                webpb::WebTerminalFrame ready;
-                ready.mutable_ready();
-                co_await saveTerminalFrame(c, ConnectionIdentity{ node, state->epoch, state->protocolVersion, state->workerIndex }, id, ready);
-            }
             service::message::terminal::OpenReply reply(ruvia::model_options{ .resource_ = c.pool() });
-            reply.set<"id">(id).set<"protocolVersion">(static_cast<std::int64_t>(state->protocolVersion));
+            reply.set<"id">(id);
             co_return service::message::rpc::encode(reply, c.pool());
         }
         const auto stored = co_await c.redis().get(bindingKey);
@@ -269,7 +258,6 @@ class TerminalService final {
         if (operation == "terminal-events") {
             ruvia::boxed_array<service::message::terminal::Event> events(ruvia::model_options{ .resource_ = c.pool() });
             const auto outputKey = service::message::terminal::terminalOutputKey(node, id);
-            const bool reliable = state->protocolVersion >= 5;
             const auto& after = input.get<"after">();
             const auto& ready = input.get<"ready">();
             const auto& closed = input.get<"closed">();
@@ -280,23 +268,12 @@ class TerminalService final {
             bool more = false;
             const auto items = co_await c.redis().lrange(outputKey, 0, -1);
             for (const auto& storedFrame : items) {
-                if (!reliable && events.size() == 32) {
-                    more = true;
-                    break;
-                }
-                std::optional<std::pmr::string> consumed;
-                if (!reliable) {
-                    consumed = co_await c.redis().lpop(outputKey);
-                    if (!consumed) {
-                        break;
-                    }
-                }
-                const std::string_view wire = reliable ? std::string_view(storedFrame) : std::string_view(*consumed);
+                const std::string_view wire(storedFrame);
                 webpb::WebTerminalFrame frame;
                 if (!frame.ParseFromArray(wire.data(), static_cast<int>(wire.size()))) {
                     service::common::fail(17018, "终端输出格式无效", 502);
                 }
-                if (reliable && ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready && ready->value_) || (frame.has_close() && closed && closed->value_))) {
+                if ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready && ready->value_) || (frame.has_close() && closed && closed->value_)) {
                     continue;
                 }
                 if (events.size() == 32) {
@@ -346,18 +323,16 @@ class TerminalService final {
                 service::common::fail(17018, "终端输入无效", 400);
             }
             const auto& sequence = input.get<"sequence">();
-            if (!sequence || sequence->value_ < 0 || sequence->value_ > 9007199254740991LL || (state->protocolVersion >= 5 && sequence->value_ == 0)) {
+            if (!sequence || sequence->value_ <= 0 || sequence->value_ > 9007199254740991LL) {
                 service::common::fail(17018, "终端输入无效", 400);
             }
             auto* data = command.mutable_terminal_data();
             data->set_terminal_id(terminalBytes);
             data->set_data(content);
-            if (state->protocolVersion >= 5) {
-                data->set_sequence(static_cast<std::uint64_t>(sequence->value_));
-            }
+            data->set_sequence(static_cast<std::uint64_t>(sequence->value_));
         } else if (operation == "terminal-output-ack") {
             const auto& sequence = input.get<"sequence">();
-            if (!sequence || sequence->value_ <= 0 || sequence->value_ > 9007199254740991LL || state->protocolVersion < 5) {
+            if (!sequence || sequence->value_ <= 0 || sequence->value_ > 9007199254740991LL) {
                 service::common::fail(17018, "终端确认无效", 400);
             }
             auto* ack = command.mutable_terminal_data_ack();
@@ -510,7 +485,6 @@ class TerminalService final {
         const auto outputKey = service::message::terminal::terminalOutputKey(session.nodeId, terminalId);
         const auto epoch = session_state::value(
             session.epoch,
-            session.protocolVersion,
             session.workerIndex,
             c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
         );
@@ -547,7 +521,7 @@ class TerminalService final {
         const auto output = service::message::terminal::terminalOutputKey(session.nodeId, terminalId);
         const auto inputAck = TerminalSessionRecord::terminalInputAckKey(session.nodeId, terminalId);
         const auto outputSequence = TerminalSessionRecord::terminalOutputSequenceKey(session.nodeId, terminalId);
-        const auto epoch = session_state::value(session.epoch, session.protocolVersion, session.workerIndex, c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
+        const auto epoch = session_state::value(session.epoch, session.workerIndex, c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
         const auto topic = service::message::terminal::terminalEventTopic(session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(session.nodeId, terminalId);
         const std::string_view keys[]{ owner, output, inputAck, outputSequence };
         const std::string_view args[]{ epoch, wire, topic, ackTopic };
@@ -574,12 +548,6 @@ class TerminalService final {
             co_await failTerminal(c, session, id, "terminal output exceeds limits");
             co_return;
         }
-        if (session.protocolVersion < 5) {
-            webpb::WebTerminalFrame legacyFrame;
-            legacyFrame.mutable_data()->set_data(data.data());
-            co_await saveTerminalFrame(c, session, id, legacyFrame);
-            co_return;
-        }
         if (data.sequence() == 0) {
             co_await failTerminal(c, session, id, "terminal output sequence missing");
             co_return;
@@ -596,7 +564,6 @@ class TerminalService final {
         const auto sequenceKey = TerminalSessionRecord::terminalOutputSequenceKey(session.nodeId, id);
         const auto epoch = session_state::value(
             session.epoch,
-            session.protocolVersion,
             session.workerIndex,
             c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
         );
@@ -619,9 +586,6 @@ class TerminalService final {
         const ConnectionIdentity& session,
         const pb::TerminalDataAck& ack
     ) {
-        if (session.protocolVersion < 5) {
-            co_return;
-        }
         if (ack.terminal_id().size() != 16) {
             co_return;
         }
@@ -634,7 +598,6 @@ class TerminalService final {
         const auto ackKey = TerminalSessionRecord::terminalInputAckKey(session.nodeId, id);
         const auto epoch = session_state::value(
             session.epoch,
-            session.protocolVersion,
             session.workerIndex,
             c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
         );

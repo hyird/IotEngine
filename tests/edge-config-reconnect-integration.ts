@@ -79,7 +79,7 @@ async function reconnect(applied: bigint, desired: bigint, expectConfig: boolean
             socket!.onerror = () => { clearTimeout(timeout); reject(new Error('edge WebSocket failed')); };
             socket!.onclose = () => { clearTimeout(timeout); reject(new Error('edge WebSocket closed')); };
             socket!.onopen = () => {
-                const hello = Buffer.concat([field(1, serial), field(2, 'fixture'), field(3, '0.3.65'),
+                const hello = Buffer.concat([field(1, serial), field(2, 'fixture'), field(3, '0.3.70'),
                     field(8, applied), field(23, Number(supportsConfig)), field(37, 1)]);
                 socket!.send(Buffer.concat([field(1, 6), field(2, bytes(uuid())), field(3, bytes(node)),
                     field(4, bytes(platform)), field(5, 0), field(6, Date.now()), field(8, 1), field(20, hello)]));

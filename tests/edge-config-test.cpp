@@ -92,7 +92,7 @@ void testRevisionSqlGuardsCorruptNodeJson() {
 void testConfigurationReplayAfterCapabilityRefresh() {
     using service::edge::config::detail::needsConfigurationReplay;
     require(needsConfigurationReplay(12, 0, "applied", ""), "a restarted node without its saved configuration was not restored");
-    for (const auto protocol : { "MC", "FINS", "DLT645" }) {
+    for (const auto protocol : { "MC", "FINS", "DLT645", "ExternalIO" }) {
         const auto reason = std::string("边缘固件尚未声明支持协议 ") + protocol;
         require(needsConfigurationReplay(12, 0, "rejected", reason), "a capability rejection remained permanent after fresh capabilities");
     }
@@ -145,21 +145,10 @@ void testEnrollmentMigrationRemovesRejectedState() {
     require(migration->sql().find("IN ('pending', 'approved')") != std::string_view::npos, "schema still permits rejected registrations");
 }
 
-void testPublicBaseUrlConfiguration() {
-    for (const auto value : { "", "ftp://secondary.example", "https://", "https:///host", "https://host/path with space" }) {
-        require(!service::edge::config::validPublicBaseUrl(value), "invalid public URL accepted");
-    }
-    for (const auto value : { "https://secondary.example/", "http://127.0.0.1:55132", "https://host/base/" }) {
-        require(service::edge::config::validPublicBaseUrl(value), "valid public URL rejected");
-    }
-    require(!service::edge::config::validPublicBaseUrl("https://host/" + std::string(256, 'a')), "oversized public URL accepted");
-}
-
 } // namespace
 
 int main() {
     try {
-        testPublicBaseUrlConfiguration();
         testPacketBytesRejectInvalidHex();
         testPacketBytesRejectUnknownMode();
         testReplaceQueueToleratesCorruptRevisionKey();

@@ -24,7 +24,6 @@
 namespace service::edge_node {
 
 struct FirmwareStorageConfig final {
-    const std::string publicBaseUrl;
     const std::filesystem::path directory;
 };
 
@@ -95,8 +94,6 @@ RUVIA_MODEL(NetworkBody, RUVIA_REQUIRED_FIELD(interfaces, ruvia::array<NetworkIn
 RUVIA_MODEL(FirmwareUploadBody, RUVIA_REQUIRED_FIELD_NAME("fileName", fileName, ruvia::string, RUVIA_MIN(1, "固件文件名不能为空"), RUVIA_MAX(255, "固件文件名过长")), RUVIA_REQUIRED_FIELD_NAME("sizeBytes", sizeBytes, ruvia::int64, RUVIA_MIN(1, "固件文件不能为空"), RUVIA_MAX(134217728, "固件不能超过 128 MiB")), RUVIA_OPTIONAL_FIELD_NAME("keepSettings", keepSettings, ruvia::bool_value, decltype(kDefaultKeepSettings)));
 RUVIA_MODEL(FirmwareReuseBody, RUVIA_REQUIRED_FIELD(sha256, ruvia::string, RUVIA_MIN(64, "固件摘要无效"), RUVIA_MAX(64, "固件摘要无效")), RUVIA_REQUIRED_FIELD_NAME("sizeBytes", sizeBytes, ruvia::int64, RUVIA_MIN(1, "固件文件不能为空"), RUVIA_MAX(134217728, "固件不能超过 128 MiB")), RUVIA_OPTIONAL_FIELD_NAME("keepSettings", keepSettings, ruvia::bool_value, decltype(kDefaultKeepSettings)));
 RUVIA_MODEL(FirmwareReuseResult, RUVIA_OPTIONAL_FIELD(reused, ruvia::bool_value));
-
-RUVIA_MODEL(FirmwareDownloadQuery, RUVIA_REQUIRED_FIELD(token, ruvia::string, RUVIA_MAX(64, "下载凭据无效")));
 
 RUVIA_MODEL(LogsQuery, RUVIA_OPTIONAL_FIELD(limit, ruvia::int64, decltype(kDefaultLimit), RUVIA_MIN(1, "日志条数必须在 1 - 48 之间"), RUVIA_MAX(48, "日志条数必须在 1 - 48 之间")), RUVIA_OPTIONAL_FIELD(level, ruvia::string, RUVIA_ONE_OF("日志级别无效", "debug", "info", "warn", "error")), RUVIA_OPTIONAL_FIELD(source, ruvia::string, RUVIA_MAX(16, "日志来源不能超过 16 个字符")));
 

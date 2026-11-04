@@ -2469,14 +2469,14 @@ void testFreshnessDeadlineWait() {
 
 void testEdgeSessionOwnership() {
     constexpr std::string_view instance = "01970000-1234-7000-8000-000000000123";
-    const auto encoded = service::edge::session_state::value(22, 5, 1, instance);
+    const auto encoded = service::edge::session_state::value(22, 1, instance);
     const auto parsed = service::edge::session_state::parse(encoded);
-    require(parsed && parsed->epoch == 22 && parsed->protocolVersion == 5 && parsed->workerIndex == 1, "edge routing identity did not round trip");
+    require(parsed && parsed->epoch == 22 && parsed->workerIndex == 1, "edge routing identity did not round trip");
     require(parsed->instanceId == instance, "edge owner instance was lost");
-    require(encoded == "22|5|1|01970000-1234-7000-8000-000000000123", "edge session persisted format changed");
-    require(service::edge::session_state::value(22, 5, 1, "01970000-1234-7000-8000-000000000124") != encoded, "edge sessions collide between process incarnations");
-    require(!service::edge::session_state::parse("22|5").has_value(), "incomplete routing identity was accepted");
-    require(!service::edge::session_state::parse("22|5|1|bad-instance").has_value(), "invalid owner instance was accepted");
+    require(encoded == "22|1|01970000-1234-7000-8000-000000000123", "edge session persisted format changed");
+    require(service::edge::session_state::value(22, 1, "01970000-1234-7000-8000-000000000124") != encoded, "edge sessions collide between process incarnations");
+    require(!service::edge::session_state::parse("22").has_value(), "incomplete routing identity was accepted");
+    require(!service::edge::session_state::parse("22|1|bad-instance").has_value(), "invalid owner instance was accepted");
 }
 
 void testLatestProjectionRejectsRedisErrors() {

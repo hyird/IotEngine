@@ -272,18 +272,6 @@ end
 return 0
 )lua";
 
-// Collector streams belong to one process incarnation and expire after it
-// stops refreshing them.
-// KEYS[1]=stream.  ARGV[1]=group, ARGV[2]=TTL seconds.
-inline constexpr std::string_view kCreateCollectorStreamScript = R"lua(
-local created = redis.pcall('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0', 'MKSTREAM')
-if type(created) == 'table' and created.err and string.sub(created.err, 1, 9) ~= 'BUSYGROUP' then
-  return redis.error_reply(created.err)
-end
-redis.call('EXPIRE', KEYS[1], ARGV[2])
-return 1
-)lua";
-
 // Persist the result before removing the pending command. Pub/Sub is only a
 // wake-up hint: the caller rereads the result after subscribing again.
 // KEYS[1]=reply topic, KEYS[2]=control stream, KEYS[3]=result key,
@@ -974,12 +962,7 @@ class GbControlService final {
     // Creates the consumer group of a Collector incarnation stream and
     // refreshes its lifetime.
     static ruvia::task<void> ensureCollectorStream(const ruvia::redis_handle& redis, std::string_view stream, std::string_view group) {
-        const std::string_view keys[]{ stream };
-        const std::string_view args[]{ group, kCollectorStreamTtlSeconds };
-        const auto created = co_await redis.eval(kCreateCollectorStreamScript, keys, args);
-        if (created.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("GB28181 Collector stream group", created);
-        }
+        co_await service::utils::redis::ensureGroup(redis, stream, group, std::chrono::seconds(600));
     }
 
     static ruvia::task<void> refreshCollectorStream(const ruvia::redis_handle& redis, std::string_view stream) {

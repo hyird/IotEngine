@@ -28,11 +28,11 @@ int main() {
             throw std::runtime_error("gateway enrollment record changed pending status");
         }
         {
-            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 6, 3 };
+            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 3 };
             service::edge::pb::Envelope envelope;
             envelope.mutable_serial_debug_request();
             envelope.set_session_epoch(session.epoch);
-            envelope.set_protocol_version(session.protocolVersion);
+            envelope.set_protocol_version(service::message::edge::kProtocolVersion);
             envelope.set_created_at_ms(100000);
             const auto current = [&](std::uint64_t now) {
                 return service::edge::gateway::GatewayService::queuedEnvelopeIsCurrent(envelope, session, now);
@@ -45,7 +45,7 @@ int main() {
                 throw std::runtime_error("serial debug request from a replaced session was accepted");
             }
             envelope.set_session_epoch(session.epoch);
-            envelope.set_protocol_version(session.protocolVersion - 1);
+            envelope.set_protocol_version(service::message::edge::kProtocolVersion - 1);
             if (current(100000)) {
                 throw std::runtime_error("serial debug request from a different protocol session was accepted");
             }
@@ -57,11 +57,9 @@ int main() {
         {
             auto session = service::edge::gateway::GatewayProtocol::makeSession(
                 "00000000-0000-7000-8000-000000000002",
-                6,
                 std::string(16, '\x01'),
                 3,
-                42,
-                std::chrono::steady_clock::time_point{}
+                42
             );
             service::edge::pb::Envelope input;
             input.set_protocol_version(6);
@@ -76,13 +74,12 @@ int main() {
             }
             input.mutable_heartbeat()->set_nonce(9);
             input.set_sequence(1);
-            if (!service::edge::gateway::GatewayProtocol::validPendingHeartbeat(input, session, true)) {
+            if (!service::edge::gateway::GatewayProtocol::validPendingHeartbeat(input, session)) {
                 throw std::runtime_error("gateway rejected a correlated pending heartbeat");
             }
             input.mutable_heartbeat()->set_nonce(0);
-            if (service::edge::gateway::GatewayProtocol::validPendingHeartbeat(input, session, true) ||
-                !service::edge::gateway::GatewayProtocol::validPendingHeartbeat(input, session, false)) {
-                throw std::runtime_error("gateway changed negotiated pending-heartbeat nonce rules");
+            if (service::edge::gateway::GatewayProtocol::validPendingHeartbeat(input, session)) {
+                throw std::runtime_error("gateway accepted an uncorrelated pending heartbeat");
             }
             input.Clear();
             auto* record = input.mutable_telemetry_batch()->add_records();
@@ -127,7 +124,6 @@ int main() {
                 !reply.has_pong() || reply.pong().nonce() != 0) {
                 throw std::runtime_error("gateway no longer acknowledges legacy zero-nonce terminal pings");
             }
-            session.statusReporting = true;
             input.mutable_hello()->set_supports_raw_telemetry(true);
             reply.Clear();
             service::edge::gateway::GatewayProtocol::helloAcknowledgement(session, input, reply, 5000);
@@ -156,7 +152,6 @@ int main() {
         constexpr std::int64_t persistedDeadlineMs = 1780000000123;
         service::edge::gateway::GatewayService::applyCommandDeadline(
             capableCommand,
-            true,
             persistedDeadlineMs
         );
         if (!capableCommand.has_start_before_ms() ||
@@ -164,36 +159,23 @@ int main() {
             capableCommand.timeout_ms() != 5000) {
             throw std::runtime_error("negotiated command deadline did not preserve the persisted millisecond value");
         }
-        service::edge::pb::CommandRequest legacyCommand;
-        legacyCommand.set_timeout_ms(5000);
-        service::edge::gateway::GatewayService::applyCommandDeadline(
-            legacyCommand,
-            false,
-            persistedDeadlineMs
-        );
-        if (legacyCommand.has_start_before_ms() || legacyCommand.timeout_ms() != 5000) {
-            throw std::runtime_error("legacy command wire behavior changed");
-        }
-        bool rejectedUnnegotiatedField = false;
-        legacyCommand.set_start_before_ms(persistedDeadlineMs);
+        bool rejectedPrepopulatedField = false;
         try {
             service::edge::gateway::GatewayService::applyCommandDeadline(
-                legacyCommand,
-                false,
+                capableCommand,
                 persistedDeadlineMs
             );
         } catch (const std::invalid_argument&) {
-            rejectedUnnegotiatedField = true;
+            rejectedPrepopulatedField = true;
         }
-        if (!rejectedUnnegotiatedField) {
-            throw std::runtime_error("legacy session accepted an unnegotiated command deadline field");
+        if (!rejectedPrepopulatedField) {
+            throw std::runtime_error("gateway accepted a pre-populated command start deadline");
         }
         bool rejectedMissingDeadline = false;
         try {
             service::edge::pb::CommandRequest invalidCommand;
             service::edge::gateway::GatewayService::applyCommandDeadline(
                 invalidCommand,
-                true,
                 std::nullopt
             );
         } catch (const std::invalid_argument&) {

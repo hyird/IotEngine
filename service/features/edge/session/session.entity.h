@@ -6,33 +6,31 @@
 #include <optional>
 #include <string>
 #include <string_view>
+
 #include "service/common/message.h"
 #include "service/common/uuid.h"
 
 namespace service::edge::session_state {
 
-// Redis String service::message::edge::sessionKey 存储 epoch、协议版本与连接所属 Worker；
+// Redis String service::message::edge::sessionKey 存储 epoch 与连接所属 Worker；
 // 有序集合维护过期索引。固定 Hash ORM 无法映射该字符串格式及跨键原子更新，service 使用以下映射。
 inline constexpr std::string_view kDeadlines = "iot:edge:session-deadlines";
 
 struct State final {
     std::uint64_t epoch{};
-    std::uint32_t protocolVersion{};
     std::size_t workerIndex{};
     std::string instanceId;
 };
 
-inline std::string value(std::uint64_t epoch, std::uint32_t protocolVersion,
-                         std::size_t workerIndex,
-                         std::string_view instance) {
-    return std::to_string(epoch) + "|" + std::to_string(protocolVersion) + "|" +
-           std::to_string(workerIndex) + "|" + std::string(instance);
+inline std::string value(std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+    return std::to_string(epoch) + "|" + std::to_string(workerIndex) + "|" + std::string(instance);
 }
 
 template <typename Integer>
 bool parseInteger(std::string_view value, Integer& result) {
-    if (value.empty())
+    if (value.empty()) {
         return false;
+    }
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
     return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size();
 }
@@ -40,30 +38,23 @@ bool parseInteger(std::string_view value, Integer& result) {
 inline std::optional<State> parse(std::string_view state) {
     const auto firstSeparator = state.find('|');
     const auto secondSeparator = firstSeparator == std::string_view::npos
-                                     ? std::string_view::npos
-                                     : state.find('|', firstSeparator + 1);
+        ? std::string_view::npos
+        : state.find('|', firstSeparator + 1);
     if (firstSeparator == std::string_view::npos || firstSeparator == 0 ||
         secondSeparator == std::string_view::npos ||
-        secondSeparator == firstSeparator + 1 || secondSeparator + 1 >= state.size())
+        secondSeparator == firstSeparator + 1 || secondSeparator + 1 >= state.size()) {
         return std::nullopt;
-    const auto thirdSeparator = state.find('|',secondSeparator+1);
-    if (thirdSeparator == std::string_view::npos || thirdSeparator+1 >= state.size())
-        return std::nullopt;
+    }
     State result;
-    result.instanceId = state.substr(thirdSeparator+1);
-    if (!service::common::isUuid(result.instanceId)) return std::nullopt;
-    if (!parseInteger(state.substr(0, firstSeparator), result.epoch) ||
-        !parseInteger(state.substr(firstSeparator + 1,
-                                   secondSeparator - firstSeparator - 1),
-                      result.protocolVersion) ||
-        !parseInteger(state.substr(secondSeparator + 1, thirdSeparator-secondSeparator-1), result.workerIndex))
+    result.instanceId = state.substr(secondSeparator + 1);
+    if (!service::common::isUuid(result.instanceId)) {
         return std::nullopt;
+    }
+    if (!parseInteger(state.substr(0, firstSeparator), result.epoch) ||
+        !parseInteger(state.substr(firstSeparator + 1, secondSeparator - firstSeparator - 1), result.workerIndex)) {
+        return std::nullopt;
+    }
     return result;
-}
-
-inline std::optional<std::uint32_t> protocolVersion(std::string_view state) {
-    const auto parsed = parse(state);
-    return parsed ? std::optional<std::uint32_t>(parsed->protocolVersion) : std::nullopt;
 }
 
 inline std::optional<std::size_t> workerIndex(std::string_view state) {

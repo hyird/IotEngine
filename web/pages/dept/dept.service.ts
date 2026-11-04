@@ -1,9 +1,10 @@
-import { createQueryKeys } from '@/utils/query';
-import { useQuery, type UseQueryOptions } from '@tanstack/react-query';
+import { type UseQueryOptions, useQuery } from '@tanstack/react-query';
 import { useMutationWithMessage, useSaveMutation } from '@/hooks/use_mutation';
 import type { PaginatedResult } from '@/types/pagination';
+import { createQueryKeys } from '@/utils/query';
 import { create, getList, getOptions, remove, update } from './dept.api';
 import type { Dept } from './dept.types';
+
 const deptKeys = createQueryKeys('departments');
 const deptQueryKeys = {
     ...deptKeys,

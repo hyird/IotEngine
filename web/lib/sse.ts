@@ -1,4 +1,4 @@
-import { ServerSentEventDecoder, type ServerSentEvent } from '@/utils/sse';
+import { type ServerSentEvent, ServerSentEventDecoder } from '@/utils/sse';
 
 export async function consumeServerSentEvents(
     stream: ReadableStream<Uint8Array>,

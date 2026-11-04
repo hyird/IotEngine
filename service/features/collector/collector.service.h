@@ -1433,46 +1433,6 @@ class CollectorStateService final {
     }
 
     template <typename Redis>
-    static ruvia::task<void> eraseLegacyRoutes(const Redis& redis, const message::RedisChannelScope& scope, const RuntimeSnapshot& snapshot, std::string_view instanceId) {
-        const auto now = std::to_string(message::utcNowMilliseconds());
-        const auto changes = message::live::channel(scope, message::live::topic::kDeviceState);
-        for (const auto& device : snapshot.devices) {
-            const auto key = service::message::telemetry::runtimeKey(device.id);
-            const auto owner = message::collector::linkOwnerKey(device.linkId);
-            const std::string_view keys[]{ key, owner, changes };
-            const std::string_view args[]{ instanceId, device.linkId, now, device.id };
-            const auto reply = co_await redis.eval(CollectorDeviceRouteRecord::eraseLegacyScript, keys, args);
-            if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-                utils::redis::throwValue("erase legacy device route", reply);
-            }
-        }
-    }
-
-    template <typename Redis>
-    static ruvia::task<void> eraseLegacyLinkSnapshots(const Redis& redis, const RuntimeSnapshot& snapshot, std::string_view instanceId) {
-        for (const auto& link : snapshot.links) {
-            const auto prefix = message::collector::linkRuntimePrefix(link.id);
-            const auto ownerKey = message::collector::linkOwnerKey(link.id);
-            for (const auto& key : co_await utils::redis::keysMatching(redis, prefix + '*')) {
-                const auto separator = key.find_last_of(':');
-                if (separator == std::string::npos || separator <= prefix.size()) {
-                    continue;
-                }
-                const auto instance = std::string_view(key).substr(prefix.size(), separator - prefix.size());
-                if (instance == instanceId) {
-                    continue;
-                }
-                const std::string_view keys[]{ key, ownerKey };
-                const std::string_view args[]{ instanceId, instance };
-                const auto reply = co_await redis.eval(CollectorLinkRecord::eraseLegacyScript, keys, args);
-                if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-                    utils::redis::throwValue("erase legacy link snapshot", reply);
-                }
-            }
-        }
-    }
-
-    template <typename Redis>
     static ruvia::task<void> storeLinkEvent(const Redis& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
         const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
         const auto key =

@@ -132,11 +132,11 @@ RUVIA_MODEL(IoChannelState, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_
 RUVIA_MODEL(IoSnapshot, RUVIA_REQUIRED_FIELD(channels, ruvia::array<IoChannelState>));
 RUVIA_MODEL(IoTaskRequest, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_REQUIRED_FIELD(value, ruvia::bool_value), RUVIA_REQUIRED_FIELD(startBeforeMs, ruvia::int64), RUVIA_REQUIRED_FIELD(session, ruvia::string));
 inline constexpr std::uint32_t kProtocolVersion = 6;
-inline constexpr std::uint32_t kOldestCompatibleProtocolVersion = 2;
+
 inline constexpr std::string_view kDefaultPlatformId{
     "00000000-0000-7000-8000-000000000001"
 };
-inline constexpr std::string_view kDefaultPublicBaseUrl{ "https://i.a-z.xin" };
+
 inline constexpr std::size_t kMaxMessageSize{ 16U * 1024U };
 
 inline std::string authKey(std::string_view imei) {
@@ -1306,15 +1306,6 @@ inline constexpr std::string_view workerStreamTaskName(WorkerStreamTask task) {
     return kWorkerStreamTaskNames.at(static_cast<std::size_t>(task));
 }
 
-inline std::optional<WorkerStreamTask> workerStreamTask(std::string_view name) {
-    for (std::size_t index = 0; index < kWorkerStreamTaskNames.size(); ++index) {
-        if (kWorkerStreamTaskNames[index] == name) {
-            return static_cast<WorkerStreamTask>(index);
-        }
-    }
-    return std::nullopt;
-}
-
 } // namespace service::message
 
 namespace service::message::edge::dispatch {
@@ -1630,7 +1621,7 @@ namespace service::message::terminal {
 // edge-terminal: browser terminal operations relayed by the edge node module.
 RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_OPTIONAL_FIELD(columns, ruvia::int64), RUVIA_OPTIONAL_FIELD(rows, ruvia::int64), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, ruvia::int64), RUVIA_OPTIONAL_FIELD(after, ruvia::int64), RUVIA_OPTIONAL_FIELD(ready, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(closed, ruvia::bool_value));
 
-RUVIA_MODEL(OpenReply, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(protocolVersion, ruvia::int64));
+RUVIA_MODEL(OpenReply, RUVIA_REQUIRED_FIELD(id, ruvia::string));
 
 RUVIA_MODEL(Event, RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(reason, ruvia::string), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, ruvia::int64));
 
@@ -1646,6 +1637,8 @@ namespace service::message::vpn {
 RUVIA_MODEL(RuntimeStatus, RUVIA_REQUIRED_FIELD(platformSupported, ruvia::bool_value), RUVIA_REQUIRED_FIELD(configured, ruvia::bool_value), RUVIA_REQUIRED_FIELD(code, ruvia::string), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(runtimePeerCount, ruvia::int64));
 
 inline constexpr std::string_view kRpcComponent{ "vpn" };
+inline constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
+inline constexpr std::string_view kDefaultNetworkName{ "iot-server" };
 
 // VPN module -> VPN feature operations.
 // queue-edge-config: payload rpc::encodeLinePair(peerId, actorId).

@@ -77,7 +77,7 @@ try {
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect'); socket.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('Hello timeout')), 10000);
-        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, '0.3.44'), field(15, 1)])));
+        socket!.onopen = () => socket!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, '0.3.70'), field(15, 1), field(34, 1)])));
         socket!.onerror = () => reject(Error('Node WebSocket error'));
         socket!.onmessage = event => {
             const message = decode(Buffer.from(event.data as ArrayBuffer));
@@ -87,34 +87,12 @@ try {
             if (message.has(79)) chunks.push(decode(message.get(79) as Buffer));
         };
     });
-    await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'firmwareUpdate'='true'`).length > 0, 'Firmware capability missing');
+    await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'firmwareUpdate'='true' AND capability->>'firmwareStream'='true'`).length > 0, 'Firmware capability missing');
     const miss = await reuse(content); assert.equal(miss.status, 200); assert.equal((await miss.json()).reused, false);
     assert.equal((await fetch(`${apiBase}/v1/edge/${node}/firmware/reuse`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hash(content), sizeBytes: content.length }) })).status, 401);
     await upload(content, 'first.bin');
-    await until(async () => commands.length === 1, 'Legacy upgrade not delivered');
-    const downloadUrl = (commands[0].get(2) as Buffer).toString();
-    assert(downloadUrl.includes('/edge/v1/firmware/') && downloadUrl.includes('?token='));
-    const download = await fetch(downloadUrl); assert.equal(download.status, 200);
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), content);
-    const badToken = new URL(downloadUrl); badToken.searchParams.set('token', 'invalid');
-    assert.equal((await fetch(badToken)).status, 404);
-    const hit = await reuse(content, false); assert.equal(hit.status, 200); assert.equal((await hit.json()).reused, true);
-    await until(async () => commands.length === 2, 'Reused upgrade not delivered');
-    assert.equal(commands[1].get(6) ?? 0n, 0n, 'keepSettings was not retained');
-    await Promise.all([upload(content, 'second-name.bin'), upload(content, 'third-name.bin')]);
-    const stored = await db`SELECT id,storage_path FROM edge_firmware WHERE sha256=${hash(content)}`;
-    assert.equal(stored.length, 1, 'Concurrent upload created duplicate records');
-    assert.equal((await db`SELECT 1 FROM edge_task WHERE node_id=${node} AND request->>'firmware_id'=${stored[0].id}`).length, 4);
-    const directory = path.dirname(stored[0].storage_path);
-    assert(directory.startsWith(path.resolve(fixtureDirectory) + path.sep), 'File test must stay in disposable fixture');
-    assert.equal((await readdir(directory)).filter(file => file.endsWith('.bin')).length, 1, 'Duplicate file remained');
-
-    // 同一固件的 WS 分块读取和偏移续传，使用模拟节点，不刷写真实设备。
-    await db`UPDATE edge_node SET capability=jsonb_set(capability,'{firmwareStream}','true') WHERE id=${node}`;
-    const before = commands.length;
-    assert.equal((await reuse(content)).status, 200);
-    await until(async () => commands.length > before, 'Stream upgrade not delivered');
-    const command = commands.at(-1)!;
+    await until(async () => commands.length === 1, 'Stream upgrade not delivered');
+    const command = commands[0];
     assert.equal((command.get(2) as Buffer | undefined)?.length ?? 0, 0);
     for (const offset of [0, 8192, 16384, 8192]) {
         const count = chunks.length;
@@ -125,6 +103,16 @@ try {
         assert.deepEqual(chunk.get(3), content.subarray(offset, Math.min(offset + 8192, content.length)));
         assert.equal((chunk.get(5) as Buffer | undefined)?.length ?? 0, 0);
     }
+    const hit = await reuse(content, false); assert.equal(hit.status, 200); assert.equal((await hit.json()).reused, true);
+    await until(async () => commands.length === 2, 'Reused upgrade not delivered');
+    assert.equal(commands[1].get(6) ?? 0n, 0n, 'keepSettings was not retained');
+    await Promise.all([upload(content, 'second-name.bin'), upload(content, 'third-name.bin')]);
+    const stored = await db`SELECT id,storage_path FROM edge_firmware WHERE sha256=${hash(content)}`;
+    assert.equal(stored.length, 1, 'Concurrent upload created duplicate records');
+    assert.equal((await db`SELECT 1 FROM edge_task WHERE node_id=${node} AND request->>'firmware_id'=${stored[0].id}`).length, 4);
+    const directory = path.dirname(stored[0].storage_path);
+    assert(directory.startsWith(path.resolve(fixtureDirectory) + path.sep), 'File test must stay in disposable fixture');
+    assert.equal((await readdir(directory)).filter(file => file.endsWith('.bin')).length, 1, 'Duplicate file remained');
 
     // 缺失文件不能命中去重；重新上传后创建可用记录。
     const missing = Buffer.from(`missing-${crypto.randomUUID()}`);
@@ -139,7 +127,7 @@ try {
     await upload(recent, 'recent.bin'); await upload(active, 'active.bin');
     const [recentRecord] = await db`SELECT id,storage_path FROM edge_firmware WHERE sha256=${hash(recent)}`;
     const [activeRecord] = await db`SELECT id,storage_path FROM edge_firmware WHERE sha256=${hash(active)}`;
-    await until(async () => commands.length === 10, 'Firmware commands not delivered');
+    await until(async () => commands.length === 9, 'Firmware commands not delivered');
     socket.close(); socket = undefined;
     await db`UPDATE edge_firmware SET created_at=now()-interval '2 hours' WHERE created_by=${admin}`;
     await db`UPDATE edge_task SET status='succeeded',completed_at=now()-interval '2 hours',updated_at=now()-interval '2 hours' WHERE node_id=${node}`;
@@ -173,8 +161,7 @@ try {
     assert.equal((await db`SELECT 1 FROM edge_firmware WHERE id=${stored[0].id}`).length, 0);
     assert((await db`SELECT 1 FROM edge_task WHERE node_id=${node}`).length > 0, 'Task history was deleted');
     for (const file of [recentRecord.storage_path, activeRecord.storage_path, fresh, unrelated, uploading]) assert(await exists(file), `Protected file removed: ${file}`);
-    assert.equal((await fetch(downloadUrl)).status, 404, 'Expired download token still resolves');
-    console.log('PASS firmware: hash reuse, concurrent dedup, legacy token download, WS resume, missing-file recovery, one-hour retention, active/recent task and upload protection');
+    console.log('PASS firmware: hash reuse, concurrent dedup, WS resume, missing-file recovery, one-hour retention, active/recent task and upload protection');
 } finally {
     socket?.close();
     // 夹具目录与其他固件测试共享；上传恢复只在启动认领后执行一次，不会再替本测试清理遗留文件。

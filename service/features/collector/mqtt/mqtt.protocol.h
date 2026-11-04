@@ -7,6 +7,7 @@
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/mqtt/mqtt.types.h"
 #include "service/utils/json.h"
+#include "service/utils/mqtt.h"
 #include "service/utils/payload.h"
 
 namespace service::collector::mqtt {
@@ -15,51 +16,21 @@ using Bytes = std::vector<std::uint8_t>;
 inline constexpr std::size_t kMaxPacket = 1024 * 1024;
 inline constexpr std::size_t kMaxInflight = 256;
 
-// MQTT 3.1.1 UTF-8 字段不能含 U+0000、代理项或非最短编码。
-inline bool validText(std::string_view text) {
-    if (text.size() > 65535) {
-        return false;
+using service::utils::mqtt::text;
+using service::utils::mqtt::validText;
+using service::utils::mqtt::word;
+
+inline void word(Bytes& bytes, std::uint16_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> 8));
+    bytes.push_back(static_cast<std::uint8_t>(value));
+}
+
+inline void text(Bytes& bytes, std::string_view value) {
+    if (!validText(value)) {
+        throw std::invalid_argument("MQTT UTF-8 字段无效");
     }
-    for (std::size_t i = 0; i < text.size();) {
-        const auto first = static_cast<unsigned char>(text[i++]);
-        std::uint32_t value = first;
-        unsigned continuation = 0;
-        if (first < 0x80) {
-            if (!first) {
-                return false;
-            }
-            continue;
-        }
-        if (first >= 0xc2 && first <= 0xdf) {
-            value &= 0x1f;
-            continuation = 1;
-        } else if (first >= 0xe0 && first <= 0xef) {
-            value &= 0x0f;
-            continuation = 2;
-        } else if (first >= 0xf0 && first <= 0xf4) {
-            value &= 7;
-            continuation = 3;
-        } else {
-            return false;
-        }
-        const auto count = continuation;
-        while (continuation--) {
-            if (i == text.size()) {
-                return false;
-            }
-            const auto next = static_cast<unsigned char>(text[i++]);
-            if ((next & 0xc0) != 0x80) {
-                return false;
-            }
-            value = (value << 6) | (next & 0x3f);
-        }
-        if ((count == 1 && value < 0x80) || (count == 2 && value < 0x800) ||
-            (count == 3 && value < 0x10000) || value > 0x10ffff ||
-            (value >= 0xd800 && value <= 0xdfff)) {
-            return false;
-        }
-    }
-    return true;
+    word(bytes, static_cast<std::uint16_t>(value.size()));
+    bytes.insert(bytes.end(), value.begin(), value.end());
 }
 
 inline std::string deviceTopic(std::string_view input, const ruvia::json_value& properties, bool filter = false, bool controlPoints = false) {
@@ -79,36 +50,17 @@ inline std::string deviceTopic(std::string_view input, const ruvia::json_value& 
     return topic;
 }
 
-inline void word(Bytes& bytes, std::uint16_t value) {
-    bytes.push_back(static_cast<std::uint8_t>(value >> 8));
-    bytes.push_back(static_cast<std::uint8_t>(value));
-}
-
-inline void text(Bytes& bytes, std::string_view value) {
-    if (!validText(value)) {
-        throw std::invalid_argument("invalid MQTT UTF-8 string");
-    }
-    word(bytes, static_cast<std::uint16_t>(value.size()));
-    bytes.insert(bytes.end(), value.begin(), value.end());
+inline Bytes packet(std::uint8_t header, std::string_view body) {
+    const auto encoded = service::utils::mqtt::packet(header, body);
+    return { encoded.begin(), encoded.end() };
 }
 
 inline Bytes packet(std::uint8_t header, const Bytes& body) {
-    if (body.size() > kMaxPacket) {
-        throw std::invalid_argument("MQTT packet exceeds 1 MiB limit");
-    }
-    Bytes result{ header };
-    auto length = body.size();
-    do {
-        auto digit = static_cast<std::uint8_t>(length % 128);
-        length /= 128;
-        result.push_back(digit | (length ? 0x80 : 0));
-    } while (length);
-    result.insert(result.end(), body.begin(), body.end());
-    return result;
+    return packet(header, std::string_view(reinterpret_cast<const char*>(body.data()), body.size()));
 }
 
 inline Bytes acknowledgement(std::uint8_t header, std::uint16_t id) {
-    Bytes body;
+    std::string body;
     word(body, id);
     return packet(header, body);
 }
@@ -299,7 +251,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     }
 
     std::vector<ProtocolAction> connected() override {
-        Bytes body;
+        std::string body;
         text(body, "MQTT");
         body.push_back(4);
         const auto& username = connection_.get<"username">();
@@ -308,7 +260,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             throw std::invalid_argument("MQTT password requires a username");
         }
         const bool user = username && !username->view().empty(), pass = password && !password->view().empty();
-        body.push_back(2 | (user ? 128 : 0) | (pass ? 64 : 0)); // Clean Session，重连后重新订阅。
+        body.push_back(static_cast<char>(2 | (user ? 128 : 0) | (pass ? 64 : 0))); // Clean Session，重连后重新订阅。
         word(body, static_cast<std::uint16_t>(keepAlive_));
         text(body, connection_.get<"clientId">().view());
         if (user) {
@@ -319,7 +271,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 throw std::invalid_argument("MQTT password too long");
             }
             word(body, static_cast<std::uint16_t>(password->view().size()));
-            body.insert(body.end(), password->view().begin(), password->view().end());
+            body.append(password->view());
         }
         return { send(packet(0x10, body)), timer(kHandshake, 10000) };
     }
@@ -328,11 +280,6 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         if (closed_) {
             return {};
         }
-        // Redis 消费重试不能再次推进状态机；重放同一批动作并保留遥测幂等 ID。
-        if (!input.messageId.empty() && cachedInputId_ == input.messageId) {
-            return cachedActions_;
-        }
-        cachedInputId_ = input.messageId;
         publishedAcks_.clear();
         std::vector<ProtocolAction> actions;
         try {
@@ -379,7 +326,6 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             actions.insert(actions.end(), failure.begin(), failure.end());
             actions.push_back({ .kind = ProtocolActionKind::Close, .connectionId = connectionId_, .reason = "mqtt_protocol_error: " + std::string(error.what()) });
         }
-        cachedActions_ = actions;
         return actions;
     }
 
@@ -532,7 +478,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 payload.resize(subscription->recordLength, '\0');
             }
             const auto id = nextId();
-            Bytes body;
+            std::string body;
             std::string topic = subscription->commandTopic;
             if (selected) {
                 bool first = true;
@@ -555,7 +501,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             }
             text(body, topic);
             word(body, id);
-            body.insert(body.end(), payload.begin(), payload.end());
+            body.append(payload);
             const auto qos = std::max<std::uint8_t>(1, subscription->qos);
             auto publication = send(packet(0x30 | (qos << 1), body));
             Outbound pending{ request.id, request.deviceId, qos, false };
@@ -805,11 +751,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 actions.push_back(cancel(kHandshake));
             } else {
                 subscribeId_ = nextId();
-                Bytes bytes;
+                std::string bytes;
                 word(bytes, subscribeId_);
                 for (const auto& [topic, qos] : topics_) {
                     text(bytes, topic);
-                    bytes.push_back(qos);
+                    bytes.push_back(static_cast<char>(qos));
                 }
                 actions.push_back(send(packet(0x82, bytes)));
             }
@@ -1038,8 +984,6 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     std::map<std::uint16_t, Inbound> inbound_;
     std::map<std::uint16_t, Outbound> outbound_;
     std::map<std::uint64_t, std::uint16_t> publications_;
-    std::string cachedInputId_;
-    std::vector<ProtocolAction> cachedActions_;
     std::map<std::uint64_t, std::vector<ProtocolAction>> publishedAcks_;
     std::uint16_t packetId_ = 0, subscribeId_ = 0;
     std::uint64_t publicationId_ = 0;

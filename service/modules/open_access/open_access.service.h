@@ -92,38 +92,10 @@ class AccessService final {
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("scoped_device");
         service::device::DeviceAccessService::addScopedDevicesCtes(queryBuilder, query, actor);
         const auto params = query.column(service::device::entities::DeviceEntity::column_name<"protocol_params">());
-        const auto key = db::text(query, "remote_control");
-        const auto hasKey = query.binary(params, ruvia::db_binary_operator::json_has_key, key);
-        const auto type = query.call(
-            "jsonb_typeof",
-            { db::jsonValue(query, params, "remote_control") }
-        );
-        const auto remoteText = db::jsonText(
-            query,
-            params,
-            "remote_control"
-        );
-        const auto booleanRemote = query.binary(remoteText, ruvia::db_binary_operator::equal, query.value("true"));
-        const auto stringRemote = query.binary(
-            query.call("lower", { query.call("btrim", { remoteText }) }),
-            ruvia::db_binary_operator::equal,
-            query.value("true")
-        );
-        const auto safeRemote = query.case_when(
-            { { query.unary(ruvia::db_unary_operator::is_null, params),
-                db::boolean(query, true) },
-              { query.unary(ruvia::db_unary_operator::not_value, hasKey),
-                db::boolean(query, true) },
-              { query.binary(type, ruvia::db_binary_operator::equal, query.value("boolean")),
-                booleanRemote },
-              { query.binary(type, ruvia::db_binary_operator::equal, query.value("string")),
-                stringRemote } },
-            db::boolean(query, false)
-        );
         const auto canCommand = query.binary(
             query.binary(query.column("access_rank"), ruvia::db_binary_operator::greater_equal, db::integer(query, 2)),
             ruvia::db_binary_operator::and_value,
-            safeRemote
+            service::device::DeviceAccessService::remoteControlEnabled(query, params)
         );
         const auto item = query.call(
             "jsonb_build_object",

@@ -99,9 +99,9 @@ ruvia::task<void> verifyReadLease(const ruvia::redis_handle& redis, const ruvia:
     constexpr std::string_view device = "read-lease-device";
     const auto runtime = service::message::telemetry::runtimeKey(device);
     const auto route = service::message::collector::connectionKey(device);
-    (void)co_await command(redis, { "HSET", runtime, "connection_id", "legacy-connection", "instance_id", "retired-instance", "worker_id", "0", "last_report_at_ms", "1700000000123" });
+    (void)co_await command(redis, { "HSET", runtime, "last_report_at_ms", "1700000000123" });
     auto state = co_await readConnection(redis, device);
-    require(state.first.empty() && state.second == "1700000000123", "legacy permanent connection made an expired device connected or lost its report");
+    require(state.first.empty() && state.second == "1700000000123", "unconnected device reported a connection or lost its report");
     (void)co_await command(redis, { "HSET", runtime, "state", "offline", "state_reason", "data_stale" });
     {
         const std::string_view keys[]{ runtime, route };
@@ -157,7 +157,8 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_handle& redis) {
     auto subscription = redis.subscription();
     co_await subscribe(subscription, channel);
     (void)co_await command(redis, { "SET", owner, instance, "PX", "60000" });
-    (void)co_await command(redis, { "HSET", runtime, "worker_id", "7", "instance_id", "retired-instance", "connection_id", "retired-connection", "link_id", link, "last_report_at_ms", "1700000000456", "online_until_ms", "1700001000456", "state", "online" });
+    (void)co_await command(redis, { "HSET", route, "worker_id", "7", "instance_id", "retired-instance", "connection_id", "retired-connection", "link_id", link });
+    (void)co_await command(redis, { "HSET", runtime, "last_report_at_ms", "1700000000456", "online_until_ms", "1700001000456", "state", "online" });
     (void)co_await command(redis, { "HSET", latest, "pressure", "{\"value\":42}", "_state", "retained-telemetry-state" });
     service::collector::ProtocolAction action;
     action.deviceId = device;
@@ -169,7 +170,7 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_handle& redis) {
     require((co_await readConnection(redis, device)).first == "connection-a", "bound connection is not visible");
     const auto ttl = integer(co_await command(redis, { "PTTL", route }));
     require(ttl > 0 && ttl <= service::message::collector::kConnectionTtlMilliseconds, "connection route did not receive its bounded lease");
-    require((co_await field(redis, runtime, "connection_id")).empty() && (co_await field(redis, runtime, "last_report_at_ms")) == "1700000000456" && (co_await field(redis, latest, "pressure")) == "{\"value\":42}", "binding retained legacy route identity or lost telemetry");
+    require((co_await field(redis, runtime, "last_report_at_ms")) == "1700000000456" && (co_await field(redis, latest, "pressure")) == "{\"value\":42}", "binding lost telemetry");
     (void)co_await command(redis, { "PEXPIRE", route, "500" });
     require(co_await CollectorStateService::renewRoute(redis, device, "connection-a", 11, 3, "worker-a", kInstanceId), "current connection could not renew its lease");
     require(integer(co_await command(redis, { "PTTL", route })) > 10000, "successful renewal did not restore the route TTL");
@@ -217,43 +218,6 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_handle& redis) {
     co_await expectQuiet(redis, subscription, channel);
     require(!(co_await CollectorStateService::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "disconnected connection was revived by renewal");
     require((co_await field(redis, runtime, "last_report_at_ms")) == "1700000000456" && (co_await field(redis, latest, "pressure")) == "{\"value\":42}" && (co_await field(redis, latest, "_state")) == "retained-telemetry-state", "disconnect altered the latest telemetry");
-}
-
-ruvia::task<void> verifyLegacyCleanup(const ruvia::redis_handle& redis) {
-    constexpr std::string_view device = "legacy-cleanup-device";
-    constexpr std::string_view link = "legacy-cleanup-link";
-    const auto runtime = service::message::telemetry::runtimeKey(device);
-    const auto latest = service::message::telemetry::latestKey(device);
-    const auto owner = service::message::collector::linkOwnerKey(link);
-    const auto channel = service::message::live::channel(kChannels, service::message::live::topic::kDeviceState);
-    auto subscription = redis.subscription();
-    co_await subscribe(subscription, channel);
-    service::collector::RuntimeSnapshot snapshot;
-    service::collector::DeviceDefinition definition;
-    definition.id = device;
-    definition.linkId = link;
-    snapshot.devices.push_back(definition);
-    (void)co_await command(redis, { "HSET", runtime, "connection_id", "legacy", "instance_id", "old-process", "worker_id", "0", "worker_instance_id", "old-worker", "session_epoch", "3", "link_id", link, "last_report_at_ms", "1700000000789", "online_until_ms", "1700001000789", "state", "online" });
-    (void)co_await command(redis, { "HSET", latest, "temperature", "{\"value\":21}" });
-    (void)co_await command(redis, { "SET", owner, "healthy-remote", "PX", "60000" });
-    co_await CollectorStateService::eraseLegacyRoutes(redis, kChannels, snapshot, kInstanceId);
-    require((co_await field(redis, runtime, "connection_id")) == "legacy", "another healthy process had its legacy identity erased");
-    co_await expectQuiet(redis, subscription, channel);
-    (void)co_await command(redis, { "SET", owner, kInstanceId, "PX", "60000" });
-    (void)co_await command(redis, { "HSET", runtime, "link_id", "different-link" });
-    co_await CollectorStateService::eraseLegacyRoutes(redis, kChannels, snapshot, kInstanceId);
-    require((co_await field(redis, runtime, "connection_id")) == "legacy", "legacy cleanup erased a route assigned to a different link");
-    co_await expectQuiet(redis, subscription, channel);
-    (void)co_await command(redis, { "HSET", runtime, "link_id", link });
-    co_await CollectorStateService::eraseLegacyRoutes(redis, kChannels, snapshot, kInstanceId);
-    co_await expectMessage(subscription, channel, device);
-    for (const auto identity : { "instance_id", "worker_id", "worker_instance_id", "connection_id", "session_epoch", "link_id" }) {
-        require((co_await field(redis, runtime, identity)).empty(), "retired legacy identity remained permanent");
-    }
-    require((co_await field(redis, runtime, "last_report_at_ms")) == "1700000000789" && (co_await field(redis, runtime, "online_until_ms")) == "1700001000789" && (co_await field(redis, runtime, "state")) == "online" && (co_await field(redis, latest, "temperature")) == "{\"value\":21}", "legacy cleanup removed retained telemetry");
-    co_await expectQuiet(redis, subscription, channel);
-    co_await CollectorStateService::eraseLegacyRoutes(redis, kChannels, snapshot, kInstanceId);
-    co_await expectQuiet(redis, subscription, channel);
 }
 
 ruvia::task<void> expireOnWorker(ruvia::event_loop loop, std::uint16_t port) {
@@ -684,7 +648,6 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop loop, std::uint16_t port) {
             co_await verifyDatabaseNotifications(loop, configuration, redis);
             co_await verifyReadLease(redis, worker);
             co_await verifyRouteIdentity(redis);
-            co_await verifyLegacyCleanup(redis);
             co_await verifyOwnershipDeadlines(redis, worker);
             co_await verifyExpiryAndSnapshots(redis, worker, port);
         } catch (...) {

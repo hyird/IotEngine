@@ -32,7 +32,6 @@ async function migrate(enabled: boolean, chunkHours: number, expectSuccess = tru
         DB_DATABASE: url.pathname.slice(1),
         GB28181_ENABLED: 'false',
         VPN_HUB_ENABLED: 'false',
-        EDGE_PUBLIC_BASE_URL: 'http://127.0.0.1:1',
         EDGE_PLATFORM_ID: '00000000-0000-7000-8000-000000000001',
         PACKET_LOG_DIRECTORY: join(fixtureDirectory, 'logs'),
         DEVICE_DATA_COMPRESSION_POLICY_ENABLED: String(enabled),

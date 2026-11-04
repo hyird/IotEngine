@@ -31,7 +31,6 @@ const settings = {
     COLLECTOR_WORKERS: '1',
     GB28181_ENABLED: 'false',
     VPN_HUB_ENABLED: 'false',
-    EDGE_PUBLIC_BASE_URL: apiBase,
     EDGE_PLATFORM_ID: '00000000-0000-7000-8000-000000000001',
     PACKET_LOG_DIRECTORY: join(fixtureDirectory, 'logs'),
 };

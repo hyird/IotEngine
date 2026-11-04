@@ -1,8 +1,6 @@
 #pragma once
 
-#include <algorithm>
-#include <chrono>
-#include <exception>
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string>
@@ -11,8 +9,6 @@
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
-#include "service/features/edge/session/session.service.h"
-#include "service/utils/number.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
 
@@ -82,33 +78,6 @@ ruvia::task<void> relayConfiguration(Context& context, std::string_view entryId,
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("relay collector configuration", reply);
     }
-}
-
-// Session deadlines can only be inserted at now + 930s. After atomically
-// expiring due sessions it is safe to sleep to the earliest remaining deadline,
-// capped by that lease duration, without periodic scans.
-template <typename Redis>
-ruvia::task<std::chrono::milliseconds> expireDueSessions(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    constexpr std::chrono::milliseconds lifetime{ 930000 };
-    co_await service::edge::session_state::expireSessions(redis, scope);
-    const auto deadline = co_await service::edge::session_state::nextDeadline(redis);
-    if (!deadline) {
-        co_return lifetime;
-    }
-    const std::string_view args[]{ "TIME" };
-    const auto clock = co_await redis.command(args);
-    if (clock.kind() != ruvia::redis_value::kind_type::array || clock.array().size() != 2 ||
-        clock.array()[0].kind() != ruvia::redis_value::kind_type::string ||
-        clock.array()[1].kind() != ruvia::redis_value::kind_type::string) {
-        service::utils::redis::throwValue("read Redis clock", clock);
-    }
-    const auto seconds = service::utils::parseInt64(std::optional<std::string_view>{ clock.array()[0].string() });
-    const auto microseconds = service::utils::parseInt64(std::optional<std::string_view>{ clock.array()[1].string() });
-    if (!seconds || !microseconds) {
-        throw std::runtime_error("invalid Redis clock");
-    }
-    const auto now = *seconds * 1000 + *microseconds / 1000;
-    co_return std::chrono::milliseconds(std::clamp<std::int64_t>(*deadline - now, 0, lifetime.count()));
 }
 
 } // namespace service::live

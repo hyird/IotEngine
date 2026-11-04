@@ -2182,9 +2182,9 @@ export function EdgeNodePage() {
                                                             title={
                                                                 detail.capability.networkConfig &&
                                                                 detail.capability
-                                                                    .networkConfigVersion >= 2
+                                                                    .networkConfigVersion >= 3
                                                                     ? '集中编辑并原子下发网络配置'
-                                                                    : `节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.0`
+                                                                    : `节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70`
                                                             }
                                                         >
                                                             <span>
@@ -2195,7 +2195,7 @@ export function EdgeNodePage() {
                                                                             .networkConfig ||
                                                                         detail.capability
                                                                             .networkConfigVersion <
-                                                                            2
+                                                                            3
                                                                     }
                                                                     onClick={() =>
                                                                         void showNetworkManager(
@@ -2467,7 +2467,7 @@ export function EdgeNodePage() {
                                         <Empty description="节点当前离线，无法读取运行事件" />
                                     ) : !detail.capability.logs ? (
                                         <Empty
-                                            description={`节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级后查看运行事件`}
+                                            description={`节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70 后查看运行事件`}
                                         />
                                     ) : (
                                         <>
@@ -2481,7 +2481,7 @@ export function EdgeNodePage() {
                                                     <Select<Edge.LogSetting>
                                                         className="w-[140px]"
                                                         placeholder="日志级别"
-                                                        title="新固件默认 SILENT；其他级别开启后 5 分钟自动恢复，再次设置重新计时。旧固件需升级后支持。"
+                                                        title="默认 SILENT；其他级别开启后 5 分钟自动恢复，再次设置重新计时。"
                                                         value={nodeLogLevel}
                                                         loading={logLevelControl.isPending}
                                                         disabled={!canConfig}

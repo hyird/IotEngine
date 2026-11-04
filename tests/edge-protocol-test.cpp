@@ -223,8 +223,10 @@ void testEnvelopeRoundTrip() {
 
 void testCompatibleProtocolVersionContract() {
     service::common::UuidV7State uuidState;
-    require(service::edge::protocol::supportsProtocolVersion(2) && service::edge::protocol::supportsProtocolVersion(3) && service::edge::protocol::supportsProtocolVersion(4) && service::edge::protocol::supportsProtocolVersion(5) && service::edge::protocol::supportsProtocolVersion(6), "supported edgenode protocol range changed");
-    require(!service::edge::protocol::supportsProtocolVersion(1) && !service::edge::protocol::supportsProtocolVersion(7), "unsupported protocol version was accepted");
+    require(service::edge::protocol::supportsProtocolVersion(6), "supported edgenode protocol version changed");
+    for (const auto version : { 1u, 2u, 3u, 4u, 5u, 7u }) {
+        require(!service::edge::protocol::supportsProtocolVersion(version), "unsupported protocol version was accepted");
+    }
     require(service::message::edge::kProtocolVersion == 6, "firmware streaming did not advance the wire protocol");
 
     auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
@@ -246,9 +248,6 @@ void testCompatibleProtocolVersionContract() {
     sampledAck->set_database_time_ms(1700000000123);
     service::edge::pb::Envelope sampledDecoded;
     require(service::edge::protocol::decode(service::edge::protocol::encode(decoded), sampledDecoded) && sampledDecoded.heartbeat_ack().has_nonce() && sampledDecoded.heartbeat_ack().nonce() == 123456789 && sampledDecoded.heartbeat_ack().has_database_time_ms() && sampledDecoded.heartbeat_ack().database_time_ms() == 1700000000123, "correlated PostgreSQL time sample did not survive wire serialization");
-
-    service::edge::protocol::bindSession(envelope, platform, node, 43, 8, 3);
-    require(envelope.protocol_version() == 3 && envelope.session_epoch() == 43 && envelope.sequence() == 8, "legacy session binding did not preserve the negotiated protocol");
 }
 
 void testTerminalOpenedContract() {
@@ -309,40 +308,6 @@ void testVpnConfigContract() {
     service::edge::pb::Envelope decoded;
     require(service::edge::protocol::decode(wire, decoded), "VPN config request was not decoded");
     require(decoded.payload_case() == service::edge::pb::Envelope::kVpnConfigRequest && decoded.vpn_config_request().config_version() == 7 && decoded.vpn_config_request().enabled() && decoded.vpn_config_request().routes_size() == 1 && decoded.vpn_config_request().routes(0).virtual_cidr() == "172.31.10.0/24", "VPN config request changed during round trip");
-}
-
-void testLegacyEdgenodeContract() {
-    service::common::UuidV7State uuidState;
-    constexpr std::uint32_t legacyVersion = 3;
-    const std::string nodeId = "00000000-0000-7000-8000-000000000002";
-    const std::string platform(16, '\x01');
-    const std::string node(16, '\x02');
-    const std::string terminalId(16, '\x05');
-
-    auto helloAck = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, nodeId, 77, 1, legacyVersion);
-    auto* negotiated = helloAck.mutable_hello_ack();
-    negotiated->set_assigned_node_id(node);
-    negotiated->set_session_epoch(77);
-    negotiated->set_negotiated_protocol_version(legacyVersion);
-    service::edge::protocol::bindSession(helloAck, platform, node, 77, 1, legacyVersion);
-    auto wire = service::edge::protocol::encode(helloAck);
-    service::edge::pb::Envelope decoded;
-    require(service::edge::protocol::decode(wire, decoded) && decoded.protocol_version() == legacyVersion && decoded.hello_ack().negotiated_protocol_version() == legacyVersion, "legacy hello negotiation did not round trip");
-
-    auto open = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, nodeId, 77, 2, legacyVersion);
-    auto* terminalOpen = open.mutable_terminal_open();
-    terminalOpen->set_terminal_id(terminalId);
-    terminalOpen->set_ticket("legacy-browser-ticket");
-    terminalOpen->set_columns(120);
-    terminalOpen->set_rows(30);
-    wire = service::edge::protocol::encode(open);
-    require(service::edge::protocol::decode(wire, decoded) && decoded.protocol_version() == legacyVersion && decoded.terminal_open().ticket().size() >= 16, "legacy terminal ticket contract was not preserved");
-
-    auto data = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, nodeId, 77, 3, legacyVersion);
-    data.mutable_terminal_data()->set_terminal_id(terminalId);
-    data.mutable_terminal_data()->set_data("legacy input");
-    wire = service::edge::protocol::encode(data);
-    require(service::edge::protocol::decode(wire, decoded) && decoded.terminal_data().sequence() == 0, "legacy unsequenced terminal data contract changed");
 }
 
 void testTelemetryRawFrameArray() {
@@ -456,20 +421,18 @@ void testWebTerminalProtobuf() {
 void testLegacyDebugAcquisitionIdentity() {
     service::edge::pb::RawPacket packet;
     packet.set_packet_id(std::string(16, '\x03'));
-    const auto legacy = service::edge::protocol::debugAcquisitionId("node-a", packet);
-    require(legacy.starts_with("legacy:node-a:"), "legacy debug packet has no fallback identity");
-    require(legacy == service::edge::protocol::debugAcquisitionId("node-a", packet), "legacy replay changed debug identity");
-    require(legacy != service::edge::protocol::debugAcquisitionId("node-b", packet), "legacy packets from different nodes collided");
+    for (const auto invalidAcquisitionId : { std::string_view{}, std::string_view{ "malformed" } }) {
+        packet.set_acquisition_id(std::string(invalidAcquisitionId));
+        bool rejected = false;
+        try {
+            (void)service::edge::protocol::debugAcquisitionId("node-a", packet);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "missing or malformed debug acquisition ID was accepted");
+    }
     packet.set_acquisition_id(std::string(16, '\x04'));
     require(service::edge::protocol::debugAcquisitionId("node-a", packet) == service::common::uuidText(packet.acquisition_id()), "current firmware acquisition identity changed");
-    packet.set_acquisition_id("malformed");
-    bool rejected = false;
-    try {
-        (void)service::edge::protocol::debugAcquisitionId("node-a", packet);
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    require(rejected, "malformed nonempty acquisition ID was accepted as legacy");
 }
 
 void testCommandResultProjectionState() {
@@ -539,7 +502,6 @@ int main() {
     testTerminalOpenedContract();
     testTerminalFlowControlContract();
     testVpnConfigContract();
-    testLegacyEdgenodeContract();
     testTelemetryRawFrameArray();
     testPlatformIdConfiguration();
     testSessionPlatformIdentityIsInternal();

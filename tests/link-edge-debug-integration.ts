@@ -173,13 +173,13 @@ try {
     await subscription.expectQuiet(16000);
     assert.equal(Number(await redis.send('EXISTS', [`iot:debug:lease:link:${link}`])), 0,
         'SSE comment heartbeat recreated an expired debug lease');
-    const renameCount = Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='link'`)[0].n);
+    const renameCount = Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`)[0].n);
     const renamed = nextLinkRow(subscription, link);
     await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).name, `${tag}_renamed · Modbus`);
-    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='link'`)[0].n), renameCount + 1);
+    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`)[0].n), renameCount + 1);
     await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
-    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='link'`)[0].n), renameCount + 1);
+    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`)[0].n), renameCount + 1);
     await subscription.expectQuiet(750);
     await subscription.close();
     assert.equal((await db`SELECT name FROM link WHERE id=${link}`)[0].name, hiddenName, 'display rename changed persisted link identity');

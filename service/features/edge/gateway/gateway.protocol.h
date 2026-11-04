@@ -1,8 +1,6 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -31,7 +29,6 @@ class GatewayProtocol final {
         std::string nodeId;
         std::array<std::uint8_t, 16> nodeBytes{};
         std::array<std::uint8_t, 16> platformBytes{};
-        std::uint32_t protocolVersion{ service::message::edge::kProtocolVersion };
         std::size_t workerIndex{};
         std::uint64_t epoch{};
         std::uint64_t inboundSequence{};
@@ -42,26 +39,20 @@ class GatewayProtocol final {
         std::size_t nextTelemetryReceipt{};
         gateway::FirmwareTransfer firmwareTransfer;
         bool capabilitySeen{};
-        bool sparseHeartbeat{};
-        bool statusReporting{};
-        bool supportsCommandStartBefore{};
-        std::chrono::steady_clock::time_point lastInbound{};
     };
 
-    static Session makeSession(std::string nodeId, std::uint32_t protocolVersion, std::string_view platformId, std::size_t workerIndex, std::uint64_t epoch, std::chrono::steady_clock::time_point now) {
+    static Session makeSession(std::string nodeId, std::string_view platformId, std::size_t workerIndex, std::uint64_t epoch) {
         Session result;
         result.nodeId = std::move(nodeId);
-        result.protocolVersion = protocolVersion;
         result.workerIndex = workerIndex;
         service::common::uuidBytes(result.nodeId, result.nodeBytes.data());
         std::memcpy(result.platformBytes.data(), platformId.data(), result.platformBytes.size());
         result.epoch = epoch;
-        result.lastInbound = now;
         return result;
     }
 
     static bool validInbound(const pb::Envelope& input, const Session& session) {
-        if (input.protocol_version() != session.protocolVersion ||
+        if (input.protocol_version() != service::message::edge::kProtocolVersion ||
             input.node_id().size() != 16 || input.platform_id().size() != 16 ||
             input.session_epoch() != session.epoch ||
             input.sequence() <= session.inboundSequence ||
@@ -69,8 +60,7 @@ class GatewayProtocol final {
             input.platform_id() != protocol::bytes(session.platformBytes.data(), 16)) {
             return false;
         }
-        return !session.supportsCommandStartBefore ||
-            input.payload_case() != pb::Envelope::kHeartbeat ||
+        return input.payload_case() != pb::Envelope::kHeartbeat ||
             (input.heartbeat().has_nonce() && input.heartbeat().nonce() != 0);
     }
 
@@ -132,14 +122,12 @@ class GatewayProtocol final {
         return envelope;
     }
 
-    static Session approveSession(const Session& pending, std::string nodeId, std::uint64_t epoch, std::chrono::steady_clock::time_point now) {
+    static Session approveSession(const Session& pending, std::string nodeId, std::uint64_t epoch) {
         return makeSession(
             std::move(nodeId),
-            pending.protocolVersion,
             std::string_view(reinterpret_cast<const char*>(pending.platformBytes.data()), pending.platformBytes.size()),
             pending.workerIndex,
-            epoch,
-            now
+            epoch
         );
     }
 
@@ -149,8 +137,7 @@ class GatewayProtocol final {
             protocol::bytes(session.platformBytes.data(), session.platformBytes.size()),
             protocol::bytes(session.nodeBytes.data(), session.nodeBytes.size()),
             session.epoch,
-            ++session.outboundSequence,
-            session.protocolVersion
+            ++session.outboundSequence
         );
     }
 
@@ -158,8 +145,8 @@ class GatewayProtocol final {
         return protocol::decode(wire, input) && validHello(input);
     }
 
-    static bool decodePendingHeartbeat(std::string_view wire, pb::Envelope& input, const Session& session, bool supportsCommandStartBefore) {
-        return protocol::decode(wire, input) && validPendingHeartbeat(input, session, supportsCommandStartBefore);
+    static bool decodePendingHeartbeat(std::string_view wire, pb::Envelope& input, const Session& session) {
+        return protocol::decode(wire, input) && validPendingHeartbeat(input, session);
     }
 
     static bool decodeInbound(std::string_view wire, pb::Envelope& input, const Session& session) {
@@ -173,10 +160,10 @@ class GatewayProtocol final {
             protocol::validImei(input.hello().imei());
     }
 
-    static bool validPendingHeartbeat(const pb::Envelope& input, const Session& session, bool supportsCommandStartBefore) {
-        return input.protocol_version() == session.protocolVersion &&
+    static bool validPendingHeartbeat(const pb::Envelope& input, const Session& session) {
+        return input.protocol_version() == service::message::edge::kProtocolVersion &&
             input.payload_case() == pb::Envelope::kHeartbeat &&
-            (!supportsCommandStartBefore || (input.heartbeat().has_nonce() && input.heartbeat().nonce() != 0)) &&
+            input.heartbeat().has_nonce() && input.heartbeat().nonce() != 0 &&
             input.node_id().empty() && input.session_epoch() == 0 &&
             input.sequence() > session.inboundSequence &&
             input.platform_id() == protocol::bytes(session.platformBytes.data(), session.platformBytes.size());
@@ -188,7 +175,7 @@ class GatewayProtocol final {
             envelope.set_message_id(protocol::bytes(messageBytes, sizeof(messageBytes)));
         }
         envelope.set_created_at_ms(now);
-        envelope.set_protocol_version(session.protocolVersion);
+        envelope.set_protocol_version(service::message::edge::kProtocolVersion);
         envelope.set_session_epoch(session.epoch);
         envelope.set_sequence(++session.outboundSequence);
         envelope.set_platform_id(protocol::bytes(session.platformBytes.data(), session.platformBytes.size()));
@@ -207,21 +194,13 @@ class GatewayProtocol final {
         auto* ack = reply.mutable_hello_ack();
         ack->set_assigned_node_id(protocol::bytes(session.nodeBytes.data(), session.nodeBytes.size()));
         ack->set_session_epoch(session.epoch);
-        ack->set_negotiated_protocol_version(session.protocolVersion);
+        ack->set_negotiated_protocol_version(service::message::edge::kProtocolVersion);
         ack->set_raw_telemetry(input.hello().supports_raw_telemetry());
         ack->set_external_io(input.hello().supports_external_io() && input.hello().supports_external_io_milliamps() && input.hello().supports_raw_telemetry());
         ack->set_node_io(ack->external_io() && input.hello().supports_node_io());
-        // Keep the deployed wire field, including old firmware's 300s cadence.
-        ack->set_heartbeat_interval_sec(session.statusReporting ? 900 : 300);
+        ack->set_heartbeat_interval_sec(900);
         ack->set_max_message_size(static_cast<std::uint32_t>(service::message::edge::kMaxMessageSize));
         ack->set_platform_time_ms(now);
-    }
-
-    static bool needsLegacyStatus(const Session& session, const pb::Envelope& input, bool freshTelemetry) {
-        return input.has_telemetry_batch() && !session.sparseHeartbeat && freshTelemetry &&
-            std::any_of(input.telemetry_batch().records().begin(), input.telemetry_batch().records().end(), [](const auto& record) {
-                   return !record.has_device_status() && !record.derived_update();
-               });
     }
 
     // Builds only the protocol payload. The driver stamps headers after this

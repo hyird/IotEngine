@@ -257,8 +257,7 @@ class TelemetryValues final {
 };
 
 inline constexpr bool supportsProtocolVersion(std::uint32_t version) noexcept {
-    return version >= service::message::edge::kOldestCompatibleProtocolVersion &&
-        version <= service::message::edge::kProtocolVersion;
+    return version == service::message::edge::kProtocolVersion;
 }
 
 inline constexpr bool terminalCommandResultState(pb::CommandState state) noexcept {
@@ -350,14 +349,10 @@ inline bool validSessionPlatformId(std::string_view value) noexcept {
     return false;
 }
 
-// 0.3.44/0.3.45 do not report acquisition identities. Keep each original packet
-// independently identifiable without inventing collection-round boundaries.
 inline std::string debugAcquisitionId(std::string_view nodeId, const pb::RawPacket& packet) {
+    (void)nodeId;
     if (packet.packet_id().size() != 16) {
         throw std::invalid_argument("debug packet ID is required");
-    }
-    if (packet.acquisition_id().empty()) {
-        return "legacy:" + std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id());
     }
     if (packet.acquisition_id().size() != 16) {
         throw std::invalid_argument("invalid debug acquisition ID");
@@ -452,8 +447,7 @@ inline bool fitsNanopbLimits(const google::protobuf::Message& message) {
                 if (limit >= 0 && value.size() > static_cast<std::size_t>(limit)) {
                     return false;
                 }
-            } else if (field->cpp_type() ==
-                       google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
+            } else if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
                 const auto& value =
                     field->is_repeated() ? reflection->GetRepeatedMessage(message, field, index)
                                          : reflection->GetMessage(message, field);
@@ -466,9 +460,9 @@ inline bool fitsNanopbLimits(const google::protobuf::Message& message) {
     return true;
 }
 
-inline pb::Envelope outbound(std::string_view messageId, std::int64_t createdAtMs, std::string_view platformId, std::string_view nodeId, std::uint64_t epoch = 0, std::uint64_t sequence = 0, std::uint32_t protocolVersion = service::message::edge::kProtocolVersion) {
+inline pb::Envelope outbound(std::string_view messageId, std::int64_t createdAtMs, std::string_view platformId, std::string_view nodeId, std::uint64_t epoch = 0, std::uint64_t sequence = 0) {
     pb::Envelope result;
-    result.set_protocol_version(protocolVersion);
+    result.set_protocol_version(service::message::edge::kProtocolVersion);
     result.set_session_epoch(epoch);
     result.set_sequence(sequence);
     result.set_created_at_ms(createdAtMs);
@@ -487,8 +481,8 @@ inline pb::Envelope outbound(std::string_view messageId, std::int64_t createdAtM
     return result;
 }
 
-inline void bindSession(pb::Envelope& envelope, std::string_view platformBytes, std::string_view nodeBytes, std::uint64_t epoch, std::uint64_t sequence, std::uint32_t protocolVersion = service::message::edge::kProtocolVersion) {
-    envelope.set_protocol_version(protocolVersion);
+inline void bindSession(pb::Envelope& envelope, std::string_view platformBytes, std::string_view nodeBytes, std::uint64_t epoch, std::uint64_t sequence) {
+    envelope.set_protocol_version(service::message::edge::kProtocolVersion);
     envelope.set_session_epoch(epoch);
     envelope.set_sequence(sequence);
     envelope.set_platform_id(platformBytes);

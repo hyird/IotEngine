@@ -1407,52 +1407,14 @@ class ProjectionService final {
         }
         std::vector<std::string> supported;
         for (const auto protocol : report.supported_protocols()) {
-            switch (protocol) {
-                case pb::PROTOCOL_MODBUS:
-                    supported.emplace_back("Modbus");
-                    break;
-                case pb::PROTOCOL_S7:
-                    supported.emplace_back("S7");
-                    break;
-                case pb::PROTOCOL_SL651:
-                    supported.emplace_back("SL651");
-                    break;
-                case pb::PROTOCOL_MC:
-                    supported.emplace_back("MC");
-                    break;
-                case pb::PROTOCOL_FINS:
-                    supported.emplace_back("FINS");
-                    break;
-                case pb::PROTOCOL_DLT645:
-                    supported.emplace_back("DLT645");
-                    break;
-                case pb::PROTOCOL_EXTERNAL_IO:
-                    supported.emplace_back("ExternalIO");
-                    break;
-                default:
-                    break;
+            const auto name = protocol::TelemetryValues::protocolName(static_cast<pb::Protocol>(protocol));
+            if (!name.empty()) {
+                supported.push_back(name);
             }
         }
         const auto protocols = jsonArray(supported);
-        ruvia::db_query terminal;
-        auto terminalBuilder = context.db().template repository<service::edge::persistence::EdgeNodeEntity>().update_builder();
-        terminalBuilder.set(service::edge::persistence::EdgeNodeEntity::column_name<"capability">(), terminal.call("jsonb_set", { terminal.call("jsonb_set", { terminal.column(service::edge::persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(terminal, "{protocols}"), terminal.cast(terminal.value(std::string_view(protocols)), ruvia::db_data_type::jsonb), terminal.value(true) }), config::detail::jsonPath(terminal, "{terminal}"), config::detail::toJsonb(terminal, terminal.cast(terminal.value(report.ttyd_available()), ruvia::db_data_type::boolean)), terminal.cast(terminal.value(true), ruvia::db_data_type::boolean) })).set(service::edge::persistence::EdgeNodeEntity::column_name<"updated_at">(), terminal.call("now")).where(terminal.binary(terminal.column(service::edge::persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, terminal.cast(terminal.value(nodeId), ruvia::db_data_type::uuid)));
-        (void)co_await terminalBuilder.execute();
-        ruvia::db_query serialCapability;
-        auto serialCapabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
-        serialCapabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), serialCapability.call("jsonb_set", { serialCapability.column(persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(serialCapability, "{serialDebug}"), config::detail::toJsonb(serialCapability, serialCapability.cast(serialCapability.value(report.supports_serial_debug()), ruvia::db_data_type::boolean)), serialCapability.value(true) })).where(serialCapability.binary(serialCapability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, serialCapability.cast(serialCapability.value(nodeId), ruvia::db_data_type::uuid)));
-        (void)co_await serialCapabilityBuilder.execute();
-        ruvia::db_query dtuCapability;
-        auto dtuCapabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
-        dtuCapabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), dtuCapability.call("jsonb_set", { dtuCapability.column(persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(dtuCapability, "{dtu}"), config::detail::toJsonb(dtuCapability, dtuCapability.cast(dtuCapability.value(report.supports_dtu()), ruvia::db_data_type::boolean)), dtuCapability.value(true) })).where(dtuCapability.binary(dtuCapability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, dtuCapability.cast(dtuCapability.value(nodeId), ruvia::db_data_type::uuid)));
-        (void)co_await dtuCapabilityBuilder.execute();
         // Firmware without the level field reports 0: derived support means level 1.
         const std::int64_t derivedLevel = report.supports_derived_points() ? (std::max)(report.derived_function_level(), std::uint32_t{ service::utils::Expression::kBasicFunctionLevel }) : 0;
-        ruvia::db_query derivedCapability;
-        auto derivedCapabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
-        const auto derivedPoints = derivedCapability.call("jsonb_set", { derivedCapability.column(persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(derivedCapability, "{derivedPoints}"), config::detail::toJsonb(derivedCapability, derivedCapability.cast(derivedCapability.value(report.supports_derived_points()), ruvia::db_data_type::boolean)), derivedCapability.value(true) });
-        derivedCapabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), derivedCapability.call("jsonb_set", { derivedPoints, config::detail::jsonPath(derivedCapability, "{derivedFunctionLevel}"), config::detail::toJsonb(derivedCapability, derivedCapability.cast(derivedCapability.value(derivedLevel), ruvia::db_data_type::integer)), derivedCapability.value(true) })).where(derivedCapability.binary(derivedCapability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, derivedCapability.cast(derivedCapability.value(nodeId), ruvia::db_data_type::uuid)));
-        (void)co_await derivedCapabilityBuilder.execute();
         ExternalIoCapability io(ruvia::model_options{ .resource_ = context.pool() });
         ruvia::array<ExternalIoChannelCapability> channels(ruvia::model_options{ .resource_ = context.pool() });
         std::set<std::string> channelNames;
@@ -1477,30 +1439,55 @@ class ProjectionService final {
         }
         io.set<"supported">(report.supports_external_io()).set<"channels">(std::move(channels));
         const auto ioJson = ruvia::to_json(io);
-        ruvia::db_query ioQuery;
-        auto ioBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
-        const auto capabilityColumn = persistence::EdgeNodeEntity::column<"capability">().expression(ioQuery);
-        const auto negotiated = ioQuery.binary(config::detail::jsonText(ioQuery, capabilityColumn, "supportsExternalIo"), ruvia::db_binary_operator::equal, ioQuery.value("true"));
-        const auto ioValue = ioQuery.case_when({ { negotiated, ioQuery.cast(ioQuery.value(std::string_view(ioJson.data(), ioJson.size())), ruvia::db_data_type::jsonb) } }, ioQuery.cast(ioQuery.value("{\"supported\":false,\"channels\":[]}"), ruvia::db_data_type::jsonb));
-        ioBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), ioQuery.call("jsonb_set", { capabilityColumn, config::detail::jsonPath(ioQuery, "{externalIo}"), ioValue, ioQuery.value(true) }))
-            .where((persistence::EdgeNodeEntity::column<"id">() == nodeId).expression(ioQuery));
-        (void)co_await ioBuilder.execute();
-        (void)co_await ConfigService::requeueIfStale(context, nodeId);
+        const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
+            ? std::string(report.vpn().public_key())
+            : std::string{};
+        ruvia::db_query capabilityQuery;
+        const auto capabilityColumn = persistence::EdgeNodeEntity::column<"capability">().expression(capabilityQuery);
+        const auto negotiated = capabilityQuery.binary(config::detail::jsonText(capabilityQuery, capabilityColumn, "supportsExternalIo"), ruvia::db_binary_operator::equal, capabilityQuery.value("true"));
+        const auto ioValue = capabilityQuery.case_when({ { negotiated, capabilityQuery.cast(capabilityQuery.value(std::string_view(ioJson.data(), ioJson.size())), ruvia::db_data_type::jsonb) } }, capabilityQuery.cast(capabilityQuery.value("{\"supported\":false,\"channels\":[]}"), ruvia::db_data_type::jsonb));
+        std::vector<ruvia::db_expression> capabilityFields{
+            config::detail::jsonKey(capabilityQuery, "protocols"),
+            capabilityQuery.cast(capabilityQuery.value(std::string_view(protocols)), ruvia::db_data_type::jsonb),
+            config::detail::jsonKey(capabilityQuery, "terminal"),
+            capabilityQuery.cast(capabilityQuery.value(report.ttyd_available()), ruvia::db_data_type::boolean),
+            config::detail::jsonKey(capabilityQuery, "serialDebug"),
+            capabilityQuery.cast(capabilityQuery.value(report.supports_serial_debug()), ruvia::db_data_type::boolean),
+            config::detail::jsonKey(capabilityQuery, "dtu"),
+            capabilityQuery.cast(capabilityQuery.value(report.supports_dtu()), ruvia::db_data_type::boolean),
+            config::detail::jsonKey(capabilityQuery, "derivedPoints"),
+            capabilityQuery.cast(capabilityQuery.value(report.supports_derived_points()), ruvia::db_data_type::boolean),
+            config::detail::jsonKey(capabilityQuery, "derivedFunctionLevel"),
+            capabilityQuery.cast(capabilityQuery.value(derivedLevel), ruvia::db_data_type::integer),
+            config::detail::jsonKey(capabilityQuery, "externalIo"),
+            ioValue,
+        };
         if (report.has_vpn()) {
-            const auto vpnPublicKey = service::common::wireguard::validManagedKey(report.vpn().public_key())
-                ? std::string(report.vpn().public_key())
-                : std::string{};
-            ruvia::db_query vpn;
-            auto vpnBuilder = context.db().template repository<service::edge::persistence::EdgeNodeEntity>().update_builder();
-            vpnBuilder.set(service::edge::persistence::EdgeNodeEntity::column_name<"capability">(), vpn.call("jsonb_set", { vpn.column(service::edge::persistence::EdgeNodeEntity::column_name<"capability">()), config::detail::jsonPath(vpn, "{vpn}"), vpn.call("jsonb_build_object", { config::detail::jsonKey(vpn, "supportsVpn"), vpn.cast(vpn.value(report.vpn().supports_vpn()), ruvia::db_data_type::boolean), config::detail::jsonKey(vpn, "wireguardVersion"), vpn.cast(vpn.value(std::string_view(report.vpn().wireguard_version())), ruvia::db_data_type::text), config::detail::jsonKey(vpn, "agentVersion"), vpn.cast(vpn.value(std::string_view(report.vpn().agent_version())), ruvia::db_data_type::text), config::detail::jsonKey(vpn, "publicKey"), vpn.cast(vpn.value(std::string_view(vpnPublicKey)), ruvia::db_data_type::text) }), vpn.cast(vpn.value(true), ruvia::db_data_type::boolean) })).set(service::edge::persistence::EdgeNodeEntity::column_name<"updated_at">(), vpn.call("now")).where(vpn.binary(vpn.column(service::edge::persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, vpn.cast(vpn.value(nodeId), ruvia::db_data_type::uuid)));
-            (void)co_await vpnBuilder.execute();
+            capabilityFields.push_back(config::detail::jsonKey(capabilityQuery, "vpn"));
+            capabilityFields.push_back(capabilityQuery.call(
+                "jsonb_build_object",
+                { config::detail::jsonKey(capabilityQuery, "supportsVpn"),
+                  capabilityQuery.cast(capabilityQuery.value(report.vpn().supports_vpn()), ruvia::db_data_type::boolean),
+                  config::detail::jsonKey(capabilityQuery, "wireguardVersion"),
+                  capabilityQuery.cast(capabilityQuery.value(std::string_view(report.vpn().wireguard_version())), ruvia::db_data_type::text),
+                  config::detail::jsonKey(capabilityQuery, "agentVersion"),
+                  capabilityQuery.cast(capabilityQuery.value(std::string_view(report.vpn().agent_version())), ruvia::db_data_type::text),
+                  config::detail::jsonKey(capabilityQuery, "publicKey"),
+                  capabilityQuery.cast(capabilityQuery.value(std::string_view(vpnPublicKey)), ruvia::db_data_type::text) }
+            ));
+        }
+        auto capabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
+        capabilityBuilder.set(persistence::EdgeNodeEntity::column_name<"capability">(), capabilityQuery.binary(capabilityColumn, ruvia::db_binary_operator::json_concat, capabilityQuery.call("jsonb_build_object", capabilityFields)))
+            .set(persistence::EdgeNodeEntity::column_name<"updated_at">(), capabilityQuery.call("now"))
+            .where((persistence::EdgeNodeEntity::column<"id">() == nodeId).expression(capabilityQuery));
+        (void)co_await capabilityBuilder.execute();
+        (void)co_await ConfigService::requeueIfStale(context, nodeId);
+        if (report.has_vpn() && report.vpn().supports_vpn() && !vpnPublicKey.empty()) {
             // vpn_peer activation, bridge route allocation and Hub reconciliation
             // belong to the VPN feature; it receives the reported key as an event.
-            if (report.vpn().supports_vpn() && !vpnPublicKey.empty()) {
-                service::message::vpn::EdgeCapability capability(ruvia::model_options{ .resource_ = context.pool() });
-                capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey);
-                co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability, context.pool()));
-            }
+            service::message::vpn::EdgeCapability capability(ruvia::model_options{ .resource_ = context.pool() });
+            capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey);
+            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability, context.pool()));
         }
     }
 
@@ -1709,23 +1696,11 @@ class ProjectionService final {
         (void)co_await cleanupBuilder.execute();
     }
 
-    static std::string hex(std::string_view value) {
-        constexpr char digits[] = "0123456789abcdef";
-        std::string output;
-        output.reserve(value.size() * 2);
-        for (const char item : value) {
-            const auto byte = static_cast<std::uint8_t>(item);
-            output.push_back(digits[byte >> 4U]);
-            output.push_back(digits[byte & 0x0fU]);
-        }
-        return output;
-    }
-
     static ruvia::task<void> saveConfigApplied(ruvia::web_worker_context& context, std::string_view nodeId, const pb::ConfigApplied& result) {
         if (result.revision() == 0 || result.sha256().size() != 32) {
             co_return;
         }
-        const auto digest = hex(result.sha256());
+        const auto digest = service::utils::hexEncode(reinterpret_cast<const unsigned char*>(result.sha256().data()), result.sha256().size());
         ruvia::db_query revision;
         auto revisionBuilder = context.db().template repository<service::edge::persistence::EdgeConfigRevisionEntity>().update_builder();
         revisionBuilder.set(service::edge::persistence::EdgeConfigRevisionEntity::column_name<"status">(), revision.value(std::string_view{ "applied" })).set(service::edge::persistence::EdgeConfigRevisionEntity::column_name<"message">(), revision.value(std::string_view{})).set(service::edge::persistence::EdgeConfigRevisionEntity::column_name<"completed_at">(), revision.call("now")).where(revision.binary(revision.column(service::edge::persistence::EdgeConfigRevisionEntity::column_name<"node_id">()), ruvia::db_binary_operator::equal, revision.cast(revision.value(nodeId), ruvia::db_data_type::uuid))).and_where(revision.binary(revision.column(service::edge::persistence::EdgeConfigRevisionEntity::column_name<"revision">()), ruvia::db_binary_operator::equal, revision.cast(revision.value(static_cast<std::int64_t>(result.revision())), ruvia::db_data_type::big_int))).and_where(revision.binary(revision.column(service::edge::persistence::EdgeConfigRevisionEntity::column_name<"sha256">()), ruvia::db_binary_operator::equal, revision.value(std::string_view(digest))));
