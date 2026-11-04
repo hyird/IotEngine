@@ -1530,7 +1530,7 @@ const edgeEndpointLabel = (device: Device.Overview) => {
         const stopBits = device.serial_stop_bits ?? 1;
         const parity =
             device.serial_parity === 'even' ? 'E' : device.serial_parity === 'odd' ? 'O' : 'N';
-        return `串口/${port} · ${baud} · ${dataBits}${parity}${stopBits}`;
+        return `串口/${port}·${baud}·${dataBits}${parity}${stopBits}`;
     }
     if (device.edge_transport === 'tcp') {
         const mode =
@@ -1541,7 +1541,7 @@ const edgeEndpointLabel = (device: Device.Overview) => {
                   : device.edge_mode || 'TCP';
         const address =
             device.edge_ip && device.edge_port ? `${device.edge_ip}:${device.edge_port}` : '-';
-        return `网口/${mode} · ${address}`;
+        return `网口/${mode}·${address}`;
     }
     return '边缘链路未配置';
 };
@@ -1585,7 +1585,7 @@ const tcpStateText = (status?: TcpRuntimeStatus) => {
         failed: '已断开',
     };
     const label = labelMap[state.toLowerCase()] ?? state;
-    const clients = clientCount > 0 ? ` · ${clientCount}连接` : '';
+    const clients = clientCount > 0 ? `·${clientCount}连接` : '';
     return `TCP状态：${label}${clients}`;
 };
 const tcpStateColor = (status?: TcpRuntimeStatus) => {
