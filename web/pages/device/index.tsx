@@ -1487,32 +1487,38 @@ const buildGroupStats = (
     groups.forEach(walk);
     return result;
 };
-const formatElementValue = (element: Device.Element) => {
-    if (element.value === null || element.value === undefined || element.value === '') return '-';
+const formatElementDisplay = (element: Device.Element): { value: string; unit?: string } => {
+    if (element.value === null || element.value === undefined || element.value === '') {
+        return { value: '-' };
+    }
     if (element.dictConfig?.mapType === 'VALUE') {
-        return (
-            element.dictConfig.items.find((item) => item.key === String(element.value))?.label ??
-            String(element.value)
-        );
+        const mapped = element.dictConfig.items.find(
+            (item) => item.key === String(element.value)
+        )?.label;
+        if (mapped) return { value: mapped };
     }
     const numeric = Number(element.value);
     const value =
         !Number.isNaN(numeric) && element.decimals !== undefined && element.decimals >= 0
             ? numeric.toFixed(element.decimals)
             : String(element.value);
-    return element.unit ? `${value} ${element.unit}` : value;
+    return { value, unit: element.unit || undefined };
 };
 const buildCardItems = (device: Device.Overview): DeviceCardItem[] => {
     if (device.elements?.length) {
         const elements = getDeviceCardElements(device);
         const derivedStart = getExternalIoDerivedStart(device, elements);
-        return elements.map((element, index) => ({
-            key: index,
-            label: element.name,
-            children: formatElementValue(element),
-            group: element.group,
-            startNewRow: index === derivedStart,
-        }));
+        return elements.map((element, index) => {
+            const display = formatElementDisplay(element);
+            return {
+                key: index,
+                label: element.name,
+                children: display.value,
+                unit: display.unit,
+                group: element.group,
+                startNewRow: index === derivedStart,
+            };
+        });
     }
     const count = device.element_count ?? 0;
     return count > 0 ? [{ key: 'elements', label: '采集要素', children: `${count} 个` }] : [];
@@ -1553,7 +1559,8 @@ const tcpRuntimeStatus = (
     if (device.edge_node_id) return device.edgeStatus;
     if (device.link_mode === 'TCP Server' && device.connected !== undefined) {
         return {
-            ...link?.runtime,
+            reason: link?.runtime?.error || link?.runtime?.reason,
+            lastActivityAt: link?.runtime?.lastActivityAt,
             state: device.connected ? 'connected' : 'disconnected',
         };
     }
@@ -1566,7 +1573,7 @@ const tcpRuntimeStatus = (
         return { state: device.connected ? 'connected' : 'disconnected' };
     return undefined;
 };
-const tcpStateText = (status?: TcpRuntimeStatus) => {
+const tcpStateText = (status?: TcpRuntimeStatus, mode?: string) => {
     const state = status?.state?.trim();
     const clientCount = status?.clientCount ?? 0;
     if (!state) return 'TCP状态：未知';
@@ -1585,7 +1592,7 @@ const tcpStateText = (status?: TcpRuntimeStatus) => {
         failed: '已断开',
     };
     const label = labelMap[state.toLowerCase()] ?? state;
-    const clients = clientCount > 0 ? `·${clientCount}连接` : '';
+    const clients = mode === 'TCP Server' && clientCount > 0 ? `·${clientCount}连接` : '';
     return `TCP状态：${label}${clients}`;
 };
 const tcpStateColor = (status?: TcpRuntimeStatus) => {
@@ -1960,6 +1967,7 @@ const buildHistoryChartOption = (
             return {
                 type: 'value',
                 show: slot !== undefined,
+                scale: axis.kind === 'number',
                 name: axis.kind === 'boolean' ? '开关量' : (axis.unit ?? '数值'),
                 position: (slot ?? 0) % 2 ? 'right' : 'left',
                 offset: Math.floor((slot ?? 0) / 2) * HISTORY_CHART_AXIS_OFFSET,
@@ -2436,7 +2444,7 @@ const DeviceGridItem = memo(
                                                     color={tcpStateColor(tcpStatus)}
                                                     className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                                 >
-                                                    {tcpStateText(tcpStatus)}
+                                                    {tcpStateText(tcpStatus, device.edge_mode)}
                                                 </Tag>
                                             </Tooltip>
                                         )}
@@ -2455,7 +2463,7 @@ const DeviceGridItem = memo(
                                             color={tcpStateColor(tcpStatus)}
                                             className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                         >
-                                            {tcpStateText(tcpStatus)}
+                                            {tcpStateText(tcpStatus, device.link_mode)}
                                         </Tag>
                                     </Tooltip>
                                 )}
@@ -2911,7 +2919,7 @@ const DevicePage = () => {
         connectionError: groupsConnectionError,
         refetch: refetchGroups,
     } = useDeviceGroupTreeWithCount({ enabled: canQuery }, debugDeviceId, commandIds);
-    const { data: linkOptions = EMPTY_LINK_OPTIONS } = useLinkOptions({
+    const { data: linkOptions = EMPTY_LINK_OPTIONS, refetch: refetchLinks } = useLinkOptions({
         enabled: canQuery,
         refetchOnWindowFocus: false,
     });
@@ -2961,6 +2969,19 @@ const DevicePage = () => {
         () => new Map(linkOptions.map((link) => [link.id, link])),
         [linkOptions]
     );
+    useEffect(() => {
+        const hasStaleConnectedLink = deviceList.some((device) => {
+            if (device.edge_node_id || !device.link_id || !device.connected) return false;
+            const link = linkById.get(device.link_id);
+            if (!link) return false;
+            const state = device.target_id
+                ? link.endpoint.targets.find((item) => item.id === device.target_id)?.runtime?.state
+                : link.runtime?.state;
+            return state !== 'connected' && state !== 'listening';
+        });
+        if (hasStaleConnectedLink) void refetchLinks();
+    }, [deviceList, linkById, refetchLinks]);
+
     const groupIndex = useMemo(() => buildGroupIndex(groupTree), [groupTree]);
     const selectedGroup = useMemo(
         () =>

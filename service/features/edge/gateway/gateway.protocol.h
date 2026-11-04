@@ -39,6 +39,7 @@ class GatewayProtocol final {
         std::size_t nextTelemetryReceipt{};
         gateway::FirmwareTransfer firmwareTransfer;
         bool capabilitySeen{};
+        bool deviceStatusSeen{};
     };
 
     static Session makeSession(std::string nodeId, std::string_view platformId, std::size_t workerIndex, std::uint64_t epoch) {
@@ -214,7 +215,9 @@ class GatewayProtocol final {
                     ack->set_nonce(input.heartbeat().nonce());
                 }
                 ack->set_request_capability_report(!session.capabilitySeen);
-                ack->set_request_device_status(false);
+                ack->set_request_device_status(
+                    input.heartbeat().managed_device_count() > 0 && !session.deviceStatusSeen
+                );
                 if (input.heartbeat().has_tcp_traffic()) {
                     ack->set_traffic_sample_id(input.heartbeat().tcp_traffic().sample_id());
                 }
@@ -225,6 +228,12 @@ class GatewayProtocol final {
             }
             case pb::Envelope::kCapabilityReport:
                 session.capabilitySeen = true;
+                return false;
+            case pb::Envelope::kDeviceStatusReport:
+                session.deviceStatusSeen = true;
+                return false;
+            case pb::Envelope::kConfigApplied:
+                session.deviceStatusSeen = false;
                 return false;
             case pb::Envelope::kTelemetryBatch: {
                 auto* ack = reply.mutable_telemetry_ack();

@@ -1601,6 +1601,7 @@ class DeviceService {
         auto pipeline = c.redis().pipeline();
         enum class ReplyKind { runtime,
                                latest,
+                               edgeSession,
                                edgeDevice };
 
         struct ReplyBinding {
@@ -1631,6 +1632,13 @@ class DeviceService {
                 item->template get<"edgeTransport">() &&
                 item->template get<"edgeTransport">()->view() == "tcp") {
                 pipeline.command(
+                    "EXISTS",
+                    service::message::edge::sessionKey(
+                        item->template get<"edgeNodeId">()->view()
+                    )
+                );
+                bindings.push_back({ ReplyKind::edgeSession, item });
+                pipeline.command(
                     "HMGET",
                     service::message::edge::deviceStatusKey(
                         item->template get<"edgeNodeId">()->view(),
@@ -1651,8 +1659,13 @@ class DeviceService {
                 applyRuntime(*binding.item, replies[index]);
             } else if (binding.kind == ReplyKind::latest) {
                 applyLatestElements(c, *binding.item, replies[index]);
-            } else {
-                applyEdgeRuntime(c, *binding.item, replies[index]);
+            } else if (binding.kind == ReplyKind::edgeSession) {
+                if (index + 1 < bindings.size() && index + 1 < replies.size() &&
+                    bindings[index + 1].kind == ReplyKind::edgeDevice &&
+                    bindings[index + 1].item == binding.item) {
+                    applyEdgeRuntime(c, *binding.item, replies[index], replies[index + 1]);
+                    ++index;
+                }
             }
         }
     }
@@ -1722,10 +1735,36 @@ class DeviceService {
     }
 
     template <typename Context, typename Item>
-    static void applyEdgeRuntime(Context& c, Item& item, const ruvia::redis_value& reply) {
-        const auto state = redisArrayField(reply, 0);
-        if (state.empty()) {
+    static void applyEdgeRuntime(
+        Context& c,
+        Item& item,
+        const ruvia::redis_value& sessionReply,
+        const ruvia::redis_value& reply
+    ) {
+        const bool nodeOnline =
+            sessionReply.kind() == ruvia::redis_value::kind_type::integer &&
+            sessionReply.integer() > 0;
+        const auto lastActivity = redisArrayField(reply, 3);
+        if (!nodeOnline) {
+            item.template set<"connected">(false);
+            item.template set<"connectionState">("disconnected");
+            EdgeStatusDto status(ruvia::model_options{ .resource_ = c.arena() });
+            status.template set<"state">("offline");
+            status.template set<"reason">("边缘节点离线");
+            if (!lastActivity.empty()) {
+                const auto milliseconds = toInt(lastActivity);
+                if (milliseconds > 0) {
+                    status.template set<"lastActivityAt">(
+                        service::common::utcTimestampFromMilliseconds(milliseconds)
+                    );
+                }
+            }
+            item.template set<"edgeStatus">(std::move(status));
             return;
+        }
+        auto state = redisArrayField(reply, 0);
+        if (state.empty()) {
+            state = "connecting";
         }
         const bool connected = state == "connected" || state == "online";
         item.template set<"connected">(connected);
@@ -1742,7 +1781,6 @@ class DeviceService {
         if (!clientCount.empty()) {
             status.template set<"clientCount">(toInt(clientCount));
         }
-        const auto lastActivity = redisArrayField(reply, 3);
         if (!lastActivity.empty()) {
             const auto milliseconds = toInt(lastActivity);
             if (milliseconds > 0) {

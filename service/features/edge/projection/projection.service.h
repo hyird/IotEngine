@@ -2290,7 +2290,6 @@ class ProjectionService final {
                 clients += client;
             }
             const auto key = service::message::edge::deviceStatusKey(nodeId, deviceId);
-            (void)co_await context.redis().del(key);
             const std::vector<message::StreamField> fields{
                 { "node_id", std::string(nodeId) },
                 { "device_id", deviceId },
@@ -2302,8 +2301,8 @@ class ProjectionService final {
                 { "updated_at_ms", std::to_string(service::message::utcNowMilliseconds()) }
             };
             co_await service::utils::redis::setHash(context.redis(), key, fields);
-            const std::vector<std::string> pexpireArguments{ "PEXPIRE", key, "900000" };
-            (void)co_await context.redis().command(std::vector<std::string_view>(pexpireArguments.begin(), pexpireArguments.end()));
+            const std::vector<std::string> persistArguments{ "PERSIST", key };
+            (void)co_await context.redis().command(std::vector<std::string_view>(persistArguments.begin(), persistArguments.end()));
             updated.push_back(deviceId);
         }
         if (!updated.empty()) {

@@ -6,6 +6,7 @@ export interface DeviceCardItem {
     key: string | number;
     label: string;
     children: ReactNode;
+    unit?: string;
     span?: number;
     group?: string;
     startNewRow?: boolean;
@@ -78,14 +79,29 @@ const DeviceValues = ({
                     </dt>
                 </Tooltip>
                 <dd
-                    className={`m-0 min-w-0 text-center text-[12px] font-semibold leading-4 tabular-nums text-slate-950 ${item.span && item.span > 1 ? 'whitespace-normal break-all' : 'truncate whitespace-nowrap'}`}
+                    className={`m-0 min-w-0 text-center text-[12px] font-semibold leading-4 tabular-nums text-slate-950 ${
+                        item.span && item.span > 1
+                            ? 'whitespace-normal break-all'
+                            : item.unit
+                              ? 'flex items-baseline justify-center gap-0.5 whitespace-nowrap'
+                              : 'truncate whitespace-nowrap'
+                    }`}
                     title={
                         typeof item.children === 'string' || typeof item.children === 'number'
-                            ? String(item.children)
+                            ? item.unit
+                                ? `${item.children} ${item.unit}`
+                                : String(item.children)
                             : undefined
                     }
                 >
-                    {item.children}
+                    {item.unit && !(item.span && item.span > 1) ? (
+                        <>
+                            <span className="min-w-0 truncate">{item.children}</span>
+                            <span className="shrink-0 whitespace-nowrap">{item.unit}</span>
+                        </>
+                    ) : (
+                        item.children
+                    )}
                 </dd>
             </div>
         ))}
