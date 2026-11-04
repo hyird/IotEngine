@@ -416,9 +416,9 @@ type NetworkDraftItem = Edge.NetworkConfig & {
     dirty: boolean;
     up?: boolean;
 };
-const EDGE_CARD_GRID_CLASS = 'grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-4';
-/** Keeps one column on narrow screens and up to four on wide ones, like the former grid. */
-const EDGE_CARD_MIN_WIDTH = 280;
+const EDGE_CARD_GRID_CLASS =
+    'grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
+const EDGE_CARD_MIN_WIDTH = 240;
 const EDGE_DETAIL_DRAWER_Z_INDEX = 1000;
 const EDGE_ACTION_MODAL_Z_INDEX = EDGE_DETAIL_DRAWER_Z_INDEX + 100;
 function groupSelectOptions(groups: Edge.GroupTreeItem[]): {
@@ -594,7 +594,6 @@ function buildNodeCardItems(
         {
             key: 'vpnVirtualCidrs',
             label: 'VPN 网段',
-            span: 2,
             children: node.vpnVirtualCidrs?.length ? node.vpnVirtualCidrs.join('、') : '-',
         },
     ];
@@ -624,66 +623,75 @@ const EdgeNodeCard = memo(
                             <Flex
                                 justify="space-between"
                                 align="start"
-                                gap={10}
+                                gap={6}
                                 className="w-full min-w-0"
                             >
                                 <Tooltip title={nodeTitle}>
-                                    <span className="min-w-0 flex-1 truncate whitespace-nowrap pr-1 text-left leading-5">
+                                    <span className="min-w-0 flex-1 truncate whitespace-nowrap pr-1 text-left text-[13px] leading-4">
                                         {nodeTitle}
                                     </span>
                                 </Tooltip>
-                                <span className="flex shrink-0 items-center gap-1 [&_.ant-tag]:!m-0">
+                                <span className="flex shrink-0 items-center gap-1 [&_.ant-tag]:!m-0 [&_.ant-tag]:!rounded [&_.ant-tag]:!px-1.5 [&_.ant-tag]:!py-0 [&_.ant-tag]:!text-[11px] [&_.ant-tag]:!leading-[18px]">
                                     {statusTag(node.enrollmentStatus)}
                                     <Tag
                                         color={status.online ? 'success' : 'default'}
-                                        className="!mr-0 shrink-0 !rounded-md !px-2"
+                                        className="!m-0 shrink-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
                                         {status.online ? '在线' : '离线'}
                                     </Tag>
                                 </span>
                             </Flex>
-                            <div className="flex w-full min-w-0 items-center justify-between gap-2 text-xs font-normal leading-4 text-slate-400">
-                                <Tooltip title={node.imei}>
-                                    <span className="min-w-0 truncate text-left">
-                                        IMEI：{node.imei}
-                                    </span>
-                                </Tooltip>
-                                <span className="shrink-0 truncate">
-                                    上报：{formatDateTime(status.lastSeenAt)}
-                                </span>
+                            <div
+                                className="truncate text-left text-[11px] font-normal leading-3.5 text-slate-400"
+                                title={`IMEI：${node.imei}`}
+                            >
+                                IMEI：{node.imei}
                             </div>
                         </div>
                     }
                     subtitle={
-                        <span className="flex min-w-0 items-center gap-1">
-                            <Tag color="blue" className="!mr-0 !rounded-md">
-                                {node.model || '未知型号'}
-                            </Tag>
-                            <Tag color="purple" className="!mr-0 !rounded-md">
-                                {node.softwareVersion || '未知版本'}
-                            </Tag>
-                        </span>
+                        <div className="flex w-full min-w-0 flex-col gap-0.5">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1">
+                                <Tag
+                                    color="blue"
+                                    className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                >
+                                    {node.model || '未知型号'}
+                                </Tag>
+                                <Tag
+                                    color="purple"
+                                    className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                >
+                                    {node.softwareVersion || '未知版本'}
+                                </Tag>
+                            </div>
+                            <div
+                                className="truncate text-left text-[11px] leading-3.5 text-slate-400"
+                                title={`上报时间：${formatDateTime(status.lastSeenAt)}`}
+                            >
+                                上报时间：{formatDateTime(status.lastSeenAt)}
+                            </div>
+                        </div>
                     }
                     items={buildNodeCardItems(node, operatorName)}
-                    column={2}
+                    column={3}
                     extra={
-                        <div className="flex w-full flex-col gap-1.5">
-                            <Progress
-                                className={firmwareActive ? undefined : 'invisible'}
-                                percent={firmwareActive ? node.firmware.progressPercent : 0}
-                                size="small"
-                                status="active"
-                                format={() =>
-                                    firmwareActive
-                                        ? `${formatBytes(node.firmware.downloadedBytes)} / ${formatBytes(node.firmware.totalBytes)}`
-                                        : '\u00a0'
-                                }
-                            />
+                        <div className="flex w-full flex-col gap-1">
+                            {firmwareActive && (
+                                <Progress
+                                    percent={node.firmware.progressPercent}
+                                    size="small"
+                                    status="active"
+                                    format={() =>
+                                        `${formatBytes(node.firmware.downloadedBytes)} / ${formatBytes(node.firmware.totalBytes)}`
+                                    }
+                                />
+                            )}
                             <Flex
                                 align="center"
                                 justify="center"
                                 gap={6}
-                                className="w-full text-slate-500"
+                                className="w-full text-[11px] leading-4 text-slate-500"
                             >
                                 <EyeOutlined />
                                 <span>查看详情</span>
@@ -1801,9 +1809,10 @@ export function EdgeNodePage() {
             items={items}
             getItemKey={getNodeKey}
             minItemWidth={EDGE_CARD_MIN_WIDTH}
-            maxColumns={4}
-            estimateSize={420}
-            className="mt-4"
+            maxColumns={5}
+            gap={8}
+            estimateSize={270}
+            className="mt-2"
         >
             {(node) => (
                 <EdgeNodeCard
@@ -1846,20 +1855,20 @@ export function EdgeNodePage() {
         return (
             <section
                 key={group.id}
-                className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 [margin-left:var(--group-depth-offset)]"
+                className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 [margin-left:var(--group-depth-offset)]"
                 style={
                     {
-                        '--group-depth-offset': depth > 0 ? `${depth * 16}px` : '0px',
+                        '--group-depth-offset': depth > 0 ? `${depth * 12}px` : '0px',
                     } as CSSProperties
                 }
             >
-                <Flex justify="space-between" align="center" gap={12} wrap>
+                <Flex justify="space-between" align="center" gap={8} wrap>
                     <div className="text-sm font-semibold text-slate-800">{group.name}</div>
                     {renderSectionStats(direct, stats)}
                 </Flex>
                 {direct.length > 0 && renderNodeCards(direct)}
                 {children.length > 0 && (
-                    <Space direction="vertical" className="mt-4 w-full" size="middle">
+                    <Space direction="vertical" className="mt-2.5 w-full" size="small">
                         {children.map((child) => renderGroupSection(child, depth + 1))}
                     </Space>
                 )}
@@ -1868,11 +1877,11 @@ export function EdgeNodePage() {
     };
     const renderUngroupedSection = (items: Edge.Node[]) =>
         items.length > 0 && (
-            <section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
-                <Flex justify="space-between" align="center" gap={12} wrap>
+            <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                <Flex justify="space-between" align="center" gap={8} wrap>
                     <div className="min-w-0">
                         <div className="text-sm font-semibold text-slate-800">未分组</div>
-                        <div className="mt-1 text-xs text-slate-500">
+                        <div className="mt-0.5 text-xs text-slate-500">
                             没有绑定节点分组的卡片会统一在这里展示
                         </div>
                     </div>
@@ -1979,7 +1988,7 @@ export function EdgeNodePage() {
                         <Empty description={keyword ? '未找到匹配的边缘节点' : '暂无边缘节点'} />
                     </div>
                 ) : (
-                    <Space direction="vertical" className="w-full" size="large">
+                    <Space direction="vertical" className="w-full" size="small">
                         {groupView.roots.length > 0 ? (
                             <>
                                 {groupView.roots.map((group) => renderGroupSection(group))}
@@ -1989,8 +1998,8 @@ export function EdgeNodePage() {
                         ) : selectedGroupId === 'ungrouped' ? (
                             renderUngroupedSection(nodes)
                         ) : (
-                            <section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
-                                <Flex justify="space-between" align="center" gap={12} wrap>
+                            <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                                <Flex justify="space-between" align="center" gap={8} wrap>
                                     <div className="text-sm font-semibold text-slate-800">
                                         全部节点
                                     </div>

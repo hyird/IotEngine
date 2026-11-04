@@ -54,8 +54,8 @@ const DeviceValues = ({
         className="m-0 grid items-start gap-1"
         style={{
             gridTemplateColumns:
-                columns === 2
-                    ? 'repeat(2, minmax(0, 1fr))'
+                columns === 2 || columns === 3
+                    ? `repeat(${columns}, minmax(0, 1fr))`
                     : `repeat(auto-fit, minmax(min(100%, ${wide ? '76px' : '82px'}), 1fr))`,
         }}
     >
@@ -65,7 +65,10 @@ const DeviceValues = ({
                 className="min-w-0 rounded bg-slate-50/80 px-1 py-0.5 text-xs leading-3.5"
                 style={
                     item.span && item.span > 1
-                        ? { gridColumn: '1 / -1' }
+                        ? {
+                              gridColumn:
+                                  columns && item.span < columns ? `span ${item.span}` : '1 / -1',
+                          }
                         : item.startNewRow
                           ? { gridColumnStart: 1 }
                           : undefined
