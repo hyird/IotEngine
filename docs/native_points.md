@@ -70,7 +70,7 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 
 |项目|原差异|统一语义与可复核依据|
 |---|---|---|
-|Modbus `modbus_mode`|Collector 缺省空串，Edge `TCP`|缺失取 `TCP`；`modbus/modbus.protocol.h` 的 TCP/RTU 分支，以及 `config/current_device_model.h` 的边缘链路绑定触发器；串口仍由触发器写入 `RTU`，显式值不覆盖。|
+|Modbus `modbus_mode`|Collector 缺省空串，Edge `TCP`|缺失取 `TCP`；`modbus/modbus.protocol.h` 的 TCP/RTU 分支，以及 `service/config/schema.h` 的边缘链路绑定触发器；串口仍由触发器写入 `RTU`，显式值不覆盖。|
 |Modbus `packet.mergeGap`|100 / 0|100；`web/pages/protocol/protocol.service.ts` 的默认包配置和 Collector `DeviceDefinition` 一致。`maxQuantity` 保持 125。|
 |Modbus `quantity`|0 / 1|1；`modbus/modbus.protocol.h` 读组和解码原本均将 0 钳制为 1，而控制写入拒绝 0。管理 API 仍要求显式 1–4；显式历史 0 不会被冒充为缺失。|
 |Modbus 字节序|两者均有继承|保留点位 `byteOrder` → 模型 `byteOrder` → `BIG_ENDIAN`，不读取已退役倍率。|
@@ -109,7 +109,7 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 |存储策略|`storagePolicy`|`report` 每次上报 / `change` 数据变化时|`report`|全部|
 |存储间隔|`storageIntervalSeconds`|0–86400，0 不限|0|全部|
 
-- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（迁移 `0069_protocol_storage_interval`）同时校验 `storageIntervalSeconds`；缺省等同 0，迁移不回写既有配置。
+- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（`service/config/schema.h`）同时校验 `storageIntervalSeconds`；缺省等同 0。
 - 独立 ExternalIO 设备的 `readInterval` 经 `DeviceConfig.report_interval_sec` 下发给固件作为采样上报周期；附加 ExternalIO 方案随宿主设备调度。
 - 快读：写命令回读完成时按 `commandFastReadDuration` 打开窗口，窗口内轮询周期取 `commandFastReadInterval`，窗口外取 `readInterval`。MC、FINS、DLT645 在命令后立即重新轮询；Modbus、S7 把已排定的下一次常规轮询改按快读间隔重新排定。Edge 设备沿用 `DeviceConfig` / `CommandRequest` 中已有的快读字段。
 
@@ -141,21 +141,9 @@ Collector 内部版本化 Redis 快照的 `:devices`、`:elements` 从 Set 改�
 证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；本机 `/root/flexedge/node` 属于网站反代节点而非 IoT 固件，历史 IoT 固件构建主机当前不可达。因此这里不宣称完成了真实固件源码或实机验证；保留现有 `0.3.70` 线协议和兼容路径，不从缺失固件推断新能力。
 
 
-## 升级迁移
-
-新增迁移 `0054_native_point_calculations`，不修改历史迁移和历史遥测。
-
-- 默认倍率 `1`、偏移 `0` 直接删除，原点位 UUID 不变。
-- 实际生效的只读换算转成派生表达式。换算结果沿用原点位 UUID、名称、单位及显示状态，已有告警和派生依赖仍引用该结果。原始采集点分配新 UUID，默认隐藏。原来在倍率之后执行的小数舍入写入派生表达式，原始采集点解除该舍入。
-- MQTT 保留原始属性名称，保证上报模板占位符仍匹配；原始属性与派生值在统一分组卡片区中以类型 Tag 区分，支持按组混排。编辑模板时保留派生定义、分组、混排顺序和显示配置。
-- 对可写换算、超过 32 个派生值或关联不支持派生值的边缘固件，迁移报错并回滚。须先将控制协议明确改为原始值、整理派生配置或升级固件，再重试升级，避免静默改变下发或采集语义。
-- 数据库约束与管理 API 拒绝重新引入原生点位倍率、偏移。保留 EdgeNode Protobuf 的固定倍率字段，平台下发恒为 `1`，兼容已部署固件。
-
-启动前备份数据库、二进制和静态文件；验证迁移后的原始值、派生值和 UUID 引用。运行迁移由框架记录校验和，重复启动不会再次生成 UUID。迁移 SQL 对已转换配置再次执行也不改变结果；若要回退到升级前的配置，应恢复同次备份数据库，不能只切回旧二进制。
-
 ## 验证
 
-`tests/native-points-migration-integration.ts` 在事务临时表中验证 UUID 保留、表达式、小数舍入、MQTT 模板、重复转换、数据库约束及失败保护；`tests/mqtt-integration.ts` 验证原始 MQTT 采集值、派生值入库、原始控制值及设备回执。两者由 `ctest -L integration` 运行（见 `docs/build.md`）。原生解码和协议帧继续由 CTest 覆盖。
+`tests/mqtt-integration.ts` 验证原始 MQTT 采集值、派生值入库、原始控制值及设备回执，由 `ctest -L integration` 运行（见 `docs/build.md`）。原生解码和协议帧由 CTest 覆盖。
 
 `device-model-projection` CTest 验证七协议的缺省/null/显式值、精确整数 token、数组顺序、SL651 空函数与响应、完整实时点位、六协议 Protobuf 字段和同 revision SHA；`device-model-projection-integration` 通过真实 HTTP、PostgreSQL、Redis、SSE 和模拟节点 WebSocket 验证七协议配置投影、停用设备/模型/链路、模型修改和同 revision 断线重放。集成测试会区分接口允许的配置与 SQL 导入的历史缺省形状，不放宽管理 API 校验。运行方式为 `ctest --test-dir build -R device-model-projection --output-on-failure`（需 `docs/build.md` 中的本地测试数据库和 Redis）。
 

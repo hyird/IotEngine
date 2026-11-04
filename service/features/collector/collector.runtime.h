@@ -1216,7 +1216,7 @@ class CollectorWorker final {
                     streams,
                     collectorGroup(),
                     consumer_,
-                    scope_.get_stop_token(),
+                    scope_.token(),
                     until,
                     1
                 );

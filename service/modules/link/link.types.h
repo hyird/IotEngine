@@ -28,11 +28,11 @@ RUVIA_MODEL(LinkEndpointBody, RUVIA_OPTIONAL_FIELD(transport, ruvia::string), RU
 
 RUVIA_MODEL(SaveLinkBody, RUVIA_OPTIONAL_FIELD(execution, ruvia::string, RUVIA_ONE_OF("采集位置无效", "collector", "edge")), RUVIA_OPTIONAL_FIELD_NAME("edge_node_id", edgeNodeId, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN(1, "链路名称不能为空"), RUVIA_MAX(100, "链路名称不能超过 100 个字符")), RUVIA_REQUIRED_FIELD(protocol, ruvia::string, RUVIA_ONE_OF("协议无效", "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT", "ExternalIO")), RUVIA_REQUIRED_FIELD(endpoint, LinkEndpointBody), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")));
 
-RUVIA_MODEL(LinkEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugLinkId", debugLinkId, ruvia::string, RUVIA_CUSTOM("调试链路 ID 必须是 UUID", service::common::isUuidField)));
+RUVIA_MODEL(LinkEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugLinkId", debugLinkId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "调试链路 ID 必须是 UUID")));
 
 RUVIA_MODEL(LinkListQuery, RUVIA_OPTIONAL_FIELD(page, ruvia::int64, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, ruvia::int64, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(mode, ruvia::string, RUVIA_ONE_OF("链路模式无效", "TCP Server", "TCP Client")), RUVIA_OPTIONAL_FIELD(protocol, ruvia::string, RUVIA_ONE_OF("协议无效", "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")));
 
-RUVIA_MODEL(LinkIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_CUSTOM("id 必须是 UUID", service::common::isUuidField)));
+RUVIA_MODEL(LinkIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "id 必须是 UUID")));
 
 RUVIA_MODEL(RuntimeDto, RUVIA_OPTIONAL_FIELD(state, ruvia::string), RUVIA_OPTIONAL_FIELD(reason, ruvia::string), RUVIA_OPTIONAL_FIELD(error, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("clientCount", clientCount, ruvia::int64), RUVIA_OPTIONAL_FIELD(clients, ruvia::boxed_array<ruvia::string>), RUVIA_OPTIONAL_FIELD_NAME("lastActivityAt", lastActivityAt, ruvia::string));
 

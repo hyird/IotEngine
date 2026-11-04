@@ -173,7 +173,7 @@ class ProjectionRuntime final {
         }
         // Renewal runs as its own task on this Worker so hydration and large
         // batches cannot starve it.
-        leaseScope_->spawn(maintainLeases(context, reads.current, leaseScope_->get_stop_token()));
+        leaseScope_->spawn(maintainLeases(context, reads.current, leaseScope_->token()));
         heartbeatStarted_ = true;
 
         co_await ProjectorStreams::registerStream(redis, reads.current.stream);
@@ -521,7 +521,7 @@ class ProjectionRuntime final {
     }
 
     ruvia::task<void> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::int64_t deadline, std::shared_ptr<ruvia::stop_source> stop) {
-        const ruvia::stop_group expiryStop{ stop_, leaseScope_->get_stop_token(), stop->token() };
+        const ruvia::stop_group expiryStop{ stop_, leaseScope_->token(), stop->token() };
         (void)co_await ruvia::sleep_for(
             context.worker(),
             std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, deadline - service::message::utcNowMilliseconds())),

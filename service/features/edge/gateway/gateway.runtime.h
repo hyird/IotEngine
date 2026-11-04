@@ -325,7 +325,7 @@ class GatewayRuntime final {
     static ruvia::task<void> maintainSession(std::shared_ptr<LiveSession> live) {
         try {
             while (live->active && !live->scope->stop_requested()) {
-                (void)co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(300), live->scope->get_stop_token());
+                (void)co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(300), live->scope->token());
                 if (!live->active || live->scope->stop_requested()) {
                     break;
                 }
@@ -351,7 +351,7 @@ class GatewayRuntime final {
         std::uint64_t nonce,
         std::shared_ptr<ruvia::stop_source> stop
     ) {
-        const ruvia::stop_group probeStop(live->scope->get_stop_token(), stop->token());
+        const ruvia::stop_group probeStop(live->scope->token(), stop->token());
         const auto result = co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(8), probeStop.token());
         if (result == ruvia::timer_sleep_result::elapsed && live->active &&
             live->commandProbeNonce == nonce) {

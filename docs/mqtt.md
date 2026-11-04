@@ -115,14 +115,8 @@ JSON 模板支持嵌套对象和固定数组位置，最多 256 个消息属性�
 
 固有属性最多 256 项、256 KiB，名称为 1–100 UTF-8 字节且无首尾空格。设备 PATCH 省略 `parameters` 保持原值，`{}` 清空；显式 null、数组或不匹配的类型会被拒绝，设备标识符不得清空。其他协议继续复用固有属性的原有字段契约。
 
-## 旧配置迁移与验证
+## 验证
 
-新增迁移 `0064_mqtt_intrinsic_properties`，历史迁移 ID 和 SQL 保持不变。迁移将旧设备编码和实际使用的设备 UUID 转为设备类型内的固有属性及设备值，改写相应模板和 Topic 引用；原时间路径保留，旧时间占位改为普通示例值；`$values` 展开为显式属性映射，数组中的控制属性按模板规则完整提供。新增后超过 256 项属性上限时，迁移失败并回滚，须先调整旧配置再升级。
-
-页面打开未声明 `timeSource` 的旧配置时，根据原时间路径恢复 `$time` 标记并选中设备时间，其他模板原文保持不变；没有时间路径的配置选中“以上报时间为准”。保存后记录所选 `timeSource`，时间路径由模板自动生成。与现有属性映射冲突的旧路径仍会拒绝编辑，避免丢失映射。
-
-使用旧自动指令编号的模板迁移为用户定义的“请求编号”控制属性，并加入对应消息的必填项。**调用方需读取新的操作属性并提供关联值**，原自动编号行为不再保留。属性名称冲突时迁移使用不重复的名称，不覆盖既有值和 UUID。数据库约束按所选固有属性检查非空与同 Broker 标识唯一性，切换标识属性时重新校验已绑定设备。
-
-相关验证包括 `mqtt-protocol`、`mqtt-transport`、`mqtt-configuration`、`tests/mqtt-schema-test.ts`、`tests/mqtt-integration.ts` 和 `tests/mqtt-intrinsic-migration-integration.ts`；构建及 CTest 集成测试运行方式见 [build.md](build.md)。
+数据库约束按所选固有属性检查非空与同 Broker 标识唯一性，切换标识属性时重新校验已绑定设备。相关验证包括 `mqtt-protocol`、`mqtt-transport`、`mqtt-configuration`、`tests/mqtt-schema-test.ts` 和 `tests/mqtt-integration.ts`；构建及 CTest 集成测试运行方式见 [build.md](build.md)。
 
 平台向外部 Broker 推送事件的独立功能见 [open-access-mqtt.md](open-access-mqtt.md)。

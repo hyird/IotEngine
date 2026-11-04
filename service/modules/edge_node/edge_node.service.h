@@ -3020,7 +3020,7 @@ inline ruvia::task<void> SerialSession::close(EventContext& c) {
 class DebugConnection final {
   public:
     DebugConnection(ruvia::context& context, const debug::EventRegistry<debug::EventContext>& registry)
-        : context_(context), socket_(context.websocket()), tasks_(context.worker(), { .resource_ = context.pool() }), stop_(context.stop_token(), tasks_.get_stop_token()),
+        : context_(context), socket_(context.websocket()), tasks_(context.worker(), { .resource_ = context.pool() }), stop_(context.stop_token(), tasks_.token()),
           registry_(registry),
           identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
 
@@ -3105,7 +3105,7 @@ class DebugConnection final {
                 operation->stop.request_stop();
                 // Acknowledge only after the subscription has released its
                 // notification receiver and finished any in-flight response.
-                (void)co_await operation->completion.second.receive(tasks_.get_stop_token());
+                (void)co_await operation->completion.second.receive(tasks_.token());
             }
             co_await reply(request.id, "null");
             co_return;
@@ -3325,7 +3325,7 @@ class DebugConnection final {
     }
 
     ruvia::task<void> watchResourceAuthorization(ruvia::redis_subscription& notification) {
-        const auto stop = tasks_.get_stop_token();
+        const auto stop = tasks_.token();
         try {
             while (!stop.stop_requested()) {
                 const auto wake = co_await notification.read();
@@ -3382,7 +3382,7 @@ class DebugConnection final {
     }
 
     ruvia::task<void> watchTokenExpiry() {
-        const auto stop = tasks_.get_stop_token();
+        const auto stop = tasks_.token();
         while (co_await ruvia::sleep_for(context_.worker(), std::chrono::seconds(15), stop) == ruvia::timer_sleep_result::elapsed) {
             if (identity_.accessToken.empty()) {
                 continue;

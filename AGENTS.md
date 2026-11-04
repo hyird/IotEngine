@@ -107,7 +107,7 @@ build/                       # 构建、生成产物与临时验证记录
 
 迁移与字段契约：
 
-- 迁移统一放在 `service/config`。未经验证不改已执行 ID、校验和或历史 SQL；迁移重构须验证新库、升级、重复执行、漂移拒绝与失败回滚。
+- 迁移统一放在 `service/config`。全新安装基线仅 `0001_initial`（及动态 `device_data` 存储策略迁移），后续变更追加迁移，已执行迁移 SQL 严禁改写；重建基线前须备份并校验结构，生产切换不清空业务数据。
 - 枚举按文本读写，物理类型与历史默认值归迁移；`db_column_options` 的 `enum_name_`、`default_expression_` 准确描述现状，补充元数据不修改历史迁移或实际列类型。
 - DTO、实体、校验、数据库约束保持一致，明确空值、可选、默认与清空语义：
   - Ruvia 字段必填与可空独立：`RUVIA_OPTIONAL_FIELD` 仅允许字段缺失，允许 `null` 须显式 `RUVIA_NULLABLE`；`RUVIA_DEFAULT` 只作用于缺失的可选字段，显式 `null` 不应用默认值。
@@ -201,5 +201,5 @@ EdgeNode 固件兼容：
 - 本地构建只用根 `build/`，CI 使用 `build/ci/`。如实区分已验证、未覆盖和失败项；验收同时检查实体遗漏、无用声明、职责混放、跨层引用、依赖环、生成产物及无用文件。
 - 测试验证真实行为与 HTTP/SSE 契约，不以源码文本匹配代替行为测试。
 - 工具链以 `.github/workflows/build.yml` 为准，缓存区分平台、架构、编译器与依赖输入。服务端只支持 Linux：CI 以 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x64-linux-musl`、`ccache`）构建与测试服务端，Windows 只构建 `clients/windows` 客户端安装包；发布须 Linux 服务端构建与测试、Windows 客户端构建通过且制品来自同一提交。
-- Ruvia 固定完整提交 SHA，升级时全项目同步迁移公开 API，不引用 `detail`、不加过渡宏或兼容包装；公开 API 无法表达的需求先列明契约与能力缺口再定方案。第三方依赖统一由根 `vcpkg.json` 清单模式管理（Linux、Windows 与本地共用，overlay 放 `ports/vcpkg/`），vcpkg 未收录的 Ruvia、ZLMediaKit、nanopb、faac 等由 CMake `FetchContent` 固定完整提交或归档 SHA256。
+- Ruvia 固定正式发布版本与归档 SHA256，升级时全项目同步迁移公开 API，不引用 `detail`、不加过渡宏或兼容包装；公开 API 无法表达的需求先列明契约与能力缺口再定方案。第三方依赖统一由根 `vcpkg.json` 清单模式管理（Linux、Windows 与本地共用，overlay 放 `ports/vcpkg/`），vcpkg 未收录的 Ruvia、ZLMediaKit、nanopb、faac 等由 CMake `FetchContent` 固定完整提交或归档 SHA256。
 - 可执行文件与同级 `web/` 同版本交付，静态资源与固件由后端从 `web/` 托管。凭据不写入提交、制品、日志或文档。

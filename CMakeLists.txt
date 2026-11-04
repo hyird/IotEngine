@@ -74,8 +74,9 @@ set(RUVIA_ENABLE_JWT ON CACHE BOOL "" FORCE)
 
 # Ruvia resolves its packages from this project's vcpkg manifest.
 FetchContent_Declare(ruvia
-    URL https://github.com/hyird/Ruvia/archive/df867de5a545b5ef6bb31effcdbad6584eb3d906.tar.gz
-    URL_HASH SHA256=d5ef4742d30f7bc6e8c9240b6a8a324021658143d57cdf64bd287f2787415531)
+    # v1.0.0
+    URL https://github.com/chuyu0504/Ruvia/archive/refs/tags/v1.0.0.tar.gz
+    URL_HASH SHA256=5aaaf514cc4ba53a42ce885e77ee874026695ef8a3ea435776ba935cf539734a)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb
@@ -587,15 +588,12 @@ foreach(test_name
         business-orm-integration
         channel-model-integration
         collector-publication-integration
-        current-device-model-integration
         data-sync-integration
         derived-function-level-integration
         derived-points-integration
         device-endpoint-integration
         device-http-sse-integration
         device-model-projection-integration
-        device-parameter-definitions-migration-integration
-        device-parameters-migration-integration
         edge-config-reconnect-integration
         edge-dtu-integration
         edge-firmware-integration
@@ -617,8 +615,6 @@ foreach(test_name
         industrial-protocol-integration
         link-edge-debug-integration
         mqtt-integration
-        mqtt-intrinsic-migration-integration
-        native-points-migration-integration
         packet-debug-collector-integration
         packet-debug-storage-integration
         protocol-http-integration
@@ -679,33 +675,6 @@ iot_engine_add_integration(upload-startup-recovery-integration FIXTURE upload-st
 
 iot_engine_add_integration_fixture(single-process GB28181 SETTINGS VPN_HUB_ENABLED=true)
 iot_engine_add_integration(runtime-single-process-integration FIXTURE single-process)
-
-iot_engine_add_integration_fixture(migration MANAGED)
-iot_engine_add_integration(replay-counter-migration-integration
-    FIXTURE migration MIGRATION_FAILURE outbox_replay_counter)
-iot_engine_add_integration(packet-debug-migration-integration
-    FIXTURE migration MIGRATION_FAILURE debug_enabled)
-iot_engine_add_integration(industrial-protocol-migration-integration
-    FIXTURE migration MIGRATION_FAILURE protocol_config_protocol_check)
-iot_engine_add_integration(dead-letter-query-migration-integration
-    FIXTURE migration MIGRATION_FAILURE live_dead_letters)
-iot_engine_add_integration(open-mqtt-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
-iot_engine_add_integration(mqtt-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
-iot_engine_add_integration(entity-live-changes-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
-iot_engine_add_integration(edge-snapshot-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
-
-iot_engine_add_integration(edge-io-management-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
-
-iot_engine_add_integration(external-io-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
-
-iot_engine_add_integration(storage-interval-migration-integration
-    FIXTURE migration MIGRATION_FAILURE "already exists")
 
 iot_engine_add_integration_fixture(storage-policy MANAGED)
 iot_engine_add_integration(storage-policy-integration FIXTURE storage-policy)

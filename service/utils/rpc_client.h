@@ -155,7 +155,7 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     ruvia::stop_source expired;
     ruvia::task_scope timer(worker);
     const ruvia::stop_group stop(context.stop_token(), expired.token());
-    const ruvia::stop_group timerStop(context.stop_token(), timer.get_stop_token());
+    const ruvia::stop_group timerStop(context.stop_token(), timer.token());
     timer.spawn(rpc_detail::expireAtDeadline(worker, deadline, expired, timerStop.token()));
     std::optional<std::string> response;
     std::exception_ptr failure;

@@ -1433,7 +1433,7 @@ class GbControlService final {
         ruvia::task_scope timer(context.worker());
         const ruvia::stop_group timerStop(stop, context.stop_token());
         const ruvia::stop_group operationStop(timerStop.token(), expired.token());
-        const ruvia::stop_group deadlineStop(timerStop.token(), timer.get_stop_token());
+        const ruvia::stop_group deadlineStop(timerStop.token(), timer.token());
         timer.spawn(cancelControlAtDeadline(context.worker(), deadline, expired, deadlineStop.token()));
         std::optional<ControlResultRecord> response;
         std::exception_ptr failure;

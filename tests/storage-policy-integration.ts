@@ -73,17 +73,14 @@ try {
     console.log('PASS fresh schema and repeated migration');
 
     const checksums = await scalar(db.unsafe(schemaChecksumQuery));
-    const [cursor] = await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0044_gb28181_projection_cursor'`;
-    assert(cursor, 'migration 0044_gb28181_projection_cursor is missing');
-    await db`DELETE FROM sys_schema_migrations WHERE migration_id='orm_schema_checksum_transition_20260914'`;
-    await db`UPDATE sys_schema_migrations SET checksum=repeat('f',64) WHERE migration_id='0044_gb28181_projection_cursor'`;
-    assert.match(await migrate(true, 168, false), /schema checksum differs from the audited migration/);
-    assert.equal((await db`SELECT 1 FROM sys_schema_migrations WHERE migration_id='orm_schema_checksum_transition_20260914'`).length, 0,
-        'failed checksum transition was recorded');
-    await db`UPDATE sys_schema_migrations SET checksum=${cursor.checksum} WHERE migration_id='0044_gb28181_projection_cursor'`;
-    assert.equal(await scalar(db.unsafe(schemaChecksumQuery)), checksums, 'failed checksum transition partially changed historical checksums');
+    const [initial] = await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`;
+    assert(initial, 'migration 0001_initial is missing');
+    await db`UPDATE sys_schema_migrations SET checksum=repeat('f',64) WHERE migration_id='0001_initial'`;
+    assert.match(await migrate(true, 168, false), /checksum/);
+    await db`UPDATE sys_schema_migrations SET checksum=${initial.checksum} WHERE migration_id='0001_initial'`;
+    assert.equal(await scalar(db.unsafe(schemaChecksumQuery)), checksums, 'failed migration check altered baseline checksums');
     await migrate(true, 168);
-    console.log('PASS unknown checksum drift is rejected atomically and retry succeeds');
+    console.log('PASS checksum drift is rejected and retry succeeds');
 
     await db`UPDATE sys_schema_migrations SET migration_id=replace(migration_id,'_v2_','_v1_'), checksum=repeat('0',64)
         WHERE starts_with(migration_id,'runtime_device_data_storage_policy_')`;

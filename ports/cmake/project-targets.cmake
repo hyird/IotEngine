@@ -135,18 +135,16 @@ set(SETTINGS \"${arg_SETTINGS}\")
 endfunction()
 
 # iot_engine_add_integration(<stem> [FIXTURE <name>] [MQTT] [RUN_SERIAL]
-#     [MIGRATION_FAILURE <regex>] [EXECUTABLE <path>] [TIMEOUT <seconds>]
+#     [EXECUTABLE <path>] [TIMEOUT <seconds>]
 #     [ENVIRONMENT <NAME=VALUE>...])
 # Registers tests/<stem>.ts as CTest test <stem> labelled `integration`.
 # MQTT tests also need the broker named by IOT_TEST_MQTT_URL. RUN_SERIAL tests
 # change server-wide Redis state (ACL) and run while no other test runs.
 # EXECUTABLE is the native program under test, passed as the script argument;
 # a fixture test whose EXECUTABLE is absent reports as skipped.
-# MIGRATION_FAILURE drives the migration phase protocol in a MANAGED fixture;
-# the regex must match the rejected startup.
 function(iot_engine_add_integration stem)
     cmake_parse_arguments(PARSE_ARGV 1 arg
-        "MQTT;RUN_SERIAL" "FIXTURE;MIGRATION_FAILURE;EXECUTABLE;TIMEOUT" "ENVIRONMENT")
+        "MQTT;RUN_SERIAL" "FIXTURE;EXECUTABLE;TIMEOUT" "ENVIRONMENT")
     if(arg_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR
             "Unknown arguments for integration test ${stem}: ${arg_UNPARSED_ARGUMENTS}")
@@ -167,9 +165,6 @@ function(iot_engine_add_integration stem)
             "-DFIXTURE_CONFIG=${CMAKE_BINARY_DIR}/integration/${arg_FIXTURE}-$<CONFIG>.cmake"
             -DACTION=run
             "-DSCRIPT=${script}")
-        if(DEFINED arg_MIGRATION_FAILURE)
-            list(APPEND command "-DMIGRATION_FAILURE=${arg_MIGRATION_FAILURE}")
-        endif()
         if(arg_EXECUTABLE)
             list(APPEND command "-DEXECUTABLE=${arg_EXECUTABLE}")
         endif()

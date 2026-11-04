@@ -511,7 +511,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
     std::string projectionId
 ) {
     fields.push_back({ "projection_id", projectionId });
-    const auto stop = projectionScope_.get_stop_token();
+    const auto stop = projectionScope_.token();
     const auto redis = redis_.with_options({ .timeout_ = std::chrono::seconds(3), .stop_token_ = stop });
     const auto topic = control_protocol::stream::projectionReceipts(index_, identity_.instanceId);
     std::string projectionOrder;
@@ -629,7 +629,7 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
         const auto sleep = co_await ruvia::sleep_for(
             worker_,
             std::chrono::seconds(5),
-            scope_.get_stop_token()
+            scope_.token()
         );
         if (sleep == ruvia::timer_sleep_result::stop_requested ||
             scope_.stop_requested()) {
@@ -997,7 +997,7 @@ ruvia::task<void> CollectorRuntime::drainProjection() {
         projectionQueue_.pruneFailures(std::min(lastSipBarrierSequence_, activeControlProjection_.value_or(projectionQueue_.sequence())));
         if (retry) {
             projectionQueue_.retry(std::move(event));
-            (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), projectionScope_.get_stop_token());
+            (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), projectionScope_.token());
         }
     }
     projectionDrainRunning_ = false;
@@ -1009,7 +1009,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
         control_protocol::stream::control(index_, identity_.instanceId)
     };
     const auto group = control_protocol::stream::kControlGroup;
-    const auto stop = scope_.get_stop_token();
+    const auto stop = scope_.token();
     const auto redis = redis_.with_options({ .stop_token_ = stop });
     co_await GbControlService::ensureCollectorStream(redis, streams[0], group);
     co_await service::utils::redis::withConsumerNotifications(
@@ -1096,7 +1096,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
         status = "error";
         result = control_protocol::operationJson(code, reason);
     };
-    const auto redis = redis_.with_options({ .timeout_ = std::chrono::seconds(3), .stop_token_ = scope_.get_stop_token() });
+    const auto redis = redis_.with_options({ .timeout_ = std::chrono::seconds(3), .stop_token_ = scope_.token() });
     const auto cached = co_await GbControlService::loadControlResult(redis, resultKey);
     if (cached) {
         status = cached->status;
@@ -1127,8 +1127,8 @@ ruvia::task<void> CollectorRuntime::handleControl(
                 try {
                     const auto beforeProjection = projectionQueue_.sequence();
                     activeControlProjection_ = beforeProjection;
-                    result = co_await execute(operation, payload, scope_.get_stop_token());
-                    if (!(co_await waitForProjection(scope_.get_stop_token(), beforeProjection))) {
+                    result = co_await execute(operation, payload, scope_.token());
+                    if (!(co_await waitForProjection(scope_.token(), beforeProjection))) {
                         throw std::runtime_error("GB28181 projection was not durably confirmed");
                     }
                     status = "ok";
@@ -1156,7 +1156,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
         if (saved) {
             co_return;
         }
-        (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), scope_.get_stop_token());
+        (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), scope_.token());
     }
 }
 

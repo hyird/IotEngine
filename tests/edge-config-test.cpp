@@ -8,7 +8,6 @@
 #include <string_view>
 #include <vector>
 
-#include "service/config/schema.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.service.h"
 
@@ -104,47 +103,6 @@ void testConfigurationReplayAfterCapabilityRefresh() {
     require(needsConfigurationReplay(12, 11, "pending", ""), "a pending newer configuration was not restored");
 }
 
-void testReadIntervalMigrationRemovesLegacyField() {
-    const auto migration = std::find_if(
-        service::config::kSchemaMigrations.begin(),
-        service::config::kSchemaMigrations.end(),
-        [](const auto& value) {
-            return value.id() == "0026_unify_protocol_read_interval";
-        }
-    );
-    require(migration != service::config::kSchemaMigrations.end(), "readInterval migration is missing");
-    require(migration->sql().find("config - 'pollInterval'") != std::string_view::npos, "readInterval migration does not remove pollInterval");
-    require(migration->sql().find("'{readInterval}'") != std::string_view::npos, "readInterval migration does not write the canonical field");
-    require(migration->sql().find("ck_protocol_config_no_poll_interval") != std::string_view::npos, "schema does not prevent pollInterval from returning");
-}
-
-void testStoragePolicyMigrationRemovesLegacyField() {
-    const auto migration = std::find_if(
-        service::config::kSchemaMigrations.begin(),
-        service::config::kSchemaMigrations.end(),
-        [](const auto& value) {
-            return value.id() == "0027_unify_protocol_storage_policy";
-        }
-    );
-    require(migration != service::config::kSchemaMigrations.end(), "storagePolicy migration is missing");
-    require(migration->sql().find("config - 'storageInterval'") != std::string_view::npos && migration->sql().find("'{storagePolicy}'") != std::string_view::npos, "storagePolicy migration does not replace the retired interval field");
-    require(migration->sql().find("ELSE 'report'") != std::string_view::npos, "storagePolicy migration can silently reduce stored history");
-    require(migration->sql().find("ck_protocol_config_storage_policy") != std::string_view::npos && migration->sql().find("COALESCE(config->>'storagePolicy' IN") != std::string_view::npos, "schema does not enforce a canonical storage policy");
-}
-
-void testEnrollmentMigrationRemovesRejectedState() {
-    const auto migration = std::find_if(
-        service::config::kSchemaMigrations.begin(),
-        service::config::kSchemaMigrations.end(),
-        [](const auto& value) {
-            return value.id() == "0028_remove_edge_enrollment_rejection";
-        }
-    );
-    require(migration != service::config::kSchemaMigrations.end(), "enrollment migration is missing");
-    require(migration->sql().find("WHERE enrollment_status = 'rejected'") != std::string_view::npos, "enrollment migration does not migrate rejected registrations");
-    require(migration->sql().find("IN ('pending', 'approved')") != std::string_view::npos, "schema still permits rejected registrations");
-}
-
 } // namespace
 
 int main() {
@@ -155,9 +113,6 @@ int main() {
         testNumberRejectsTrailingGarbage();
         testRevisionSqlGuardsCorruptNodeJson();
         testConfigurationReplayAfterCapabilityRefresh();
-        testReadIntervalMigrationRemovesLegacyField();
-        testStoragePolicyMigrationRemovesLegacyField();
-        testEnrollmentMigrationRemovesRejectedState();
         std::cout << "edge config tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

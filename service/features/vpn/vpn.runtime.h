@@ -67,7 +67,7 @@ class VpnHubRuntime final {
 
     ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
         ruvia::task_scope reads(context.worker());
-        const ruvia::stop_group readStop(stop, reads.get_stop_token());
+        const ruvia::stop_group readStop(stop, reads.token());
         auto subscription = context.redis().with_options({ .stop_token_ = readStop.token() }).subscription();
         const auto channel = service_.scheduleChannel();
         const std::array<std::string_view, 1> channels{ channel };

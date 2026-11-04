@@ -120,13 +120,13 @@ class VpnController final {
         const auto connectionId = co_await VpnService::instance().openDesktopSession(request, peerId);
         ruvia::task_scope leases(c.worker(), ruvia::task_scope_options{ .resource_ = c.pool() });
         // Handle options replace tokens, so renewal keeps the request's cancellation.
-        const ruvia::stop_group renewalStop(c.stop_token(), leases.get_stop_token());
+        const ruvia::stop_group renewalStop(c.stop_token(), leases.token());
         std::exception_ptr failure;
         std::exception_ptr leaseFailure;
         auto renewLease = [&]() -> ruvia::task<void> {
             try {
                 while (!leases.stop_requested() && !c.stop_token().stop_requested()) {
-                    (void)co_await ruvia::sleep_for(c.worker(), std::chrono::seconds(15), leases.get_stop_token());
+                    (void)co_await ruvia::sleep_for(c.worker(), std::chrono::seconds(15), leases.token());
                     if (leases.stop_requested() || c.stop_token().stop_requested()) {
                         break;
                     }

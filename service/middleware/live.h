@@ -314,7 +314,7 @@ ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std:
     LiveSubscription subscription(context, std::move(topics), std::move(cancellation));
     const auto stop = subscription.stop_token();
     ruvia::task_scope reader(context.worker(), { .resource_ = context.pool() });
-    const ruvia::stop_group readerStop(reader.get_stop_token(), stop);
+    const ruvia::stop_group readerStop(reader.token(), stop);
     reader.spawn(subscription.read(readerStop.token()));
     std::exception_ptr failure;
     try {

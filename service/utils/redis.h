@@ -446,7 +446,7 @@ ruvia::task<void> withConsumerNotifications(
     auto [sender, receiver] = ruvia::make_channel<std::uint8_t>(worker, { .capacity_ = 1 });
     auto [ready, initialized] = ruvia::make_one_shot<std::exception_ptr>(worker);
     ruvia::task_scope tasks(worker);
-    const ruvia::stop_group combined(stop, tasks.get_stop_token());
+    const ruvia::stop_group combined(stop, tasks.token());
     tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), std::move(sender), std::move(ready), combined.token()));
     std::exception_ptr failure;
     try {
