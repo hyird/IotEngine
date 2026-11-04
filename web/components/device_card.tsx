@@ -50,18 +50,18 @@ const DeviceValues = ({
     columns?: number;
 }) => (
     <dl
-        className="m-0 grid items-start gap-x-2 gap-y-1"
+        className="m-0 grid items-start gap-1"
         style={{
             gridTemplateColumns:
                 columns === 2
                     ? 'repeat(2, minmax(0, 1fr))'
-                    : `repeat(auto-fit, minmax(min(100%, ${wide ? '100px' : '104px'}), 1fr))`,
+                    : `repeat(auto-fit, minmax(min(100%, ${wide ? '76px' : '82px'}), 1fr))`,
         }}
     >
         {items.map((item) => (
             <div
                 key={item.key}
-                className="min-w-0 rounded bg-slate-50/70 px-1 py-0.5 text-xs leading-4"
+                className="min-w-0 rounded bg-slate-50/80 px-1 py-0.5 text-xs leading-3.5"
                 style={
                     item.span && item.span > 1
                         ? { gridColumn: '1 / -1' }
@@ -72,13 +72,13 @@ const DeviceValues = ({
             >
                 <Tooltip title={item.tooltipLabel ?? item.label}>
                     <dt
-                        className={`min-w-0 text-center text-[11px] leading-4 text-slate-500 ${item.span && item.span > 1 ? 'whitespace-normal' : 'truncate whitespace-nowrap'}`}
+                        className={`min-w-0 text-center text-[11px] leading-3.5 text-slate-500 ${item.span && item.span > 1 ? 'whitespace-normal' : 'truncate whitespace-nowrap'}`}
                     >
                         {item.label}
                     </dt>
                 </Tooltip>
                 <dd
-                    className={`m-0 min-w-0 text-center text-[13px] font-semibold leading-5 tabular-nums text-slate-950 ${item.span && item.span > 1 ? 'whitespace-normal break-all' : 'truncate whitespace-nowrap'}`}
+                    className={`m-0 min-w-0 text-center text-[12px] font-semibold leading-4 tabular-nums text-slate-950 ${item.span && item.span > 1 ? 'whitespace-normal break-all' : 'truncate whitespace-nowrap'}`}
                     title={
                         typeof item.children === 'string' || typeof item.children === 'number'
                             ? String(item.children)
@@ -106,20 +106,20 @@ const DeviceCard = ({
 
     const content = (
         <>
-            <div className="min-w-0 text-[15px] font-semibold leading-5 text-slate-950">
+            <div className="min-w-0 text-[13px] font-semibold leading-4 text-slate-950">
                 {title}
             </div>
-            {subtitle && <div className="text-xs leading-5 text-slate-500">{subtitle}</div>}
+            {subtitle && <div className="text-[11px] leading-4 text-slate-500">{subtitle}</div>}
             <div className="h-px bg-slate-100" />
             <div className="flex flex-col gap-1">
                 {hasGroupSections ? (
                     sections.map((section) => (
                         <section
                             key={section.key}
-                            className="flex flex-col border-t border-slate-100 pt-1 first:border-0 first:pt-0"
+                            className="flex flex-col border-t border-slate-100 pt-0.5 first:border-0 first:pt-0"
                         >
-                            <div className="flex shrink-0 items-center gap-2">
-                                <span className="min-w-0 truncate whitespace-nowrap text-[11px] font-semibold leading-5 text-slate-600">
+                            <div className="flex shrink-0 items-center gap-1.5">
+                                <span className="min-w-0 truncate whitespace-nowrap text-[11px] font-semibold leading-4 text-slate-600">
                                     {section.label}
                                 </span>
                                 <span className="h-px flex-1 bg-slate-100" />
@@ -136,14 +136,14 @@ const DeviceCard = ({
                 )}
             </div>
             {extra && (
-                <div className="mt-auto border-t border-slate-100 pt-1.5 text-[11px] leading-4 text-slate-500">
+                <div className="mt-auto border-t border-slate-100 pt-1 text-[11px] leading-4 text-slate-500">
                     {extra}
                 </div>
             )}
         </>
     );
     const className =
-        'flex h-full w-full flex-col gap-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-left shadow-[0_8px_24px_rgba(15,23,42,0.08)] transition-all hover:shadow-[0_12px_28px_rgba(15,23,42,0.12)]';
+        'flex h-full w-full flex-col gap-1 rounded-lg border border-slate-200/90 bg-white px-2.5 py-2 text-left shadow-[0_2px_8px_rgba(15,23,42,0.05)] transition-all hover:border-slate-300 hover:shadow-[0_6px_16px_rgba(15,23,42,0.09)]';
 
     if (onClick) {
         return (

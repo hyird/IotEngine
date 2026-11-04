@@ -170,6 +170,7 @@ export const saveDeviceSchema = z
         target_id: z.string().trim().max(100).optional(),
         protocol_config_id: z.uuid({ error: '请选择有效设备类型' }),
         group_id: z.uuid({ error: '请选择有效设备分组' }).nullish(),
+        sort_order: z.coerce.number().int().min(0).max(1000000).optional(),
         status: statusSchema.default('enabled'),
         online_timeout: z.coerce.number().int().min(1).max(86400).default(300),
         remote_control: z.boolean().default(true),
@@ -247,3 +248,26 @@ export const replaceDeviceSharesSchema = z
     });
 
 export const deviceDebugSchema = z.object({ enabled: z.boolean() });
+export const reorderDevicesSchema = z
+    .object({
+        device_ids: z
+            .array(deviceIdSchema)
+            .min(1, '请至少选择一台设备')
+            .max(1000, '单次最多排序 1000 台设备'),
+        group_id: z
+            .union([z.uuid({ error: '请选择有效设备分组' }), z.literal(''), z.null()])
+            .optional(),
+    })
+    .superRefine(({ device_ids }, context) => {
+        const seen = new Set<string>();
+        device_ids.forEach((id, index) => {
+            if (seen.has(id)) {
+                context.addIssue({
+                    code: 'custom',
+                    path: ['device_ids', index],
+                    message: '排序设备不能重复',
+                });
+            }
+            seen.add(id);
+        });
+    });

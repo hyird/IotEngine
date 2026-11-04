@@ -133,6 +133,7 @@ export interface CreateDeviceDto {
     target_id?: string;
     protocol_config_id: string;
     group_id?: string | null;
+    sort_order?: number;
     status?: DeviceStatus;
     /** 在线超时时间（秒），默认 300 秒（5分钟） */
     online_timeout?: number;
@@ -162,6 +163,7 @@ export interface UpdateDeviceDto {
     target_id?: string;
     protocol_config_id?: string;
     group_id?: string | null;
+    sort_order?: number;
     status?: DeviceStatus;
     /** 在线超时时间（秒） */
     online_timeout?: number;
@@ -200,6 +202,7 @@ export interface DeviceStaticData extends EdgeConnection {
     protocol_config_id: string;
     status: DeviceStatus;
     group_id?: string | null;
+    sort_order?: number;
     online_timeout?: number;
     remote_control?: boolean;
     read_interval?: number;
@@ -490,6 +493,11 @@ export interface HistoryChart {
     axes: HistoryChartAxis[];
     series: HistoryChartSeries[];
 }
+/** 设备卡片拖拽排序请求 */
+export interface ReorderDevicesDto {
+    device_ids: string[];
+    group_id?: string | null;
+}
 type DeviceCommandOperation = CommandOperation;
 type DeviceCommandOperationElement = CommandOperationElement;
 type DeviceShareAccessLevelType = DeviceShareAccessLevel;
@@ -514,6 +522,7 @@ export namespace Device {
     export type Option = DeviceOption;
     export type CreateDto = CreateDeviceDto;
     export type UpdateDto = UpdateDeviceDto;
+    export type ReorderDto = ReorderDevicesDto;
     export type RealtimeSnapshot = DeviceRealtimeSnapshot;
     export type Element = DeviceElement;
     export type Overview = DeviceOverview;

@@ -4,11 +4,29 @@ import {
     DeleteOutlined,
     EditOutlined,
     HistoryOutlined,
+    HolderOutlined,
     PlusOutlined,
     ReloadOutlined,
     SendOutlined,
     ShareAltOutlined,
 } from '@ant-design/icons';
+import {
+    closestCenter,
+    DndContext,
+    type DragEndEvent,
+    KeyboardSensor,
+    PointerSensor,
+    useSensor,
+    useSensors,
+} from '@dnd-kit/core';
+import {
+    arrayMove,
+    rectSortingStrategy,
+    SortableContext,
+    sortableKeyboardCoordinates,
+    useSortable,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import { replaceEqualDeep } from '@tanstack/react-query';
 import {
     Alert,
@@ -93,6 +111,7 @@ import {
     getHistoryChartValue,
     getHistoryPoint,
     isDeviceOnline,
+    sortDevices,
     summarizeDeviceCommandResult,
     useDeviceCommand,
     useDeviceCommandResults,
@@ -108,6 +127,7 @@ import {
     useDeviceHistoryRange,
     useDeviceList,
     useDeviceRealtimeSnapshot,
+    useDeviceReorder,
     useDeviceSave,
     useDeviceShares,
     useDeviceShareTargets,
@@ -1361,14 +1381,16 @@ const EMPTY_GROUP_TREE: DeviceGroup.TreeItem[] = [];
 const EMPTY_LINK_OPTIONS: Link.Item[] = [];
 const EMPTY_COMMAND_OPERATIONS: Device.CommandOperation[] = [];
 const DEVICE_CARD_GRID_CLASS =
-    'grid grid-cols-1 items-stretch gap-3 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4';
+    'grid grid-cols-1 items-stretch gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
 const DEVICE_CARD_ACTION_BUTTON_CLASS =
-    '!flex !h-8 !w-8 items-center justify-center !rounded-md text-slate-500 hover:!bg-slate-100 hover:!text-slate-900';
+    '!flex !h-6 !w-6 items-center justify-center !rounded text-slate-500 hover:!bg-slate-100 hover:!text-slate-900';
 const DEVICE_CARD_DANGER_BUTTON_CLASS =
-    '!flex !h-8 !w-8 items-center justify-center !rounded-md hover:!bg-red-50';
-const WIDE_DEVICE_CARD_ITEM_COUNT = 18;
-const DEVICE_GRID_GAP = 12;
-const DEVICE_CARD_MIN_WIDTH = 300;
+    '!flex !h-6 !w-6 items-center justify-center !rounded hover:!bg-red-50';
+const WIDE_DEVICE_CARD_ITEM_COUNT = 20;
+const DEVICE_GRID_GAP = 8;
+const DEVICE_CARD_MIN_WIDTH = 240;
+const DEVICE_SORTABLE_LIMIT = 120;
+const DEVICE_ORDER_STORAGE_KEY = 'iot:device-card-order:v1';
 interface DeviceProtocolStats {
     total: number;
     online: number;
@@ -2271,8 +2293,9 @@ interface DeviceGridItemProps {
     onDebug: Dispatch<SetStateAction<string | undefined>>;
     device: Device.Overview;
     online: boolean;
-    /** 当前行内实际占用的列数，由虚拟网格按容器宽度计算。 */
+    /** 当前行内实际占用的列数，由网格计算。 */
     span: number;
+    dragHandle?: ReactNode;
     linkById: ReadonlyMap<string, Link.Item>;
     onHistory: (device: Device.Overview) => void;
     onShare: (device: Device.Overview) => void;
@@ -2293,6 +2316,7 @@ const DeviceGridItem = memo(
         commandIds,
         online,
         span,
+        dragHandle,
         debugDeviceId,
         onDebug,
         linkById,
@@ -2339,46 +2363,58 @@ const DeviceGridItem = memo(
                     title={
                         <Flex
                             justify="space-between"
-                            align="start"
-                            gap={10}
+                            align="center"
+                            gap={6}
                             className="w-full min-w-0"
                         >
-                            <div className="min-w-0 flex-1 pr-1 text-left">
-                                <Tooltip title={device.name}>
-                                    <div className="truncate whitespace-nowrap leading-5">
+                            <div className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left">
+                                <Tooltip
+                                    title={`名称：${device.name} · 编码：${device.device_code} · ID：${device.id}`}
+                                >
+                                    <span className="truncate whitespace-nowrap text-[13px] font-semibold leading-4 text-slate-900">
                                         {device.name}
-                                    </div>
+                                    </span>
                                 </Tooltip>
-                                <div className="mt-0.5 min-w-0 text-xs font-normal leading-4 text-slate-400">
-                                    <div className="truncate">编码：{device.device_code}</div>
-                                    <Tooltip title={`设备 ID：${device.id}`}>
-                                        <div className="truncate">设备 ID：{device.id}</div>
-                                    </Tooltip>
-                                </div>
+                                <Tooltip
+                                    title={`编码：${device.device_code} · 设备 ID：${device.id}`}
+                                >
+                                    <span className="max-w-[100px] shrink-0 truncate text-[11px] font-normal leading-4 text-slate-400">
+                                        #{device.device_code}
+                                    </span>
+                                </Tooltip>
                             </div>
-                            <Tag
-                                color={online ? 'success' : 'error'}
-                                className="!mr-0 shrink-0 !rounded-md !px-2"
-                            >
-                                {online ? '在线' : '离线'}
-                            </Tag>
+                            <Flex align="center" gap={2} className="shrink-0">
+                                <Tag
+                                    color={online ? 'success' : 'error'}
+                                    className="!mr-0 shrink-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                >
+                                    {online ? '在线' : '离线'}
+                                </Tag>
+                                {dragHandle}
+                            </Flex>
                         </Flex>
                     }
                     subtitle={
-                        <div className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        <div className="flex w-full min-w-0 flex-wrap items-center gap-1">
                             {device.edge_node_id ? (
                                 <>
-                                    <Tag color="blue" className="!mr-0 !rounded-md">
+                                    <Tag
+                                        color="blue"
+                                        className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                    >
                                         边缘：{edgeNodeLabel(device)}
                                     </Tag>
-                                    <Tag color="cyan" className="!mr-0 !rounded-md">
+                                    <Tag
+                                        color="cyan"
+                                        className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                    >
                                         {edgeEndpointLabel(device)}
                                     </Tag>
                                     {isTcp && (
                                         <Tooltip title={tcpStatus?.reason || undefined}>
                                             <Tag
                                                 color={tcpStateColor(tcpStatus)}
-                                                className="!mr-0 !rounded-md"
+                                                className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                             >
                                                 {tcpStateText(tcpStatus)}
                                             </Tag>
@@ -2386,7 +2422,10 @@ const DeviceGridItem = memo(
                                     )}
                                 </>
                             ) : (
-                                <Tag color="blue" className="!mr-0 !rounded-md">
+                                <Tag
+                                    color="blue"
+                                    className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                >
                                     {device.link_name || '未绑定连接'}
                                 </Tag>
                             )}
@@ -2394,7 +2433,7 @@ const DeviceGridItem = memo(
                                 <Tooltip title={tcpStatus?.reason || undefined}>
                                     <Tag
                                         color={tcpStateColor(tcpStatus)}
-                                        className="!mr-0 !rounded-md"
+                                        className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
                                         {tcpStateText(tcpStatus)}
                                     </Tag>
@@ -2403,137 +2442,152 @@ const DeviceGridItem = memo(
                             {registrationConfigured && (
                                 <Tag
                                     color={device.connected ? 'green' : 'default'}
-                                    className="!mr-0 !rounded-md"
+                                    className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                 >
-                                    注册状态：{device.connected ? '已注册' : '未注册'}
+                                    注册：{device.connected ? '已注册' : '未注册'}
                                 </Tag>
                             )}
-                            <Tag color="purple" className="!mr-0 !rounded-md">
+                            <Tag
+                                color="purple"
+                                className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                            >
                                 {device.protocol_name || device.protocol_type || '未配置协议'}
                             </Tag>
-                            <span className="min-w-0 truncate text-xs text-slate-400">
-                                上报：{formatDateTime(device.reportTime)}
-                            </span>
                         </div>
                     }
                     items={items}
                     column={wide ? 8 : 4}
                     extra={
-                        <Flex align="center" justify="center" gap={10} wrap className="w-full">
-                            <Popover
-                                open={isCommandPopoverOpen}
-                                trigger="click"
-                                placement="bottomRight"
-                                content={
-                                    isCommandPopoverOpen && commandFunc && activeCommandDevice ? (
-                                        <CommandPopover
-                                            key={commandFunc.mqttMessageId ?? commandFunc.name}
-                                            pending={commandPending}
-                                            onSubmit={onSubmitCommand}
-                                            device={activeCommandDevice}
-                                            online={online}
-                                            func={commandFunc}
-                                            onClose={onCloseCommandPopover}
-                                        />
-                                    ) : isCommandPopoverOpen && commandOperations.length ? (
-                                        <Space direction="vertical" size={4}>
-                                            {commandOperations.map((operation) => (
-                                                <Button
-                                                    key={operation.name}
-                                                    type="text"
-                                                    className="!h-8 !px-3"
-                                                    onClick={() =>
-                                                        onSelectCommandOperation(operation)
-                                                    }
-                                                >
-                                                    {operation.name}
-                                                </Button>
-                                            ))}
-                                        </Space>
-                                    ) : null
-                                }
-                                onOpenChange={(open) => {
-                                    if (!open) onCloseCommandPopover();
-                                }}
+                        <Flex
+                            align="center"
+                            justify="space-between"
+                            gap={4}
+                            className="w-full min-w-0"
+                        >
+                            <span
+                                className="min-w-0 flex-1 truncate text-[11px] leading-4 text-slate-400"
+                                title={`上报时间：${formatDateTime(device.reportTime)}`}
                             >
-                                <Tooltip
-                                    title={
-                                        !canRemoteControl
-                                            ? '该设备未开启远程控制'
-                                            : !device.can_command
-                                              ? '当前账号没有设备下发权限'
-                                              : online
-                                                ? '下发指令'
-                                                : '设备离线（点击后将提示）'
+                                {formatDateTime(device.reportTime)}
+                            </span>
+                            <Flex align="center" gap={2} className="shrink-0">
+                                <Popover
+                                    open={isCommandPopoverOpen}
+                                    trigger="click"
+                                    placement="bottomRight"
+                                    content={
+                                        isCommandPopoverOpen &&
+                                        commandFunc &&
+                                        activeCommandDevice ? (
+                                            <CommandPopover
+                                                key={commandFunc.mqttMessageId ?? commandFunc.name}
+                                                pending={commandPending}
+                                                onSubmit={onSubmitCommand}
+                                                device={activeCommandDevice}
+                                                online={online}
+                                                func={commandFunc}
+                                                onClose={onCloseCommandPopover}
+                                            />
+                                        ) : isCommandPopoverOpen && commandOperations.length ? (
+                                            <Space direction="vertical" size={4}>
+                                                {commandOperations.map((operation) => (
+                                                    <Button
+                                                        key={operation.name}
+                                                        type="text"
+                                                        className="!h-8 !px-3"
+                                                        onClick={() =>
+                                                            onSelectCommandOperation(operation)
+                                                        }
+                                                    >
+                                                        {operation.name}
+                                                    </Button>
+                                                ))}
+                                            </Space>
+                                        ) : null
                                     }
+                                    onOpenChange={(open) => {
+                                        if (!open) onCloseCommandPopover();
+                                    }}
                                 >
+                                    <Tooltip
+                                        title={
+                                            !canRemoteControl
+                                                ? '该设备未开启远程控制'
+                                                : !device.can_command
+                                                  ? '当前账号没有设备下发权限'
+                                                  : online
+                                                    ? '下发指令'
+                                                    : '设备离线（点击后将提示）'
+                                        }
+                                    >
+                                        <Button
+                                            type="text"
+                                            size="small"
+                                            className={DEVICE_CARD_ACTION_BUTTON_CLASS}
+                                            icon={<SendOutlined />}
+                                            disabled={!device.can_command || !canRemoteControl}
+                                            loading={commandLoading}
+                                            onClick={() => onOpenCommandPopover(device)}
+                                        />
+                                    </Tooltip>
+                                </Popover>
+                                {device.can_edit && (
+                                    <DeviceDebug
+                                        commandIds={commandIds}
+                                        item={device}
+                                        open={debugDeviceId === device.id}
+                                        onOpen={() => onDebug(device.id)}
+                                        onClose={() =>
+                                            onDebug((current) =>
+                                                current === device.id ? undefined : current
+                                            )
+                                        }
+                                    />
+                                )}
+                                <Tooltip title="历史数据">
                                     <Button
                                         type="text"
                                         size="small"
                                         className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                        icon={<SendOutlined />}
-                                        disabled={!device.can_command || !canRemoteControl}
-                                        loading={commandLoading}
-                                        onClick={() => onOpenCommandPopover(device)}
+                                        icon={<HistoryOutlined />}
+                                        onClick={() => onHistory(device)}
                                     />
                                 </Tooltip>
-                            </Popover>
-                            {device.can_edit && (
-                                <DeviceDebug
-                                    commandIds={commandIds}
-                                    item={device}
-                                    open={debugDeviceId === device.id}
-                                    onOpen={() => onDebug(device.id)}
-                                    onClose={() =>
-                                        onDebug((current) =>
-                                            current === device.id ? undefined : current
-                                        )
-                                    }
-                                />
-                            )}
-                            <Tooltip title="历史数据">
-                                <Button
-                                    type="text"
-                                    size="small"
-                                    className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                    icon={<HistoryOutlined />}
-                                    onClick={() => onHistory(device)}
-                                />
-                            </Tooltip>
-                            {device.can_share && (
-                                <Tooltip title="分享设备">
-                                    <Button
-                                        type="text"
-                                        size="small"
-                                        className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                        icon={<ShareAltOutlined />}
-                                        onClick={() => onShare(device)}
-                                    />
-                                </Tooltip>
-                            )}
-                            {device.can_edit && (
-                                <Tooltip title="编辑设备">
-                                    <Button
-                                        type="text"
-                                        size="small"
-                                        className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                        icon={<EditOutlined />}
-                                        onClick={() => onEdit(device)}
-                                    />
-                                </Tooltip>
-                            )}
-                            {device.can_delete && (
-                                <Tooltip title="删除设备">
-                                    <Button
-                                        type="text"
-                                        danger
-                                        size="small"
-                                        className={DEVICE_CARD_DANGER_BUTTON_CLASS}
-                                        icon={<DeleteOutlined />}
-                                        onClick={() => onRemove(device)}
-                                    />
-                                </Tooltip>
-                            )}
+                                {device.can_share && (
+                                    <Tooltip title="分享设备">
+                                        <Button
+                                            type="text"
+                                            size="small"
+                                            className={DEVICE_CARD_ACTION_BUTTON_CLASS}
+                                            icon={<ShareAltOutlined />}
+                                            onClick={() => onShare(device)}
+                                        />
+                                    </Tooltip>
+                                )}
+                                {device.can_edit && (
+                                    <Tooltip title="编辑设备">
+                                        <Button
+                                            type="text"
+                                            size="small"
+                                            className={DEVICE_CARD_ACTION_BUTTON_CLASS}
+                                            icon={<EditOutlined />}
+                                            onClick={() => onEdit(device)}
+                                        />
+                                    </Tooltip>
+                                )}
+                                {device.can_delete && (
+                                    <Tooltip title="删除设备">
+                                        <Button
+                                            type="text"
+                                            danger
+                                            size="small"
+                                            className={DEVICE_CARD_DANGER_BUTTON_CLASS}
+                                            icon={<DeleteOutlined />}
+                                            onClick={() => onRemove(device)}
+                                        />
+                                    </Tooltip>
+                                )}
+                            </Flex>
                         </Flex>
                     }
                 />
@@ -2541,39 +2595,142 @@ const DeviceGridItem = memo(
         );
     }
 );
-interface DeviceGridProps extends Omit<DeviceGridItemProps, 'device' | 'online' | 'span'> {
+interface DeviceGridProps
+    extends Omit<DeviceGridItemProps, 'device' | 'online' | 'span' | 'dragHandle'> {
     devices: Device.Overview[];
+    sortDisabled?: boolean;
+    onReorder?: (deviceIds: string[]) => void;
 }
 const getDeviceKey = (device: Device.Overview) => device.id;
 const getDeviceSpan = (device: Device.Overview) =>
     getDeviceDisplayElementCount(device) >= WIDE_DEVICE_CARD_ITEM_COUNT ? 2 : 1;
-const DeviceGrid = memo(({ devices, ...itemProps }: DeviceGridProps) => {
-    if (devices.length === 0) return null;
-    return (
-        <VirtualGrid
-            className="mt-4 w-full"
-            rowClassName="items-stretch"
-            items={devices}
-            getItemKey={getDeviceKey}
-            getItemSpan={getDeviceSpan}
-            minItemWidth={DEVICE_CARD_MIN_WIDTH}
-            maxColumns={4}
-            estimateSize={340}
-            gap={DEVICE_GRID_GAP}
-            overscan={3}
-        >
-            {(device, span) => (
+
+const SortableDeviceCard = memo(
+    ({
+        device,
+        sortDisabled,
+        ...itemProps
+    }: Omit<DeviceGridItemProps, 'online' | 'span' | 'dragHandle'> & {
+        sortDisabled: boolean;
+    }) => {
+        const span = getDeviceSpan(device);
+        const handle = useSortable({ id: device.id, disabled: sortDisabled });
+        return (
+            <div
+                ref={handle.setNodeRef}
+                data-device-id={device.id}
+                className="flex h-full min-w-0 flex-col"
+                style={{
+                    gridColumn: span > 1 ? `span ${span}` : undefined,
+                    transform: CSS.Translate.toString(handle.transform),
+                    transition: handle.transition,
+                    position: 'relative',
+                    zIndex: handle.isDragging ? 10 : undefined,
+                    opacity: handle.isDragging ? 0.82 : undefined,
+                }}
+            >
                 <DeviceGridItem
-                    key={device.id}
                     device={device}
-                    span={span}
+                    span={1}
                     online={isDeviceOnline(device)}
+                    dragHandle={
+                        <Button
+                            ref={handle.setActivatorNodeRef}
+                            type="text"
+                            size="small"
+                            icon={<HolderOutlined />}
+                            disabled={sortDisabled}
+                            aria-label="拖动排序"
+                            title={
+                                sortDisabled
+                                    ? '搜索筛选中暂不可拖动排序'
+                                    : '按住拖动可自由调整卡片顺序（支持方向键排序）'
+                            }
+                            className="!flex !h-5 !w-5 !cursor-grab items-center justify-center !p-0 text-slate-400 hover:!bg-slate-100 hover:!text-slate-700 active:!cursor-grabbing"
+                            style={{ touchAction: 'none' }}
+                            {...handle.attributes}
+                            {...handle.listeners}
+                        />
+                    }
                     {...itemProps}
                 />
-            )}
-        </VirtualGrid>
-    );
-});
+            </div>
+        );
+    }
+);
+
+const DeviceGrid = memo(
+    ({ devices, sortDisabled = false, onReorder, ...itemProps }: DeviceGridProps) => {
+        const sensors = useSensors(
+            useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+            useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+        );
+        const deviceIds = useMemo(() => devices.map(getDeviceKey), [devices]);
+        const handleDragEnd = useCallback(
+            ({ active, over }: DragEndEvent) => {
+                if (!over || active.id === over.id || !onReorder) return;
+                const from = deviceIds.indexOf(String(active.id));
+                const to = deviceIds.indexOf(String(over.id));
+                if (from < 0 || to < 0 || from === to) return;
+                onReorder(arrayMove(deviceIds, from, to));
+            },
+            [deviceIds, onReorder]
+        );
+        if (devices.length === 0) return null;
+        if (devices.length > DEVICE_SORTABLE_LIMIT) {
+            return (
+                <VirtualGrid
+                    className="mt-2 w-full"
+                    rowClassName="items-stretch"
+                    items={devices}
+                    getItemKey={getDeviceKey}
+                    getItemSpan={getDeviceSpan}
+                    minItemWidth={DEVICE_CARD_MIN_WIDTH}
+                    maxColumns={6}
+                    estimateSize={240}
+                    gap={DEVICE_GRID_GAP}
+                    overscan={3}
+                >
+                    {(device, span) => (
+                        <DeviceGridItem
+                            key={device.id}
+                            device={device}
+                            span={span}
+                            online={isDeviceOnline(device)}
+                            {...itemProps}
+                        />
+                    )}
+                </VirtualGrid>
+            );
+        }
+        return (
+            <DndContext
+                sensors={sensors}
+                collisionDetection={closestCenter}
+                onDragEnd={handleDragEnd}
+            >
+                <SortableContext items={deviceIds} strategy={rectSortingStrategy}>
+                    <div
+                        className="mt-2 grid items-stretch gap-2"
+                        style={{
+                            gridTemplateColumns: `repeat(auto-fill, minmax(min(${DEVICE_CARD_MIN_WIDTH}px, 100%), 1fr))`,
+                            gridAutoFlow: 'row dense',
+                        }}
+                    >
+                        {devices.map((device) => (
+                            <SortableDeviceCard
+                                key={device.id}
+                                device={device}
+                                sortDisabled={sortDisabled || devices.length <= 1}
+                                {...itemProps}
+                            />
+                        ))}
+                    </div>
+                </SortableContext>
+            </DndContext>
+        );
+    }
+);
 const EMPTY_COMMAND_IDS: string[] = [];
 const DevicePage = () => {
     const { modal, message } = App.useApp();
@@ -2748,7 +2905,19 @@ const DevicePage = () => {
     });
     const saveMutation = useDeviceSave();
     const { mutateAsync: deleteDevice } = useDeviceDelete();
+    const reorderMutation = useDeviceReorder();
     const loadDeviceDetail = useDeviceDetailLoader();
+    const [localDeviceOrder, setLocalDeviceOrder] = useState<string[]>(() => {
+        try {
+            const stored = window.localStorage.getItem(DEVICE_ORDER_STORAGE_KEY);
+            const parsed = stored ? JSON.parse(stored) : null;
+            return Array.isArray(parsed)
+                ? parsed.filter((item): item is string => typeof item === 'string')
+                : [];
+        } catch {
+            return [];
+        }
+    });
     const committedDevices = useRef<Device.Overview[]>([]);
     const deviceList = useMemo(() => {
         const realtimeSnapshotById = new Map(
@@ -2768,9 +2937,10 @@ const DevicePage = () => {
                 edgeStatus: snapshot.edgeStatus ?? device.edgeStatus,
             };
         });
+        const ordered = sortDevices(merged, localDeviceOrder);
         // Keep unchanged card props stable when another device reports a value.
-        return replaceEqualDeep(committedDevices.current, merged);
-    }, [data, realtimeSnapshotData]);
+        return replaceEqualDeep(committedDevices.current, ordered);
+    }, [data, localDeviceOrder, realtimeSnapshotData]);
     useLayoutEffect(() => {
         committedDevices.current = deviceList;
     }, [deviceList]);
@@ -2931,12 +3101,45 @@ const DevicePage = () => {
         setCommandDevice(null);
         setCommandFunc(null);
     }, []);
+    const handleReorderDevices = useCallback(
+        (sectionDevices: readonly Device.Overview[], orderedIds: string[]) => {
+            const sectionSet = new Set(sectionDevices.map((device) => device.id));
+            setLocalDeviceOrder((previous) => {
+                const currentIds = deviceList.map((device) => device.id);
+                const base = previous.length
+                    ? [
+                          ...previous.filter((id) => currentIds.includes(id)),
+                          ...currentIds.filter((id) => !previous.includes(id)),
+                      ]
+                    : currentIds;
+                let replacementIndex = 0;
+                const next = base.map((id) =>
+                    sectionSet.has(id) ? (orderedIds[replacementIndex++] ?? id) : id
+                );
+                try {
+                    window.localStorage.setItem(DEVICE_ORDER_STORAGE_KEY, JSON.stringify(next));
+                } catch {
+                    // Ignore localStorage quota errors.
+                }
+                return next;
+            });
+            if (
+                has('iot:device:edit') &&
+                sectionDevices.every((device) => device.can_edit !== false)
+            ) {
+                reorderMutation.mutate({ device_ids: orderedIds });
+            }
+        },
+        [deviceList, has, reorderMutation]
+    );
     const renderDeviceCards = (devices: Device.Overview[]) => (
         <DeviceGrid
             commandIds={commandIds}
             debugDeviceId={debugDeviceId}
             onDebug={setDebugDeviceId}
             devices={devices}
+            sortDisabled={Boolean(normalizedKeyword)}
+            onReorder={(orderedIds) => handleReorderDevices(devices, orderedIds)}
             linkById={linkById}
             onHistory={openHistory}
             onShare={openShare}
@@ -2955,11 +3158,25 @@ const DevicePage = () => {
         />
     );
     const renderSectionStats = (sectionStats: DeviceGroupStats) => (
-        <Space size={6} wrap>
-            <Tag color="blue">{sectionStats.total} 个</Tag>
-            {sectionStats.online > 0 && <Tag color="green">{sectionStats.online} 在线</Tag>}
-            {sectionStats.offline > 0 && <Tag color="red">{sectionStats.offline} 离线</Tag>}
-            {sectionStats.enabled > 0 && <Tag color="purple">{sectionStats.enabled} 已启用</Tag>}
+        <Space size={4} wrap>
+            <Tag color="blue" className="!m-0 !px-1.5 !py-0 !text-xs !leading-5">
+                {sectionStats.total} 个
+            </Tag>
+            {sectionStats.online > 0 && (
+                <Tag color="green" className="!m-0 !px-1.5 !py-0 !text-xs !leading-5">
+                    {sectionStats.online} 在线
+                </Tag>
+            )}
+            {sectionStats.offline > 0 && (
+                <Tag color="red" className="!m-0 !px-1.5 !py-0 !text-xs !leading-5">
+                    {sectionStats.offline} 离线
+                </Tag>
+            )}
+            {sectionStats.enabled > 0 && (
+                <Tag color="purple" className="!m-0 !px-1.5 !py-0 !text-xs !leading-5">
+                    {sectionStats.enabled} 已启用
+                </Tag>
+            )}
         </Space>
     );
     const renderGroupSection = (group: DeviceGroup.TreeItem, depth = 0): ReactNode => {
@@ -2972,22 +3189,25 @@ const DevicePage = () => {
         return (
             <section
                 key={group.id}
-                className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 [margin-left:var(--group-depth-offset)]"
+                className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 [margin-left:var(--group-depth-offset)]"
                 style={
                     {
-                        '--group-depth-offset': depth > 0 ? `${depth * 16}px` : '0px',
+                        '--group-depth-offset': depth > 0 ? `${depth * 12}px` : '0px',
                     } as CSSProperties
                 }
             >
-                <Flex justify="space-between" align="center" gap={12} wrap>
-                    <div className="text-sm font-semibold text-slate-800">{group.name}</div>
-                    <Space size={6} wrap>
+                <Flex justify="space-between" align="center" gap={8} wrap>
+                    <div className="text-[13px] font-semibold leading-5 text-slate-800">
+                        {group.name}
+                    </div>
+                    <Space size={4} wrap>
                         {renderSectionStats(sectionStats)}
                         {group.can_share && (
                             <Tooltip title="分享整个设备分组">
                                 <Button
                                     type="text"
                                     size="small"
+                                    className="!h-6 !w-6 !p-0"
                                     icon={<ShareAltOutlined />}
                                     onClick={() => openGroupShare(group)}
                                 />
@@ -2997,9 +3217,9 @@ const DevicePage = () => {
                 </Flex>
                 {directDevices.length > 0 && renderDeviceCards(directDevices)}
                 {visibleChildren.length > 0 && (
-                    <Space direction="vertical" className="mt-4 w-full" size="middle">
+                    <div className="mt-2.5 flex flex-col gap-2.5">
                         {visibleChildren.map((child) => renderGroupSection(child, depth + 1))}
-                    </Space>
+                    </div>
                 )}
             </section>
         );
@@ -3007,13 +3227,10 @@ const DevicePage = () => {
     const renderUngroupedSection = (devices: Device.Overview[]) => {
         if (!devices.length) return null;
         return (
-            <section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
-                <Flex justify="space-between" align="center" gap={12} wrap>
-                    <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-800">未分组</div>
-                        <div className="mt-1 text-xs text-slate-500">
-                            没有绑定设备分组的卡片会统一在这里展示
-                        </div>
+            <section className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5">
+                <Flex justify="space-between" align="center" gap={8} wrap>
+                    <div className="min-w-0 text-[13px] font-semibold leading-5 text-slate-800">
+                        未分组
                     </div>
                     {renderSectionStats(buildDeviceStats(devices))}
                 </Flex>
@@ -3114,7 +3331,7 @@ const DevicePage = () => {
                 loading={isListFetching || isRealtimeSnapshotFetching}
             />
             <div ref={scrollContainerRef} className="h-full overflow-y-auto overflow-x-hidden">
-                <Flex gap={12} className="mb-3" wrap>
+                <div className="mb-2.5 grid grid-cols-2 gap-2 xl:grid-cols-4">
                     {[
                         {
                             label: '设备总数',
@@ -3148,26 +3365,28 @@ const DevicePage = () => {
                         <Card
                             key={item.label}
                             size="small"
-                            className="min-w-[140px] flex-1"
-                            classNames={{ body: 'px-4 py-3' }}
+                            className="min-w-0"
+                            classNames={{ body: '!px-3 !py-2' }}
                         >
-                            <Flex justify="space-between" align="center" className="mb-2.5">
-                                <span className="text-[13px] text-gray-500">{item.label}</span>
-                                <span className={`text-lg font-semibold ${item.className}`}>
+                            <Flex justify="space-between" align="center" className="mb-1">
+                                <span className="text-xs text-slate-500">{item.label}</span>
+                                <span
+                                    className={`text-base font-semibold leading-5 ${item.className}`}
+                                >
                                     {item.value}
                                     {item.field !== 'total' && (
-                                        <span className="text-[13px] font-normal text-gray-400">
-                                            / {stats.total}
+                                        <span className="text-xs font-normal text-slate-400">
+                                            /{stats.total}
                                         </span>
                                     )}
                                 </span>
                             </Flex>
-                            <Flex gap={6} wrap>
+                            <Flex gap={4} wrap>
                                 {protocolStatsEntries.map(([protocol, protocolStats]) => (
                                     <Tag
                                         key={protocol}
                                         color={item.tag}
-                                        className="!m-0 !px-3 !py-1 !text-sm !leading-5"
+                                        className="!m-0 !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
                                         {protocol}:{' '}
                                         {protocolStats[item.field as keyof DeviceProtocolStats]}
@@ -3177,13 +3396,13 @@ const DevicePage = () => {
                             </Flex>
                         </Card>
                     ))}
-                </Flex>
+                </div>
 
                 {isLoading && filteredDevices.length === 0 ? (
                     <div className={DEVICE_CARD_GRID_CLASS}>
                         {['first', 'second', 'third', 'fourth'].map((key) => (
-                            <div key={key} className="rounded-lg bg-white px-3.5 py-3">
-                                <Skeleton active title paragraph={{ rows: 4 }} />
+                            <div key={key} className="rounded-lg bg-white px-3 py-2.5">
+                                <Skeleton active title paragraph={{ rows: 3 }} />
                             </div>
                         ))}
                     </div>
@@ -3194,7 +3413,7 @@ const DevicePage = () => {
                         />
                     </div>
                 ) : (
-                    <Space direction="vertical" className="w-full" size="large">
+                    <div className="flex w-full flex-col gap-2.5">
                         {groupRoots.length > 0 ? (
                             <>
                                 {groupRoots.map((group) => renderGroupSection(group))}
@@ -3208,9 +3427,9 @@ const DevicePage = () => {
                                 </div>
                             ))
                         ) : (
-                            <section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
-                                <Flex justify="space-between" align="center" gap={12} wrap>
-                                    <div className="text-sm font-semibold text-slate-800">
+                            <section className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5">
+                                <Flex justify="space-between" align="center" gap={8} wrap>
+                                    <div className="text-[13px] font-semibold leading-5 text-slate-800">
                                         {selectedGroup?.name ?? '全部设备'}
                                     </div>
                                     {renderSectionStats(buildDeviceStats(filteredDevices))}
@@ -3218,7 +3437,7 @@ const DevicePage = () => {
                                 {renderDeviceCards(filteredDevices)}
                             </section>
                         )}
-                    </Space>
+                    </div>
                 )}
             </div>
 

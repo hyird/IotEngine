@@ -36,6 +36,31 @@ export const getExternalIoDerivedStart = (
 export const isDeviceOnline = (device: Pick<Device.Overview, 'runtimeState'>) =>
     device.runtimeState === 'online';
 
+export const sortDevices = (
+    devices: readonly Device.Overview[],
+    preferredIds?: readonly string[]
+): Device.Overview[] => {
+    const rank = new Map<string, number>();
+    preferredIds?.forEach((id, index) => {
+        if (!rank.has(id)) rank.set(id, index);
+    });
+    return devices
+        .map((device, index) => ({ device, index }))
+        .sort((left, right) => {
+            const leftRank = rank.get(left.device.id);
+            const rightRank = rank.get(right.device.id);
+            if (leftRank !== undefined || rightRank !== undefined) {
+                if (leftRank === undefined) return 1;
+                if (rightRank === undefined) return -1;
+                if (leftRank !== rightRank) return leftRank - rightRank;
+            }
+            const leftOrder = left.device.sort_order ?? 0;
+            const rightOrder = right.device.sort_order ?? 0;
+            if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+            return left.index - right.index;
+        })
+        .map((entry) => entry.device);
+};
 const HISTORY_VALUE_TYPES: Record<Device.HistoryValueType, true> = {
     number: true,
     boolean: true,
@@ -425,6 +450,12 @@ export function useDeviceDelete() {
     return useMutationWithMessage({
         mutationFn: api.removeDevice,
         successMessage: '删除成功',
+        invalidateKeys: [deviceQueryKeys.all],
+    });
+}
+export function useDeviceReorder() {
+    return useMutationWithMessage({
+        mutationFn: api.reorderDevices,
         invalidateKeys: [deviceQueryKeys.all],
     });
 }

@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
+import { reorderDevicesSchema } from '../web/pages/device/device.schema';
 import {
     getDeviceCardElements,
     getExternalIoDerivedStart,
     isDeviceOnline,
+    sortDevices,
 } from '../web/pages/device/device.service';
 import { type Device } from '../web/pages/device/device.types';
 
@@ -101,4 +103,26 @@ test('external IO cards locate derived values after all configured native points
     expect(getExternalIoDerivedStart({ ...value, protocol_type: 'Modbus' }, visible)).toBe(-1);
     expect(getExternalIoDerivedStart({ ...value, element_count: undefined }, visible)).toBe(-1);
     expect(getExternalIoDerivedStart({ ...value, element_count: 9 }, visible)).toBe(-1);
+});
+
+test('device cards sort by preferred drag order then persisted sort_order while keeping stable tie order', () => {
+    const first = device({ id: '00000000-0000-7000-8000-000000000001', sort_order: 2 });
+    const second = device({ id: '00000000-0000-7000-8000-000000000002', sort_order: 0 });
+    const third = device({ id: '00000000-0000-7000-8000-000000000003', sort_order: 1 });
+    expect(sortDevices([first, second, third]).map((item) => item.id)).toEqual([
+        second.id,
+        third.id,
+        first.id,
+    ]);
+    expect(sortDevices([first, second, third], [first.id, second.id]).map((item) => item.id)).toEqual([
+        first.id,
+        second.id,
+        third.id,
+    ]);
+    expect(
+        reorderDevicesSchema.safeParse({ device_ids: [first.id, second.id, third.id] }).success
+    ).toBe(true);
+    expect(reorderDevicesSchema.safeParse({ device_ids: [first.id, first.id] }).success).toBe(
+        false
+    );
 });

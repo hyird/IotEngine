@@ -330,6 +330,10 @@ try {
                        'registration', jsonb_build_object('mode','ASCII','content',${bulkTag} || n))
             FROM generate_series(1,400) AS n RETURNING id`;
         const ids = new Set(rows.map((row: {id:string}) => row.id));
+        await request('PUT', '/v1/device/order', { device_ids: [rows[0].id, rows[0].id] }, 18002);
+        await request('PUT', '/v1/device/order', { device_ids: [rows[1].id, rows[0].id] });
+        assert.equal((await request('GET', `/v1/device/${rows[1].id}`)).sort_order, 0);
+        assert.equal((await request('GET', `/v1/device/${rows[0].id}`)).sort_order, 1);
         const stream = await subscribe('/v1/device/events');
         for (const eventName of ['devices', 'realtime']) {
             const data = await snapshot(stream, eventName);

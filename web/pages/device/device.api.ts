@@ -8,6 +8,7 @@ import {
     deviceCommandSchema,
     deviceDebugSchema,
     deviceIdSchema,
+    reorderDevicesSchema,
     replaceDeviceSharesSchema,
     saveDeviceGroupSchema,
     saveDeviceSchema,
@@ -76,6 +77,8 @@ export const updateDevice = (id: string, data: Device.UpdateDto) =>
     request.put<void>(`/v1/device/${deviceIdSchema.parse(id)}`, saveDeviceSchema.parse(data));
 export const removeDevice = (id: string) =>
     request.delete<void>(`/v1/device/${deviceIdSchema.parse(id)}`);
+export const reorderDevices = (data: Device.ReorderDto) =>
+    request.put<void>('/v1/device/order', reorderDevicesSchema.parse(data));
 export const createDeviceCommand = (id: string, data: Device.Command) =>
     request.post<Device.CommandCreateResult>(`/v1/device/${deviceIdSchema.parse(id)}/commands`, {
         ...deviceCommandSchema.parse(data),

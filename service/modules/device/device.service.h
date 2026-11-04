@@ -407,7 +407,7 @@ class DeviceService {
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, query, actor);
         selectItemColumns(queryBuilder, query);
 
-        queryBuilder.from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", query.binary(query.column(service::link::entities::LinkEntity::column_name<"id">(), "l"), ruvia::db_binary_operator::equal, query.column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d"))).template join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", query.binary(query.column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">(), "en"), ruvia::db_binary_operator::equal, query.column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l"))).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", query.binary(query.column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p"), ruvia::db_binary_operator::equal, query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d"))).where(query.binary(query.column(kAccessRankColumn, "d"), ruvia::db_binary_operator::greater, db::integer(query, 0))).order_by(query.column(service::device::entities::DeviceEntity::column_name<"group_id">(), "d"), ruvia::db_order_direction::asc, ruvia::db_nulls_order::last).add_order_by(query.column(service::device::entities::DeviceEntity::column_name<"created_at">(), "d")).add_order_by(query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
+        queryBuilder.from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", query.binary(query.column(service::link::entities::LinkEntity::column_name<"id">(), "l"), ruvia::db_binary_operator::equal, query.column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d"))).template join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", query.binary(query.column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">(), "en"), ruvia::db_binary_operator::equal, query.column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l"))).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", query.binary(query.column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p"), ruvia::db_binary_operator::equal, query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d"))).where(query.binary(query.column(kAccessRankColumn, "d"), ruvia::db_binary_operator::greater, db::integer(query, 0))).order_by(query.column(service::device::entities::DeviceEntity::column_name<"group_id">(), "d"), ruvia::db_order_direction::asc, ruvia::db_nulls_order::last).add_order_by(sortOrderExpression(query, query.column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d"))).add_order_by(query.column(service::device::entities::DeviceEntity::column_name<"created_at">(), "d")).add_order_by(query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
         if (onlyIds) {
             restrictIds(query, query, query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ids);
         }
@@ -681,6 +681,9 @@ class DeviceService {
             { insert.call("jsonb_build_object", { db::text(insert, "device_code"), db::text(insert, insert.value(deviceCode)), db::text(insert, "target_id"), insert.null_if(db::text(insert, insert.value(targetId)), insert.value("")), db::text(insert, "online_timeout"), insert.cast(insert.value(onlineTimeout), ruvia::db_data_type::integer), db::text(insert, "remote_control"), insert.cast(insert.value(remoteControl == "true"), ruvia::db_data_type::boolean), db::text(insert, "modbus_mode"), insert.null_if(db::text(insert, insert.value(modbusMode)), insert.value("")), db::text(insert, "slave_id"), insert.cast(insert.null_if(db::text(insert, insert.value(slaveId)), insert.value("")), ruvia::db_data_type::integer), db::text(insert, "timezone"), db::text(insert, insert.value(timezone)), db::text(insert, "heartbeat"), insert.coalesce({ insert.cast(insert.null_if(db::text(insert, insert.value(heartbeat)), insert.value("")), ruvia::db_data_type::jsonb), emptyPacket }), db::text(insert, "registration"), insert.coalesce({ insert.cast(insert.null_if(db::text(insert, insert.value(registration)), insert.value("")), ruvia::db_data_type::jsonb), emptyPacket }) }) }
         );
         protocolParams = insert.binary(protocolParams, ruvia::db_binary_operator::json_concat, insert.call("jsonb_build_object", { db::text(insert, "parameters"), jsonb(body.template get<"parameters">() ? body.template get<"parameters">()->view() : "{}") }));
+        if (body.template get<"sortOrder">()) {
+            protocolParams = insert.binary(protocolParams, ruvia::db_binary_operator::json_concat, insert.call("jsonb_build_object", { db::text(insert, "sort_order"), insert.cast(insert.value(static_cast<std::int64_t>(*body.template get<"sortOrder">())), ruvia::db_data_type::integer) }));
+        }
         const std::array<std::string_view, 9> insertColumns{ service::device::entities::DeviceEntity::column_name<"id">(), service::device::entities::DeviceEntity::column_name<"name">(), service::device::entities::DeviceEntity::column_name<"link_id">(), service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), service::device::entities::DeviceEntity::column_name<"group_id">(), service::device::entities::DeviceEntity::column_name<"status">(), service::device::entities::DeviceEntity::column_name<"protocol_params">(), service::device::entities::DeviceEntity::column_name<"remark">(), service::device::entities::DeviceEntity::column_name<"created_by">() };
         auto insertBuilder = transaction.template repository<service::device::entities::DeviceEntity>().insert_builder();
         ruvia::db_values_builder insertValues(insertColumns);
@@ -746,6 +749,64 @@ class DeviceService {
         if (device.template get<"edgeNodeId">() && !device.template get<"edgeNodeId">()->view().empty()) {
             (void)co_await service::edge_node::EdgeService::queueSnapshot(c, device.template get<"edgeNodeId">()->view(), c.userId);
         }
+    }
+
+    template <typename Context>
+    ruvia::task<void> reorder(Context& c, const ReorderDevicesBody& body) {
+        std::vector<std::string> ids;
+        std::set<std::string, std::less<>> seen;
+        ids.reserve(body.template get<"deviceIds">().size());
+        for (const auto& entry : body.template get<"deviceIds">()) {
+            const auto id = entry.view();
+            if (!service::common::isUuid(id) || !seen.emplace(id).second) {
+                service::common::fail(18002, "设备排序列表包含无效或重复的设备 ID", 400);
+            }
+            ids.emplace_back(id);
+        }
+        for (const auto& id : ids) {
+            (void)co_await DeviceAccessService::instance().require(c, id, DeviceAccessLevel::owner, c.userId);
+        }
+        auto transaction = co_await c.db().begin_transaction();
+        if (body.template is_present<"groupId">() && body.template get<"groupId">() &&
+            !body.template get<"groupId">()->view().empty()) {
+            ruvia::db_query groupQuery(c.pool());
+            auto groupBuilder = transaction.template repository<service::device::entities::DeviceGroupEntity>().query_builder();
+            groupBuilder.select({ { "value0", db::integer(groupQuery, 1) } })
+                .where(db::andAll(groupQuery, groupQuery.binary(groupQuery.column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(groupQuery, body.template get<"groupId">()->view())), groupQuery.unary(ruvia::db_unary_operator::is_null, groupQuery.column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))));
+            if ((co_await groupBuilder.get_raw_many()).empty()) {
+                service::common::fail(18003, "设备分组不存在", 400);
+            }
+        }
+        const bool updateGroup = body.template is_present<"groupId">();
+        const std::string_view groupId =
+            (updateGroup && body.template get<"groupId">()) ? body.template get<"groupId">()->view() : std::string_view{};
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            ruvia::db_query update(c.pool());
+            auto updateBuilder = transaction.template repository<service::device::entities::DeviceEntity>().update_builder();
+            const auto params = update.column(service::device::entities::DeviceEntity::column_name<"protocol_params">());
+            const auto path = update.cast(
+                update.array({ db::text(update, "sort_order") }),
+                ruvia::db_type_definition{ .data_type_ = ruvia::db_data_type::text, .array_ = true }
+            );
+            const auto nextParams = update.call(
+                "jsonb_set",
+                { params,
+                  path,
+                  update.call("to_jsonb", { update.cast(update.value(static_cast<std::int64_t>(index)), ruvia::db_data_type::big_int) }),
+                  db::boolean(update, true) }
+            );
+            updateBuilder.set(service::device::entities::DeviceEntity::column_name<"protocol_params">(), nextParams)
+                .set(service::device::entities::DeviceEntity::column_name<"updated_at">(), update.call("now"));
+            if (updateGroup) {
+                updateBuilder.set(
+                    service::device::entities::DeviceEntity::column_name<"group_id">(),
+                    db::nullableUuid(update, groupId)
+                );
+            }
+            updateBuilder.where(db::andAll(update, update.binary(update.column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(update, ids[index])), update.unary(ruvia::db_unary_operator::is_null, update.column(service::device::entities::DeviceEntity::column_name<"deleted_at">()))));
+            (void)co_await updateBuilder.execute();
+        }
+        co_await transaction.commit();
     }
 
     template <typename Context>
@@ -911,6 +972,9 @@ class DeviceService {
         }
         if (body.template get<"timezone">()) {
             jsonValue("timezone", db::text(update, update.value(body.template get<"timezone">()->view())));
+        }
+        if (body.template get<"sortOrder">()) {
+            jsonValue("sort_order", update.cast(update.value(static_cast<std::int64_t>(*body.template get<"sortOrder">())), ruvia::db_data_type::big_int));
         }
         std::string heartbeat;
         if (body.template get<"heartbeat">()) {
@@ -1279,6 +1343,15 @@ class DeviceService {
     }
 
     // 列顺序必须与 fillItem 的 row 下标严格对应。
+    static ruvia::db_expression sortOrderExpression(ruvia::db_query& query, ruvia::db_expression protocolParams) {
+        const auto sortText = db::jsonText(query, std::move(protocolParams), "sort_order");
+        const auto numericSortOrder = query.case_when(
+            { { query.binary(query.coalesce({ sortText, query.value("") }), ruvia::db_binary_operator::regex, query.value("^-?[0-9]{1,9}$")),
+                query.cast(sortText, ruvia::db_data_type::integer) } }
+        );
+        return query.coalesce({ numericSortOrder, db::integer(query, 0) });
+    }
+
     static void selectItemColumns(auto& target, ruvia::db_query& query) {
         const auto protocolParams = query.column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d");
         const auto endpoint = query.column(service::link::entities::LinkEntity::column_name<"endpoint">(), "l");
@@ -1341,7 +1414,7 @@ class DeviceService {
             query.case_when({ { query.binary(query.column(service::device::entities::DeviceModelEntity::column_name<"protocol">(), "p"), ruvia::db_binary_operator::equal, query.value("SL651")), query.coalesce({ query.subquery(functionCount), db::integer(query, 0) }) } }, query.call("jsonb_array_length", { query.coalesce({ db::jsonValue(query, protocolConfig, "points"), emptyArray }) }))
         );
 
-        target.select({ { "id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d")) }, { "name", query.column(service::device::entities::DeviceEntity::column_name<"name">(), "d") }, { "value2", db::jsonText(query, protocolParams, "device_code") }, { "link_id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")) }, { "value4", nullableJsonText("target_id") }, { "protocol_config_id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d")) }, { "group_id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"group_id">(), "d")) }, { "status", query.column(service::device::entities::DeviceEntity::column_name<"status">(), "d") }, { "value8", onlineTimeout }, { "value9", DeviceAccessService::remoteControlEnabled(query, protocolParams) }, { "value10", nullableJsonText("modbus_mode") }, { "value11", nullableJsonText("slave_id") }, { "value12", timezone }, { "value13", db::jsonText(query, db::jsonValue(query, protocolParams, "heartbeat"), "mode") }, { "value14", db::jsonText(query, db::jsonValue(query, protocolParams, "heartbeat"), "content") }, { "value15", db::jsonText(query, db::jsonValue(query, protocolParams, "registration"), "mode") }, { "value16", db::jsonText(query, db::jsonValue(query, protocolParams, "registration"), "content") }, { "remark", query.coalesce({ query.column(service::device::entities::DeviceEntity::column_name<"remark">(), "d"), query.value("") }) }, { "created_by", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"created_by">(), "d")) }, { "created_at", query.call("iot_utc_timestamp", { query.column(service::device::entities::DeviceEntity::column_name<"created_at">(), "d") }) }, { "updated_at", query.call("iot_utc_timestamp", { query.column(service::device::entities::DeviceEntity::column_name<"updated_at">(), "d") }) }, { "value21", query.coalesce({ query.column(service::link::entities::LinkEntity::column_name<"name">(), "l"), query.value("") }) }, { "value22", query.coalesce({ db::jsonText(query, endpoint, "mode"), query.value("") }) }, { "protocol", query.coalesce({ query.column(service::link::entities::LinkEntity::column_name<"protocol">(), "l"), query.value("") }) }, { "value24", query.column(service::device::entities::DeviceModelEntity::column_name<"name">(), "p") }, { "value25", query.column(service::device::entities::DeviceModelEntity::column_name<"protocol">(), "p") }, { "value26", query.null_if(db::jsonText(query, protocolConfig, "readInterval"), query.value("")) }, { "value27", query.null_if(db::jsonText(query, protocolConfig, "storagePolicy"), query.value("")) }, { "value28", protocolElementCount }, { "value29", query.column(kAccessRankColumn, "d") }, { "edge_node_id", query.case_when({ { edgeExecution, db::text(query, query.column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")) } }) }, { "value31", query.coalesce({ query.column(service::edge_node::entities::EdgeNodeEntity::column_name<"name">(), "en"), query.value("") }) }, { "imei", query.coalesce({ query.column(service::edge_node::entities::EdgeNodeEntity::column_name<"imei">(), "en"), query.value("") }) }, { "value33", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "transport"), query.value("")) } }) }, { "value34", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "interface"), query.value("")) } }) }, { "value35", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "mode"), query.value("")) } }) }, { "value36", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "ip"), query.value("")) } }) }, { "value37", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "port"), query.value("")) } }) }, { "value38", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "baud_rate"), query.value("")) } }) }, { "value39", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "data_bits"), query.value("")) } }) }, { "value40", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "stop_bits"), query.value("")) } }) }, { "value41", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "parity"), query.value("")) } }) }, { "debug_enabled", query.column(service::device::entities::DeviceEntity::column_name<"debug_enabled">(), "d") }, { "value43", query.column(service::link::entities::LinkEntity::column_name<"debug_enabled">(), "l") }, { "value44", query.coalesce({ db::jsonValue(query, protocolParams, "parameters"), query.cast(query.value("{}"), ruvia::db_data_type::jsonb) }) }, { "config", query.column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p") } });
+        target.select({ { "id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"id">(), "d")) }, { "name", query.column(service::device::entities::DeviceEntity::column_name<"name">(), "d") }, { "value2", db::jsonText(query, protocolParams, "device_code") }, { "link_id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")) }, { "value4", nullableJsonText("target_id") }, { "protocol_config_id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d")) }, { "group_id", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"group_id">(), "d")) }, { "status", query.column(service::device::entities::DeviceEntity::column_name<"status">(), "d") }, { "value8", onlineTimeout }, { "value9", DeviceAccessService::remoteControlEnabled(query, protocolParams) }, { "value10", nullableJsonText("modbus_mode") }, { "value11", nullableJsonText("slave_id") }, { "value12", timezone }, { "value13", db::jsonText(query, db::jsonValue(query, protocolParams, "heartbeat"), "mode") }, { "value14", db::jsonText(query, db::jsonValue(query, protocolParams, "heartbeat"), "content") }, { "value15", db::jsonText(query, db::jsonValue(query, protocolParams, "registration"), "mode") }, { "value16", db::jsonText(query, db::jsonValue(query, protocolParams, "registration"), "content") }, { "remark", query.coalesce({ query.column(service::device::entities::DeviceEntity::column_name<"remark">(), "d"), query.value("") }) }, { "created_by", db::text(query, query.column(service::device::entities::DeviceEntity::column_name<"created_by">(), "d")) }, { "created_at", query.call("iot_utc_timestamp", { query.column(service::device::entities::DeviceEntity::column_name<"created_at">(), "d") }) }, { "updated_at", query.call("iot_utc_timestamp", { query.column(service::device::entities::DeviceEntity::column_name<"updated_at">(), "d") }) }, { "value21", query.coalesce({ query.column(service::link::entities::LinkEntity::column_name<"name">(), "l"), query.value("") }) }, { "value22", query.coalesce({ db::jsonText(query, endpoint, "mode"), query.value("") }) }, { "protocol", query.coalesce({ query.column(service::link::entities::LinkEntity::column_name<"protocol">(), "l"), query.value("") }) }, { "value24", query.column(service::device::entities::DeviceModelEntity::column_name<"name">(), "p") }, { "value25", query.column(service::device::entities::DeviceModelEntity::column_name<"protocol">(), "p") }, { "value26", query.null_if(db::jsonText(query, protocolConfig, "readInterval"), query.value("")) }, { "value27", query.null_if(db::jsonText(query, protocolConfig, "storagePolicy"), query.value("")) }, { "value28", protocolElementCount }, { "value29", query.column(kAccessRankColumn, "d") }, { "edge_node_id", query.case_when({ { edgeExecution, db::text(query, query.column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")) } }) }, { "value31", query.coalesce({ query.column(service::edge_node::entities::EdgeNodeEntity::column_name<"name">(), "en"), query.value("") }) }, { "imei", query.coalesce({ query.column(service::edge_node::entities::EdgeNodeEntity::column_name<"imei">(), "en"), query.value("") }) }, { "value33", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "transport"), query.value("")) } }) }, { "value34", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "interface"), query.value("")) } }) }, { "value35", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "mode"), query.value("")) } }) }, { "value36", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "ip"), query.value("")) } }) }, { "value37", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "port"), query.value("")) } }) }, { "value38", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "baud_rate"), query.value("")) } }) }, { "value39", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "data_bits"), query.value("")) } }) }, { "value40", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "stop_bits"), query.value("")) } }) }, { "value41", query.case_when({ { edgeExecution, query.null_if(db::jsonText(query, endpoint, "parity"), query.value("")) } }) }, { "debug_enabled", query.column(service::device::entities::DeviceEntity::column_name<"debug_enabled">(), "d") }, { "value43", query.column(service::link::entities::LinkEntity::column_name<"debug_enabled">(), "l") }, { "value44", query.coalesce({ db::jsonValue(query, protocolParams, "parameters"), query.cast(query.value("{}"), ruvia::db_data_type::jsonb) }) }, { "config", query.column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p") }, { "sort_order", sortOrderExpression(query, protocolParams) } });
     }
 
     static std::vector<std::string> mqttCardPointIds(std::string_view wire) {
@@ -1411,6 +1484,7 @@ class DeviceService {
         if (row[6].value().has_value()) {
             item.template set<"groupId">(row[6].value().value_or(std::string_view{}));
         }
+        item.template set<"sortOrder">(toInt(row[46].value().value_or(std::string_view{ "0" })));
         item.template set<"status">(row[7].value().value_or(std::string_view{}));
         item.template set<"onlineTimeout">(toInt(row[8].value().value_or(std::string_view{})));
         item.template set<"remoteControl">(row[9].value().value_or(std::string_view{}) == "t");

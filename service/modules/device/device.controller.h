@@ -44,6 +44,7 @@ class DeviceController final {
     RUVIA_GET("/:id/share-targets", shareTargets, service::middleware::PermissionMiddleware<"iot:device:share">, ruvia::path_model<DeviceIdParams>);
     RUVIA_PUT("/:id/shares", replaceShares, service::middleware::PermissionMiddleware<"iot:device:share">, ruvia::path_model<DeviceIdParams>, ruvia::json_body<ReplaceDeviceSharesBody>);
     // 设备（带参数的通配路由放在静态路由之后）
+    RUVIA_PUT("/order", reorder, service::middleware::PermissionMiddleware<"iot:device:edit">, ruvia::json_body<ReorderDevicesBody>);
     RUVIA_GET("/:id", detail, service::middleware::PermissionMiddleware<"iot:device:query">, ruvia::path_model<DeviceIdParams>);
     RUVIA_GET("/", list, service::middleware::PermissionMiddleware<"iot:device:query">);
     RUVIA_POST("/", create, service::middleware::PermissionMiddleware<"iot:device:add">, ruvia::json_body<CreateDeviceBody>);
@@ -65,6 +66,12 @@ class DeviceController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await DeviceService::instance().setDebug(request, id(c), c.req().validated<DeviceDebugBody>().get<"enabled">());
         co_return c.json(service::common::operation(c, "调试设置已保存"));
+    }
+
+    ruvia::task<ruvia::http_response> reorder(ruvia::context& c) {
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_await DeviceService::instance().reorder(request, c.req().validated<ReorderDevicesBody>());
+        co_return c.json(service::common::operation(c, "设备排序已保存"));
     }
 
     static std::string id(ruvia::context& c) {
