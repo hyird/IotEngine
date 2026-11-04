@@ -1524,17 +1524,24 @@ const edgeNodeLabel = (device: Device.Overview) =>
 const edgeEndpointLabel = (device: Device.Overview) => {
     if (device.edge_transport === 'io') return '外部 IO';
     if (device.edge_transport === 'serial') {
+        const port = device.edge_interface?.replace(/^\/dev\//, '') || '-';
         const baud = device.serial_baud_rate ?? 9600;
         const dataBits = device.serial_data_bits ?? 8;
         const stopBits = device.serial_stop_bits ?? 1;
         const parity =
             device.serial_parity === 'even' ? 'E' : device.serial_parity === 'odd' ? 'O' : 'N';
-        return `串口 ${device.edge_interface || '-'} · ${baud} · ${dataBits}${parity}${stopBits}`;
+        return `串口/${port} · ${baud} · ${dataBits}${parity}${stopBits}`;
     }
     if (device.edge_transport === 'tcp') {
+        const mode =
+            device.edge_mode === 'TCP Client'
+                ? 'TCPC'
+                : device.edge_mode === 'TCP Server'
+                  ? 'TCPS'
+                  : device.edge_mode || 'TCP';
         const address =
             device.edge_ip && device.edge_port ? `${device.edge_ip}:${device.edge_port}` : '-';
-        return `网口/TCP ${device.edge_mode || '-'} · ${address}`;
+        return `网口/${mode} · ${address}`;
     }
     return '边缘链路未配置';
 };
