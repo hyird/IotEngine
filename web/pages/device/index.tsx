@@ -1919,22 +1919,22 @@ const buildHistoryChartOption = (
         grid: {
             left: 8,
             right: 8,
-            top: 80,
-            bottom: 56,
+            top: 44,
+            bottom: 36,
             outerBoundsMode: 'same',
             outerBoundsContain: 'all',
         },
-        // 图例占第一行（横向滚动），工具栏在第二行右侧：图例布局只取 left/right 其一，无法为工具栏预留宽度。
         legend: {
             type: 'scroll',
             top: 0,
             left: 0,
+            right: 110,
             selected: Object.fromEntries(
                 series.map(({ point }) => [point.label, visible.has(point.key)])
             ),
         },
         toolbox: {
-            top: 26,
+            top: -2,
             right: 0,
             feature: {
                 dataZoom: { yAxisIndex: 'none' },
@@ -1969,6 +1969,7 @@ const buildHistoryChartOption = (
                 type: 'value',
                 show: slot !== undefined,
                 scale: axis.kind === 'number',
+                boundaryGap: axis.kind === 'number' ? ['0%', '15%'] : undefined,
                 name: axis.kind === 'boolean' ? '开关量' : (axis.unit ?? '数值'),
                 position: (slot ?? 0) % 2 ? 'right' : 'left',
                 offset: Math.floor((slot ?? 0) / 2) * HISTORY_CHART_AXIS_OFFSET,
@@ -1993,18 +1994,23 @@ const buildHistoryChartOption = (
             lineStyle: { width: 1.5 },
             ...(point.kind === 'boolean'
                 ? { step: 'end' as const }
-                : { smooth: true, sampling: 'lttb' as const }),
+                : { smooth: true, smoothMonotone: 'x' as const, sampling: 'lttb' as const }),
         })),
     };
 };
 const DeviceHistoryChart = ({
     device,
     range,
+    onTotalChange,
 }: {
     device: Device.Overview;
     range: Device.HistoryRange;
+    onTotalChange?: (total: number | undefined) => void;
 }) => {
     const { data, error, isFetching } = useDeviceHistoryRange(device.id, range);
+    useEffect(() => {
+        onTotalChange?.(data?.total);
+    }, [data?.total, onTotalChange]);
     const records = data?.list ?? EMPTY_HISTORY_RECORDS;
     const points = useMemo(
         () => getHistoryChartPoints(records, buildHistoryPointColumns(device, records)),
@@ -2053,17 +2059,12 @@ const DeviceHistoryChart = ({
         );
     }
     return (
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
-            {data && (
-                <Flex justify="flex-end" className="shrink-0">
-                    <Typography.Text type="secondary">共 {data.total} 条</Typography.Text>
-                </Flex>
-            )}
+        <div className="flex min-h-0 flex-1 flex-col">
             <Spin
                 spinning={isFetching}
                 wrapperClassName="min-h-0 flex-1 [&>.ant-spin-container]:h-full"
             >
-                <div className="flex h-full min-h-[240px] items-center justify-center">
+                <div className="flex h-full min-h-[320px] items-center justify-center">
                     {content}
                 </div>
             </Spin>
@@ -2078,6 +2079,7 @@ const DeviceHistoryModal = ({
     onClose: () => void;
 }) => {
     const [mode, setMode] = useState<HistoryViewMode>('table');
+    const [chartTotal, setChartTotal] = useState<number>();
     // 窄屏用简洁分页，保证分页条单行，不把表格挤出弹窗。
     const compactPagination = !(Grid.useBreakpoint().sm ?? true);
     const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
@@ -2152,14 +2154,15 @@ const DeviceHistoryModal = ({
     return (
         <Modal
             open
+            centered
             onCancel={onClose}
             title={`历史数据 - ${device.name || device.device_code}`}
-            width="min(1180px, 94vw)"
+            width="min(1240px, 95vw)"
             footer={null}
             destroyOnHidden
             styles={{
                 body: {
-                    height: '75vh',
+                    height: '82vh',
                     display: 'flex',
                     flexDirection: 'column',
                     overflow: 'hidden',
@@ -2192,17 +2195,26 @@ const DeviceHistoryModal = ({
                             }}
                         />
                     </Flex>
-                    <Button
-                        onClick={() => {
-                            setRange(createDefaultHistoryRange());
-                            setPagination((current) => ({ ...current, page: 1 }));
-                        }}
-                    >
-                        重置
-                    </Button>
+                    <Flex align="center" gap={12}>
+                        {mode === 'chart' && chartTotal !== undefined && (
+                            <Typography.Text type="secondary">共 {chartTotal} 条</Typography.Text>
+                        )}
+                        <Button
+                            onClick={() => {
+                                setRange(createDefaultHistoryRange());
+                                setPagination((current) => ({ ...current, page: 1 }));
+                            }}
+                        >
+                            重置
+                        </Button>
+                    </Flex>
                 </Flex>
                 {mode === 'chart' ? (
-                    <DeviceHistoryChart device={device} range={historyRange} />
+                    <DeviceHistoryChart
+                        device={device}
+                        range={historyRange}
+                        onTotalChange={setChartTotal}
+                    />
                 ) : (
                     <>
                         <div ref={observeTableArea} className="min-h-0 flex-1 overflow-hidden">
