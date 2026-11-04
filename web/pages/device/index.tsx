@@ -1926,7 +1926,7 @@ const computeNumericAxisBounds = (
     }
     if (!Number.isFinite(dataMin) || !Number.isFinite(dataMax)) return {};
     const rawSpan = Math.max(0, dataMax - dataMin);
-    const pad = rawSpan > 0 ? 0.5 * rawSpan : Math.abs(dataMax) * 0.2 || 1;
+    const pad = rawSpan > 0 ? 2 * rawSpan : Math.abs(dataMax) * 0.2 || 1;
     const targetMin = dataMin >= 0 ? Math.max(0, dataMin - pad) : dataMin - pad;
     const targetMax = dataMax + pad;
     const step = niceAxisStep(targetMax - targetMin, 6);
