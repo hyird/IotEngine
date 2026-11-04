@@ -1902,6 +1902,54 @@ const HISTORY_CHART_COLORS = [
 ];
 const HISTORY_TABLE_MIN_BODY_HEIGHT = 120;
 const EMPTY_HISTORY_RECORDS: Device.HistoryRecord[] = [];
+const niceAxisStep = (rawSpan: number, targetSegments = 6) => {
+    const span = Math.max(rawSpan, 1e-6);
+    const rough = span / targetSegments;
+    const pow10 = 10 ** Math.floor(Math.log10(rough));
+    const fraction = rough / pow10;
+    const niceFraction = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
+    return niceFraction * pow10;
+};
+const computeNumericAxisBounds = (
+    shown: Device.HistoryChartSeries[],
+    axisIndex: number
+): { min?: number; max?: number; interval?: number } => {
+    let dataMin = Number.POSITIVE_INFINITY;
+    let dataMax = Number.NEGATIVE_INFINITY;
+    for (const item of shown) {
+        if (item.axisIndex !== axisIndex) continue;
+        for (const [, value] of item.data) {
+            if (value === null || !Number.isFinite(value)) continue;
+            if (value < dataMin) dataMin = value;
+            if (value > dataMax) dataMax = value;
+        }
+    }
+    if (!Number.isFinite(dataMin) || !Number.isFinite(dataMax)) return {};
+    const rawSpan = Math.max(0, dataMax - dataMin);
+    const center = (dataMin + dataMax) / 2;
+    const absMax = Math.max(Math.abs(dataMin), Math.abs(dataMax));
+    const minSpan =
+        absMax === 0
+            ? 1
+            : absMax < 1
+              ? absMax * 1.5
+              : absMax <= 100
+                ? Math.max(absMax * 0.5, 0.1)
+                : absMax <= 10000
+                  ? absMax * 0.2
+                  : Math.max(absMax * 0.002, 10);
+    const targetSpan = Math.max(rawSpan * 1.6, minSpan);
+    let targetMin = center - targetSpan / 2;
+    let targetMax = center + targetSpan / 2;
+    if (dataMin >= 0 && targetMin <= dataMax * 0.15) {
+        targetMin = 0;
+        targetMax = Math.max(dataMax * 1.4, minSpan);
+    }
+    const step = niceAxisStep(targetMax - targetMin, 6);
+    const min = Number((Math.floor(targetMin / step) * step).toPrecision(12));
+    const max = Number((Math.ceil(targetMax / step) * step).toPrecision(12));
+    return { min, max, interval: step };
+};
 const buildHistoryChartOption = (
     { axes, series }: Device.HistoryChart,
     colors: Map<string, string>,
@@ -1965,17 +2013,20 @@ const buildHistoryChartOption = (
         xAxis: { type: 'time', axisLabel: { hideOverlap: true } },
         yAxis: axes.map((axis, index) => {
             const slot = axisSlots.get(index);
+            const bounds =
+                axis.kind === 'boolean'
+                    ? { min: 0, max: 1, interval: 1 }
+                    : computeNumericAxisBounds(shown, index);
             return {
                 type: 'value',
                 show: slot !== undefined,
                 scale: axis.kind === 'number',
-                boundaryGap: axis.kind === 'number' ? ['0%', '15%'] : undefined,
                 name: axis.kind === 'boolean' ? '开关量' : (axis.unit ?? '数值'),
                 position: (slot ?? 0) % 2 ? 'right' : 'left',
                 offset: Math.floor((slot ?? 0) / 2) * HISTORY_CHART_AXIS_OFFSET,
                 axisLine: { show: true },
                 splitLine: { show: slot === 0 },
-                ...(axis.kind === 'boolean' ? { min: 0, max: 1, interval: 1 } : {}),
+                ...bounds,
             };
         }),
         dataZoom: [
