@@ -1926,25 +1926,9 @@ const computeNumericAxisBounds = (
     }
     if (!Number.isFinite(dataMin) || !Number.isFinite(dataMax)) return {};
     const rawSpan = Math.max(0, dataMax - dataMin);
-    const center = (dataMin + dataMax) / 2;
-    const absMax = Math.max(Math.abs(dataMin), Math.abs(dataMax));
-    const minSpan =
-        absMax === 0
-            ? 1
-            : absMax < 1
-              ? absMax * 1.5
-              : absMax <= 100
-                ? Math.max(absMax * 0.5, 0.1)
-                : absMax <= 10000
-                  ? absMax * 0.2
-                  : Math.max(absMax * 0.002, 10);
-    const targetSpan = Math.max(rawSpan * 1.6, minSpan);
-    let targetMin = center - targetSpan / 2;
-    let targetMax = center + targetSpan / 2;
-    if (dataMin >= 0 && targetMin <= dataMax * 0.15) {
-        targetMin = 0;
-        targetMax = Math.max(dataMax * 1.4, minSpan);
-    }
+    const pad = rawSpan > 0 ? 20 * rawSpan : Math.abs(dataMax) * 0.2 || 1;
+    const targetMin = dataMin >= 0 ? Math.max(0, dataMin - pad) : dataMin - pad;
+    const targetMax = dataMax + pad;
     const step = niceAxisStep(targetMax - targetMin, 6);
     const min = Number((Math.floor(targetMin / step) * step).toPrecision(12));
     const max = Number((Math.ceil(targetMax / step) * step).toPrecision(12));
