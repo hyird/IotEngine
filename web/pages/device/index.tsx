@@ -1408,6 +1408,7 @@ const DEVICE_CARD_DANGER_BUTTON_CLASS =
 const WIDE_DEVICE_CARD_ITEM_COUNT = 20;
 const DEVICE_GRID_GAP = 8;
 const DEVICE_CARD_MIN_WIDTH = 240;
+const DEVICE_MAX_COLUMNS = 5;
 const DEVICE_SORTABLE_LIMIT = 120;
 const DEVICE_ORDER_STORAGE_KEY = 'iot:device-card-order:v1';
 interface DeviceProtocolStats {
@@ -2706,7 +2707,7 @@ const DeviceGrid = memo(
                     getItemKey={getDeviceKey}
                     getItemSpan={getDeviceSpan}
                     minItemWidth={DEVICE_CARD_MIN_WIDTH}
-                    maxColumns={6}
+                    maxColumns={DEVICE_MAX_COLUMNS}
                     estimateSize={240}
                     gap={DEVICE_GRID_GAP}
                     overscan={3}
@@ -2733,7 +2734,7 @@ const DeviceGrid = memo(
                     <div
                         className="mt-2 grid items-stretch gap-2"
                         style={{
-                            gridTemplateColumns: `repeat(auto-fill, minmax(min(${DEVICE_CARD_MIN_WIDTH}px, 100%), 1fr))`,
+                            gridTemplateColumns: `repeat(auto-fill, minmax(min(max(${DEVICE_CARD_MIN_WIDTH}px, calc((100% - ${(DEVICE_MAX_COLUMNS - 1) * DEVICE_GRID_GAP + 4}px) / ${DEVICE_MAX_COLUMNS})), 100%), 1fr))`,
                             gridAutoFlow: 'row dense',
                         }}
                     >
