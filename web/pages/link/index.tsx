@@ -236,7 +236,7 @@ export function IotLinkPage() {
             render: (_, record) =>
                 record.execution === 'edge' ? (
                     record.endpoint.transport === 'serial' ? (
-                        `${record.endpoint.interface} · ${record.endpoint.baud_rate} baud`
+                        `${record.endpoint.interface} · ${record.endpoint.baud_rate ?? 9600} · ${record.endpoint.data_bits ?? 8}${record.endpoint.parity === 'even' ? 'E' : record.endpoint.parity === 'odd' ? 'O' : 'N'}${record.endpoint.stop_bits ?? 1}`
                     ) : (
                         `${record.endpoint.interface} · ${record.endpoint.ip}:${record.endpoint.port}`
                     )

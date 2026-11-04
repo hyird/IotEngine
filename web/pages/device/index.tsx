@@ -598,6 +598,69 @@ export function DeviceFormModal({
             </Form.Item>
         </div>
     );
+    const modelOptions = useMemo(() => {
+        const list = (models?.list ?? []).map((m) => ({ value: m.id, label: m.name }));
+        if (
+            editing?.protocol_config_id &&
+            editing.protocol_name &&
+            !list.some((item) => item.value === editing.protocol_config_id)
+        ) {
+            list.push({ value: editing.protocol_config_id, label: editing.protocol_name });
+        }
+        return list;
+    }, [editing?.protocol_config_id, editing?.protocol_name, models?.list]);
+    const syncForm = useCallback(() => {
+        const currentLink = linkOptions.find((link) => link.id === editing?.link_id);
+        setSource(
+            editing?.protocol_type === 'ExternalIO'
+                ? 'io'
+                : currentLink?.execution === 'edge' || editing?.edge_node_id
+                  ? 'edge'
+                  : 'collector'
+        );
+        setNodeId(currentLink?.edge_node_id ?? editing?.edge_node_id);
+        form.resetFields();
+        form.setFieldsValue(
+            editing
+                ? {
+                      ...editing,
+                      serial_baud_rate: editing.serial_baud_rate ?? 9600,
+                      serial_data_bits: editing.serial_data_bits ?? 8,
+                      serial_stop_bits: editing.serial_stop_bits ?? 1,
+                      serial_parity: editing.serial_parity ?? 'none',
+                      edge_protocol:
+                          editing.protocol_type === 'ExternalIO'
+                              ? undefined
+                              : editing.protocol_type,
+                      heartbeat: {
+                          ...editing.heartbeat,
+                          mode: editing.heartbeat?.mode ?? 'OFF',
+                      },
+                      registration: {
+                          ...editing.registration,
+                          mode: editing.registration?.mode ?? 'OFF',
+                      },
+                  }
+                : {
+                      status: 'enabled',
+                      online_timeout: 300,
+                      remote_control: true,
+                      timezone: '+08:00',
+                      slave_id: 1,
+                      edge_transport: 'tcp',
+                      edge_mode: 'TCP Client',
+                      serial_baud_rate: 9600,
+                      serial_data_bits: 8,
+                      serial_stop_bits: 1,
+                      serial_parity: 'none',
+                      heartbeat: { mode: 'OFF' },
+                      registration: { mode: 'OFF' },
+                  }
+        );
+    }, [editing, form, linkOptions]);
+    useLayoutEffect(() => {
+        if (open) syncForm();
+    }, [open, syncForm]);
     return (
         <FormModal
             open={open}
@@ -607,51 +670,7 @@ export function DeviceFormModal({
             confirmLoading={loading}
             destroyOnHidden
             afterOpenChange={(visible) => {
-                if (visible) {
-                    const currentLink = linkOptions.find((link) => link.id === editing?.link_id);
-                    setSource(
-                        editing?.protocol_type === 'ExternalIO'
-                            ? 'io'
-                            : currentLink?.execution === 'edge' || editing?.edge_node_id
-                              ? 'edge'
-                              : 'collector'
-                    );
-                    setNodeId(currentLink?.edge_node_id ?? editing?.edge_node_id);
-                    form.resetFields();
-                    form.setFieldsValue(
-                        editing
-                            ? {
-                                  ...editing,
-                                  edge_protocol:
-                                      editing.protocol_type === 'ExternalIO'
-                                          ? undefined
-                                          : editing.protocol_type,
-                                  heartbeat: {
-                                      ...editing.heartbeat,
-                                      mode: editing.heartbeat?.mode ?? 'OFF',
-                                  },
-                                  registration: {
-                                      ...editing.registration,
-                                      mode: editing.registration?.mode ?? 'OFF',
-                                  },
-                              }
-                            : {
-                                  status: 'enabled',
-                                  online_timeout: 300,
-                                  remote_control: true,
-                                  timezone: '+08:00',
-                                  slave_id: 1,
-                                  edge_transport: 'tcp',
-                                  edge_mode: 'TCP Client',
-                                  serial_baud_rate: 9600,
-                                  serial_data_bits: 8,
-                                  serial_stop_bits: 1,
-                                  serial_parity: 'none',
-                                  heartbeat: { mode: 'OFF' },
-                                  registration: { mode: 'OFF' },
-                              }
-                    );
-                }
+                if (visible) syncForm();
             }}
         >
             <ConfigProvider
@@ -962,17 +981,17 @@ export function DeviceFormModal({
                                             options={[5, 6, 7, 8].map((value) => ({ value }))}
                                         />
                                     </Form.Item>
-                                    <Form.Item name="serial_stop_bits" label="停止位">
-                                        <Select options={[1, 2].map((value) => ({ value }))} />
-                                    </Form.Item>
                                     <Form.Item name="serial_parity" label="校验位">
                                         <Select
                                             options={[
-                                                { value: 'none', label: '无' },
-                                                { value: 'even', label: '偶校验' },
-                                                { value: 'odd', label: '奇校验' },
+                                                { value: 'none', label: '无 (N)' },
+                                                { value: 'even', label: '偶校验 (E)' },
+                                                { value: 'odd', label: '奇校验 (O)' },
                                             ]}
                                         />
+                                    </Form.Item>
+                                    <Form.Item name="serial_stop_bits" label="停止位">
+                                        <Select options={[1, 2].map((value) => ({ value }))} />
                                     </Form.Item>
                                 </>
                             )}
@@ -1052,7 +1071,7 @@ export function DeviceFormModal({
                                                       node
                                                   ),
                                           }))
-                                    : models?.list.map((m) => ({ value: m.id, label: m.name }))
+                                    : modelOptions
                             }
                         />
                     </Form.Item>
@@ -1505,17 +1524,12 @@ const edgeNodeLabel = (device: Device.Overview) =>
 const edgeEndpointLabel = (device: Device.Overview) => {
     if (device.edge_transport === 'io') return '外部 IO';
     if (device.edge_transport === 'serial') {
+        const baud = device.serial_baud_rate ?? 9600;
+        const dataBits = device.serial_data_bits ?? 8;
+        const stopBits = device.serial_stop_bits ?? 1;
         const parity =
             device.serial_parity === 'even' ? 'E' : device.serial_parity === 'odd' ? 'O' : 'N';
-        const settings = [
-            device.serial_baud_rate,
-            device.serial_data_bits && device.serial_stop_bits
-                ? `${device.serial_data_bits}${parity}${device.serial_stop_bits}`
-                : '',
-        ]
-            .filter(Boolean)
-            .join(' · ');
-        return `串口 ${device.edge_interface || '-'}${settings ? ` · ${settings}` : ''}`;
+        return `串口 ${device.edge_interface || '-'} · ${baud} · ${dataBits}${parity}${stopBits}`;
     }
     if (device.edge_transport === 'tcp') {
         const address =
@@ -1853,8 +1867,8 @@ const getHistoryTimePresets = () => [
 ];
 type HistoryViewMode = 'chart' | 'table';
 const HISTORY_VIEW_OPTIONS: Array<{ label: string; value: HistoryViewMode }> = [
-    { label: '曲线', value: 'chart' },
     { label: '表格', value: 'table' },
+    { label: '曲线', value: 'chart' },
 ];
 const HISTORY_CHART_AXIS_OFFSET = 56;
 /** 超过该采样总数时关闭动画，保证大批量记录首屏与缩放流畅。 */
@@ -1944,7 +1958,7 @@ const buildHistoryChartOption = (
                 offset: Math.floor((slot ?? 0) / 2) * HISTORY_CHART_AXIS_OFFSET,
                 axisLine: { show: true },
                 splitLine: { show: slot === 0 },
-                ...(axis.kind === 'boolean' ? { min: 0, max: 1, interval: 1 } : { scale: true }),
+                ...(axis.kind === 'boolean' ? { min: 0, max: 1, interval: 1 } : {}),
             };
         }),
         dataZoom: [
@@ -1963,7 +1977,7 @@ const buildHistoryChartOption = (
             lineStyle: { width: 1.5 },
             ...(point.kind === 'boolean'
                 ? { step: 'end' as const }
-                : { sampling: 'lttb' as const }),
+                : { smooth: true, sampling: 'lttb' as const }),
         })),
     };
 };

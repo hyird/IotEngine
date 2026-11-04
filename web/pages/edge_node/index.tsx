@@ -875,20 +875,20 @@ export function SerialDebugModal({
                             options={[5, 6, 7, 8].map((value) => ({ value, label: String(value) }))}
                         />
                     </Form.Item>
+                    <Form.Item label="校验" name="parity" className="mb-2">
+                        <Select
+                            options={[
+                                { value: 'none', label: '无 (N)' },
+                                { value: 'even', label: '偶校验 (E)' },
+                                { value: 'odd', label: '奇校验 (O)' },
+                            ]}
+                        />
+                    </Form.Item>
                     <Form.Item label="停止位" name="stopBits" className="mb-2">
                         <Select
                             options={[
                                 { value: 1, label: '1' },
                                 { value: 2, label: '2' },
-                            ]}
-                        />
-                    </Form.Item>
-                    <Form.Item label="校验" name="parity" className="mb-2">
-                        <Select
-                            options={[
-                                { value: 'none', label: '无' },
-                                { value: 'even', label: '偶校验' },
-                                { value: 'odd', label: '奇校验' },
                             ]}
                         />
                     </Form.Item>
@@ -3042,7 +3042,7 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                 <div>
                     <div>
                         {row.southMode === 'serial'
-                            ? row.serialPath
+                            ? `${row.serialPath} · ${row.baudRate ?? 9600} · ${row.dataBits ?? 8}${row.parity === 'even' ? 'E' : row.parity === 'odd' ? 'O' : 'N'}${row.stopBits ?? 1}`
                             : `${row.southMode === 'tcp_server' ? 'TCP Server' : 'TCP Client'} ${row.southHost}:${row.southPort}`}
                     </div>
                     <span className="text-xs text-slate-500">
@@ -3198,20 +3198,20 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                                         }))}
                                     />
                                 </Form.Item>
+                                <Form.Item name="parity" label="校验">
+                                    <Select
+                                        options={[
+                                            { value: 'none', label: '无 (N)' },
+                                            { value: 'even', label: '偶校验 (E)' },
+                                            { value: 'odd', label: '奇校验 (O)' },
+                                        ]}
+                                    />
+                                </Form.Item>
                                 <Form.Item name="stopBits" label="停止位">
                                     <Select
                                         options={[
                                             { value: 1, label: '1' },
                                             { value: 2, label: '2' },
-                                        ]}
-                                    />
-                                </Form.Item>
-                                <Form.Item name="parity" label="校验">
-                                    <Select
-                                        options={[
-                                            { value: 'none', label: '无' },
-                                            { value: 'even', label: '偶校验' },
-                                            { value: 'odd', label: '奇校验' },
                                         ]}
                                     />
                                 </Form.Item>
