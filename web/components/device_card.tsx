@@ -75,19 +75,15 @@ const DeviceValues = ({
                 }
             >
                 <Tooltip title={item.tooltipLabel ?? item.label}>
-                    <dt
-                        className={`min-w-0 text-center text-[11px] leading-3.5 text-slate-500 ${item.span && item.span > 1 ? 'whitespace-normal' : 'truncate whitespace-nowrap'}`}
-                    >
+                    <dt className="min-w-0 truncate whitespace-nowrap text-center text-[11px] leading-3.5 text-slate-500">
                         {item.label}
                     </dt>
                 </Tooltip>
                 <dd
                     className={`m-0 min-w-0 text-center text-[12px] font-semibold leading-4 tabular-nums text-slate-950 ${
-                        item.span && item.span > 1
-                            ? 'whitespace-normal break-all'
-                            : item.unit
-                              ? 'flex items-baseline justify-center gap-0.5 whitespace-nowrap'
-                              : 'truncate whitespace-nowrap'
+                        item.unit && !(item.span && item.span > 1)
+                            ? 'flex items-baseline justify-center gap-0.5 whitespace-nowrap'
+                            : 'truncate whitespace-nowrap'
                     }`}
                     title={
                         typeof item.children === 'string' || typeof item.children === 'number'
