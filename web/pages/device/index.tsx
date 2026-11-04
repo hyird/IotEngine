@@ -2363,24 +2363,22 @@ const DeviceGridItem = memo(
                     title={
                         <Flex
                             justify="space-between"
-                            align="center"
+                            align="start"
                             gap={6}
                             className="w-full min-w-0"
                         >
-                            <div className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left">
-                                <Tooltip
-                                    title={`名称：${device.name} · 编码：${device.device_code} · ID：${device.id}`}
-                                >
-                                    <span className="truncate whitespace-nowrap text-[13px] font-semibold leading-4 text-slate-900">
+                            <div className="min-w-0 flex-1 text-left">
+                                <Tooltip title={device.name}>
+                                    <div className="truncate whitespace-nowrap text-[13px] font-semibold leading-4 text-slate-900">
                                         {device.name}
-                                    </span>
+                                    </div>
                                 </Tooltip>
                                 <Tooltip
                                     title={`编码：${device.device_code} · 设备 ID：${device.id}`}
                                 >
-                                    <span className="max-w-[100px] shrink-0 truncate text-[11px] font-normal leading-4 text-slate-400">
-                                        #{device.device_code}
-                                    </span>
+                                    <div className="mt-0.5 truncate text-[11px] font-normal leading-3.5 text-slate-400">
+                                        编码：{device.device_code}
+                                    </div>
                                 </Tooltip>
                             </div>
                             <Flex align="center" gap={2} className="shrink-0">
@@ -2395,199 +2393,192 @@ const DeviceGridItem = memo(
                         </Flex>
                     }
                     subtitle={
-                        <div className="flex w-full min-w-0 flex-wrap items-center gap-1">
-                            {device.edge_node_id ? (
-                                <>
+                        <div className="flex w-full min-w-0 flex-col gap-0.5">
+                            <div className="flex w-full min-w-0 flex-wrap items-center gap-1">
+                                {device.edge_node_id ? (
+                                    <>
+                                        <Tag
+                                            color="blue"
+                                            className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                        >
+                                            边缘：{edgeNodeLabel(device)}
+                                        </Tag>
+                                        <Tag
+                                            color="cyan"
+                                            className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                        >
+                                            {edgeEndpointLabel(device)}
+                                        </Tag>
+                                        {isTcp && (
+                                            <Tooltip title={tcpStatus?.reason || undefined}>
+                                                <Tag
+                                                    color={tcpStateColor(tcpStatus)}
+                                                    className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                                >
+                                                    {tcpStateText(tcpStatus)}
+                                                </Tag>
+                                            </Tooltip>
+                                        )}
+                                    </>
+                                ) : (
                                     <Tag
                                         color="blue"
                                         className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
-                                        边缘：{edgeNodeLabel(device)}
+                                        {device.link_name || '未绑定连接'}
                                     </Tag>
+                                )}
+                                {!device.edge_node_id && isTcp && (
+                                    <Tooltip title={tcpStatus?.reason || undefined}>
+                                        <Tag
+                                            color={tcpStateColor(tcpStatus)}
+                                            className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                        >
+                                            {tcpStateText(tcpStatus)}
+                                        </Tag>
+                                    </Tooltip>
+                                )}
+                                {registrationConfigured && (
                                     <Tag
-                                        color="cyan"
+                                        color={device.connected ? 'green' : 'default'}
                                         className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
-                                        {edgeEndpointLabel(device)}
+                                        注册：{device.connected ? '已注册' : '未注册'}
                                     </Tag>
-                                    {isTcp && (
-                                        <Tooltip title={tcpStatus?.reason || undefined}>
-                                            <Tag
-                                                color={tcpStateColor(tcpStatus)}
-                                                className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
-                                            >
-                                                {tcpStateText(tcpStatus)}
-                                            </Tag>
-                                        </Tooltip>
-                                    )}
-                                </>
-                            ) : (
+                                )}
                                 <Tag
-                                    color="blue"
+                                    color="purple"
                                     className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                 >
-                                    {device.link_name || '未绑定连接'}
+                                    {device.protocol_name || device.protocol_type || '未配置协议'}
                                 </Tag>
-                            )}
-                            {!device.edge_node_id && isTcp && (
-                                <Tooltip title={tcpStatus?.reason || undefined}>
-                                    <Tag
-                                        color={tcpStateColor(tcpStatus)}
-                                        className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
-                                    >
-                                        {tcpStateText(tcpStatus)}
-                                    </Tag>
-                                </Tooltip>
-                            )}
-                            {registrationConfigured && (
-                                <Tag
-                                    color={device.connected ? 'green' : 'default'}
-                                    className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
-                                >
-                                    注册：{device.connected ? '已注册' : '未注册'}
-                                </Tag>
-                            )}
-                            <Tag
-                                color="purple"
-                                className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                            </div>
+                            <div
+                                className="truncate text-[11px] leading-3.5 text-slate-400"
+                                title={`上报时间：${formatDateTime(device.reportTime)}`}
                             >
-                                {device.protocol_name || device.protocol_type || '未配置协议'}
-                            </Tag>
+                                上报时间：{formatDateTime(device.reportTime)}
+                            </div>
                         </div>
                     }
                     items={items}
                     column={wide ? 8 : 4}
                     extra={
-                        <Flex
-                            align="center"
-                            justify="space-between"
-                            gap={4}
-                            className="w-full min-w-0"
-                        >
-                            <span
-                                className="min-w-0 flex-1 truncate text-[11px] leading-4 text-slate-400"
-                                title={`上报时间：${formatDateTime(device.reportTime)}`}
-                            >
-                                {formatDateTime(device.reportTime)}
-                            </span>
-                            <Flex align="center" gap={2} className="shrink-0">
-                                <Popover
-                                    open={isCommandPopoverOpen}
-                                    trigger="click"
-                                    placement="bottomRight"
-                                    content={
-                                        isCommandPopoverOpen &&
-                                        commandFunc &&
-                                        activeCommandDevice ? (
-                                            <CommandPopover
-                                                key={commandFunc.mqttMessageId ?? commandFunc.name}
-                                                pending={commandPending}
-                                                onSubmit={onSubmitCommand}
-                                                device={activeCommandDevice}
-                                                online={online}
-                                                func={commandFunc}
-                                                onClose={onCloseCommandPopover}
-                                            />
-                                        ) : isCommandPopoverOpen && commandOperations.length ? (
-                                            <Space direction="vertical" size={4}>
-                                                {commandOperations.map((operation) => (
-                                                    <Button
-                                                        key={operation.name}
-                                                        type="text"
-                                                        className="!h-8 !px-3"
-                                                        onClick={() =>
-                                                            onSelectCommandOperation(operation)
-                                                        }
-                                                    >
-                                                        {operation.name}
-                                                    </Button>
-                                                ))}
-                                            </Space>
-                                        ) : null
-                                    }
-                                    onOpenChange={(open) => {
-                                        if (!open) onCloseCommandPopover();
-                                    }}
-                                >
-                                    <Tooltip
-                                        title={
-                                            !canRemoteControl
-                                                ? '该设备未开启远程控制'
-                                                : !device.can_command
-                                                  ? '当前账号没有设备下发权限'
-                                                  : online
-                                                    ? '下发指令'
-                                                    : '设备离线（点击后将提示）'
-                                        }
-                                    >
-                                        <Button
-                                            type="text"
-                                            size="small"
-                                            className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                            icon={<SendOutlined />}
-                                            disabled={!device.can_command || !canRemoteControl}
-                                            loading={commandLoading}
-                                            onClick={() => onOpenCommandPopover(device)}
+                        <Flex align="center" justify="center" gap={6} className="w-full min-w-0">
+                            <Popover
+                                open={isCommandPopoverOpen}
+                                trigger="click"
+                                placement="bottomRight"
+                                content={
+                                    isCommandPopoverOpen && commandFunc && activeCommandDevice ? (
+                                        <CommandPopover
+                                            key={commandFunc.mqttMessageId ?? commandFunc.name}
+                                            pending={commandPending}
+                                            onSubmit={onSubmitCommand}
+                                            device={activeCommandDevice}
+                                            online={online}
+                                            func={commandFunc}
+                                            onClose={onCloseCommandPopover}
                                         />
-                                    </Tooltip>
-                                </Popover>
-                                {device.can_edit && (
-                                    <DeviceDebug
-                                        commandIds={commandIds}
-                                        item={device}
-                                        open={debugDeviceId === device.id}
-                                        onOpen={() => onDebug(device.id)}
-                                        onClose={() =>
-                                            onDebug((current) =>
-                                                current === device.id ? undefined : current
-                                            )
-                                        }
-                                    />
-                                )}
-                                <Tooltip title="历史数据">
+                                    ) : isCommandPopoverOpen && commandOperations.length ? (
+                                        <Space direction="vertical" size={4}>
+                                            {commandOperations.map((operation) => (
+                                                <Button
+                                                    key={operation.name}
+                                                    type="text"
+                                                    className="!h-8 !px-3"
+                                                    onClick={() =>
+                                                        onSelectCommandOperation(operation)
+                                                    }
+                                                >
+                                                    {operation.name}
+                                                </Button>
+                                            ))}
+                                        </Space>
+                                    ) : null
+                                }
+                                onOpenChange={(open) => {
+                                    if (!open) onCloseCommandPopover();
+                                }}
+                            >
+                                <Tooltip
+                                    title={
+                                        !canRemoteControl
+                                            ? '该设备未开启远程控制'
+                                            : !device.can_command
+                                              ? '当前账号没有设备下发权限'
+                                              : online
+                                                ? '下发指令'
+                                                : '设备离线（点击后将提示）'
+                                    }
+                                >
                                     <Button
                                         type="text"
                                         size="small"
                                         className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                        icon={<HistoryOutlined />}
-                                        onClick={() => onHistory(device)}
+                                        icon={<SendOutlined />}
+                                        disabled={!device.can_command || !canRemoteControl}
+                                        loading={commandLoading}
+                                        onClick={() => onOpenCommandPopover(device)}
                                     />
                                 </Tooltip>
-                                {device.can_share && (
-                                    <Tooltip title="分享设备">
-                                        <Button
-                                            type="text"
-                                            size="small"
-                                            className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                            icon={<ShareAltOutlined />}
-                                            onClick={() => onShare(device)}
-                                        />
-                                    </Tooltip>
-                                )}
-                                {device.can_edit && (
-                                    <Tooltip title="编辑设备">
-                                        <Button
-                                            type="text"
-                                            size="small"
-                                            className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                                            icon={<EditOutlined />}
-                                            onClick={() => onEdit(device)}
-                                        />
-                                    </Tooltip>
-                                )}
-                                {device.can_delete && (
-                                    <Tooltip title="删除设备">
-                                        <Button
-                                            type="text"
-                                            danger
-                                            size="small"
-                                            className={DEVICE_CARD_DANGER_BUTTON_CLASS}
-                                            icon={<DeleteOutlined />}
-                                            onClick={() => onRemove(device)}
-                                        />
-                                    </Tooltip>
-                                )}
-                            </Flex>
+                            </Popover>
+                            {device.can_edit && (
+                                <DeviceDebug
+                                    commandIds={commandIds}
+                                    item={device}
+                                    open={debugDeviceId === device.id}
+                                    onOpen={() => onDebug(device.id)}
+                                    onClose={() =>
+                                        onDebug((current) =>
+                                            current === device.id ? undefined : current
+                                        )
+                                    }
+                                />
+                            )}
+                            <Tooltip title="历史数据">
+                                <Button
+                                    type="text"
+                                    size="small"
+                                    className={DEVICE_CARD_ACTION_BUTTON_CLASS}
+                                    icon={<HistoryOutlined />}
+                                    onClick={() => onHistory(device)}
+                                />
+                            </Tooltip>
+                            {device.can_share && (
+                                <Tooltip title="分享设备">
+                                    <Button
+                                        type="text"
+                                        size="small"
+                                        className={DEVICE_CARD_ACTION_BUTTON_CLASS}
+                                        icon={<ShareAltOutlined />}
+                                        onClick={() => onShare(device)}
+                                    />
+                                </Tooltip>
+                            )}
+                            {device.can_edit && (
+                                <Tooltip title="编辑设备">
+                                    <Button
+                                        type="text"
+                                        size="small"
+                                        className={DEVICE_CARD_ACTION_BUTTON_CLASS}
+                                        icon={<EditOutlined />}
+                                        onClick={() => onEdit(device)}
+                                    />
+                                </Tooltip>
+                            )}
+                            {device.can_delete && (
+                                <Tooltip title="删除设备">
+                                    <Button
+                                        type="text"
+                                        danger
+                                        size="small"
+                                        className={DEVICE_CARD_DANGER_BUTTON_CLASS}
+                                        icon={<DeleteOutlined />}
+                                        onClick={() => onRemove(device)}
+                                    />
+                                </Tooltip>
+                            )}
                         </Flex>
                     }
                 />
