@@ -15,6 +15,7 @@
 #include <vector>
 
 #ifdef __linux__
+#include <linux/fib_rules.h>
 #include <linux/genetlink.h>
 #include <linux/if_addr.h>
 #include <linux/if_link.h>
@@ -450,10 +451,6 @@ inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
         errorCode = errno;
         return false;
     }
-    constexpr std::uint16_t kFraDst = 1;
-    constexpr std::uint16_t kFraPriority = 6;
-    constexpr std::uint16_t kFraTable = 15;
-    constexpr std::uint16_t kFraSportRange = 22;
     const auto addDstRule = [&](const Ipv4Cidr& cidr, std::uint32_t priority, std::uint32_t tableId) {
         MessageBuilder request(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1);
         rtmsg rule{};
@@ -463,9 +460,9 @@ inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
         rule.rtm_type = RTN_UNICAST;
         request.append(rule);
         const auto destination = htonl(cidr.network);
-        request.attribute(kFraDst, destination);
-        request.attribute(kFraPriority, priority);
-        request.attribute(kFraTable, tableId);
+        request.attribute(FRA_DST, destination);
+        request.attribute(FRA_PRIORITY, priority);
+        request.attribute(FRA_TABLE, tableId);
         const auto reply = client.request(request.finish());
         if (!reply.ok && reply.errorCode != EEXIST) {
             errorCode = reply.errorCode;
@@ -483,16 +480,11 @@ inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
     sportRule.rtm_table = RT_TABLE_MAIN;
     sportRule.rtm_type = RTN_UNICAST;
     sportRequest.append(sportRule);
-
-    struct PortRange {
-        std::uint16_t start;
-        std::uint16_t end;
-    } const range{ listenPort, listenPort };
-
+    const fib_rule_port_range range{ listenPort, listenPort };
     const std::uint32_t tableMain = RT_TABLE_MAIN;
-    sportRequest.attribute(kFraPriority, kListenPortRulePriority);
-    sportRequest.attribute(kFraTable, tableMain);
-    sportRequest.attribute(kFraSportRange, range);
+    sportRequest.attribute(FRA_PRIORITY, kListenPortRulePriority);
+    sportRequest.attribute(FRA_TABLE, tableMain);
+    sportRequest.attribute(FRA_SPORT_RANGE, range);
     const auto reply = client.request(sportRequest.finish());
     if (!reply.ok && reply.errorCode != EEXIST) {
         errorCode = reply.errorCode;
