@@ -88,6 +88,10 @@ namespace linux_detail {
 
 inline constexpr std::string_view kWireGuardFamily = "wireguard";
 inline constexpr std::uint8_t kWireGuardVersion = 1;
+inline constexpr std::uint32_t kVpnRouteTable = 51821;
+inline constexpr std::uint32_t kOverlayRulePriority = 90;
+inline constexpr std::uint32_t kVirtualLanRulePriority = 91;
+inline constexpr std::uint32_t kListenPortRulePriority = 92;
 
 enum : std::uint8_t {
     kWgCmdGetDevice = 0,
@@ -440,7 +444,70 @@ inline bool setInterfaceUp(std::string_view interfaceName, int& errorCode) {
     return reply.ok;
 }
 
-inline bool replaceRoute(std::string_view interfaceName, std::string_view destination, int& errorCode) {
+inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
+    NetlinkClient client(NETLINK_ROUTE);
+    if (!client.valid()) {
+        errorCode = errno;
+        return false;
+    }
+    constexpr std::uint16_t kFraDst = 1;
+    constexpr std::uint16_t kFraPriority = 6;
+    constexpr std::uint16_t kFraTable = 15;
+    constexpr std::uint16_t kFraSportRange = 22;
+    const auto addDstRule = [&](const Ipv4Cidr& cidr, std::uint32_t priority, std::uint32_t tableId) {
+        MessageBuilder request(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1);
+        rtmsg rule{};
+        rule.rtm_family = AF_INET;
+        rule.rtm_dst_len = cidr.prefix;
+        rule.rtm_table = tableId < 256 ? static_cast<std::uint8_t>(tableId) : static_cast<std::uint8_t>(RT_TABLE_COMPAT);
+        rule.rtm_type = RTN_UNICAST;
+        request.append(rule);
+        const auto destination = htonl(cidr.network);
+        request.attribute(kFraDst, destination);
+        request.attribute(kFraPriority, priority);
+        request.attribute(kFraTable, tableId);
+        const auto reply = client.request(request.finish());
+        if (!reply.ok && reply.errorCode != EEXIST) {
+            errorCode = reply.errorCode;
+            return false;
+        }
+        return true;
+    };
+    if (!addDstRule(service::message::vpn::kOverlayPool, kOverlayRulePriority, kVpnRouteTable) ||
+        !addDstRule(service::message::vpn::kVirtualLanPool, kVirtualLanRulePriority, kVpnRouteTable)) {
+        return false;
+    }
+    MessageBuilder sportRequest(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1);
+    rtmsg sportRule{};
+    sportRule.rtm_family = AF_INET;
+    sportRule.rtm_table = RT_TABLE_MAIN;
+    sportRule.rtm_type = RTN_UNICAST;
+    sportRequest.append(sportRule);
+
+    struct PortRange {
+        std::uint16_t start;
+        std::uint16_t end;
+    } const range{ listenPort, listenPort };
+
+    const std::uint32_t tableMain = RT_TABLE_MAIN;
+    sportRequest.attribute(kFraPriority, kListenPortRulePriority);
+    sportRequest.attribute(kFraTable, tableMain);
+    sportRequest.attribute(kFraSportRange, range);
+    const auto reply = client.request(sportRequest.finish());
+    if (!reply.ok && reply.errorCode != EEXIST) {
+        errorCode = reply.errorCode;
+        return false;
+    }
+    errorCode = 0;
+    return true;
+}
+
+inline bool replaceRoute(
+    std::string_view interfaceName,
+    std::string_view destination,
+    int& errorCode,
+    std::uint32_t tableId = kVpnRouteTable
+) {
     const auto cidr = parseCidr(destination, 0, 32);
     const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
     if (!cidr || ifindex == 0) {
@@ -456,11 +523,12 @@ inline bool replaceRoute(std::string_view interfaceName, std::string_view destin
     rtmsg route{};
     route.rtm_family = AF_INET;
     route.rtm_dst_len = cidr->prefix;
-    route.rtm_table = RT_TABLE_MAIN;
+    route.rtm_table = tableId < 256 ? static_cast<std::uint8_t>(tableId) : static_cast<std::uint8_t>(RT_TABLE_COMPAT);
     route.rtm_protocol = RTPROT_STATIC;
     route.rtm_scope = RT_SCOPE_LINK;
     route.rtm_type = RTN_UNICAST;
     request.append(route);
+    request.attribute(RTA_TABLE, tableId);
     if (cidr->prefix != 0) {
         const auto destinationAddress = htonl(cidr->network);
         request.attribute(RTA_DST, destinationAddress);
@@ -473,7 +541,8 @@ inline bool replaceRoute(std::string_view interfaceName, std::string_view destin
 
 inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
     std::string_view interfaceName,
-    int& errorCode
+    int& errorCode,
+    std::uint32_t tableId = kVpnRouteTable
 ) {
     const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
     if (ifindex == 0) {
@@ -503,11 +572,12 @@ inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
             continue;
         }
         const auto* route = reinterpret_cast<const rtmsg*>(NLMSG_DATA(header));
-        if (route->rtm_family != AF_INET || route->rtm_table != RT_TABLE_MAIN ||
+        if (route->rtm_family != AF_INET ||
             route->rtm_protocol != RTPROT_STATIC || route->rtm_type != RTN_UNICAST ||
             route->rtm_dst_len > 32) {
             continue;
         }
+        std::uint32_t routeTable = route->rtm_table;
         std::optional<std::uint32_t> outputInterface;
         std::uint32_t destination = 0;
         const auto* payload = reinterpret_cast<const std::uint8_t*>(route) + sizeof(rtmsg);
@@ -525,17 +595,24 @@ inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
                     std::uint32_t address = 0;
                     std::memcpy(&address, value, sizeof(address));
                     destination = ntohl(address);
+                } else if (type == RTA_TABLE && length >= sizeof(std::uint32_t)) {
+                    std::memcpy(&routeTable, value, sizeof(routeTable));
                 }
             }
         );
-        if (outputInterface && *outputInterface == ifindex) {
+        if (routeTable == tableId && outputInterface && *outputInterface == ifindex) {
             routes.push_back(Ipv4Cidr{ destination, route->rtm_dst_len });
         }
     }
     return routes;
 }
 
-inline bool deleteRoute(std::string_view interfaceName, const Ipv4Cidr& destination, int& errorCode) {
+inline bool deleteRoute(
+    std::string_view interfaceName,
+    const Ipv4Cidr& destination,
+    int& errorCode,
+    std::uint32_t tableId = kVpnRouteTable
+) {
     const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
     if (ifindex == 0) {
         errorCode = errno != 0 ? errno : ENODEV;
@@ -550,11 +627,12 @@ inline bool deleteRoute(std::string_view interfaceName, const Ipv4Cidr& destinat
     rtmsg route{};
     route.rtm_family = AF_INET;
     route.rtm_dst_len = destination.prefix;
-    route.rtm_table = RT_TABLE_MAIN;
+    route.rtm_table = tableId < 256 ? static_cast<std::uint8_t>(tableId) : static_cast<std::uint8_t>(RT_TABLE_COMPAT);
     route.rtm_protocol = RTPROT_STATIC;
     route.rtm_scope = RT_SCOPE_LINK;
     route.rtm_type = RTN_UNICAST;
     request.append(route);
+    request.attribute(RTA_TABLE, tableId);
     if (destination.prefix != 0) {
         const auto destinationAddress = htonl(destination.network);
         request.attribute(RTA_DST, destinationAddress);
@@ -673,6 +751,10 @@ class Controller final : public IWireGuardController {
         if (!setInterfaceUp(config.interfaceName, errorCode)) {
             return failure("interface_up_failed", errorText(errorCode));
         }
+        if (!ensurePolicyRules(config.listenPort, errorCode) &&
+            errorCode != EOPNOTSUPP && errorCode != EAFNOSUPPORT) {
+            return failure("policy_rule_configure_failed", errorText(errorCode));
+        }
         return success();
     }
 
@@ -762,7 +844,7 @@ class Controller final : public IWireGuardController {
             }
         }
         int errorCode = 0;
-        const auto current = managedRoutes(config.interfaceName, errorCode);
+        const auto current = managedRoutes(config.interfaceName, errorCode, kVpnRouteTable);
         if (!current) {
             return failure("route_list_failed", errorText(errorCode));
         }
@@ -770,8 +852,13 @@ class Controller final : public IWireGuardController {
             if (std::find(expected.begin(), expected.end(), route) != expected.end()) {
                 continue;
             }
-            if (!deleteRoute(config.interfaceName, route, errorCode) && errorCode != ESRCH) {
+            if (!deleteRoute(config.interfaceName, route, errorCode, kVpnRouteTable) && errorCode != ESRCH) {
                 return failure("route_remove_failed", errorText(errorCode));
+            }
+        }
+        if (const auto legacyMain = managedRoutes(config.interfaceName, errorCode, RT_TABLE_MAIN)) {
+            for (const auto& route : *legacyMain) {
+                (void)deleteRoute(config.interfaceName, route, errorCode, RT_TABLE_MAIN);
             }
         }
         return success();

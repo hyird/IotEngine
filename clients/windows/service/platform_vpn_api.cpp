@@ -48,7 +48,7 @@ public:
     void open(const std::wstring& host, unsigned short port, bool tls, std::string_view method, std::string_view path, std::string_view token, bool stream) {
         session_.value = WinHttpOpen(L"iot-egine/0.7.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
         if (!session_.value) win32Error("Cannot initialize HTTPS transport");
-        if (!WinHttpSetTimeouts(session_.value, 10000, 15000, 15000, 45000)) win32Error("Cannot configure HTTPS timeouts");
+        if (!WinHttpSetTimeouts(session_.value, 10000, 15000, 15000, stream ? 65000 : 45000)) win32Error("Cannot configure HTTPS timeouts");
         connection_.value = WinHttpConnect(session_.value, host.c_str(), port, 0);
         if (!connection_.value) win32Error("Cannot connect to platform");
         const auto verb = utf16(method), resource = utf16(path);
@@ -115,6 +115,10 @@ private:
             lock.unlock();
             // Drain pending I/O while the caller's send/read buffers are still alive.
             close();
+            if (error == ERROR_WINHTTP_TIMEOUT) throw std::runtime_error("平台响应超时，服务会自动重试。");
+            if (error == ERROR_WINHTTP_CONNECTION_ERROR || error == ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+                throw std::runtime_error("平台连接已重置，服务正在自动重连。");
+            if (error == ERROR_WINHTTP_OPERATION_CANCELLED) throw std::runtime_error("操作已取消。");
             if (error) win32Error("Platform request failed", error);
             throw std::runtime_error(stop.stop_requested() ? "操作已取消。" : "平台响应超时，服务会自动重试。");
         }

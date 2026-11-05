@@ -358,6 +358,27 @@ int main(int argc, char** argv) {
         waitFor([&] { return fixture.connectionService->status().state == "AuthorizationRequired"; }); worker.request_stop(); worker.join();
         require(!fixture.tunnel->on && fixture.tunnel->applies == 1, "revoked tunnel remained active");
     });
+    test("repeated token expirations across long-running stream snapshots refresh every cycle", [] {
+        auto state = initialState(); state["connectRequested"] = true; Fixture fixture(state);
+        std::atomic<int> streams{0};
+        fixture.api->watch = [&](const auto& receive, std::stop_token stop) {
+            const int attempt = ++streams;
+            receive(config("172.16.0.0/16", attempt));
+            if (attempt == 1) {
+                fixture.api->refreshedData = loginResponse("access-two", "refresh-two");
+                throw PlatformVpnApiError("first token expired", 401, 11006);
+            }
+            if (attempt == 2) {
+                fixture.api->refreshedData = loginResponse("access-three", "refresh-three");
+                throw PlatformVpnApiError("second token expired", 401, 11006);
+            }
+            holdUntilCancelled(stop);
+        };
+        std::jthread worker([&](std::stop_token stop) { fixture.connectionService->run(stop); });
+        waitFor([&] { return streams == 3 && fixture.connectionService->status().state == "Connected"; });
+        worker.request_stop(); worker.join();
+        require(fixture.api->refreshCalls == 2 && fixture.store->state["session"]["token"] == "access-three" && fixture.tunnel->on, "second token expiration did not refresh");
+    });
     test("reclaimed server peer re-enrolls with fresh key and includes Hub route", [] {
         Fixture fixture;
         fixture.api->peerUnavailable = true;

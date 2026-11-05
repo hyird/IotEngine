@@ -124,7 +124,9 @@ private:
         if (response.contains("status")) update(response["status"],success && command == "login",requestSelectionRevision != selectionRevision_);
         if (!success) { message = text(response,"message","操作未完成，请稍后重试。"); return; }
         if (command != "status") message = text(response,"message");
-        const auto error = text(status,"error"); if (!error.empty()) message = error;
+        const auto error = text(status,"error");
+        if (!error.empty()) message = error;
+        else if (command == "status" && text(status,"state") == "Connected") message.clear();
         if (message.size() > 1600) message.resize(1600);
         if (command == "devices" && loggedIn) loadDevices(response.value("devices",Json::array()));
         if (command == "login") loadDevices_ = true;

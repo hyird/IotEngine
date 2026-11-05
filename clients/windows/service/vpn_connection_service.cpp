@@ -554,7 +554,9 @@ void VpnConnectionService::run(std::stop_token stop) {
                 api_->watchConfig(accessToken, peer, [&](const Json& config) {
                     std::lock_guard lock(gate_);
                     if (generation != generation_ || !shouldWatch() || watch->stop_requested()) return;
-                    acceptConfig(config, watch->get_token()); receivedSnapshot = true;
+                    acceptConfig(config, watch->get_token());
+                    receivedSnapshot = true;
+                    refreshed = false;
                 }, watch->get_token());
                 if (!watch->stop_requested()) throw std::runtime_error("配置订阅已结束，正在重新连接。");
             } catch (const PlatformVpnApiError& error) {
@@ -570,7 +572,11 @@ void VpnConnectionService::run(std::stop_token stop) {
                 ++failures;
             } catch (const std::exception& error) {
                 std::lock_guard lock(gate_);
-                if (generation == generation_ && !watch->stop_requested()) { setStatus("Retrying", error.what()); ++failures; }
+                if (generation == generation_ && !watch->stop_requested()) {
+                    const bool stableConnection = receivedSnapshot && std::chrono::steady_clock::now() - connectedAt >= std::chrono::seconds(30) && tunnel_->running();
+                    setStatus(stableConnection ? "Connected" : "Retrying", stableConnection ? "" : error.what());
+                    ++failures;
+                }
             }
             break;
         }

@@ -281,8 +281,16 @@ void testVpnIntentAndSavedSelection() {
     require(!controller.vpnEnabled && controller.applied==std::set<std::string>{"a","b"},"off apply lost selection");
     controller.request("connect");
     require(controller.vpnEnabled && !controller.connected && controller.selected==std::set<std::string>{"a","b"},"retry status confused VPN intent with running tunnel");
+    auto retrying=status("Retrying","alice",{"a"}); retrying["error"]="平台连接已重置，服务正在自动重连。"; retrying["tunnelRunning"]=false;
+    int poll=0;
+    ConnectionController recovery([&](const Json&,std::stop_token) {
+        return success({{"status",++poll==1?retrying:status("Connected","alice",{"a"})}});
+    },true);
+    recovery.request("status");
+    require(recovery.message=="平台连接已重置，服务正在自动重连。","retrying error was not surfaced");
+    recovery.request("status");
+    require(recovery.connected && recovery.message.empty(),"connected status did not clear previous retry warning");
 }
-
 } // namespace
 
 int main() {
