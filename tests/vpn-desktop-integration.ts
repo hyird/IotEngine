@@ -207,7 +207,7 @@ try {
     assert.equal((await db`SELECT status FROM vpn_peer WHERE id=${staleActivePeer}`)[0].status, 'revoked', 'unused active Windows peer must be revoked and reclaimed');
     assert.equal(first.assignedIpv4,'100.96.0.2','historical revoked and unused rows must no longer reserve an address');
     assert.deepEqual(first.edgeNodeIds, [edgeA]); assert.deepEqual(first.allowedRoutes.sort(), ['100.96.0.1/32','100.96.0.20/32','172.31.10.0/24']);
-    assert.equal('privateKey' in first, false); assert.equal(first.publicKey, key);
+    assert.equal('privateKey' in first, false); assert.equal(first.publicKey, key); assert.equal(first.persistentKeepalive, 30);
     async function requestedState(enabled: boolean) {
         for(let attempt=0;attempt<650;++attempt) {
             const rows=await db`SELECT request->>'enabled' AS enabled,status FROM edge_task WHERE task_type='vpn' AND request->>'peerId'=${edgeA} ORDER BY created_at DESC,id DESC LIMIT 1`;
