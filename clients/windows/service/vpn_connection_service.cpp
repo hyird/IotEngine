@@ -566,6 +566,19 @@ void VpnConnectionService::run(std::stop_token stop) {
                     if (!refreshed && error.isTokenExpired()) {
                         refreshLocked(accessToken, watch->get_token()); accessToken = value(state_["session"], "token"); refreshed = true; continue;
                     }
+                    if (error.isPeerUnavailable() && flag(state_, "connectRequested")) {
+                        const auto selected = strings(state_, "edgeNodeIds");
+                        clearLocalPeer(peer);
+                        store_->save(state_);
+                        if (!selected.empty()) {
+                            applyLocked({{"edgeNodeIds", selected}, {"vpnEnabled", true}}, watch->get_token());
+                            peer = value(state_, "peerId");
+                            accessToken = value(state_["session"], "token");
+                            receivedSnapshot = true;
+                            refreshed = false;
+                            continue;
+                        }
+                    }
                     apiFailure(error);
                 } catch (const PlatformVpnApiError& refreshError) { apiFailure(refreshError); }
                 catch (const std::exception& failure) { setStatus("Retrying", failure.what()); }

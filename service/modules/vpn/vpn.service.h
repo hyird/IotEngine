@@ -765,6 +765,8 @@ return 1
 
     template <typename Context>
     ruvia::task<void> closeDesktopSession(Context& c, std::string_view peerId, std::string_view connectionId) {
+        using Op = ruvia::db_binary_operator;
+        using Peer = service::vpn::entities::VpnPeerEntity;
         const auto key = service::message::vpn::desktopSessionKey(peerId);
         const std::string_view keys[]{ key };
         const std::string_view arguments[]{ connectionId };
@@ -773,6 +775,13 @@ return 1
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("close desktop VPN session", reply);
         }
+        ruvia::db_query touch(c.pool());
+        auto touchBuilder = c.db().template repository<Peer>().update_builder();
+        touchBuilder
+            .set(Peer::column_name<"updated_at">(), touch.call("now"))
+            .where(touch.binary(touch.column(Peer::column_name<"id">()), Op::equal, touch.cast(touch.value(peerId), ruvia::db_data_type::uuid)))
+            .and_where(touch.binary(touch.column(Peer::column_name<"status">()), Op::equal, touch.value("active")));
+        (void)co_await touchBuilder.execute();
         co_await reconcileHub(c);
     }
 
