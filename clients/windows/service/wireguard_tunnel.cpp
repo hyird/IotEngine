@@ -59,6 +59,24 @@ bool ipv4(std::string_view text, std::uint32_t& value) {
     value = ntohl(address.s_addr); return true;
 }
 bool overlay(std::uint32_t address) { return (address & 0xffe00000U) == 0x64600000U; }
+constexpr std::uint32_t HubAddress = 0x64600001U;
+constexpr std::string_view HubRoute = "100.96.0.1/32";
+bool reclaimUnicastAddresses(const NET_LUID& luid, const IN_ADDR* keep) {
+    MIB_UNICASTIPADDRESS_TABLE* table = nullptr;
+    if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR || !table) return false;
+    struct FreeTable { MIB_UNICASTIPADDRESS_TABLE* ptr; ~FreeTable() { FreeMibTable(ptr); } } freeTable{table};
+    bool keptPresent = false;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        auto& row = table->Table[i];
+        if (row.InterfaceLuid.Value != luid.Value) continue;
+        if (keep && row.Address.Ipv4.sin_addr.S_un.S_addr == keep->S_un.S_addr && row.OnLinkPrefixLength == 32) {
+            keptPresent = true;
+            continue;
+        }
+        DeleteUnicastIpAddressEntry(&row);
+    }
+    return keptPresent;
+}
 std::string endpoint(std::string_view text) {
     if (text.empty() || text.size() > 253 || std::any_of(text.begin(), text.end(), [](unsigned char c) { return c <= 32 || c >= 127; }))
         throw std::runtime_error("VPN 服务地址无效。");
@@ -114,6 +132,9 @@ public:
     }
     void stop() override {
         if (adapter_) {
+            NET_LUID luid{};
+            api().luid(adapter_, &luid);
+            if (luid.Value) reclaimUnicastAddresses(luid, nullptr);
             api().setState(adapter_, WIREGUARD_ADAPTER_STATE_DOWN);
             api().close(adapter_); adapter_ = nullptr;
         }
@@ -121,8 +142,14 @@ public:
     }
     void apply(const Json& config, const std::string& privateKey) override {
         validateTunnelConfig(config, privateKey);
-        const auto routes = array(config, "allowedRoutes", 8192);
+        auto routes = array(config, "allowedRoutes", 8192);
         if (routes.empty()) { stop(); return; }
+        const std::set<std::string> nextRoutes = [&] {
+            std::set<std::string> unique(routes.begin(), routes.end());
+            unique.emplace(HubRoute);
+            return unique;
+        }();
+        routes.assign(nextRoutes.begin(), nextRoutes.end());
         const auto remote = resolve(field(config, "hubEndpoint"), config.at("hubListenPort").get<int>());
         const DWORD size = static_cast<DWORD>(sizeof(WIREGUARD_INTERFACE) + sizeof(WIREGUARD_PEER) + routes.size()*sizeof(WIREGUARD_ALLOWED_IP));
         std::vector<BYTE> bytes(size);
@@ -164,8 +191,8 @@ public:
             address.InterfaceLuid=luid; address.Address.si_family=AF_INET;
             InetPtonA(AF_INET,field(config,"assignedIpv4").c_str(),&address.Address.Ipv4.sin_addr);
             address.OnLinkPrefixLength=32; address.DadState=IpDadStatePreferred;
-            if(!reuse) check(CreateUnicastIpAddressEntry(&address),"Cannot assign tunnel address");
-            const std::set<std::string> nextRoutes(routes.begin(),routes.end());
+            if (!reclaimUnicastAddresses(luid, &address.Address.Ipv4.sin_addr))
+                check(CreateUnicastIpAddressEntry(&address),"Cannot assign tunnel address");
             for(const auto& previous:activeRoutes_) if(!nextRoutes.contains(previous)) {
                 MIB_IPFORWARD_ROW2 old{}; InitializeIpForwardEntry(&old);
                 old.InterfaceLuid=luid; old.DestinationPrefix.Prefix.si_family=AF_INET; old.NextHop.si_family=AF_INET;
@@ -242,7 +269,7 @@ void validateTunnelConfig(const Json& config, std::string_view privateKey) {
     if (!keyValid(privateKey) || !keyValid(field(config, "publicKey")) || !keyValid(field(config, "hubPublicKey")))
         throw std::runtime_error("WireGuard 密钥格式无效。");
     std::uint32_t assigned = 0;
-    if (!ipv4(field(config, "assignedIpv4"), assigned) || !overlay(assigned)) throw std::runtime_error("客户端地址不在 VPN 地址池中。");
+    if (!ipv4(field(config, "assignedIpv4"), assigned) || !overlay(assigned) || assigned == HubAddress) throw std::runtime_error("客户端地址不在 VPN 地址池中。");
     integer(config, "mtu", 576, 9000); integer(config, "persistentKeepalive", 0, 65535); integer(config, "hubListenPort", 1, 65535);
     endpoint(field(config, "hubEndpoint"));
     if (!uuid(field(config, "peerId"))) throw std::runtime_error("VPN 客户端编号无效。");
@@ -253,7 +280,7 @@ void validateTunnelConfig(const Json& config, std::string_view privateKey) {
     std::set<std::string> edgeRoutes;
     for (const auto& address : array(config, "edgeAddresses", 512)) {
         std::uint32_t value;
-        if (!ipv4(address, value) || !overlay(value)) throw std::runtime_error("设备虚拟地址无效。");
+        if (!ipv4(address, value) || !overlay(value) || value == HubAddress) throw std::runtime_error("设备虚拟地址无效。");
         edgeRoutes.insert(address + "/32");
     }
     for (const auto& route : routes) {
@@ -263,19 +290,22 @@ void validateTunnelConfig(const Json& config, std::string_view privateKey) {
         const auto parsed = std::from_chars(route.data() + slash + 1, route.data() + route.size(), prefix);
         if (parsed.ec != std::errc{} || parsed.ptr != route.data() + route.size() || prefix < 0 || prefix > 32) throw std::runtime_error("VPN 路由前缀无效。");
         const std::uint32_t mask = prefix == 0 ? 0 : 0xffffffffU << (32 - prefix);
-        if ((address & mask) != address || (overlay(address) ? prefix != 32 || !edgeRoutes.contains(route) : prefix < 12 || (address & 0xfff00000U) != 0xac100000U))
+        if ((address & mask) != address || (overlay(address) ? prefix != 32 || (route != HubRoute && !edgeRoutes.contains(route)) : prefix < 12 || (address & 0xfff00000U) != 0xac100000U))
             throw std::runtime_error("VPN 路由超出允许的虚拟网段或设备地址。");
     }
     for (const auto& route : edgeRoutes) if (std::find(routes.begin(), routes.end(), route) == routes.end()) throw std::runtime_error("平台缺少必要设备路由。");
+    if (!routes.empty() && edgeRoutes.empty()) throw std::runtime_error("平台缺少必要设备路由。");
 }
 std::string renderTunnelConfig(const Json& config, std::string_view privateKey) {
     validateTunnelConfig(config, privateKey);
     const auto routes = array(config, "allowedRoutes", 8192);
+    std::set<std::string> uniqueRoutes(routes.begin(), routes.end());
+    if (!uniqueRoutes.empty()) uniqueRoutes.emplace(HubRoute);
     std::ostringstream out;
     out << "[Interface]\nPrivateKey = " << privateKey << "\nAddress = " << field(config, "assignedIpv4") << "/32\nMTU = " << config["mtu"]
         << "\n\n[Peer]\nPublicKey = " << field(config, "hubPublicKey") << "\nEndpoint = " << endpoint(field(config, "hubEndpoint")) << ':' << config["hubListenPort"] << "\nAllowedIPs = ";
     bool first = true;
-    for (const auto& route : std::set<std::string>(routes.begin(), routes.end())) { if (!first) out << ", "; out << route; first = false; }
+    for (const auto& route : uniqueRoutes) { if (!first) out << ", "; out << route; first = false; }
     out << "\nPersistentKeepalive = " << config["persistentKeepalive"] << '\n';
     return out.str();
 }

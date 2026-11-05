@@ -22,7 +22,7 @@ Json loginResponse(std::string token = "access", std::string refresh = "refresh"
 Json config(std::string route = "172.16.0.0/16", int revision = 1) {
     return {{"peerId", Edge}, {"publicKey", Key}, {"assignedIpv4", "100.96.0.2"}, {"hubPublicKey", Key},
         {"hubEndpoint", "vpn.example"}, {"hubListenPort", 51820}, {"mtu", 1420}, {"persistentKeepalive", 25},
-        {"edgeNodeIds", {Edge}}, {"allowedRoutes", {route, "100.96.0.3/32"}}, {"edgeAddresses", {"100.96.0.3"}}, {"configRevision", revision}};
+        {"edgeNodeIds", {Edge}}, {"allowedRoutes", {"100.96.0.1/32", route, "100.96.0.3/32"}}, {"edgeAddresses", {"100.96.0.3"}}, {"configRevision", revision}};
 }
 Json initialState(bool peer = true) {
     Json state{{"session", {{"serverUrl", PlatformUrl}, {"userId", "account"}, {"username", "alice"}, {"token", "access"}, {"refreshToken", "refresh"}}}};
@@ -51,7 +51,7 @@ struct Api final : IPlatformVpnApi {
     std::atomic<int> closedSessions{0};
     void closeSession() noexcept override { ++closedSessions; }
     std::atomic<int> loginCalls{0}, refreshCalls{0}, deviceCalls{0}, removeCalls{0}, applyCalls{0}, postCalls{0};
-    bool firstDeviceExpired = false, removeFails = false, losePostResponse = false, enrollmentAlreadyRevoked = false, enrollmentNetworkUnavailable = false;
+    bool firstDeviceExpired = false, removeFails = false, losePostResponse = false, enrollmentAlreadyRevoked = false, enrollmentNetworkUnavailable = false, peerUnavailable = false;
     int removeFailures = 0;
     Json loginData = loginResponse(), refreshedData = loginResponse("new-access", "new-refresh"), current = ::config();
     Json lastApply;
@@ -83,6 +83,7 @@ struct Api final : IPlatformVpnApi {
             }
             result["peerId"] = registeredPeer; result["publicKey"] = registeredPublicKey;
         } else {
+            if (peerUnavailable) { peerUnavailable = false; throw PlatformVpnApiError("peer reclaimed", 404, 21004); }
             result["peerId"] = std::string(peer); result["publicKey"] = Json(Key);
         }
         result["edgeNodeIds"] = body.at("edgeNodeIds");
@@ -93,7 +94,10 @@ struct Api final : IPlatformVpnApi {
         }
         return result;
     }
-    Json config(std::string_view, std::string_view, std::stop_token) override { return current; }
+    Json config(std::string_view, std::string_view, std::stop_token) override {
+        if (peerUnavailable) { peerUnavailable = false; throw PlatformVpnApiError("peer reclaimed", 404, 21004); }
+        return current;
+    }
     void remove(std::string_view, std::string_view peer, std::stop_token) override {
         ++removeCalls; removedPeers.emplace_back(peer); if (beforeRemove) beforeRemove();
         if (removeFailures > 0) { --removeFailures; throw PlatformVpnApiError("platform offline", 503); }
@@ -353,6 +357,14 @@ int main(int argc, char** argv) {
         std::jthread worker([&](std::stop_token stop) { fixture.connectionService->run(stop); });
         waitFor([&] { return fixture.connectionService->status().state == "AuthorizationRequired"; }); worker.request_stop(); worker.join();
         require(!fixture.tunnel->on && fixture.tunnel->applies == 1, "revoked tunnel remained active");
+    });
+    test("reclaimed server peer re-enrolls with fresh key and includes Hub route", [] {
+        Fixture fixture;
+        fixture.api->peerUnavailable = true;
+        require(fixture.command("connect").value("success", false) && fixture.tunnel->on, "connect after server peer reclamation failed");
+        require(fixture.api->postCalls == 1 && fixture.store->state["peerId"] == PeerTwo && fixture.api->lastApply["publicKey"] == KeyTwo, "reclaimed peer did not re-enroll");
+        const auto routes = fixture.connectionService->status().allowedRoutes;
+        require(std::find(routes.begin(), routes.end(), "100.96.0.1/32") != routes.end(), "connected status is missing Hub route");
     });
     test("configuration persistence failure stops a running tunnel", [] {
         Fixture fixture; require(fixture.command("connect").value("success", false), "setup connect");

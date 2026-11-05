@@ -52,13 +52,7 @@
 namespace service::vpn {
 
 // Newest connection deadline of one desktop client, measured on the Redis clock.
-inline constexpr std::string_view kDesktopSessionDeadlineScript = R"lua(
-local time=redis.call('TIME')
-local now=time[1]*1000+math.floor(time[2]/1000)
-local last=redis.call('ZRANGE',KEYS[1],-1,-1,'WITHSCORES')
-if last[2]==nil then return {now,0} end
-return {now,tonumber(last[2])}
-)lua";
+using service::message::vpn::kDesktopSessionDeadlineScript;
 
 // A finite score is an actual desktop expiry, failed attempt, or claim recovery
 // deadline. The +inf sentinel makes startup initialization once-per-instance.
@@ -168,6 +162,118 @@ class VpnRuntimeService final {
             }
         }
         co_return demand;
+    }
+
+    // Reclaim client-managed Windows peers that have no live SSE session and
+    // whose idle grace window has elapsed. Caller must hold kVpnAddressAllocation.
+    template <typename Context>
+    static ruvia::task<std::optional<std::int64_t>> reclaimUnusedPeers(Context& context) {
+        using Op = ruvia::db_binary_operator;
+        using Peer = persistence::VpnPeerEntity;
+        ruvia::db_query staleEdge;
+        const auto edgeRevokedIdleMs = staleEdge.cast(
+            staleEdge.call(
+                "floor",
+                { staleEdge.binary(
+                    staleEdge.extract(
+                        ruvia::db_date_part::epoch,
+                        staleEdge.binary(staleEdge.call("now"), Op::subtract, staleEdge.column(Peer::column_name<"updated_at">()))
+                    ),
+                    Op::multiply,
+                    staleEdge.value(1000)
+                ) }
+            ),
+            ruvia::db_data_type::big_int
+        );
+        auto staleEdgeBuilder = context.db().template repository<persistence::VpnPeerEntity>().delete_builder();
+        staleEdgeBuilder
+            .where(staleEdge.binary(staleEdge.column(Peer::column_name<"peer_type">()), Op::equal, staleEdge.value("edge")))
+            .and_where(staleEdge.binary(staleEdge.column(Peer::column_name<"status">()), Op::equal, staleEdge.value("revoked")))
+            .and_where(staleEdge.binary(edgeRevokedIdleMs, Op::greater_equal, staleEdge.value(service::message::vpn::kDesktopSessionLeaseMs)));
+        (void)co_await staleEdgeBuilder.execute();
+
+        ruvia::db_query peers;
+        const auto updatedIdleMs = peers.cast(
+            peers.call(
+                "floor",
+                { peers.binary(
+                    peers.extract(
+                        ruvia::db_date_part::epoch,
+                        peers.binary(peers.call("now"), Op::subtract, peers.column(Peer::column_name<"updated_at">()))
+                    ),
+                    Op::multiply,
+                    peers.value(1000)
+                ) }
+            ),
+            ruvia::db_data_type::big_int
+        );
+        const auto handshakeIdleMs = peers.cast(
+            peers.call(
+                "floor",
+                { peers.binary(
+                    peers.extract(
+                        ruvia::db_date_part::epoch,
+                        peers.binary(
+                            peers.call("now"),
+                            Op::subtract,
+                            peers.coalesce({ peers.column(Peer::column_name<"last_handshake_at">()), peers.column(Peer::column_name<"updated_at">()) })
+                        )
+                    ),
+                    Op::multiply,
+                    peers.value(1000)
+                ) }
+            ),
+            ruvia::db_data_type::big_int
+        );
+        auto peersBuilder = context.db().template repository<persistence::VpnPeerEntity>().query_builder();
+        peersBuilder
+            .select({ { "id", peers.cast(peers.column(Peer::column_name<"id">()), ruvia::db_data_type::text) }, { "updated_idle_ms", peers.cast(updatedIdleMs, ruvia::db_data_type::text) }, { "handshake_idle_ms", peers.cast(handshakeIdleMs, ruvia::db_data_type::text) }, { "has_handshake", peers.cast(peers.unary(ruvia::db_unary_operator::is_not_null, peers.column(Peer::column_name<"last_handshake_at">())), ruvia::db_data_type::text) } })
+            .where(peers.binary(peers.column(Peer::column_name<"peer_type">()), Op::equal, peers.value("windows")))
+            .and_where(peers.binary(peers.column(Peer::column_name<"status">()), Op::not_equal, peers.value("revoked")));
+        const auto rows = co_await peersBuilder.get_raw_many();
+        std::optional<std::int64_t> nextExpiryMs;
+        constexpr std::int64_t kHandshakeGraceMs = service::message::vpn::kDesktopSessionLeaseMs * 4;
+        for (const auto& row : rows) {
+            const auto peerId = feature_detail::rowText(row, 0);
+            const auto updatedIdle = feature_detail::integer(feature_detail::rowText(row, 1));
+            const auto handshakeIdle = feature_detail::integer(feature_detail::rowText(row, 2));
+            const bool hasHandshake = feature_detail::rowText(row, 3) == "t" || feature_detail::rowText(row, 3) == "true";
+            const auto key = service::message::vpn::desktopSessionKey(peerId);
+            const std::string_view keys[]{ key };
+            const auto reply = co_await context.redis().eval(
+                kDesktopSessionDeadlineScript,
+                keys,
+                std::span<const std::string_view>{}
+            );
+            if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
+                reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
+                reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
+                service::utils::redis::throwValue("desktop VPN peer lease", reply);
+            }
+            const persistence::DeadlineSnapshot snapshot{ reply.array()[0].integer(), reply.array()[1].integer() };
+            if (snapshot.deadlineMs > snapshot.redisNowMs) {
+                nextExpiryMs = nextExpiryMs ? std::min(*nextExpiryMs, snapshot.deadlineMs) : snapshot.deadlineMs;
+                continue;
+            }
+            const auto updatedRemaining = service::message::vpn::kDesktopSessionLeaseMs - std::max<std::int64_t>(0, updatedIdle);
+            const auto handshakeRemaining = hasHandshake ? kHandshakeGraceMs - std::max<std::int64_t>(0, handshakeIdle) : std::int64_t{ 0 };
+            const auto remainingMs = std::max(updatedRemaining, handshakeRemaining);
+            if (remainingMs <= 0) {
+                ruvia::db_query revoke;
+                auto revokeBuilder = context.db().template repository<persistence::VpnPeerEntity>().update_builder();
+                revokeBuilder
+                    .set(Peer::column_name<"status">(), revoke.value("revoked"))
+                    .set(Peer::column_name<"revoked_at">(), revoke.call("now"))
+                    .set(Peer::column_name<"updated_at">(), revoke.call("now"))
+                    .where(revoke.binary(revoke.column(Peer::column_name<"id">()), Op::equal, revoke.cast(revoke.value(peerId), ruvia::db_data_type::uuid)))
+                    .and_where(revoke.binary(revoke.column(Peer::column_name<"status">()), Op::not_equal, revoke.value("revoked")));
+                (void)co_await revokeBuilder.execute();
+            } else {
+                const auto expiryMs = snapshot.redisNowMs + remainingMs;
+                nextExpiryMs = nextExpiryMs ? std::min(*nextExpiryMs, expiryMs) : expiryMs;
+            }
+        }
+        co_return nextExpiryMs;
     }
 
     // Ownership of the host's kernel interface: kVpnReconciliation held by a
@@ -946,7 +1052,24 @@ class VpnHubService final {
         // cannot lose the retry or overwrite a newer reconciliation's schedule.
         co_await updateSchedule(context, "attempt");
         co_await VpnRuntimeService::lockAddressAllocation(ownership);
+        if (hubEnabled_) {
+            if (const auto config = co_await VpnHubKeyService::loadOrInitialize(context, fallback_)) {
+                if (const auto handshakes = wireguard::controller().peerHandshakes(*config)) {
+                    for (const auto& [publicKey, seconds] : *handshakes) {
+                        if (seconds == 0 || seconds > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                            continue;
+                        }
+                        co_await VpnRuntimeService::updatePeerHandshake(context, publicKey, static_cast<std::int64_t>(seconds));
+                    }
+                }
+            }
+        }
+        const auto nextReclaimMs = co_await VpnRuntimeService::reclaimUnusedPeers(context);
         const auto demand = co_await VpnEdgeService::synchronizeEdgeDemand(context);
+        const auto nextExpiryMs = demand.nextExpiryMs && nextReclaimMs
+            ? std::optional<std::int64_t>(std::min(*demand.nextExpiryMs, *nextReclaimMs))
+            : demand.nextExpiryMs ? demand.nextExpiryMs
+                                  : nextReclaimMs;
         wireguard::RuntimeStatus result{ .supported = false,
                                          .configured = false,
                                          .code = "hub_disabled",
@@ -958,7 +1081,7 @@ class VpnHubService final {
         // Missing configuration has no deadline: a configuration RPC will wake
         // the hub. Only an actual failed application creates a retry deadline.
         const bool retry = hubEnabled_ && result.supported && !result.configured && result.code != "hub_config_missing";
-        co_await updateSchedule(context, retry ? "failed" : "complete", demand.nextExpiryMs);
+        co_await updateSchedule(context, retry ? "failed" : "complete", nextExpiryMs);
         co_await ownership.commit();
         co_return result;
     }

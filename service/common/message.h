@@ -99,6 +99,16 @@ using service::utils::network::Ipv4Cidr;
 
 inline constexpr Ipv4Cidr kOverlayPool{ 0x64600000U, 11 };    // 100.96.0.0/11
 inline constexpr Ipv4Cidr kVirtualLanPool{ 0xac100000U, 12 }; // 172.16.0.0/12
+inline constexpr std::string_view kHubAddress{ "100.96.0.1" };
+inline constexpr std::string_view kHubRoute{ "100.96.0.1/32" };
+
+inline constexpr std::string_view kDesktopSessionDeadlineScript = R"lua(
+local time=redis.call('TIME')
+local now=time[1]*1000+math.floor(time[2]/1000)
+local last=redis.call('ZRANGE',KEYS[1],-1,-1,'WITHSCORES')
+if last[2]==nil then return {now,0} end
+return {now,tonumber(last[2])}
+)lua";
 
 inline std::optional<Ipv4Cidr> mappedVirtualCidr(const Ipv4Cidr& real) noexcept {
     if (real.prefix < kVirtualLanPool.prefix) {

@@ -84,6 +84,8 @@ void VpnConnectionService::setStatus(std::string name, std::string error, bool s
     const auto config = state_.value("lastConfig", Json::object());
     current.assignedIpv4 = value(config, "assignedIpv4");
     current.allowedRoutes = current.state == "Connected" ? strings(config, "allowedRoutes") : std::vector<std::string>{};
+    if (!current.allowedRoutes.empty() && std::find(current.allowedRoutes.begin(), current.allowedRoutes.end(), "100.96.0.1/32") == current.allowedRoutes.end())
+        current.allowedRoutes.insert(current.allowedRoutes.begin(), "100.96.0.1/32");
     try { current.tunnelRunning = tunnel_->running(); } catch (...) { current.tunnelRunning = false; }
     if (synced) current.lastSyncAt = now();
     std::lock_guard lock(statusGate_); status_ = std::move(current);
@@ -234,8 +236,16 @@ Json VpnConnectionService::disconnectLocked(std::stop_token stop) {
 }
 void VpnConnectionService::apiFailure(const PlatformVpnApiError& error) {
     if (error.isAuth() || error.isPeerUnavailable()) {
+        const auto peer = value(state_, "peerId");
         state_["connectRequested"] = false; state_["authenticationRequired"] = error.isAuth();
-        tunnel_->stop(); setStatus(error.isAuth() ? "AuthorizationRequired" : "Revoked", error.what()); store_->save(state_);
+        tunnel_->stop();
+        if (error.isPeerUnavailable()) {
+            clearLocalPeer(peer);
+        } else if (!peer.empty() && state_.contains("session") && state_["session"].is_object()) {
+            rememberPendingRevocation(peer);
+            clearLocalPeer(peer);
+        }
+        setStatus(error.isAuth() ? "AuthorizationRequired" : "Revoked", error.what()); store_->save(state_);
     } else { setStatus("Retrying", error.what()); store_->save(state_); }
 }
 void VpnConnectionService::loginLocked(const Json& request, std::stop_token stop) {
@@ -358,15 +368,27 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
         recoverPendingEnrollment(stop, true);
         retryPendingRevocations(stop);
     }
-    const auto peer = value(state_, "peerId");
+    auto peer = value(state_, "peerId");
     if (ids.empty()) {
         state_["edgeNodeIds"] = Json::array();
         if (!peer.empty()) { (void)disconnectLocked(stop); return; }
         state_["connectRequested"] = false; state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
         tunnel_->stop(); setStatus("Disconnected"); store_->save(state_); return;
     }
-    Json body{{"edgeNodeIds", ids}};
+    Json config;
+    if (!peer.empty()) {
+        try {
+            const Json patchBody{{"edgeNodeIds", ids}};
+            config = authorized([&](std::string_view token) { return api_->apply(token, peer, patchBody, stop); }, stop);
+        } catch (const PlatformVpnApiError& error) {
+            if (!error.isPeerUnavailable()) throw;
+            clearLocalPeer(peer);
+            peer.clear();
+            store_->save(state_);
+        }
+    }
     if (peer.empty()) {
+        Json body{{"edgeNodeIds", ids}};
         if (value(state_, "publicKey").empty() || value(state_, "privateKey").empty()) {
             state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
             auto keys = tunnel_->generateKeys(); state_["publicKey"] = keys.first; state_["privateKey"] = keys.second;
@@ -378,10 +400,10 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
         state_["edgeNodeIds"] = ids;
         state_["pendingEnrollment"] = body;
         store_->save(state_);
+        auto requestBody = body;
+        requestBody.erase("userId");
+        config = authorized([&](std::string_view token) { return api_->apply(token, {}, requestBody, stop); }, stop);
     }
-    auto requestBody = body;
-    requestBody.erase("userId");
-    auto config = authorized([&](std::string_view token) { return api_->apply(token, peer, requestBody, stop); }, stop);
     const auto assignedPeer = canonicalId(value(config, "peerId"));
     if (!peer.empty() && canonicalId(peer) != assignedPeer) { tunnel_->stop(); throw std::runtime_error("平台返回了其他客户端身份。"); }
     state_["peerId"] = assignedPeer; state_["edgeNodeIds"] = ids; state_["connectRequested"] = !ids.empty(); state_.erase("pendingEnrollment");
@@ -447,8 +469,17 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
             } else {
                 requirePeer();
                 if (command == "connect") { state_["connectRequested"] = true; store_->save(state_); setStatus("Connecting"); }
-                auto config = authorized([&](std::string_view token) { return api_->config(token, value(state_, "peerId"), stop); }, stop);
-                acceptConfig(config, stop);
+                try {
+                    auto config = authorized([&](std::string_view token) { return api_->config(token, value(state_, "peerId"), stop); }, stop);
+                    acceptConfig(config, stop);
+                } catch (const PlatformVpnApiError& error) {
+                    if (!error.isPeerUnavailable() || !flag(state_, "connectRequested")) throw;
+                    const auto selected = strings(state_, "edgeNodeIds");
+                    clearLocalPeer(value(state_, "peerId"));
+                    store_->save(state_);
+                    if (selected.empty()) throw;
+                    applyLocked({{"edgeNodeIds", selected}, {"vpnEnabled", true}}, stop);
+                }
             }
         } else if (command == "disconnect") {
             return disconnectLocked(stop);
@@ -470,8 +501,14 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
 bool VpnConnectionService::equivalentConfig(const Json& a, const Json& b) {
     for (const auto* key : {"publicKey", "assignedIpv4", "hubPublicKey", "hubEndpoint", "hubListenPort", "mtu", "persistentKeepalive"})
         if (a.value(key, Json()) != b.value(key, Json())) return false;
-    auto left = strings(a, "allowedRoutes"), right = strings(b, "allowedRoutes");
-    std::sort(left.begin(), left.end()); std::sort(right.begin(), right.end()); return left == right;
+    const auto normalize = [](std::vector<std::string> routes) {
+        if (!routes.empty() && std::find(routes.begin(), routes.end(), "100.96.0.1/32") == routes.end())
+            routes.emplace_back("100.96.0.1/32");
+        std::sort(routes.begin(), routes.end());
+        routes.erase(std::unique(routes.begin(), routes.end()), routes.end());
+        return routes;
+    };
+    return normalize(strings(a, "allowedRoutes")) == normalize(strings(b, "allowedRoutes"));
 }
 void VpnConnectionService::acceptConfig(const Json& config, std::stop_token stop) try {
     if (stop.stop_requested()) throw std::runtime_error("操作已取消。");

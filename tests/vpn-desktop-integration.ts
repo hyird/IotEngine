@@ -199,11 +199,14 @@ try {
     console.log('PASS desktop online follows live Edge session, independent of stale or fresh telemetry timestamp');
     await connectEdge();
     assert.equal((await db`SELECT vpn_desktop_user_authorized(${user}::uuid) AS allowed`)[0].allowed, true);
-    await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status,client_managed)
-        VALUES (${randomUUID()},${network},'windows',${user},'Previously revoked client',${publicKey()},'100.96.0.2'::inet,'revoked',TRUE)`;
+    const staleActivePeer = randomUUID();
+    await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status,client_managed,created_at,updated_at)
+        VALUES (${randomUUID()},${network},'windows',${user},'Previously revoked client',${publicKey()},'100.96.0.2'::inet,'revoked',TRUE,NOW()-INTERVAL '120 seconds',NOW()-INTERVAL '120 seconds'),
+               (${staleActivePeer},${network},'windows',${user},'Unused stale client',${publicKey()},'100.96.0.2'::inet,'active',TRUE,NOW()-INTERVAL '60 seconds',NOW()-INTERVAL '60 seconds')`;
     const key = publicKey(); const first = check(await enroll(key, [edgeA])); const peer = first.peerId;
-    assert.equal(first.assignedIpv4,'100.96.0.2','historical revoked rows must no longer reserve an address');
-    assert.deepEqual(first.edgeNodeIds, [edgeA]); assert.deepEqual(first.allowedRoutes.sort(), ['100.96.0.20/32','172.31.10.0/24']);
+    assert.equal((await db`SELECT status FROM vpn_peer WHERE id=${staleActivePeer}`)[0].status, 'revoked', 'unused active Windows peer must be revoked and reclaimed');
+    assert.equal(first.assignedIpv4,'100.96.0.2','historical revoked and unused rows must no longer reserve an address');
+    assert.deepEqual(first.edgeNodeIds, [edgeA]); assert.deepEqual(first.allowedRoutes.sort(), ['100.96.0.1/32','100.96.0.20/32','172.31.10.0/24']);
     assert.equal('privateKey' in first, false); assert.equal(first.publicKey, key);
     async function requestedState(enabled: boolean) {
         for(let attempt=0;attempt<650;++attempt) {
@@ -234,15 +237,20 @@ try {
     // A durable desktop session without an SSE connection models a client whose
     // Worker disappeared without running closeDesktopSession. Only its actual
     // Redis deadline may trigger demand shrinkage; no follow-up RPC does so.
+    const expiringPeer = randomUUID();
+    await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status,client_managed,created_at,updated_at)
+        VALUES (${expiringPeer},${network},'windows',${user},'Expiring idle client',${publicKey()},'100.96.0.3'::inet,'active',TRUE,NOW()-INTERVAL '41 seconds',NOW()-INTERVAL '41 seconds')`;
     await presence.send('EVAL', [`local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000);
         redis.call('ZADD',KEYS[1],now+5000,'lost-worker-session');
         redis.call('PEXPIRE',KEYS[1],6000); return 1`, '1', `iot:vpn:desktop:sessions:${peer}`]);
     check(await patch(peer, [edgeA]));
+    assert.equal((await db`SELECT status FROM vpn_peer WHERE id=${expiringPeer}`)[0].status, 'active', 'peer within grace window stays active');
     await requestedState(true);
     const expiryTasks = Number((await db`SELECT count(*) AS count FROM edge_task WHERE task_type='vpn' AND request->>'peerId'=${edgeA}`)[0].count);
     await requestedState(false);
     assert.equal(Number((await db`SELECT count(*) AS count FROM edge_task WHERE task_type='vpn' AND request->>'peerId'=${edgeA}`)[0].count), expiryTasks + 1,
         'deadline expiry sends one effective disable across Service Workers');
+    assert.equal((await db`SELECT status FROM vpn_peer WHERE id=${expiringPeer}`)[0].status, 'revoked', 'scheduled reconciliation revokes idle Windows peer and reclaims its IP');
     await presence.del(`iot:vpn:desktop:sessions:${peer}`);
     assert.equal((await db`SELECT host(assigned_ipv4) AS address FROM vpn_peer WHERE id=${edgeA}`)[0].address,'100.96.0.20');
     assert.equal((await db`SELECT virtual_cidr::text AS cidr FROM vpn_route WHERE id=${routeA}`)[0].cidr,'172.31.10.0/24');
@@ -323,7 +331,7 @@ try {
     const changed=await live.next(x=>x.data?.allowedRoutes.includes('172.31.11.0/24'));
     assert.deepEqual(changed.data.edgeNodeIds,[edgeA]); assert.ok(!changed.data.allowedRoutes.includes('172.31.10.0/24'));
     await db`UPDATE vpn_route SET enabled=false,status='disabled' WHERE id=${routeA}`;
-    await live.next(x=>x.data?.allowedRoutes.length===1);
+    await live.next(x=>x.data?.allowedRoutes.length===2&&!x.data?.allowedRoutes.includes('172.31.11.0/24'));
     await db`UPDATE edge_node SET enrollment_status='pending' WHERE id=${edgeA}`;
     await live.next(x=>x.data?.allowedRoutes.length===0);
     assert.equal(check(await enroll(key,[edgeA])).peerId,peer,'lost HTTP response can recover identity after Edge approval changes');

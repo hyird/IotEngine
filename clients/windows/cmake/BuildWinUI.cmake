@@ -175,8 +175,13 @@ set(_msbuild "${_vs}/MSBuild/Current/Bin/MSBuild.exe")
 if(NOT EXISTS "${_msbuild}")
   message(FATAL_ERROR "MSBuild.exe is missing: ${_msbuild}")
 endif()
+set(_toolset "v143")
+if(NOT EXISTS "${_vs}/MSBuild/Microsoft/VC/v170/Platforms/x64/PlatformToolsets/v143" AND
+   EXISTS "${_vs}/MSBuild/Microsoft/VC/v180/Platforms/x64/PlatformToolsets/v145")
+  set(_toolset "v145")
+endif()
 run_checked("${_msbuild}" "${SOURCE_ROOT}/winui/iot-egine.vcxproj"
-  /p:Configuration=Release /p:Platform=x64 /m:4 /v:minimal /nologo)
+  /p:Configuration=Release /p:Platform=x64 "/p:PlatformToolset=${_toolset}" /m:4 /v:minimal /nologo)
 
 set(_output "${BUILD_ROOT}/windows-winui/Release")
 if(NOT EXISTS "${_output}/iot-egine.exe")
@@ -184,7 +189,7 @@ if(NOT EXISTS "${_output}/iot-egine.exe")
 endif()
 file(COPY_FILE "${SOURCE_ROOT}/assets/product.svg" "${_output}/product.svg" ONLY_IF_DIFFERENT)
 file(GLOB _crt_candidates LIST_DIRECTORIES true
-  "${_vs}/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT")
+  "${_vs}/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT")
 list(SORT _crt_candidates ORDER DESCENDING)
 list(LENGTH _crt_candidates _crt_count)
 if(_crt_count EQUAL 0)
