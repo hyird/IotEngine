@@ -1,12 +1,15 @@
-#include "../common/product.h"
-#include "../common/text.h"
 #include "vpn_connection_service.h"
-#include "../common/win32.h"
+
 #include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <exception>
 #include <set>
+
+#include "../common/product.h"
+#include "../common/text.h"
+#include "../common/win32.h"
+#include "vpn_log.h"
 
 namespace iotvpn::service {
 namespace {
@@ -69,7 +72,12 @@ VpnConnectionService::VpnConnectionService(std::shared_ptr<IClientStateStore> st
 VpnServiceStatus VpnConnectionService::status() const { std::lock_guard lock(statusGate_); return status_; }
 Json VpnConnectionService::success() const { return {{"success", true}, {"status", status().toJson()}}; }
 void VpnConnectionService::setStatus(std::string name, std::string error, bool synced) {
-    auto current = status(); current.state = std::move(name); current.error = std::move(error);
+    auto current = status();
+    if (current.state != name || current.error != error) {
+        writeVpnLog(name, error);
+    }
+    current.state = std::move(name);
+    current.error = std::move(error);
     current.username = value(state_.value("session", Json::object()), "username"); current.peerId = value(state_, "peerId");
     current.edgeNodeIds = strings(state_, "edgeNodeIds");
     current.vpnEnabled = flag(state_, "connectRequested");

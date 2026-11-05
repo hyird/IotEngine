@@ -1,9 +1,11 @@
-#include "../common/product.h"
-#include "../common/ipc.h"
-#include "vpn_connection_service.h"
-#include "../common/win32.h"
 #include <atomic>
 #include <thread>
+
+#include "../common/ipc.h"
+#include "../common/product.h"
+#include "../common/win32.h"
+#include "vpn_connection_service.h"
+#include "vpn_log.h"
 
 namespace iotvpn::service {
 namespace {
@@ -28,20 +30,54 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
     serviceHandle = RegisterServiceCtrlHandlerExW(AgentService, control, nullptr);
     if (!serviceHandle) { serviceError = GetLastError(); return; }
     report(SERVICE_START_PENDING);
+    writeVpnLog("service starting");
     try {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         VpnConnectionService vpnService(std::make_shared<DpapiClientStateStore>(), std::make_shared<WinHttpPlatformVpnApi>(), createWindowsWireGuardTunnel());
         std::jthread sync([&] {
-            try { vpnService.run(stopSource.get_token()); }
-            catch (...) { serviceError = ERROR_SERVICE_SPECIFIC_ERROR; stopSource.request_stop(); }
+            try { vpnService.run(stopSource.get_token());
+            } catch (const std::exception& error) {
+                writeVpnLog("service exception", error.what());
+                serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+                stopSource.request_stop();
+            } catch (...) {
+                writeVpnLog("service exception", "unknown exception");
+                serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+                stopSource.request_stop();
+            }
         });
         report(SERVICE_RUNNING);
-        try { runPipeServer(stopSource.get_token(), [&](const Json& request) { return vpnService.executeCommand(request, stopSource.get_token()); }); }
-        catch (...) { serviceError = ERROR_SERVICE_SPECIFIC_ERROR; }
+        try { runPipeServer(stopSource.get_token(), [&](const Json& request) { return vpnService.executeCommand(request, stopSource.get_token()); });
+        } catch (const std::exception& error) {
+            writeVpnLog("service exception", error.what());
+            serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+            stopSource.request_stop();
+        } catch (...) {
+            writeVpnLog("service exception", "unknown exception");
+            serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+        }
         stopSource.request_stop();
-        try { vpnService.stop(); } catch (...) { serviceError = ERROR_SERVICE_SPECIFIC_ERROR; }
+        try {
+            vpnService.stop();
+        } catch (const std::exception& error) {
+            writeVpnLog("service exception", error.what());
+            serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+            stopSource.request_stop();
+        } catch (...) {
+            writeVpnLog("service exception", "unknown exception");
+            serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+        }
         sync.join();
-    } catch (...) { serviceError = ERROR_SERVICE_SPECIFIC_ERROR; stopSource.request_stop(); }
+    } catch (const std::exception& error) {
+        writeVpnLog("service exception", error.what());
+        serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+        stopSource.request_stop();
+    } catch (...) {
+        writeVpnLog("service exception", "unknown exception");
+        serviceError = ERROR_SERVICE_SPECIFIC_ERROR;
+        stopSource.request_stop();
+    }
+    writeVpnLog("service stopped", std::to_string(serviceError.load()));
     report(SERVICE_STOPPED, serviceError.load());
 }
 }

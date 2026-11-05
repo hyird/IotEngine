@@ -157,6 +157,8 @@ public:
             check(GetIpInterfaceEntry(&ip),"Cannot read tunnel interface");
             ip.NlMtu=config.at("mtu").get<ULONG>(); ip.UseAutomaticMetric=FALSE; ip.Metric=5;
             ip.DadTransmits=0; ip.RouterDiscoveryBehavior=RouterDiscoveryDisabled;
+            // SetIpInterfaceEntry requires zero for IPv4, even after GetIpInterfaceEntry.
+            ip.SitePrefixLength = 0;
             check(SetIpInterfaceEntry(&ip),"Cannot configure tunnel interface");
             MIB_UNICASTIPADDRESS_ROW address{}; InitializeUnicastIpAddressEntry(&address);
             address.InterfaceLuid=luid; address.Address.si_family=AF_INET;

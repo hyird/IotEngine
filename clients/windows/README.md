@@ -63,3 +63,13 @@ WiX 引导程序和 MSI 均禁用创建系统还原点；保留安装事务回�
 设备列表在登录或恢复账号时读取一次，之后通过「刷新」按钮按需获取在线状态、名称、地址和网段，不做周期性业务查询。刷新保留未应用的勾选与搜索条件；请求失败保留上一份列表并提示错误。GUI 定时读取的本机 IPC 状态只反映服务内存中的连接状态，不触发平台设备查询。
 
 退出登录前弹出确认，默认选择取消。后台自动刷新访问令牌及刷新令牌；正常在线运行不依赖 GUI 续期，长期停用超过刷新令牌有效期后需重新登录。
+
+## 运行日志
+
+后台服务将 UTC 时间、进程 ID、连接状态变化和异常写入 `%ProgramData%\IotEngineVpn\vpn-service.log`（UTF-8）。单文件达到 5 MiB 后轮转为 `vpn-service.log.1`，保留一份历史。日志不记录请求正文、VPN 配置、密码或密钥。服务启动失败且日志尚未生成时，检查 Windows 系统事件日志中的 `Service Control Manager`。
+
+管理员 PowerShell 实时查看：
+
+```powershell
+Get-Content "$env:ProgramData\IotEngineVpn\vpn-service.log" -Tail 100 -Wait -Encoding utf8
+```
