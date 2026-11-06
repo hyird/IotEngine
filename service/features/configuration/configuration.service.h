@@ -331,22 +331,22 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             continue;
         }
         const auto io = ruvia::json_value::parse(model.externalIoConfig);
-        const auto ioPoints = io.get<ruvia::json_value>("points");
+        const auto ioPoints = io.get<ruvia::json_value>("points").value();
         if (!ioPoints) {
             throw std::runtime_error("external IO model has no points");
         }
         (void)ioPoints->for_each_element([&](const ruvia::json_value& point) {
-            const auto id = point.get<ruvia::string>("id");
+            const auto id = point.get<ruvia::string>("id").value();
             for (auto& bound : model.externalIo) {
                 if (id && bound.id == id->view()) {
-                    const auto name = point.get<ruvia::string>("name");
-                    const auto unit = point.get<ruvia::string>("unit");
+                    const auto name = point.get<ruvia::string>("name").value();
+                    const auto unit = point.get<ruvia::string>("unit").value();
                     bound.name = name ? std::string(name->view()) : bound.id;
                     bound.unit = bound.kind == "AI"
                         ? unit && !unit->view().empty() ? std::string(unit->view()) : "uA"
                         : unit ? std::string(unit->view())
                                : std::string{};
-                    bound.visible = static_cast<bool>(point.get<ruvia::bool_value>("visible").value_or(ruvia::bool_value{ true }));
+                    bound.visible = static_cast<bool>(point.get<ruvia::bool_value>("visible").value().value_or(ruvia::bool_value{ true }));
                     model.points.push_back({ bound.id, bound.name, bound.unit });
                 }
             }

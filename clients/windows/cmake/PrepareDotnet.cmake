@@ -1,12 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
-function(iot_prepare_dotnet build_root)
+function(iot_prepare_dotnet)
   if(DEFINED DOTNET_EXECUTABLE AND NOT DOTNET_EXECUTABLE STREQUAL "")
     get_filename_component(_candidate "${DOTNET_EXECUTABLE}" ABSOLUTE)
   else()
     find_program(_candidate NAMES dotnet.exe dotnet
       HINTS
-        "${build_root}/windows-vpn-tools/dotnet"
         "$ENV{DOTNET_ROOT}"
         "$ENV{ProgramW6432}/dotnet"
         "$ENV{ProgramFiles}/dotnet"
@@ -14,7 +13,7 @@ function(iot_prepare_dotnet build_root)
   endif()
   if(NOT _candidate OR NOT EXISTS "${_candidate}" OR IS_DIRECTORY "${_candidate}")
     message(FATAL_ERROR
-      "Install the .NET 8 SDK, or configure DOTNET_EXECUTABLE with its dotnet.exe path.")
+      "Run mise install and build through mise exec, or configure DOTNET_EXECUTABLE with a .NET SDK path.")
   endif()
   file(REAL_PATH "${_candidate}" _candidate)
   get_filename_component(_runtime_root "${_candidate}" DIRECTORY)
@@ -33,8 +32,7 @@ function(iot_prepare_dotnet build_root)
   if(NOT _runtime_result EQUAL 0 OR
      NOT _runtimes MATCHES "(^|\n)Microsoft\\.NETCore\\.App ([89]|[1-9][0-9]+)\\.[0-9]+\\.[0-9]+ ")
     message(FATAL_ERROR
-      "Install a .NET 8 or later SDK and runtime, or select its dotnet.exe with DOTNET_EXECUTABLE.\n${_runtime_error}")
+      "Run mise install and build through mise exec, or select a .NET 8 or later SDK with DOTNET_EXECUTABLE.\n${_runtime_error}")
   endif()
-  set(_dotnet "${_candidate}" PARENT_SCOPE)
   message(STATUS "Verified .NET SDK and runtime: ${_candidate}")
 endfunction()

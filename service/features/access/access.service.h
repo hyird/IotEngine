@@ -436,7 +436,7 @@ class DeliveryService final {
     }
 
     static std::string jsonFieldOr(const ruvia::json_value& object, std::string_view field, std::string_view fallback) {
-        const auto value = object.get<ruvia::json_value>(field);
+        const auto value = object.get<ruvia::json_value>(field).value();
         return value ? std::string(value->view()) : std::string(fallback);
     }
 
@@ -472,7 +472,7 @@ class DeliveryService final {
         if (!parsed->is_object()) {
             return mergeEventData(deviceJson, "{}");
         }
-        const auto values = parsed->get<ruvia::json_value>("values");
+        const auto values = parsed->get<ruvia::json_value>("values").value();
         if (!values || !values->is_object()) {
             return mergeEventData(deviceJson, rawData);
         }
@@ -486,15 +486,15 @@ class DeliveryService final {
                 if (!item.is_object()) {
                     return true;
                 }
-                const auto type = item.get<ruvia::string>("type");
-                const auto value = item.get<ruvia::json_value>("value");
-                const auto text = item.get<ruvia::string>("value");
+                const auto type = item.get<ruvia::string>("type").value();
+                const auto value = item.get<ruvia::json_value>("value").value();
+                const auto text = item.get<ruvia::string>("value").value();
                 const bool jpeg = type && type->view() == "JPEG";
                 const bool dataUrl = text && text->view().starts_with("data:image/");
                 if (!value || (!jpeg && !dataUrl)) {
                     return true;
                 }
-                const auto name = item.get<ruvia::string>("name");
+                const auto name = item.get<ruvia::string>("name").value();
                 image = "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" +
                     service::utils::jsonQuoted(name ? name->view() : std::string_view("image")) +
                     ",\"data\":" + std::string(value->view()) +

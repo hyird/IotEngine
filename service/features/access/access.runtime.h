@@ -446,7 +446,7 @@ class DeliveryRuntime final {
         }
         (void)object.for_each_field(
             [&](std::string_view name, const ruvia::json_value&) {
-                const auto value = object.get<ruvia::string>(name);
+                const auto value = object.get<ruvia::string>(name).value();
                 if (value) {
                     validateWebhookHeader(name, value->view(), true);
                     result.emplace_back(name, value->view());

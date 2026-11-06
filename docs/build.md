@@ -1,16 +1,16 @@
 # 源码构建
 
 第三方依赖由根目录 `vcpkg.json` 声明，配置阶段通过 vcpkg 清单模式安装到构建目录的 `vcpkg_installed/`。
-vcpkg 与 Ruvia 一致跟踪最新端口，不固定 baseline；CI 的 `vcpkg_revision` 作业每次只解析一次最新 vcpkg 提交，
+vcpkg 跟踪最新端口，不固定 baseline；CI 的 `vcpkg_revision` 作业每次只解析一次最新 vcpkg 提交，
 Linux 服务端构建检出该提交，部署包等待 Linux 服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。服务端只发布 Linux 版本，CI 不构建 Windows 服务端。
 Ruvia、ZLMediaKit、FAAC、nanopb 不在 vcpkg 中，仍由 CMake FetchContent 固定获取：
-Ruvia、FAAC（`faac-1.31.1`）、nanopb 使用固定提交并带 SHA-256 校验的归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
+Ruvia、nanopb 使用正式 release 并带 SHA-256 校验的归档；FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
 `ports/vcpkg/` 只保留需要调整的 overlay 端口：`usrsctp` 在上游端口基础上将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
 
 ## 工具链
 
 - 项目使用 C++20；两个平台的 triplet 将 Protobuf 与 Abseil 同样配置为 C++20，保持运行库和使用方的语言模式一致。
-- CMake 3.28 或更新版本、Git、Bun 1.4.3，以及已 bootstrap 的 vcpkg，`VCPKG_ROOT` 指向其根目录。
+- CMake 3.28 或更新版本（集成测试夹具需要 3.29 或更新版本）、Git、Bun 1.4.4，以及已 bootstrap 的 vcpkg，`VCPKG_ROOT` 指向其根目录。
 - Linux：Ubuntu 24.04、由 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x86_64-unknown-linux-musl-clang` / `clang++`、`lld`、`x64-linux-musl` triplet）、`ccache`、Ninja、NASM、pkg-config、Bison、Flex、Make、curl、zip、unzip、tar、xz-utils；与 FlexEdge 的 Linux CI 工具链一致。
 - Windows（仅本地，CI 不验证服务端）：MSVC C++ 工具链和 Windows SDK；vcpkg 自行获取 NASM、MSYS2 等端口构建工具。
 
@@ -20,7 +20,7 @@ GCC 13 在协程的 `co_await` 表达式中处理含 `std::string` 等非平凡�
 Redis 参数、消息字段及 ORM 更新字段先保存到具名局部容器，再传入异步调用，保证其生命周期覆盖挂起与恢复。
 请求模型的默认值规则保存为具名 `inline constexpr` 元数据，通过 `decltype` 供模型使用，避免匿名闭包引发链接属性告警；不修改 Ruvia 源码或降低编译检查。
 
-本机使用 mise 管理工具时，可通过 `mise exec bun@1.4.3 -- <命令>` 为配置、构建和测试临时选择 CI 同版本的 Bun；
+根 `mise.toml` 管理 Bun，以及 Windows 安装所需的 .NET SDK 和 WiX。先执行 `mise install`，再通过 `mise exec -- <命令>` 使用项目版本；
 其他工具同样按上述工具链准备，不需要修改全局 mise 配置。CMake 首次配置须在该环境中运行，避免缓存其他版本的可执行文件路径。
 
 ## 配置、构建与测试

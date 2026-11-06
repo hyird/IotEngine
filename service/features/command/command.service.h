@@ -695,16 +695,14 @@ class SubmissionService final {
             const auto rows = co_await capabilityBuilder.get_raw_many();
             if (rows.empty()) service::common::fail(18010, "边缘节点不存在", 400);
             const auto root = ruvia::json_value::parse(rows.front()[0].value().value_or("{}"));
-            const auto io = root.get<ruvia::json_value>("externalIo");
+            const auto io = root.get<ruvia::json_value>("externalIo").value();
             bool allowed = false;
-            if (io && io->get<ruvia::bool_value>("supported").value_or(ruvia::bool_value{ false }).value_) {
-                if (const auto channels = io->get<ruvia::json_value>("channels")) {
+            if (io && io->get<ruvia::bool_value>("supported").value().value_or(ruvia::bool_value{ false }).value_) {
+                if (const auto channels = io->get<ruvia::json_value>("channels").value()) {
                     (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-                        const auto name = channel.get<ruvia::string>("channel");
-                        const auto kind = channel.get<ruvia::string>("kind");
-                        allowed = allowed || (name && kind && name->view() == ioPoint->channel && kind->view() == "DO" &&
-                            channel.get<ruvia::bool_value>("available").value_or(ruvia::bool_value{ false }).value_ &&
-                            channel.get<ruvia::bool_value>("controllable").value_or(ruvia::bool_value{ false }).value_);
+                        const auto name = channel.get<ruvia::string>("channel").value();
+                        const auto kind = channel.get<ruvia::string>("kind").value();
+                        allowed = allowed || (name && kind && name->view() == ioPoint->channel && kind->view() == "DO" && channel.get<ruvia::bool_value>("available").value().value_or(ruvia::bool_value{ false }).value_ && channel.get<ruvia::bool_value>("controllable").value().value_or(ruvia::bool_value{ false }).value_);
                         return true;
                     });
                 }

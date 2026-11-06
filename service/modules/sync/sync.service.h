@@ -470,7 +470,7 @@ class SyncRuleService final {
                 continue;
             }
             const auto text = [&parsed](std::string_view name) {
-                const auto value = parsed.template get<ruvia::string>(name);
+                const auto value = parsed.template get<ruvia::string>(name).value();
                 return value ? std::string(value->view()) : std::string{};
             };
             CatalogPoint point;
@@ -479,7 +479,7 @@ class SyncRuleService final {
             point.dataType = text("dataType");
             point.unit = text("unit");
             point.writable = text("access") == "rw";
-            if (const auto sort = parsed.template get<ruvia::int64>("sort")) {
+            if (const auto sort = parsed.template get<ruvia::int64>("sort").value()) {
                 point.sort = static_cast<std::int64_t>(*sort);
             }
             result.insert_or_assign(point.id, std::move(point));
@@ -567,7 +567,7 @@ class SyncRuleService final {
             std::string name = points[index].second;
             if (index < replies.size() && replies[index].kind() == ruvia::redis_value::kind_type::string) {
                 const auto parsed = ruvia::json_value::parse(replies[index].string());
-                if (const auto value = parsed.template get<ruvia::string>("name"); value && !value->view().empty()) {
+                if (const auto value = parsed.template get<ruvia::string>("name").value(); value && !value->view().empty()) {
                     name = std::string(value->view());
                 }
             }

@@ -1,6 +1,6 @@
 # iot-egine Windows 客户端
 
-Windows 10/11 x64，C++20 / C++/WinRT + WinUI 3 原生 Fluent 控件，WiX 6.0.2 Burn EXE 内嵌 MSI。Windows App SDK 随包部署，用户无需另装运行时。
+Windows 10/11 x64，C++20 / C++/WinRT + WinUI 3 原生 Fluent 控件，WiX 7.0.1 Burn EXE 内嵌 MSI。Windows App SDK 随包部署，用户无需另装运行时。
 
 界面支持 Per-Monitor V2、高分屏缩放、紧凑窗口布局、系统主题。平台地址不显示在界面。勾选“记住账号密码”后，成功登录的凭据存入当前用户 Windows 凭据管理器；取消勾选会清除保存项。
 
@@ -29,20 +29,25 @@ windows/
 └── installer/       # WiX 安装定义
 ```
 
+WireGuard 密钥由 Windows CNG Curve25519 生成，构建仅获取 WireGuardNT SDK，无需 Go 或 MinGW。
+
 界面通过 IPC 调用后台服务；`common/` 不依赖界面或服务实现。构建产物统一放在仓库根 `build/`。
 
 ## 构建
-在 Windows x64、Visual Studio 2022 C++ 工具链及 Windows SDK 环境下配置 CMake：
+
+WiX 7 构建命令显式接受 `wix7` EULA；构建前需确认 [OSMF 条款](https://docs.firegiant.com/wix/osmf/) 的适用条件。
+在 Windows x64、Visual Studio 2022 C++ 工具链及 Windows SDK 环境下，先通过根 `mise.toml` 准备 Bun、.NET SDK 和 WiX，再配置 CMake：
 
 ```powershell
-cmake -S clients/windows -B build/windows-client-cmake -G "Visual Studio 17 2022" -A x64
-cmake --build build/windows-client-cmake --config Release --target windows-client --parallel 4
-cmake --build build/windows-client-cmake --config Release --target windows-installer --parallel 4
+mise install
+mise exec -- cmake -S clients/windows -B build/windows-client-cmake -G "Visual Studio 17 2022" -A x64
+mise exec -- cmake --build build/windows-client-cmake --config Release --target windows-client --parallel 4
+mise exec -- cmake --build build/windows-client-cmake --config Release --target windows-installer --parallel 4
 ```
 
-`windows-client` 会构建 WinUI、后台服务、WireGuard 原生 DLL，运行 native CTest、生成自包含包并执行打包 GUI 自测；`windows-installer` 在此基础上生成 `build/iot-egine-Setup-0.7.4-x64.exe`。已验证的包可以直接运行 `cmake --build build/windows-client-cmake --config Release --target windows-installer-from-package` 重新生成 WiX 安装包。
+`windows-client` 会构建 WinUI、后台服务、WireGuardNT 驱动 DLL，运行 native CTest、生成自包含包并执行打包 GUI 自测；`windows-installer` 在此基础上生成 `build/iot-egine-Setup-0.7.4-x64.exe`。已验证的包可以直接运行 `cmake --build build/windows-client-cmake --config Release --target windows-installer-from-package` 重新生成 WiX 安装包。
 
-WinUI NuGet 依赖版本和 SHA256 固定在 winui/packages.lock.json；WireGuard 固定在 wireguard.lock.json。安装时要求管理员权限，日常 GUI 不需要提升权限。安装会绑定发起安装的用户 SID，可通过 MSI OWNER 属性指定用户。
+WinUI NuGet 依赖版本和 SHA256 固定在 winui/packages.lock.json；WireGuardNT SDK 固定在 wireguard.lock.json。安装时要求管理员权限，日常 GUI 不需要提升权限。安装会绑定发起安装的用户 SID，可通过 MSI OWNER 属性指定用户。
 
 ## CI 与源站下载
 

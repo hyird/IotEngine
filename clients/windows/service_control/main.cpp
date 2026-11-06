@@ -131,10 +131,11 @@ void verifySignature(const fs::path& file) {
 }
 void verifyFiles(const fs::path& root) {
     sc::safe_files::checkTree(root);
-    const std::array<fs::path, 5> files{root/L"Gui/iot-egine.exe", root/L"Service/IotVpn.Service.exe",
-        root/L"Service/tunnel.dll", root/L"Service/wireguard.dll", root/L"Service/IotVpn.ServiceControl.exe"};
+    const auto driver = root / L"Service/wireguard.dll";
+    const std::array<fs::path, 4> files{ root / L"Gui/iot-egine.exe", root / L"Service/IotVpn.Service.exe", driver, root / L"Service/IotVpn.ServiceControl.exe" };
     for (const auto& file : files) { if (!fs::is_regular_file(file)) fail("Package is missing a required file"); }
-    verifySignature(files[3]);}
+    verifySignature(driver);
+}
 void writeReport(const fs::path& path, const std::string& text) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc); if (!output) fail("Cannot write report");
     output << text << "\n"; if (!output) fail("Cannot write report");

@@ -124,7 +124,7 @@ class DerivedService final {
         std::map<std::string, Sample> incoming;
         const auto root = ruvia::json_value::parse(message.valuesJson);
 
-        const auto values = root.get<ruvia::json_value>("values");
+        const auto values = root.get<ruvia::json_value>("values").value();
         if (!values) {
             throw std::runtime_error("sample has no values");
         }
@@ -221,7 +221,7 @@ class DerivedService final {
 
     static std::map<std::string, Sample> inputSamples(const DeviceCalculation& device, const message::ParsedDeviceMessage& message, bool expiration = false) {
         const auto root = ruvia::json_value::parse(message.valuesJson);
-        const auto values = root.get<ruvia::json_value>("values");
+        const auto values = root.get<ruvia::json_value>("values").value();
         if (!values || !values->is_object()) {
             throw std::runtime_error("sample has no values");
         }

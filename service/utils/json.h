@@ -179,7 +179,7 @@ inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root,
     std::optional<ruvia::json_value> current{ ruvia::json_value::parse(root.view()) };
     for (const auto& key : jsonFieldSegments(path)) {
         if (current->is_object()) {
-            current = current->get<ruvia::json_value>(key);
+            current = current->get<ruvia::json_value>(key).value();
         } else if (current->is_array()) {
             std::size_t index = 0;
             const auto number = std::from_chars(key.data(), key.data() + key.size(), index);

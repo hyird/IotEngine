@@ -1952,22 +1952,22 @@ class ProjectionService final {
                     throw std::runtime_error("external IO configuration is unavailable");
                 }
                 const auto ioConfig = ruvia::json_value::parse(calculation->second.sources.back());
-                const auto policy = ioConfig.get<ruvia::string>("storagePolicy");
+                const auto policy = ioConfig.get<ruvia::string>("storagePolicy").value();
                 if (!policy || (policy->view() != "report" && policy->view() != "change")) {
                     throw std::runtime_error("invalid external IO storage policy");
                 }
                 parsed.storagePolicy = policy->view();
                 parsed.storageIntervalSeconds = metadata::storageIntervalSeconds(ioConfig);
                 std::map<std::string, std::string, std::less<>> units;
-                const auto configuredPoints = ioConfig.get<ruvia::json_value>("points");
+                const auto configuredPoints = ioConfig.get<ruvia::json_value>("points").value();
                 if (!configuredPoints) {
                     throw std::runtime_error("external IO points are unavailable");
                 }
                 (void)configuredPoints->for_each_element([&](const ruvia::json_value& configuredPoint) {
-                    const auto id = configuredPoint.get<ruvia::string>("id");
-                    const auto kind = configuredPoint.get<ruvia::string>("kind");
+                    const auto id = configuredPoint.get<ruvia::string>("id").value();
+                    const auto kind = configuredPoint.get<ruvia::string>("kind").value();
                     if (id && kind && kind->view() == "AI") {
-                        const auto unit = configuredPoint.get<ruvia::string>("unit");
+                        const auto unit = configuredPoint.get<ruvia::string>("unit").value();
                         units.emplace(std::string(id->view()), unit && !unit->view().empty() ? std::string(unit->view()) : "uA");
                     }
                     return true;
@@ -2198,7 +2198,7 @@ class ProjectionService final {
             const auto submitted = ruvia::json_value::parse(operations.front()[1].value().value_or("[]"));
             std::set<std::string, std::less<>> allowed;
             (void)submitted.for_each_element([&](const ruvia::json_value& element) {
-                if (const auto id = element.get<ruvia::string>("elementId")) {
+                if (const auto id = element.get<ruvia::string>("elementId").value()) {
                     allowed.emplace(id->view());
                 }
                 return true;

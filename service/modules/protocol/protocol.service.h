@@ -56,7 +56,7 @@ class ProtocolService {
         (void)service::common::mqttDeviceIdentifier(typed.get<"identityProperty">().view(), values);
         if (const auto& properties = typed.get<"parameters">()) {
             for (const auto& property : *properties) {
-                const auto value = values.get<ruvia::json_value>(property.get<"name">().view());
+                const auto value = values.get<ruvia::json_value>(property.get<"name">().view()).value();
                 if (value && !service::common::deviceParameterValueMatches(property.get<"dataType">().view(), *value)) {
                     throw std::invalid_argument("固有属性类型不匹配: " + std::string(property.get<"name">().view()));
                 }
@@ -64,7 +64,7 @@ class ProtocolService {
         }
         for (const auto& report : service::common::mqttReportConfigurations(config)) {
             const auto parsed = ruvia::json_value::parse(std::string_view(report));
-            if (const auto topic = parsed.get<ruvia::string>("topic")) {
+            if (const auto topic = parsed.get<ruvia::string>("topic").value()) {
                 (void)service::common::mqttPropertyTopic(topic->view(), values);
             }
         }
@@ -89,7 +89,7 @@ class ProtocolService {
             service::common::fail(16004, "config 必须是对象", 400);
         }
         for (const auto field : { "registers", "areas", "points" }) {
-            if (const auto points = config.get<ruvia::json_value>(field); points && !nativePointsWithoutConversion(*points)) {
+            if (const auto points = config.get<ruvia::json_value>(field).value(); points && !nativePointsWithoutConversion(*points)) {
                 service::common::fail(16004, "原生点位不支持倍率和偏移，请使用派生值表达式", 400);
             }
         }
@@ -162,7 +162,7 @@ class ProtocolService {
     static bool validateDerivedPoints(const ruvia::json_value& config, std::span<const ruvia::json_value> sources = {}) {
         const auto parsed = parseLastValue<DerivedPointsConfig>(config);
         if (!parsed) {
-            const auto points = config.get<ruvia::json_value>("derivedPoints");
+            const auto points = config.get<ruvia::json_value>("derivedPoints").value();
             if (points && !points->is_array()) {
                 service::common::fail(16004, "derivedPoints 必须是数组", 400);
             }
@@ -278,7 +278,7 @@ class ProtocolService {
     template <typename Model>
     static std::string_view structureMessage(const ruvia::json_value& config, std::initializer_list<ConfigField> fields, std::string_view fallback) {
         for (const auto& [name, message] : fields) {
-            const auto value = config.get<ruvia::json_value>(name);
+            const auto value = config.get<ruvia::json_value>(name).value();
             if (value) {
                 const auto document = "{" + service::utils::jsonQuoted(name) + ":" + std::string(value->view()) + "}";
                 const auto object = ruvia::json_value::parse(document);
@@ -407,7 +407,7 @@ class ProtocolService {
     // Expose that model explicitly while retaining unknown JSON fields and point IDs.
     static std::string externalIoConfigJson(std::string_view text) {
         const auto config = ruvia::json_value::parse(text);
-        if (config.get<ruvia::string>("edgeNodeModel")) {
+        if (config.get<ruvia::string>("edgeNodeModel").value()) {
             return std::string(text);
         }
         std::string result = "{\"edgeNodeModel\":" + service::utils::jsonQuoted(kLegacyExternalIoModel);
@@ -437,19 +437,19 @@ class ProtocolService {
         if (externalIoModel(model) != nodeModel) {
             service::common::fail(16009, "外部 IO 方案的边缘节点型号不匹配", 400);
         }
-        const auto io = capability.get<ruvia::json_value>("externalIo");
-        const auto channels = io ? io->get<ruvia::json_value>("channels") : std::nullopt;
+        const auto io = capability.get<ruvia::json_value>("externalIo").value();
+        const auto channels = io ? io->get<ruvia::json_value>("channels").value() : std::nullopt;
         const auto& points = model.get<"points">();
-        if (!io || !static_cast<bool>(io->get<ruvia::bool_value>("supported").value_or(ruvia::bool_value{ false })) || !channels || !points || points->empty()) {
+        if (!io || !static_cast<bool>(io->get<ruvia::bool_value>("supported").value().value_or(ruvia::bool_value{ false })) || !channels || !points || points->empty()) {
             service::common::fail(16009, "节点不支持该外部 IO 方案，请检查固件能力和方案点位", 400);
         }
         for (const auto& point : *points) {
             bool supported = false;
             (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-                const auto name = channel.get<ruvia::string>("channel");
-                const auto kind = channel.get<ruvia::string>("kind");
+                const auto name = channel.get<ruvia::string>("channel").value();
+                const auto kind = channel.get<ruvia::string>("kind").value();
                 if (name && kind && name->view() == point.get<"channel">().view() && kind->view() == point.get<"kind">().view()) {
-                    supported = kind->view() != "DO" || static_cast<bool>(channel.get<ruvia::bool_value>("controllable").value_or(ruvia::bool_value{ false }));
+                    supported = kind->view() != "DO" || static_cast<bool>(channel.get<ruvia::bool_value>("controllable").value().value_or(ruvia::bool_value{ false }));
                 }
                 return true;
             });
@@ -517,7 +517,7 @@ class ProtocolService {
     }
 
     static void validateMqtt(const ruvia::json_value& config) {
-        if (config.get<ruvia::json_value>("reports")) {
+        if (config.get<ruvia::json_value>("reports").value()) {
             std::vector<std::string> reports;
             try {
                 reports = service::common::mqttReportConfigurations(config);
@@ -1190,8 +1190,8 @@ class ProtocolService {
             const auto& requestedCode = body.get<"deviceCode">();
             const auto selected = std::find_if(reports.begin(), reports.end(), [&](const std::string& wire) {
                 const auto report = ruvia::json_value::parse(std::string_view(wire));
-                const auto topic = report.get<ruvia::string>("topic");
-                return topic && service::common::mqttReportTopicMatches(std::string(topic->view()), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::string>("identityProperty")->view());
+                const auto topic = report.get<ruvia::string>("topic").value();
+                return topic && service::common::mqttReportTopicMatches(std::string(topic->view()), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::string>("identityProperty").value()->view());
             });
             if (selected == reports.end()) {
                 throw std::invalid_argument("示例 Topic 未匹配上报消息");
@@ -1534,7 +1534,7 @@ class ProtocolService {
         }
         const auto previous = ruvia::json_value::parse(configuration->template get<"config">());
 
-        const auto points = previous.template get<ruvia::json_value>("points");
+        const auto points = previous.template get<ruvia::json_value>("points").value();
         if (!points || !points->is_array()) {
             throw std::runtime_error("invalid stored protocol points");
         }
@@ -1570,7 +1570,7 @@ class ProtocolService {
         fields["points"] = std::move(pointArray);
         if (!static_cast<bool>(body.get<"visible">().value_or(ruvia::bool_value{ true }))) {
             std::string visibility = "{";
-            if (const auto existingVisibility = previous.template get<ruvia::json_value>("pointVisibility")) {
+            if (const auto existingVisibility = previous.template get<ruvia::json_value>("pointVisibility").value()) {
                 if (!existingVisibility->is_object()) {
                     throw std::runtime_error("invalid stored point visibility");
                 }
@@ -1666,7 +1666,7 @@ class ProtocolService {
         for (const auto& row : rows) {
             try {
                 const auto parameters = ruvia::json_value::parse(row[0].value().value_or("{}"));
-                const auto values = parameters.get<ruvia::json_value>("parameters");
+                const auto values = parameters.get<ruvia::json_value>("parameters").value();
                 if (!values) {
                     throw std::invalid_argument("请填写设备标识固有属性");
                 }

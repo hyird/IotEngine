@@ -116,17 +116,14 @@ endif()
 set(_work "${BUILD_ROOT}/windows-wix")
 file(MAKE_DIRECTORY "${_work}")
 include("${CMAKE_CURRENT_LIST_DIR}/PrepareDotnet.cmake")
-iot_prepare_dotnet("${BUILD_ROOT}")
-set(_wix_dir "${BUILD_ROOT}/windows-wix-tools")
-set(_wix "${_wix_dir}/wix.exe")
-if(NOT EXISTS "${_wix}")
-  if(NOT EXISTS "${_dotnet}")
-    message(FATAL_ERROR "The pinned .NET SDK is missing: ${_dotnet}")
-  endif()
-  file(MAKE_DIRECTORY "${_wix_dir}")
-  run_checked("${_dotnet}" tool install wix --version 6.0.2 --tool-path "${_wix_dir}")
+iot_prepare_dotnet()
+find_program(_wix NAMES wix.exe wix REQUIRED NO_CACHE)
+execute_process(COMMAND "${_wix}" --version
+  RESULT_VARIABLE _wix_result OUTPUT_VARIABLE _wix_version ERROR_VARIABLE _wix_error)
+if(NOT _wix_result EQUAL 0 OR NOT _wix_version MATCHES "^7\\.0\\.1([+\r\n]|$)")
+  message(FATAL_ERROR "WiX 7.0.1 is required. Run mise install and build through mise exec.\n${_wix_error}")
 endif()
-run_checked("${_wix}" extension add -g WixToolset.BootstrapperApplications.wixext/6.0.2)
+run_checked("${_wix}" extension add -g WixToolset.BootstrapperApplications.wixext/7.0.1 -acceptEula wix7)
 
 set(_payload "${_work}/Payload.wxs")
 set(_xml "<Wix xmlns=\"http://wixtoolset.org/schemas/v4/wxs\"><Fragment>\n")
@@ -179,7 +176,7 @@ string(APPEND _xml "</ComponentGroup></Fragment></Wix>\n")
 file(WRITE "${_payload}" "${_xml}")
 
 set(_msi "${_work}/iot-egine-${VERSION}-x64.msi")
-run_checked("${_wix}" build -arch x64
+run_checked("${_wix}" build -acceptEula wix7 -arch x64
   -d "Version=${VERSION}"
   -d "PackageDir=${_package}"
   -d "SourceRoot=${SOURCE_ROOT}"
@@ -189,7 +186,7 @@ run_checked("${_wix}" build -arch x64
 set(_output "${OUTPUT_FILE}")
 get_filename_component(_output_directory "${_output}" DIRECTORY)
 file(MAKE_DIRECTORY "${_output_directory}")
-run_checked("${_wix}" build -arch x64
+run_checked("${_wix}" build -acceptEula wix7 -arch x64
   -ext WixToolset.BootstrapperApplications.wixext
   -d "Version=${VERSION}"
   -d "MsiPath=${_msi}"

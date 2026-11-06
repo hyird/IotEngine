@@ -66,9 +66,11 @@ inline std::optional<wire::SerialDebugRequest> decodeRequest(
     if (json.size() > 4096) {
         return std::nullopt;
     }
+    std::optional<ruvia::json_value> value;
     std::optional<service::message::serial_debug::Command> parsed;
     try {
-        parsed = ruvia::json_value::parse(json).get<service::message::serial_debug::Command>();
+        value.emplace(ruvia::json_value::parse(json));
+        parsed = value->get<service::message::serial_debug::Command>();
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }

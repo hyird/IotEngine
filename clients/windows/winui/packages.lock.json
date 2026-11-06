@@ -6,47 +6,47 @@
   },
   {
     "id": "Microsoft.Windows.SDK.BuildTools.MSIX",
-    "version": "1.7.20250829.1",
-    "sha256": "7c3e3aa18c66b86037eef55eccd9a46855b2c214ec96c62c4b614f01aa487f71"
+    "version": "1.7.251221100",
+    "sha256": "e61c560805029f5ae15433be52e153f3862b6faaf725292638a9ece592f7a060"
   },
   {
     "id": "Microsoft.Web.WebView2",
-    "version": "1.0.3179.45",
-    "sha256": "70bd381c5d67f97a6a80294001cde125ab5b24b6d36098ad901d8e15efd752d0"
+    "version": "1.0.3719.77",
+    "sha256": "2f6be3a10a1a8d6d1fde986af4131dab344f8181fffe75590824e0f4b037ed73"
   },
   {
     "id": "Microsoft.Windows.CppWinRT",
-    "version": "2.0.250303.1",
-    "sha256": "955e3051b35db1c00177ed14ab6b7b995c3b32a53fdb6c184ea53b1dba66e439"
+    "version": "3.0.260818.1",
+    "sha256": "a8993608ae9263a8288e1a1d9ee2684a5632f4acc59e1e89ddd86b3b889a7367"
   },
   {
     "id": "Microsoft.WindowsAppSDK.Base",
-    "version": "1.8.251216001",
-    "sha256": "58f0c69ad99293e7efd36b7f8c6ead0e20940a5e91866b16901b9610b08642c9"
+    "version": "2.6.5",
+    "sha256": "cb9d3c4fb9cd98907709c95832a642cfb0331fd8e69df649f662e96b09b8cb48"
   },
   {
     "id": "Microsoft.WindowsAppSDK.Foundation",
-    "version": "1.8.260803002",
-    "sha256": "b9232041afd605b606c6f78f442d92ead0076453f1f2a3260d2b7f8089bcab0e"
+    "version": "2.6.5",
+    "sha256": "548033e51be965804f7119e1936fe7f78f324d668becb731fcacb101f3bb18e4"
   },
   {
     "id": "Microsoft.WindowsAppSDK.InteractiveExperiences",
-    "version": "1.8.260708001",
-    "sha256": "496eea92d353b5d3601b67353f06dcadd6d2d9b635575acebe6e42587dbfad76"
+    "version": "2.6.5",
+    "sha256": "3782df5d796dfe872175da0db2b64b616611532fd14b06d9e2102895286df136"
   },
   {
     "id": "Microsoft.WindowsAppSDK.WinUI",
-    "version": "1.8.260803003",
-    "sha256": "bdf72c0cbc385ba6e6ab916b17d3aa00950811c9d6372d11ac2f32f1c83f2496"
+    "version": "2.6.5",
+    "sha256": "8cd902f8abaf4ac0f75bdd187fd420eb98419818f39ab5e853ed126bc26a6af9"
   },
   {
     "id": "Microsoft.WindowsAppSDK.DWrite",
-    "version": "1.8.25122902",
-    "sha256": "77e0c020966a76c4755485a1011e48c6b888066b49cd6cbcd2a546817d803b6c"
+    "version": "2.6.5",
+    "sha256": "0bb17a8cee3df388ad4c3b117a76ba9301aba33fcdcdba863c6ca6911de5359f"
   },
   {
     "id": "Microsoft.WindowsAppSDK.Runtime",
-    "version": "1.8.260804001",
-    "sha256": "a1e1b19767f9afbfb698923b29769d56b2261b6b1b0cbaaafcf7b297be4f0906"
+    "version": "2.6.5",
+    "sha256": "b18d0d0ecae0c62230dc70fcc30f843d3f3a49c806f861d2b1990b2f01ee6352"
   }
 ]

@@ -34,7 +34,7 @@ class FirmwareDownloadRoutes final {
         // The response must keep its file after this local path is destroyed.
         const auto path = c.worker_state<std::filesystem::path>();
         c.draft().header("Content-Disposition", "attachment; filename=firmware.bin");
-        co_return c.file({ .path_ = path, .content_type_ = "application/octet-stream" });
+        co_return co_await c.file({ .path_ = path, .content_type_ = "application/octet-stream" });
     }
 };
 

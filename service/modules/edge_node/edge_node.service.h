@@ -1590,7 +1590,7 @@ class EdgeService {
 
     ruvia::task<debug::EventResult> sendSerialCommand(debug::EventContext& c, const NodeSerialCommandInput& body) {
         const auto payload = ruvia::json_value::parse(c.request.data);
-        const auto command = payload.get<ruvia::json_value>("command");
+        const auto command = payload.get<ruvia::json_value>("command").value();
         if (!command || command->view().size() > 4096) {
             throw debug::EventError(10001, "串口指令过大");
         }
@@ -3090,7 +3090,7 @@ class DebugConnection final {
         }
         if (request.event == "subscription.cancel") {
             const auto data = ruvia::json_value::parse(request.data);
-            const auto target = data.get<ruvia::string>("subscriptionId");
+            const auto target = data.get<ruvia::string>("subscriptionId").value();
             if (!target || !service::common::isUuid(target->view())) {
                 co_await reject(request.id, 10001, "订阅编号无效");
                 co_return;

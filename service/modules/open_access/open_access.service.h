@@ -789,15 +789,15 @@ class AccessService final {
                 data != latestFields.end()) {
                 {
                     const auto json = ruvia::json_value::parse(data->second);
-                    const auto dataType = json.template get<ruvia::string>("dataType");
-                    if (const auto current = json.template get<ruvia::json_value>("value")) {
+                    const auto dataType = json.template get<ruvia::string>("dataType").value();
+                    if (const auto current = json.template get<ruvia::json_value>("value").value()) {
                         value = service::message::telemetry::canonicalPointJson(
                             current->view(),
                             dataType ? dataType->view() : std::string_view{}
                         );
                     }
                     if (const auto observed =
-                            json.template get<ruvia::int64>("observedAt")) {
+                            json.template get<ruvia::int64>("observedAt").value()) {
                         time = service::utils::jsonQuoted(service::common::utcTimestampFromMilliseconds(static_cast<std::int64_t>(*observed)));
                     }
                 }
@@ -982,7 +982,7 @@ return redis.call('HGET', ARGV[2] .. version, ARGV[1])
         }
         const std::string document = "{\"values\":" + std::string(json) + "}";
         const auto object = ruvia::json_value::parse(document);
-        const auto parsed = object.get<ruvia::array<ruvia::string>>("values");
+        const auto parsed = object.get<ruvia::array<ruvia::string>>("values").value();
         if (!parsed) {
             return result;
         }

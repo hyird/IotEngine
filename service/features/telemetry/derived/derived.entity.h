@@ -62,19 +62,19 @@ struct StateRecord final {
     static Sample sample(const ruvia::json_value& value, std::int64_t timestamp) {
         Sample result;
         result.at = timestamp;
-        if (const auto at = value.get<ruvia::int64>("sample_time_ms")) {
+        if (const auto at = value.get<ruvia::int64>("sample_time_ms").value()) {
             result.at = at->value_;
         }
-        if (const auto number = value.get<ruvia::double_value>("value"); number && std::isfinite(number->value_)) {
+        if (const auto number = value.get<ruvia::double_value>("value").value(); number && std::isfinite(number->value_)) {
             result.value = number->value_;
-        } else if (const auto boolean = value.get<ruvia::bool_value>("value")) {
+        } else if (const auto boolean = value.get<ruvia::bool_value>("value").value()) {
             result.value = static_cast<bool>(*boolean) ? 1 : 0;
         }
-        if (const auto unit = value.get<ruvia::string>("unit")) {
+        if (const auto unit = value.get<ruvia::string>("unit").value()) {
             result.unit = unit->view();
         }
         result.quality = result.value ? "good" : "missing";
-        if (const auto quality = value.get<ruvia::string>("quality")) {
+        if (const auto quality = value.get<ruvia::string>("quality").value()) {
             result.quality = quality->view();
         }
         return result;
@@ -87,22 +87,22 @@ struct StateRecord final {
         }
         const auto value = ruvia::json_value::parse(wire);
 
-        if (const auto latest = value.get<ruvia::json_value>("latest")) {
+        if (const auto latest = value.get<ruvia::json_value>("latest").value()) {
             (void)latest->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {
                 state.latest[std::string(id)] = sample(raw, 0);
                 return true;
             });
         }
-        if (const auto windows = value.get<ruvia::json_value>("windows")) {
+        if (const auto windows = value.get<ruvia::json_value>("windows").value()) {
             (void)windows->for_each_field([&](std::string_view id, const ruvia::json_value& item) {
                 auto& window = state.windows[std::string(id)];
-                if (const auto unit = item.get<ruvia::string>("unit")) {
+                if (const auto unit = item.get<ruvia::string>("unit").value()) {
                     window.unit = unit->view();
                 }
-                if (const auto overflow = item.get<ruvia::int64>("overflowUntil")) {
+                if (const auto overflow = item.get<ruvia::int64>("overflowUntil").value()) {
                     window.overflowUntil = overflow->value_;
                 }
-                if (const auto samples = item.get<ruvia::json_value>("samples")) {
+                if (const auto samples = item.get<ruvia::json_value>("samples").value()) {
                     (void)samples->for_each_element([&](const ruvia::json_value& point) {
                         const auto parsed = sample(point, 0);
                         if (parsed.value) {

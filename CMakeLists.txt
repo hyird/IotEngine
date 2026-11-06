@@ -75,13 +75,13 @@ set(RUVIA_ENABLE_JWT ON CACHE BOOL "" FORCE)
 # Ruvia resolves its packages from this project's vcpkg manifest.
 FetchContent_Declare(ruvia
     # v1.0.0
-    URL https://github.com/chuyu0504/Ruvia/archive/refs/tags/v1.0.0.tar.gz
-    URL_HASH SHA256=5aaaf514cc4ba53a42ce885e77ee874026695ef8a3ea435776ba935cf539734a)
+    URL https://github.com/hyird/Ruvia/archive/refs/tags/v1.0.0.tar.gz
+    URL_HASH SHA256=81e73b9f181649b406ff5ed9dc041fbebc10a89b3a98df7c2deac7a158f7d35f)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb
-    URL https://github.com/nanopb/nanopb/archive/cad3c18ef15a663e30e3e43e3a752b66378adec1.tar.gz
-    URL_HASH SHA256=10e5f014e91a540959cdb82ce486a25fb9a369cabefae128d9bda4ccb3598e30
+    URL https://github.com/nanopb/nanopb/archive/refs/tags/nanopb-0.4.9.2.tar.gz
+    URL_HASH SHA256=324e5ef3e9bf2ac549e54f660f852943148f35629ebe88824eacfc37929168f9
     # The server uses the standard C++ Protobuf runtime. Fetch nanopb only for the
     # exact nanopb.proto option schema shared with the OpenWrt nanopb generator.
     SOURCE_SUBDIR _runtime_sources_only)

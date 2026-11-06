@@ -1431,7 +1431,7 @@ class DeviceService {
         }
         const auto visible = [&](const DeviceCardPoint& point) {
             if (const auto& visibility = config.get<"pointVisibility">(); visibility) {
-                if (const auto overrideValue = visibility->get<ruvia::bool_value>(point.get<"id">().view())) {
+                if (const auto overrideValue = visibility->get<ruvia::bool_value>(point.get<"id">().view()).value()) {
                     return static_cast<bool>(*overrideValue);
                 }
             }
@@ -1682,7 +1682,7 @@ class DeviceService {
     }
 
     static std::optional<std::string> jsonString(const ruvia::json_value& object, std::string_view field) {
-        const auto value = object.template get<ruvia::string>(field);
+        const auto value = object.template get<ruvia::string>(field).value();
         if (!value) {
             return std::nullopt;
         }
@@ -1690,10 +1690,10 @@ class DeviceService {
     }
 
     static std::int64_t jsonInt(const ruvia::json_value& object, std::string_view field, std::int64_t fallback) {
-        if (const auto value = object.template get<ruvia::int64>(field)) {
+        if (const auto value = object.template get<ruvia::int64>(field).value()) {
             return static_cast<std::int64_t>(*value);
         }
-        const auto raw = object.get<ruvia::json_value>(field);
+        const auto raw = object.get<ruvia::json_value>(field).value();
         if (!raw) {
             return fallback;
         }
@@ -1702,7 +1702,7 @@ class DeviceService {
     }
 
     static double jsonDouble(const ruvia::json_value& object, std::string_view field, double fallback) {
-        const auto raw = object.get<ruvia::json_value>(field);
+        const auto raw = object.get<ruvia::json_value>(field).value();
         if (!raw) {
             return fallback;
         }
@@ -1855,7 +1855,7 @@ class DeviceService {
                 element.dataType
             );
             element.unit = jsonString(parsed, "unit").value_or("");
-            if (const auto visible = parsed.template get<ruvia::bool_value>("visible")) {
+            if (const auto visible = parsed.template get<ruvia::bool_value>("visible").value()) {
                 element.visible = static_cast<bool>(*visible);
             }
             element.quality = jsonString(parsed, "quality").value_or("missing");
@@ -2018,8 +2018,8 @@ class DeviceService {
         }
         const std::string nodeId(nodes.front()[0].value().value_or(""));
         const auto capability = ruvia::json_value::parse(nodes.front()[1].value().value_or("{}"));
-        const auto ioCapability = capability.template get<ruvia::json_value>("externalIo");
-        if (!ioCapability || !static_cast<bool>(ioCapability->template get<ruvia::bool_value>("supported").value_or(ruvia::bool_value{ false }))) {
+        const auto ioCapability = capability.template get<ruvia::json_value>("externalIo").value();
+        if (!ioCapability || !static_cast<bool>(ioCapability->template get<ruvia::bool_value>("supported").value().value_or(ruvia::bool_value{ false }))) {
             service::common::fail(18002, "该边缘节点固件未声明外部 IO 能力，请先升级固件", 400);
         }
         ruvia::db_query modelsQuery(c.pool());
@@ -2041,7 +2041,7 @@ class DeviceService {
             service::common::fail(18002, "采集协议或外部 IO 配置不存在或未启用", 400);
         }
         if (primaryModelId == ioModelId) {
-            const auto protocols = capability.template get<ruvia::array<ruvia::string>>("protocols");
+            const auto protocols = capability.template get<ruvia::array<ruvia::string>>("protocols").value();
             if (!protocols || std::ranges::none_of(*protocols, [](const auto& protocol) {
                     return protocol.view() == "ExternalIO";
                 })) {
@@ -2137,7 +2137,7 @@ class DeviceService {
             if (const auto& fields = definition.template get<"parameters">(); fields) {
                 for (const auto& field : *fields) {
                     const auto name = field.template get<"name">().view();
-                    const auto value = values->template get<ruvia::json_value>(name);
+                    const auto value = values->template get<ruvia::json_value>(name).value();
                     if (value && !service::common::deviceParameterValueMatches(field.template get<"dataType">().view(), *value)) {
                         service::common::fail(18002, "固有属性类型不匹配: " + std::string(name), 400);
                     }

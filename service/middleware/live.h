@@ -391,7 +391,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
             }
         }
     }
-    co_await withLiveSubscription(context, std::move(topics), context.stream().cancel_on_peer_eof(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
+    co_await withLiveSubscription(context, std::move(topics), context.stop_token(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
         auto snapshot = [&](const LiveChannel& channel) -> ruvia::task<std::string> {
             try {
                 RequestContext request(context, userId, subscription.stop_token());

@@ -586,7 +586,7 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
         }
         const std::string document = "{\"ids\":" + std::string(packetIds) + "}";
         const auto object = ruvia::json_value::parse(document);
-        const auto ids = object.get<ruvia::array<ruvia::string>>("ids");
+        const auto ids = object.get<ruvia::array<ruvia::string>>("ids").value();
         if (!ids) {
             throw std::runtime_error("Invalid raw packet IDs");
         }
@@ -1140,7 +1140,7 @@ inline std::vector<std::string> parseStringArray(std::string_view json) {
     }
     const std::string document = "{\"values\":" + std::string(json) + "}";
     const auto object = ruvia::json_value::parse(document);
-    const auto parsed = object.get<ruvia::array<ruvia::string>>("values");
+    const auto parsed = object.get<ruvia::array<ruvia::string>>("values").value();
     if (!parsed) {
         throw std::runtime_error("invalid projected access-session array");
     }

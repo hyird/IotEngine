@@ -44,7 +44,7 @@ set_target_properties(vpn_common PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$
 file(GLOB service_sources CONFIGURE_DEPENDS "service/*.cpp")
 list(FILTER service_sources EXCLUDE REGEX "/main.cpp$")
 add_library(vpn_service_runtime STATIC ${service_sources})
-target_link_libraries(vpn_service_runtime PUBLIC vpn_common winhttp)
+target_link_libraries(vpn_service_runtime PUBLIC vpn_common winhttp bcrypt)
 add_executable(vpn_service service/main.cpp assets/product.rc)
 target_link_libraries(vpn_service PRIVATE vpn_service_runtime)
 set_target_properties(vpn_service PROPERTIES OUTPUT_NAME "IotVpn.Service")
@@ -73,27 +73,21 @@ add_test(NAME vpn-common COMMAND vpn_common_tests)
 add_executable(vpn_gui_tests tests/gui_controller_tests.cpp)
 target_link_libraries(vpn_gui_tests PRIVATE vpn_common)
 add_test(NAME vpn-gui COMMAND vpn_gui_tests)
-add_test(
-  NAME wireguard-source-fetch
-  COMMAND "${CMAKE_COMMAND}"
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/wireguard_source_fetch_test.cmake")
-
 add_executable(vpn_platform_http_probe tests/platform_http_probe.cpp)
 target_link_libraries(vpn_platform_http_probe PRIVATE vpn_service_runtime)
 
 set(_wireguard_files
-  "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/tunnel.dll"
-  "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/wireguard.dll")
+  "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/wireguard.dll"
+  "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/wireguard.lock.json"
+  "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/WireGuardNT-LICENSE.txt")
 add_custom_command(
   OUTPUT ${_wireguard_files}
   COMMAND "${CMAKE_COMMAND}"
     "-DBUILD_ROOT=${IOT_EGINE_WINDOWS_BUILD_ROOT}"
-    "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     "-DLOCK_FILE=${CMAKE_CURRENT_SOURCE_DIR}/wireguard.lock.json"
-    "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildWireGuard.cmake"
+    "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/wireguard.prepare.cmake"
   DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildWireGuard.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchPinnedGit.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/wireguard.prepare.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/wireguard.lock.json"
   VERBATIM)
 add_custom_target(windows-wireguard DEPENDS ${_wireguard_files})
@@ -134,9 +128,6 @@ add_custom_target(windows-winui DEPENDS "${_winui_output}")
 
 add_custom_target(windows-native-runtime-files
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/$<CONFIG>"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-    "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/tunnel.dll"
-    "${CMAKE_BINARY_DIR}/$<CONFIG>/tunnel.dll"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${IOT_EGINE_WINDOWS_NATIVE_OUTPUT}/wireguard.dll"
     "${CMAKE_BINARY_DIR}/$<CONFIG>/wireguard.dll"
@@ -245,9 +236,8 @@ add_custom_target(windows-installer-lifecycle-test
 
 message(STATUS "Windows client targets: windows-client, windows-package, windows-installer, windows-installer-from-package")
 # The native HTTP/SSE probe uses the same pinned Bun runtime as the frontend fixture.
-set(IOT_EGINE_WINDOWS_BUN
-  "${IOT_EGINE_WINDOWS_BUILD_ROOT}/bun-1.3.14/bun-windows-x64/bun.exe"
-  CACHE FILEPATH "Pinned Bun executable for Windows HTTP/SSE integration")
+find_program(IOT_EGINE_WINDOWS_BUN NAMES bun.exe bun REQUIRED
+  DOC "Bun executable for Windows HTTP/SSE integration")
 add_custom_target(windows-http-sse-test
   COMMAND "${IOT_EGINE_WINDOWS_BUN}"
     "${IOT_EGINE_WINDOWS_REPOSITORY_ROOT}/tests/windows-http-sse-integration.ts"

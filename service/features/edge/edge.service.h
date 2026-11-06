@@ -462,7 +462,7 @@ inline std::int64_t storageIntervalSeconds(std::string_view value) noexcept {
 }
 
 inline std::int64_t storageIntervalSeconds(const ruvia::json_value& config) {
-    const auto value = config.get<ruvia::int64>("storageIntervalSeconds");
+    const auto value = config.get<ruvia::int64>("storageIntervalSeconds").value();
     return value ? std::clamp<std::int64_t>(value->value_, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
 }
 
@@ -1115,7 +1115,7 @@ class ConfigService final {
             }
             const auto& primary = calculation->second.sources.empty() ? calculation->second.config : calculation->second.sources.front();
             const auto config = ruvia::json_value::parse(primary);
-            const auto policy = config.get<ruvia::string>("storagePolicy");
+            const auto policy = config.get<ruvia::string>("storagePolicy").value();
             const auto protocol = protocol::TelemetryValues::protocolName(device.protocol());
             if (!policy || (policy->view() != "report" && policy->view() != "change") || protocol.empty()) {
                 throw std::runtime_error("invalid snapshot device policy");
@@ -1134,10 +1134,10 @@ class ConfigService final {
         capabilityBuilder.select({ { "capability", capability.column(persistence::EdgeNodeEntity::column_name<"capability">()) } }).where(capability.binary(capability.column(persistence::EdgeNodeEntity::column_name<"id">()), ruvia::db_binary_operator::equal, capability.cast(capability.value(nodeId), ruvia::db_data_type::uuid)));
         const auto supported = co_await capabilityBuilder.get_raw_many();
         const auto capabilityJson = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].value().value_or("{}"));
-        const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu");
+        const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu").value();
         const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(capabilityJson);
-        const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo");
-        const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported") : std::nullopt;
+        const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").value();
+        const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported").value() : std::nullopt;
         const bool externalIoSupported = externalIoSupportedValue && static_cast<bool>(*externalIoSupportedValue);
         ruvia::db_query dtu;
         auto dtuBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeDtuEntity>().query_builder();

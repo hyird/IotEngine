@@ -1,12 +1,15 @@
 #include "wireguard_tunnel.h"
-#include "../common/files.h"
-#include "../common/text.h"
-#include "../common/win32.h"
+
+// Winsock address types must precede IP Helper declarations.
+// clang-format off
+#include <Windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <wincrypt.h>
+#include <bcrypt.h>
 #include <iphlpapi.h>
-#include "../vendor/wireguard.h"
+#include <wincrypt.h>
+// clang-format on
+
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -14,6 +17,11 @@
 #include <set>
 #include <sstream>
 #include <thread>
+
+#include "../common/files.h"
+#include "../common/text.h"
+#include "../common/win32.h"
+#include "../vendor/wireguard.h"
 
 namespace iotvpn {
 namespace {
@@ -107,21 +115,42 @@ std::string base64(std::span<const BYTE> data) {
 class WindowsWireGuardTunnel final : public WireGuardTunnel {
 public:
     std::pair<std::string, std::string> generateKeys() override {
-        // A Go c-shared runtime owns background threads and must remain loaded for this process lifetime.
-        static HMODULE module = [] {
-            const auto path = moduleDirectory() / L"tunnel.dll";
-            auto loaded = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if (!loaded) win32Error("Cannot load tunnel key generator");
-            return loaded;
-        }();
-        using Generate = void(__cdecl*)(BYTE*, BYTE*);
-        const auto generate = reinterpret_cast<Generate>(GetProcAddress(module, "WireGuardGenerateKeypair"));
-        if (!generate) throw std::runtime_error("Native tunnel key API is unavailable");
-        std::array<BYTE, 32> pub{}, priv{};
-        try {
-            generate(pub.data(), priv.data());
-            auto result = std::pair(base64(pub), base64(priv)); SecureZeroMemory(priv.data(), priv.size()); return result;
-        } catch (...) { SecureZeroMemory(priv.data(), priv.size()); throw; }
+        struct CryptoHandles {
+            BCRYPT_ALG_HANDLE algorithm_{};
+            BCRYPT_KEY_HANDLE key_{};
+
+            ~CryptoHandles() {
+                if (key_) {
+                    BCryptDestroyKey(key_);
+                }
+                if (algorithm_) {
+                    BCryptCloseAlgorithmProvider(algorithm_, 0);
+                }
+            }
+        } handles;
+
+        struct KeyMaterial {
+            BCRYPT_ECCKEY_BLOB header_{};
+            std::array<BYTE, 32> publicKey_{}, y_{}, privateKey_{};
+
+            ~KeyMaterial() { SecureZeroMemory(this, sizeof(*this)); }
+        } material;
+
+        static_assert(sizeof(KeyMaterial) == sizeof(BCRYPT_ECCKEY_BLOB) + 96);
+        requireCryptoSuccess(BCryptOpenAlgorithmProvider(&handles.algorithm_, BCRYPT_ECDH_ALGORITHM, nullptr, 0), "Cannot open Curve25519 provider");
+        wchar_t curve[] = BCRYPT_ECC_CURVE_25519;
+        requireCryptoSuccess(BCryptSetProperty(handles.algorithm_, BCRYPT_ECC_CURVE_NAME, reinterpret_cast<PUCHAR>(curve), sizeof(curve), 0), "Cannot select Curve25519");
+        requireCryptoSuccess(BCryptGenerateKeyPair(handles.algorithm_, &handles.key_, 255, 0), "Cannot generate WireGuard keys");
+        requireCryptoSuccess(BCryptFinalizeKeyPair(handles.key_, 0), "Cannot finalize WireGuard keys");
+        ULONG written{};
+        requireCryptoSuccess(BCryptExportKey(handles.key_, nullptr, BCRYPT_ECCPRIVATE_BLOB, reinterpret_cast<PUCHAR>(&material), sizeof(material), &written, 0), "Cannot export WireGuard keys");
+        if (written != sizeof(material) || material.header_.cbKey != 32 || material.header_.dwMagic != BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC) {
+            throw std::runtime_error("Unexpected Curve25519 key format");
+        }
+        // CNG Curve25519 exports X and d in RFC 7748 little-endian byte order.
+        material.privateKey_[0] &= 248;
+        material.privateKey_[31] = (material.privateKey_[31] & 127) | 64;
+        return { base64(material.publicKey_), base64(material.privateKey_) };
     }
     ~WindowsWireGuardTunnel() override { stop(); }
     bool running() override {
@@ -215,7 +244,16 @@ public:
             activeAddress_=field(config,"assignedIpv4"); activePublicKey_=field(config,"publicKey"); activeHubKey_=field(config,"hubPublicKey"); activeRoutes_=nextRoutes;
         } catch (...) { stop(); throw; }
     }
-private:
+
+  private:
+    static void requireCryptoSuccess(NTSTATUS status, const char* action) {
+        if (status < 0) {
+            std::ostringstream message;
+            message << action << " (NTSTATUS 0x" << std::hex << static_cast<ULONG>(status) << ')';
+            throw std::runtime_error(message.str());
+        }
+    }
+
     struct Api {
         HMODULE module{};
         WIREGUARD_CREATE_ADAPTER_FUNC* create{};
@@ -264,7 +302,7 @@ private:
     std::string activeAddress_,activePublicKey_,activeHubKey_;
     std::set<std::string> activeRoutes_;
 };
-}
+} // namespace
 void validateTunnelConfig(const Json& config, std::string_view privateKey) {
     if (!keyValid(privateKey) || !keyValid(field(config, "publicKey")) || !keyValid(field(config, "hubPublicKey")))
         throw std::runtime_error("WireGuard 密钥格式无效。");
@@ -310,4 +348,4 @@ std::string renderTunnelConfig(const Json& config, std::string_view privateKey) 
     return out.str();
 }
 std::unique_ptr<WireGuardTunnel> createWindowsWireGuardTunnel() { return std::make_unique<WindowsWireGuardTunnel>(); }
-}
+} // namespace iotvpn

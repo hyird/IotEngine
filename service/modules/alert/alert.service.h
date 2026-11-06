@@ -247,12 +247,12 @@ class AlertService final {
     ruvia::task<AlertRecordPage> recordPage(Context& c, const AlertListQuery& parameters) {
         AlertRecordPage page{ co_await listRecords(c, parameters), {} };
         const auto parsed = ruvia::json_value::parse(page.json);
-        const auto list = parsed.template get<ruvia::json_value>("list");
+        const auto list = parsed.template get<ruvia::json_value>("list").value();
         if (!list) {
             throw std::runtime_error("alert record page has no list");
         }
         (void)list->for_each_element([&page](const ruvia::json_value& record) {
-            const auto id = record.template get<ruvia::string>("id");
+            const auto id = record.template get<ruvia::string>("id").value();
             if (!id) {
                 throw std::runtime_error("alert record without id");
             }

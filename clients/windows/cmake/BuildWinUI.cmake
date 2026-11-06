@@ -169,7 +169,7 @@ execute_process(
   ERROR_VARIABLE _vs_error
   OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT _vs_result EQUAL 0 OR NOT _vs)
-  message(FATAL_ERROR "Visual Studio 2022 C++ Build Tools are required: ${_vs_error}")
+  message(FATAL_ERROR "Visual Studio C++ Build Tools are required: ${_vs_error}")
 endif()
 set(_msbuild "${_vs}/MSBuild/Current/Bin/MSBuild.exe")
 if(NOT EXISTS "${_msbuild}")

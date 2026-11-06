@@ -93,7 +93,8 @@ int main() {
             require(rejected, "duplicate or unknown envelope field accepted");
         }
         const auto duplicates = ruvia::json_value::parse(R"({"x":1,"x":{"nested":["comma,brace}",2]}})");
-        require(duplicates.get<ruvia::json_value>("x")->view() == R"({"nested":["comma,brace}",2]})", "last duplicate field semantics changed");
+        const auto duplicate = duplicates.get<ruvia::json_value>("x");
+        require(duplicate.status() == ruvia::unique_lookup_status::repeated && !duplicate.value(), "duplicate field must not resolve to a value");
         for (const auto bad : { "{}", "[]", "{\"id\":\"1\",\"event\":\"echo.read\",\"data\":{}}" }) {
             bool rejected = false;
             try {

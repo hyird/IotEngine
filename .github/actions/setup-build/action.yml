@@ -39,7 +39,7 @@ runs:
         echo "VCPKG_MAX_CONCURRENCY=$(nproc)" >> "$GITHUB_ENV"
 
     - name: Setup mise
-      uses: jdx/mise-action@v5.2.0
+      uses: jdx/mise-action@v5.2.6
       with:
         install: false
         cache: false
