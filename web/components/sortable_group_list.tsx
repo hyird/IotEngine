@@ -22,14 +22,16 @@ import {
     verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { App, Button, Empty, Flex, Space, Tag } from 'antd';
-import type { ReactNode } from 'react';
-import { useMemo, useRef, useState } from 'react';
+import { App, Button, Empty, Flex, Space, Table, Tag } from 'antd';
+import type { TableProps } from 'antd';
+import type { CSSProperties, HTMLAttributes, ReactNode } from 'react';
+import { createContext, useContext, useMemo, useRef, useState } from 'react';
 import { orderPoints } from '@/utils/point_order';
 
 interface SortableItem {
     id: string;
     group?: string;
+    sortable?: boolean;
 }
 
 interface GroupSection<T> {
@@ -41,18 +43,33 @@ interface GroupSection<T> {
 
 interface SortableGroupListProps<T extends SortableItem> {
     items: readonly T[];
-    renderItem: (item: T, dragHandle: ReactNode, index: number) => ReactNode;
-    /** 卡片最小宽度（px），列数随容器宽度变化。 */
-    minItemWidth: number;
     grouped?: boolean;
     disabled?: boolean;
     empty?: ReactNode;
     /** 分组标题右侧的统计标签。 */
     groupMeta?: (items: T[]) => ReactNode;
     sectionClassName?: string;
-    /** 未分组时使用语义化表格；renderItem 返回 td，表头由调用方提供 tr。 */
-    tableHeader?: ReactNode;
     onReorder: (items: T[]) => Promise<unknown>;
+}
+
+type SortableGroupListView<T extends SortableItem> =
+    | {
+          table: Omit<TableProps<T>, 'components' | 'dataSource' | 'rowKey' | 'onRow'>;
+          grouped?: false;
+          renderItem?: never;
+          minItemWidth?: never;
+      }
+    | {
+          table?: never;
+          renderItem: (item: T, dragHandle: ReactNode, index: number) => ReactNode;
+          minItemWidth: number;
+      };
+
+const SortableHandleContext = createContext<ReactNode>(null);
+
+/** 放在表格的排序列中，复用列表的指针和键盘拖拽手柄。 */
+export function SortableGroupHandle() {
+    return useContext(SortableHandleContext);
 }
 
 const groupName = (item: SortableItem) => item.group?.trim() ?? '';
@@ -83,61 +100,90 @@ function DragHandle({ attributes, listeners, setActivatorNodeRef, disabled }: Dr
     );
 }
 
+function useSortableFrame(id: string, disabled: boolean, tableRow: boolean) {
+    const handle = useSortable({
+        id,
+        disabled,
+        transition: tableRow ? { duration: 180, easing: 'ease' } : undefined,
+    });
+    const style: CSSProperties = {
+        transform: CSS.Translate.toString(
+            tableRow && handle.transform ? { ...handle.transform, x: 0 } : handle.transform
+        ),
+        transition: handle.transition,
+        position: 'relative',
+        zIndex: handle.isDragging ? 2 : undefined,
+        opacity: handle.isDragging && !tableRow ? 0.75 : undefined,
+        background:
+            tableRow && handle.isDragging ? 'var(--ant-color-bg-container, white)' : undefined,
+        boxShadow: tableRow && handle.isDragging ? '0 4px 12px rgb(0 0 0 / 12%)' : undefined,
+    };
+    return {
+        setNodeRef: handle.setNodeRef,
+        style,
+        dragHandle: (
+            <DragHandle
+                attributes={handle.attributes}
+                listeners={handle.listeners}
+                setActivatorNodeRef={handle.setActivatorNodeRef}
+                disabled={disabled}
+            />
+        ),
+    };
+}
+
+interface SortableTableRowProps extends HTMLAttributes<HTMLTableRowElement> {
+    'data-row-key': string;
+    'data-sort-disabled': boolean;
+}
+
+function SortableTableRow({
+    'data-row-key': id,
+    'data-sort-disabled': disabled,
+    children,
+    style,
+    className,
+    ...props
+}: SortableTableRowProps) {
+    const frame = useSortableFrame(id, disabled, true);
+    return (
+        <SortableHandleContext.Provider value={frame.dragHandle}>
+            <tr
+                {...props}
+                data-row-key={id}
+                ref={frame.setNodeRef}
+                className={`${className ?? ''} motion-reduce:transition-none!`}
+                style={{ ...style, ...frame.style }}
+            >
+                {children}
+            </tr>
+        </SortableHandleContext.Provider>
+    );
+}
+
+const sortableTableComponents = { body: { row: SortableTableRow } };
+
 function SortableItemFrame<T extends SortableItem>({
     item,
     index,
     disabled,
     renderItem,
-    tableRow,
 }: {
     item: T;
     index: number;
     disabled: boolean;
-    renderItem: SortableGroupListProps<T>['renderItem'];
-    tableRow: boolean;
+    renderItem: (item: T, dragHandle: ReactNode, index: number) => ReactNode;
 }) {
-    const handle = useSortable({
-        id: item.id,
-        disabled,
-        transition: tableRow ? { duration: 180, easing: 'ease' } : undefined,
-    });
-    const Element = tableRow ? 'tr' : 'div';
+    const frame = useSortableFrame(item.id, disabled, false);
     return (
-        <Element
-            ref={handle.setNodeRef}
+        <div
+            ref={frame.setNodeRef}
             data-point-id={item.id}
-            className={
-                tableRow
-                    ? 'border-b border-[var(--ant-color-border-secondary)] focus-within:bg-[var(--ant-color-fill-quaternary)] motion-reduce:transition-none!'
-                    : 'h-full min-w-0'
-            }
-            style={{
-                transform: CSS.Translate.toString(
-                    tableRow && handle.transform ? { ...handle.transform, x: 0 } : handle.transform
-                ),
-                transition: handle.transition,
-                position: 'relative',
-                zIndex: handle.isDragging ? 2 : undefined,
-                opacity: handle.isDragging && !tableRow ? 0.75 : undefined,
-                background:
-                    tableRow && handle.isDragging
-                        ? 'var(--ant-color-bg-container, white)'
-                        : undefined,
-                boxShadow:
-                    tableRow && handle.isDragging ? '0 4px 12px rgb(0 0 0 / 12%)' : undefined,
-            }}
+            className="h-full min-w-0"
+            style={frame.style}
         >
-            {renderItem(
-                item,
-                <DragHandle
-                    attributes={handle.attributes}
-                    listeners={handle.listeners}
-                    setActivatorNodeRef={handle.setActivatorNodeRef}
-                    disabled={disabled}
-                />,
-                index
-            )}
-        </Element>
+            {renderItem(item, frame.dragHandle, index)}
+        </div>
     );
 }
 
@@ -220,15 +266,15 @@ function GroupSectionFrame<T>({
 export function SortableGroupList<T extends SortableItem>({
     items,
     renderItem,
-    minItemWidth,
+    minItemWidth = 240,
     grouped = false,
     disabled = false,
     empty,
     groupMeta,
     sectionClassName = 'rounded-2xl border border-slate-200 bg-slate-50/70 p-4',
-    tableHeader,
+    table,
     onReorder,
-}: SortableGroupListProps<T>) {
+}: SortableGroupListProps<T> & SortableGroupListView<T>) {
     const { message } = App.useApp();
     const [saving, setSaving] = useState(false);
     const savingRef = useRef(false);
@@ -261,7 +307,10 @@ export function SortableGroupList<T extends SortableItem>({
 
     const isGroupId = (id: UniqueIdentifier) => typeof id === 'number';
     const collisionDetection: CollisionDetection = (args) => {
-        if (tableHeader && !grouped) return closestCenter(args);
+        if (table && !grouped) {
+            if (args.pointerCoordinates && pointerWithin(args).length === 0) return [];
+            return closestCenter(args);
+        }
         const draggingGroup = isGroupId(args.active.id);
         const droppableContainers = draggingGroup
             ? args.droppableContainers.filter((container) => isGroupId(container.id))
@@ -358,20 +407,20 @@ export function SortableGroupList<T extends SortableItem>({
         }
     };
 
-    if (items.length === 0) return <>{empty ?? <Empty description="暂无配置项" />}</>;
-    const renderFrames = (sectionItems: T[], tableRow = false) =>
-        sectionItems.map((item) => (
-            <SortableItemFrame
-                key={item.id}
-                item={item}
-                index={layout.indices.get(item.id) ?? 0}
-                disabled={locked}
-                renderItem={renderItem}
-                tableRow={tableRow}
-            />
-        ));
+    if (items.length === 0 && !table) return <>{empty ?? <Empty description="暂无配置项" />}</>;
     const renderGrid = (sectionItems: T[]) => (
-        <ItemGrid minItemWidth={minItemWidth}>{renderFrames(sectionItems)}</ItemGrid>
+        <ItemGrid minItemWidth={minItemWidth}>
+            {renderItem &&
+                sectionItems.map((item) => (
+                    <SortableItemFrame
+                        key={item.id}
+                        item={item}
+                        index={layout.indices.get(item.id) ?? 0}
+                        disabled={locked || item.sortable === false}
+                        renderItem={renderItem}
+                    />
+                ))}
+        </ItemGrid>
     );
     return (
         <DndContext
@@ -389,7 +438,7 @@ export function SortableGroupList<T extends SortableItem>({
                     ...(grouped ? layout.sections.map((section) => section.id) : []),
                     ...layout.ordered.map((item) => item.id),
                 ]}
-                strategy={tableHeader && !grouped ? verticalListSortingStrategy : preserveItemSlots}
+                strategy={table && !grouped ? verticalListSortingStrategy : preserveItemSlots}
             >
                 {grouped ? (
                     <div className="flex flex-col gap-6" data-sortable-cards>
@@ -407,20 +456,17 @@ export function SortableGroupList<T extends SortableItem>({
                                 </GroupSectionFrame>
                             ))}
                     </div>
-                ) : tableHeader ? (
-                    <section
-                        className="max-h-[45dvh] overflow-auto rounded-lg border border-[var(--ant-color-border-secondary)]"
-                        // biome-ignore lint/a11y/noNoninteractiveTabindex: 可聚焦的滚动区域允许键盘用户横向查看完整表格。
-                        tabIndex={0}
-                        aria-label="拖拽排序表格"
-                    >
-                        <table className="w-full min-w-[640px] border-separate border-spacing-0 text-left text-sm">
-                            <thead className="sticky top-0 z-10 bg-[var(--ant-color-bg-container)]">
-                                {tableHeader}
-                            </thead>
-                            <tbody>{renderFrames(layout.ordered, true)}</tbody>
-                        </table>
-                    </section>
+                ) : table ? (
+                    <Table<T>
+                        {...table}
+                        dataSource={layout.ordered}
+                        rowKey="id"
+                        components={sortableTableComponents}
+                        onRow={(item) => ({
+                            'data-sort-disabled': locked || item.sortable === false,
+                            className: item.sortable === false ? 'opacity-70' : undefined,
+                        })}
+                    />
                 ) : (
                     <div data-sortable-cards>{renderGrid(layout.ordered)}</div>
                 )}

@@ -28,6 +28,7 @@ import {
     Input,
     InputNumber,
     Modal,
+    Pagination,
     Popconfirm,
     Progress,
     Result,
@@ -45,7 +46,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { SortableGroupList } from '@/components/sortable_group_list';
+import { SortableGroupHandle, SortableGroupList } from '@/components/sortable_group_list';
 import type { GroupFormValues } from '@/components/group_form_modal';
 import { GroupTreePanel } from '@/components/group_tree_panel';
 import { LiveQueryError } from '@/components/live_query_error';
@@ -55,7 +56,6 @@ import {
     dtuTraceHex,
     useModbusGateway,
     useModbusGatewayPoints,
-    useModbusGatewayOrder,
     useReorderModbusGateway,
     useConfigureModbusGateway,
     useDtuChannels,
@@ -3366,7 +3366,6 @@ const gatewayValueTypes: Record<number, string> = {
 function gatewayRegisterLayout(point: Edge.ModbusGatewayPoint, slotAddress = point.address) {
     const discrete = point.registerType === 'DISCRETE_INPUT';
     return {
-        type: discrete ? '1X - 离散输入' : '4X - 保持寄存器',
         prefix: discrete ? '1X' : '4X',
         address:
             slotAddress === point.address && point.registerType
@@ -3391,7 +3390,7 @@ const gatewayQualityLabels: Record<number, string> = {
     2: '无效',
     3: '超时',
 };
-const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
+const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
     {
         title: '点位',
         dataIndex: 'name',
@@ -3428,14 +3427,6 @@ const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
                 {gatewayMappingStates[value] ?? value}
             </Tag>
         ),
-    },
-    {
-        title: '寄存器类型',
-        width: 150,
-        render: (_, point) =>
-            point.hasMapping && point.state !== 'unsupported'
-                ? gatewayRegisterLayout(point).type
-                : '-',
     },
     {
         title: '数据类型',
@@ -3518,172 +3509,26 @@ const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
     },
 ];
 
-function ModbusGatewayOrderModal({
-    node,
-    canConfig,
-    onClose,
-}: {
-    node: Edge.Node;
-    canConfig: boolean;
-    onClose: () => void;
-}) {
-    const query = useModbusGatewayOrder(node.id, node.status.online && canConfig);
-    const save = useReorderModbusGateway(node.id);
-    const [draft, setDraft] = useState<Edge.ModbusGatewayPoint[]>();
-    const [announcement, setAnnouncement] = useState('');
-    const original = query.data?.points ?? [];
-    const ordered = draft ?? original;
-    const addresses = original.map((point) => point.address);
-    const changed = ordered.filter((point, index) => point.address !== addresses[index]).length;
-    const locked =
-        save.isPending || !node.status.online || !canConfig || query.isFetching || query.isError;
-    const rows = ordered.map((point) => ({ ...point, id: `${point.deviceId}:${point.elementId}` }));
-    return (
-        <FormModal
-            open
-            title="拖拽调整寄存器顺序"
-            onCancel={() => {
-                if (!save.isPending) onClose();
-            }}
-            onOk={() => {
-                if (locked || !changed || !query.data) return;
-                save.mutate(
-                    {
-                        expectedDigest: query.data.digest,
-                        addresses: ordered.map((point) => point.address),
-                    },
-                    { onSuccess: onClose }
-                );
-            }}
-            okText="确认应用新地址"
-            confirmLoading={save.isPending}
-            okButtonProps={{ disabled: locked || changed === 0 }}
-            cancelButtonProps={{ disabled: save.isPending }}
-            closable={!save.isPending}
-            mask={{ closable: !save.isPending }}
-        >
-            <Space orientation="vertical" size="middle" className="w-full">
-                <Alert
-                    type="warning"
-                    showIcon
-                    title="应用后寄存器地址会改变"
-                    description="拖动行首手柄调整顺序，确认前仅预览。应用会断开现有 Modbus 连接，请同步更新 PLC/组态地址。"
-                />
-                <Flex justify="space-between" gap={8} wrap>
-                    <span>
-                        可排序 {original.length} 个点位 · 将改变 {changed} 个点位地址
-                    </span>
-                    <Space>
-                        <Button
-                            disabled={locked || !changed}
-                            onClick={() => {
-                                setDraft(undefined);
-                                setAnnouncement('已恢复原始顺序');
-                            }}
-                        >
-                            恢复原顺序
-                        </Button>
-                        <Button
-                            disabled={save.isPending || !node.status.online || !canConfig}
-                            loading={query.isFetching}
-                            onClick={() => {
-                                setDraft(undefined);
-                                save.reset();
-                                void query.refetch();
-                            }}
-                        >
-                            重新读取
-                        </Button>
-                    </Space>
-                </Flex>
-                <span role="status" className="sr-only">
-                    {announcement}
-                </span>
-                {!node.status.online && (
-                    <Alert type="warning" showIcon title="节点离线，无法应用排序" />
-                )}
-                {(query.error || save.error) && (
-                    <Alert
-                        type="error"
-                        showIcon
-                        title="排序尚未应用"
-                        description={(save.error ?? query.error)?.message}
-                    />
-                )}
-                {query.isPending ? (
-                    <Skeleton active />
-                ) : (
-                    <SortableGroupList
-                        items={rows}
-                        tableHeader={
-                            <tr>
-                                {[
-                                    '排序',
-                                    '点位',
-                                    '寄存器类型',
-                                    '数据类型',
-                                    '当前地址',
-                                    '调整后地址',
-                                    '寄存器个数',
-                                ].map((name) => (
-                                    <th
-                                        key={name}
-                                        scope="col"
-                                        className="whitespace-nowrap border-b border-[var(--ant-color-border-secondary)] px-3 py-2 font-medium"
-                                    >
-                                        {name}
-                                    </th>
-                                ))}
-                            </tr>
-                        }
-                        minItemWidth={1000}
-                        disabled={locked}
-                        empty={
-                            <Empty description="当前没有可排序的有效映射，请先启用网关并下发点位" />
-                        }
-                        onReorder={async (next) => {
-                            setDraft(next);
-                            setAnnouncement(
-                                `预览顺序已调整，共 ${next.filter((point, index) => point.address !== addresses[index]).length} 个点位地址将变化，尚未应用到节点`
-                            );
-                        }}
-                        renderItem={(point, handle, index) => (
-                            <>
-                                <td className="px-3 py-2">{handle}</td>
-                                <th
-                                    scope="row"
-                                    className="sticky left-0 min-w-40 max-w-52 break-all bg-[var(--ant-color-bg-container)] px-3 py-2 font-normal"
-                                >
-                                    <div>{point.name || point.elementId}</div>
-                                    <div className="text-xs text-gray-500">
-                                        {point.deviceName || point.deviceId} · {point.elementId}
-                                    </div>
-                                </th>
-                                <td className="whitespace-nowrap px-3 py-2">
-                                    {gatewayRegisterLayout(point).type}
-                                </td>
-                                <td className="whitespace-nowrap px-3 py-2">
-                                    {gatewayValueTypes[point.valueType] ?? '未知'}
-                                </td>
-                                <td className="px-3 py-2">{`${gatewayRegisterLayout(point).prefix}${gatewayRegisterLayout(point).address}`}</td>
-                                <td className="px-3 py-2">
-                                    <strong>{`${gatewayRegisterLayout(point, addresses[index]).prefix}${gatewayRegisterLayout(point, addresses[index]).address}`}</strong>
-                                </td>
-                                <td className="px-3 py-2">
-                                    {gatewayRegisterLayout(point).quantity}
-                                </td>
-                            </>
-                        )}
-                    />
-                )}
-            </Space>
-        </FormModal>
-    );
-}
+type GatewaySortRow = Edge.ModbusGatewayPoint & { id: string; sortable: boolean };
+const gatewayPointSortable = (point: Edge.ModbusGatewayPoint) =>
+    point.hasMapping && point.state === 'active';
+type GatewayRegisterGroup = 'holding' | 'discrete' | 'unmapped';
+const gatewayRegisterGroup = (point: Edge.ModbusGatewayPoint): GatewayRegisterGroup =>
+    !point.hasMapping || point.state === 'unsupported'
+        ? 'unmapped'
+        : point.registerType === 'DISCRETE_INPUT'
+          ? 'discrete'
+          : 'holding';
+const gatewayRegisterGroups = [
+    { key: 'discrete', label: '1X 离散输入', color: 'blue' },
+    { key: 'holding', label: '4X 保持寄存器', color: 'orange' },
+    { key: 'unmapped', label: '未映射点位', color: 'default' },
+] as const;
 
 function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: boolean }) {
     const query = useModbusGateway(node.id, node.status.online);
     const save = useConfigureModbusGateway(node.id);
+    const reorder = useReorderModbusGateway(node.id);
     const [pointPage, setPointPage] = useState(1);
     const points = useModbusGatewayPoints(
         node.id,
@@ -3696,12 +3541,131 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
         if (pointTotal !== undefined && pointPage > Math.max(1, Math.ceil(pointTotal / 8)))
             setPointPage(Math.max(1, Math.ceil(pointTotal / 8)));
     }, [pointPage, pointTotal]);
+    const [orderPreview, setOrderPreview] = useState<{
+        nodeId: string;
+        page: number;
+        digest: string;
+        rows: GatewaySortRow[];
+    }>();
+    const pageRows = useMemo(
+        () =>
+            [...(points.data?.list ?? [])]
+                .sort((a, b) =>
+                    a.hasMapping !== b.hasMapping
+                        ? a.hasMapping
+                            ? -1
+                            : 1
+                        : a.hasMapping
+                          ? a.address - b.address
+                          : 0
+                )
+                .map((point) => ({
+                    ...point,
+                    id: `${point.deviceId}:${point.elementId}`,
+                    sortable: gatewayPointSortable(point),
+                })),
+        [points.data]
+    );
+    const rows =
+        orderPreview?.nodeId === node.id &&
+        orderPreview.page === pointPage &&
+        orderPreview.digest === points.data?.mappingDigest
+            ? orderPreview.rows
+            : pageRows;
+    const canSort =
+        canConfig &&
+        node.status.online &&
+        query.data?.enabled &&
+        points.data?.orderSupported &&
+        !save.isPending &&
+        !reorder.isPending &&
+        !points.isFetching &&
+        !query.isFetching &&
+        !points.isError &&
+        !query.isError &&
+        !reorder.isError;
+    const registerGroups = useMemo(
+        () =>
+            gatewayRegisterGroups
+                .map((group) => ({
+                    ...group,
+                    rows: rows
+                        .filter((point) => gatewayRegisterGroup(point) === group.key)
+                        .sort((a, b) => a.address - b.address),
+                }))
+                .filter((group) => group.rows.length > 0),
+        [rows]
+    );
+    const columns = useMemo<ColumnsType<GatewaySortRow>>(
+        () =>
+            canConfig
+                ? [
+                      {
+                          title: '排序',
+                          key: 'sort',
+                          width: 52,
+                          fixed: 'left',
+                          render: () => <SortableGroupHandle />,
+                      },
+                      ...modbusGatewayColumns,
+                  ]
+                : modbusGatewayColumns,
+        [canConfig]
+    );
+    async function savePointOrder(group: GatewayRegisterGroup, next: GatewaySortRow[]) {
+        if (!canSort || !points.data) return;
+        const source = pageRows.filter((point) => gatewayRegisterGroup(point) === group);
+        const active = source.filter(gatewayPointSortable);
+        const desired = next.filter(gatewayPointSortable);
+        if (
+            desired.length !== active.length ||
+            desired.some((point) => gatewayRegisterGroup(point) !== group)
+        )
+            return;
+        if (desired.length < 2 || desired.every((point, index) => point.id === active[index]?.id))
+            return;
+        let index = 0;
+        const reorderedGroup = source.map((point) => {
+            if (!gatewayPointSortable(point)) return point;
+            const slot = active[index].address;
+            const target = desired[index++];
+            return {
+                ...target,
+                address: slot,
+                valueAddress: target.registerType === 'DISCRETE_INPUT' ? slot / 10 : slot + 2,
+            };
+        });
+        let groupIndex = 0;
+        const reordered = pageRows.map((point) =>
+            gatewayRegisterGroup(point) === group ? reorderedGroup[groupIndex++] : point
+        );
+        setOrderPreview({
+            nodeId: node.id,
+            page: pointPage,
+            digest: points.data.mappingDigest,
+            rows: reordered,
+        });
+        try {
+            await reorder.mutateAsync({
+                expectedDigest: points.data.mappingDigest,
+                addresses: desired.map((point) => point.address),
+            });
+        } catch (error) {
+            setOrderPreview(undefined);
+            throw error;
+        }
+    }
     async function refreshGateway() {
         const result = await query.refetch();
-        if (!result.error) await points.refetch({ cancelRefetch: false });
+        if (!result.error) {
+            const mapping = await points.refetch({ cancelRefetch: false });
+            if (!mapping.error) {
+                reorder.reset();
+                setOrderPreview(undefined);
+            }
+        }
     }
     const [open, setOpen] = useState(false);
-    const [orderOpen, setOrderOpen] = useState(false);
     const [form] = Form.useForm<Edge.ModbusGateway>();
     const options = (node.interfaces ?? []).map((item) => ({
         value: item.name,
@@ -3713,7 +3677,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             label: `${query.data.interfaceName}（当前配置）`,
         });
     return (
-        <Space orientation="vertical" size="middle" className="w-full">
+        <div className="flex w-full flex-col gap-4">
             <Flex justify="space-between" align="center" gap={12} wrap>
                 <Space>
                     <strong>Modbus TCP 网关</strong>
@@ -3725,30 +3689,8 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     </Tag>
                 </Space>
                 <Space>
-                    {canConfig && (
-                        <Button
-                            disabled={
-                                !node.status.online ||
-                                !query.data?.enabled ||
-                                !points.data?.orderSupported ||
-                                save.isPending ||
-                                query.isFetching ||
-                                points.isFetching ||
-                                query.isError ||
-                                points.isError
-                            }
-                            title={
-                                points.data?.orderSupported
-                                    ? '拖拽调整点位寄存器位置，预览后确认应用'
-                                    : '请升级支持拖拽排序的节点固件'
-                            }
-                            onClick={() => setOrderOpen(true)}
-                        >
-                            拖拽排序
-                        </Button>
-                    )}
                     <Button
-                        disabled={!node.status.online || save.isPending}
+                        disabled={!node.status.online || save.isPending || reorder.isPending}
                         loading={query.isFetching}
                         onClick={() => void refreshGateway()}
                     >
@@ -3761,7 +3703,8 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                                 !node.status.online ||
                                 !query.data ||
                                 query.isFetching ||
-                                query.isError
+                                query.isError ||
+                                reorder.isPending
                             }
                             onClick={() => {
                                 if (query.data) {
@@ -3811,7 +3754,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             <Alert
                 type="info"
                 title="按采集配置自动映射寄存器"
-                description="物理采集测点和设备 IO 自动生成地址；已有地址在增删测点后保持稳定。每点包含值、质量和采样时间。网关配置作用于整台节点，所有已接入平台共用。"
+                description="物理采集测点和设备 IO 自动生成地址；已有地址在增删测点后保持稳定。每点包含值、质量和采样时间。网关配置作用于整台节点，所有已接入平台共用。寄存器按类型分组，行首手柄可随时拖拽当前页同组点位，松开后立即保存新地址，请同步更新 PLC/组态。"
                 showIcon
             />
             <Flex justify="space-between" align="center" wrap gap={8}>
@@ -3834,41 +3777,74 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     showIcon
                 />
             )}
-            <Table<Edge.ModbusGatewayPoint>
-                rowKey={(point) => `${point.deviceId}:${point.elementId}`}
-                size="small"
-                loading={points.isFetching}
-                dataSource={points.data?.list ?? []}
-                columns={modbusGatewayColumns}
-                scroll={{ x: 2550, y: 360 }}
-                pagination={{
-                    current: pointPage,
-                    pageSize: 8,
-                    total: points.data?.total ?? 0,
-                    showSizeChanger: false,
-                    onChange: setPointPage,
-                    showTotal: (total) => `共 ${total} 个点位`,
-                }}
-                locale={{
-                    emptyText:
+            {reorder.error && (
+                <Alert
+                    type="error"
+                    showIcon
+                    title="排序结果待确认"
+                    description={`${reorder.error.message}；请读取当前配置确认映射后重试。`}
+                />
+            )}
+            {points.isPending && node.status.online && query.isSuccess ? (
+                <Skeleton active />
+            ) : registerGroups.length === 0 ? (
+                <Empty
+                    description={
                         node.status.online && query.isSuccess
                             ? '节点尚未收到当前平台的点位配置'
-                            : '读取节点后查看映射表',
-                }}
-            />
+                            : '读取节点后查看映射表'
+                    }
+                />
+            ) : (
+                registerGroups.map((group) => (
+                    <section key={group.key} aria-label={group.label}>
+                        <Flex align="center" gap={8} className="mb-2">
+                            <Tag color={group.color}>{group.label}</Tag>
+                            <span>当前页 {group.rows.length} 个点位</span>
+                        </Flex>
+                        <SortableGroupList<GatewaySortRow>
+                            items={group.rows}
+                            disabled={
+                                !canSort ||
+                                group.key === 'unmapped' ||
+                                group.rows.filter(gatewayPointSortable).length < 2
+                            }
+                            onReorder={(next) => savePointOrder(group.key, next)}
+                            table={{
+                                size: 'small',
+                                loading: points.isFetching || reorder.isPending,
+                                columns,
+                                scroll: { x: canConfig ? 2452 : 2400, y: 360 },
+                                pagination: false,
+                            }}
+                        />
+                    </section>
+                ))
+            )}
+            <Flex
+                justify="end"
+                className="sticky bottom-0 z-10 bg-[var(--ant-color-bg-container,white)] py-2"
+            >
+                <Pagination
+                    current={pointPage}
+                    pageSize={8}
+                    total={points.data?.total ?? 0}
+                    disabled={reorder.isPending}
+                    showSizeChanger={false}
+                    onChange={(page) => {
+                        setPointPage(page);
+                        setOrderPreview(undefined);
+                        reorder.reset();
+                    }}
+                    showTotal={(total) => `共 ${total} 个点位`}
+                />
+            </Flex>
             <span>
                 4X 数值区按数据类型占 1、2 或 4 个寄存器；Bool 使用 1X 离散输入，个数按位计算。
                 每点另预留类型、质量和时间，共 10 字，未使用的数值空间不计入个数。旧固件仍按实际的
                 64 位映射展示。 3X/04 保留旧版 64 位读取格式用于迁移。请按表中类型、地址和个数配置
                 PLC，并检查质量与采样时间。
             </span>
-            {orderOpen && (
-                <ModbusGatewayOrderModal
-                    node={node}
-                    canConfig={canConfig}
-                    onClose={() => setOrderOpen(false)}
-                />
-            )}
             <FormModal
                 open={open}
                 title="Modbus 网关配置"
@@ -3936,6 +3912,6 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     />
                 </Form>
             </FormModal>
-        </Space>
+        </div>
     );
 }

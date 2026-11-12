@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
 import { configureModbusGateway, getModbusGateway, getModbusGatewayPoints, reorderModbusGateway } from '../web/pages/edge_node/edge_node.api';
-import { loadModbusGatewayOrder } from '../web/pages/edge_node/edge_node.service';
 import { modbusGatewaySchema } from '../web/pages/edge_node/edge_node.schema';
 
 const originalFetch = globalThis.fetch;
@@ -67,24 +66,6 @@ test('confirmed drag order posts expected snapshot and rejects invalid addresses
     expect(calls).toHaveLength(1);
     globalThis.fetch = (async () => Response.json({code:17020,message:'映射已变化'}, {status:502})) as typeof fetch;
     await expect(reorderModbusGateway(id, order)).rejects.toThrow('映射已变化');
-});
-
-test('drag preview loads complete stable pages and excludes unsupported and disabled points', async () => {
-    const rows = Array.from({length: 10}, (_, i) => ({deviceId:id,elementId:`p${i}`,name:`点${i}`,unit:'',deviceName:'PLC',sourceProtocol:'Modbus',sourceType:'UINT64',hasMapping:true,state:i===2?'unsupported':i===3?'disabled':'active',address:(9-i)*10,words:10,valueType:4,quality:1,observedAtMs:1000,value:'42',byteOrder:'',writable:false,sourceAddress:''}));
-    let calls = 0;
-    let changed = false;
-    globalThis.fetch = (async (input) => {
-        calls++;
-        const page = Number(new URL(String(input), 'http://localhost').searchParams.get('page'));
-        return Response.json({list:rows.slice((page-1)*8,page*8),total:10,page,pageSize:8,mappingDigest:(changed && page===2?'b':'a').repeat(64),orderSupported:true});
-    }) as typeof fetch;
-    const result = await loadModbusGatewayOrder(id);
-    expect(calls).toBe(2);
-    expect(result.points.map((p) => p.address)).toEqual([0,10,20,30,40,50,80,90]);
-    changed = true;
-    await expect(loadModbusGatewayOrder(id)).rejects.toThrow('映射发生变化');
-    const controller = new AbortController(); controller.abort();
-    await expect(loadModbusGatewayOrder(id, controller.signal)).rejects.toThrow();
 });
 
 test('native mappings carry the actual register area, value address and 1/2/4 word width', async () => {
