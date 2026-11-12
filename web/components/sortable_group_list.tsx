@@ -15,7 +15,12 @@ import {
     useSensor,
     useSensors,
 } from '@dnd-kit/core';
-import { arrayMove, SortableContext, useSortable } from '@dnd-kit/sortable';
+import {
+    arrayMove,
+    SortableContext,
+    useSortable,
+    verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { App, Button, Empty, Flex, Space, Tag } from 'antd';
 import type { ReactNode } from 'react';
@@ -51,6 +56,7 @@ interface SortableGroupListProps<T extends SortableItem> {
 }
 
 const groupName = (item: SortableItem) => item.group?.trim() ?? '';
+const preserveItemSlots = () => null;
 
 interface DragHandleProps {
     attributes: DraggableAttributes;
@@ -90,7 +96,11 @@ function SortableItemFrame<T extends SortableItem>({
     renderItem: SortableGroupListProps<T>['renderItem'];
     tableRow: boolean;
 }) {
-    const handle = useSortable({ id: item.id, disabled });
+    const handle = useSortable({
+        id: item.id,
+        disabled,
+        transition: tableRow ? { duration: 180, easing: 'ease' } : undefined,
+    });
     const Element = tableRow ? 'tr' : 'div';
     return (
         <Element
@@ -98,15 +108,23 @@ function SortableItemFrame<T extends SortableItem>({
             data-point-id={item.id}
             className={
                 tableRow
-                    ? 'border-b border-[var(--ant-color-border-secondary)] focus-within:bg-[var(--ant-color-fill-quaternary)]'
+                    ? 'border-b border-[var(--ant-color-border-secondary)] focus-within:bg-[var(--ant-color-fill-quaternary)] motion-reduce:transition-none!'
                     : 'h-full min-w-0'
             }
             style={{
-                transform: CSS.Translate.toString(handle.transform),
+                transform: CSS.Translate.toString(
+                    tableRow && handle.transform ? { ...handle.transform, x: 0 } : handle.transform
+                ),
                 transition: handle.transition,
                 position: 'relative',
                 zIndex: handle.isDragging ? 2 : undefined,
-                opacity: handle.isDragging ? 0.75 : undefined,
+                opacity: handle.isDragging && !tableRow ? 0.75 : undefined,
+                background:
+                    tableRow && handle.isDragging
+                        ? 'var(--ant-color-bg-container, white)'
+                        : undefined,
+                boxShadow:
+                    tableRow && handle.isDragging ? '0 4px 12px rgb(0 0 0 / 12%)' : undefined,
             }}
         >
             {renderItem(
@@ -243,6 +261,7 @@ export function SortableGroupList<T extends SortableItem>({
 
     const isGroupId = (id: UniqueIdentifier) => typeof id === 'number';
     const collisionDetection: CollisionDetection = (args) => {
+        if (tableHeader && !grouped) return closestCenter(args);
         const draggingGroup = isGroupId(args.active.id);
         const droppableContainers = draggingGroup
             ? args.droppableContainers.filter((container) => isGroupId(container.id))
@@ -370,7 +389,7 @@ export function SortableGroupList<T extends SortableItem>({
                     ...(grouped ? layout.sections.map((section) => section.id) : []),
                     ...layout.ordered.map((item) => item.id),
                 ]}
-                strategy={() => null}
+                strategy={tableHeader && !grouped ? verticalListSortingStrategy : preserveItemSlots}
             >
                 {grouped ? (
                     <div className="flex flex-col gap-6" data-sortable-cards>

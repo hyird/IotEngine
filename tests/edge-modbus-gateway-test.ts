@@ -86,3 +86,23 @@ test('drag preview loads complete stable pages and excludes unsupported and disa
     const controller = new AbortController(); controller.abort();
     await expect(loadModbusGatewayOrder(id, controller.signal)).rejects.toThrow();
 });
+
+test('native mappings carry the actual register area, value address and 1/2/4 word width', async () => {
+    const base = {deviceId:id,elementId:'point',name:'点',unit:'',deviceName:'PLC',sourceProtocol:'Modbus',sourceType:'',hasMapping:true,state:'active',address:0,words:10,valueType:6,quality:1,observedAtMs:1000,value:'123',byteOrder:'',writable:false,sourceAddress:'',registerType:'HOLDING_REGISTER',valueAddress:2,valueWords:1};
+    const list = [
+        base,
+        {...base, elementId:'float', address:10, valueType:10, valueAddress:12, valueWords:2},
+        {...base, elementId:'long', address:20, valueType:3, valueAddress:22, valueWords:4},
+        {...base, elementId:'bool', address:30, valueType:2, registerType:'DISCRETE_INPUT', valueAddress:3, valueWords:1},
+    ];
+    let response = {list,total:4,page:1,pageSize:8};
+    globalThis.fetch = (async () => Response.json(response)) as typeof fetch;
+    const page = await getModbusGatewayPoints(id,1);
+    expect(page.list.map(p=>[p.valueType,p.registerType,p.valueAddress,p.valueWords])).toEqual([
+        [6,'HOLDING_REGISTER',2,1], [10,'HOLDING_REGISTER',12,2], [3,'HOLDING_REGISTER',22,4], [2,'DISCRETE_INPUT',3,1],
+    ]);
+    response = {...response,list:[{...base,valueWords:4}]};
+    await expect(getModbusGatewayPoints(id,1)).rejects.toThrow('占用数量不一致');
+    response = {...response,list:[{...base,registerType:'DISCRETE_INPUT'}]};
+    await expect(getModbusGatewayPoints(id,1)).rejects.toThrow('占用数量不一致');
+});

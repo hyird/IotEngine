@@ -386,6 +386,9 @@ export const modbusGatewayPointSchema = z
         byteOrder: z.string(),
         writable: z.boolean(),
         sourceAddress: z.string(),
+        registerType: z.enum(['', 'DISCRETE_INPUT', 'HOLDING_REGISTER']).default(''),
+        valueAddress: z.number().int().min(0).max(65535).default(0),
+        valueWords: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(4)]).default(0),
     })
     .refine(
         (point) =>
@@ -394,7 +397,27 @@ export const modbusGatewayPointSchema = z
                 point.address % 10 === 0 &&
                 point.address + point.words <= 65536),
         '寄存器映射范围无效'
-    );
+    )
+    .refine((point) => {
+        if (!point.hasMapping || !point.registerType) return true;
+        const quantity: Record<number, number> = {
+            2: 1,
+            3: 4,
+            4: 4,
+            5: 4,
+            6: 1,
+            7: 1,
+            8: 2,
+            9: 2,
+            10: 2,
+        };
+        return (
+            point.valueWords === (quantity[point.valueType] ?? 0) &&
+            point.registerType ===
+                (point.valueType === 2 ? 'DISCRETE_INPUT' : 'HOLDING_REGISTER') &&
+            point.valueAddress === (point.valueType === 2 ? point.address / 10 : point.address + 2)
+        );
+    }, '数据类型、寄存器区和占用数量不一致');
 export const modbusGatewayPointsSchema = z.object({
     list: z.array(modbusGatewayPointSchema).max(8),
     total: z.number().int().nonnegative(),

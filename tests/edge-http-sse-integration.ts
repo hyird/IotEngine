@@ -219,7 +219,7 @@ try {
                 const offset = Number(request.get(3) ?? 0n), limit = Number(request.get(5) ?? 0n);
                 if (request.get(4) === 1n) {
                     for (let index=offset;index<Math.min(9,offset+limit);index++) {
-                        const point = Buffer.concat([field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),field(8,1),field(9,'active'),field(10,gatewayAddresses[index]),field(11,10),field(12,4),field(13,1),field(14,1789516800000),field(15,'18446744073709551615'),field(16,'ABCD'),field(18,`holding:${index}`)]);
+                        const point = Buffer.concat([field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),field(8,1),field(9,'active'),field(10,gatewayAddresses[index]),field(11,10),field(12,index===0?6:index===2?10:index===3?2:4),field(13,1),field(14,1789516800000),field(15,index===0?'123':index===2?'1.5':index===3?'true':'18446744073709551615'),field(16,'ABCD'),field(18,`holding:${index}`),field(19,index===3?'DISCRETE_INPUT':'HOLDING_REGISTER'),field(20,index===3?gatewayAddresses[index]/10:gatewayAddresses[index]+2),field(21,index===0||index===3?1:index===2?2:4)]);
                         pointFields.push(field(5,point));
                     }
                     pointFields.push(field(6,9),field(7,offset));
@@ -240,6 +240,8 @@ try {
     await request('GET', gatewayPath+'/points?pageSize=9', undefined, 10001);
     const mappingPage = await request('GET', gatewayPath+'/points?page=1&pageSize=8');
     assert.equal(mappingPage.total,9); assert.equal(mappingPage.list.length,8);
+    assert.equal(mappingPage.list[0].valueWords,1); assert.equal(mappingPage.list[0].valueAddress,2);
+    assert.equal(mappingPage.list[2].valueWords,2); assert.equal(mappingPage.list[3].registerType,'DISCRETE_INPUT');
     assert.equal(mappingPage.list[1].address,10); assert.equal(mappingPage.list[1].value,'18446744073709551615');
     const mappingTail = await request('GET', gatewayPath+'/points?page=2&pageSize=8');
     assert.equal(mappingTail.list.length,1); assert.equal(mappingTail.list[0].address,80);

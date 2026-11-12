@@ -1975,6 +1975,9 @@ class EdgeService {
             row.template set<"byteOrder">(point.byte_order());
             row.template set<"writable">(point.writable());
             row.template set<"sourceAddress">(point.source_address());
+            row.template set<"registerType">(point.register_type());
+            row.template set<"valueAddress">(static_cast<std::int64_t>(point.value_address()));
+            row.template set<"valueWords">(static_cast<std::int64_t>(point.value_words()));
             row.template set<"address">(static_cast<std::int64_t>(point.address()));
             row.template set<"words">(static_cast<std::int64_t>(point.words()));
             row.template set<"valueType">(static_cast<std::int64_t>(point.value_type()));

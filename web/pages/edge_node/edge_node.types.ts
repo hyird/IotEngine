@@ -18,6 +18,9 @@ export namespace Edge {
         byteOrder: string;
         writable: boolean;
         sourceAddress: string;
+        registerType?: string;
+        valueAddress?: number;
+        valueWords?: number;
     }
     export interface ModbusGatewayPoints {
         list: ModbusGatewayPoint[];

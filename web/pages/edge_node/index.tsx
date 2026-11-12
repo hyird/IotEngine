@@ -3357,7 +3357,26 @@ const gatewayValueTypes: Record<number, string> = {
     3: 'Int64',
     4: 'UInt64',
     5: 'Double',
+    6: 'Int16',
+    7: 'UInt16',
+    8: 'Int32',
+    9: 'UInt32',
+    10: 'Float32',
 };
+function gatewayRegisterLayout(point: Edge.ModbusGatewayPoint, slotAddress = point.address) {
+    const discrete = point.registerType === 'DISCRETE_INPUT';
+    return {
+        type: discrete ? '1X - 离散输入' : '4X - 保持寄存器',
+        prefix: discrete ? '1X' : '4X',
+        address:
+            slotAddress === point.address && point.registerType
+                ? (point.valueAddress ?? (discrete ? slotAddress / 10 : slotAddress + 2))
+                : discrete
+                  ? slotAddress / 10
+                  : slotAddress + 2,
+        quantity: point.registerType ? (point.valueWords ?? 0) : 4,
+    };
+}
 const gatewayMappingStates: Record<string, string> = {
     active: '已映射',
     disabled: '点位已停用',
@@ -3411,6 +3430,14 @@ const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
         ),
     },
     {
+        title: '寄存器类型',
+        width: 150,
+        render: (_, point) =>
+            point.hasMapping && point.state !== 'unsupported'
+                ? gatewayRegisterLayout(point).type
+                : '-',
+    },
+    {
         title: '数据类型',
         dataIndex: 'valueType',
         width: 110,
@@ -3423,12 +3450,17 @@ const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
         title: '地址',
         width: 100,
         render: (_, point) =>
-            point.hasMapping && point.state !== 'unsupported' ? `4X${point.address + 2}` : '-',
+            point.hasMapping && point.state !== 'unsupported'
+                ? `${gatewayRegisterLayout(point).prefix}${gatewayRegisterLayout(point).address}`
+                : '-',
     },
     {
         title: '寄存器个数',
         width: 110,
-        render: (_, point) => (point.hasMapping && point.state !== 'unsupported' ? 4 : '-'),
+        render: (_, point) =>
+            point.hasMapping && point.state !== 'unsupported'
+                ? gatewayRegisterLayout(point).quantity
+                : '-',
     },
     { title: '缓存值', dataIndex: 'value', width: 190, render: (value) => value || '-' },
     { title: '单位', dataIndex: 'unit', width: 90, render: (value) => value || '-' },
@@ -3453,18 +3485,18 @@ const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
     {
         title: '质量地址',
         width: 100,
-        render: (_, point) => (point.hasMapping ? point.address + 1 : '-'),
+        render: (_, point) => (point.hasMapping ? `4X${point.address + 1}` : '-'),
     },
     {
         title: '时间地址',
         width: 100,
-        render: (_, point) => (point.hasMapping ? point.address + 6 : '-'),
+        render: (_, point) => (point.hasMapping ? `4X${point.address + 6}` : '-'),
     },
     {
         title: '整点预留区间',
         width: 140,
         render: (_, point) =>
-            point.hasMapping ? `${point.address}–${point.address + point.words - 1}` : '-',
+            point.hasMapping ? `4X${point.address}–${point.address + point.words - 1}` : '-',
     },
     { title: '源协议', dataIndex: 'sourceProtocol', width: 100 },
     { title: '源地址 / 通道', dataIndex: 'sourceAddress', width: 180 },
@@ -3588,6 +3620,7 @@ function ModbusGatewayOrderModal({
                                 {[
                                     '排序',
                                     '点位',
+                                    '寄存器类型',
                                     '数据类型',
                                     '当前地址',
                                     '调整后地址',
@@ -3619,21 +3652,26 @@ function ModbusGatewayOrderModal({
                                 <td className="px-3 py-2">{handle}</td>
                                 <th
                                     scope="row"
-                                    className="sticky left-0 max-w-52 break-all bg-[var(--ant-color-bg-container)] px-3 py-2 font-normal"
+                                    className="sticky left-0 min-w-40 max-w-52 break-all bg-[var(--ant-color-bg-container)] px-3 py-2 font-normal"
                                 >
                                     <div>{point.name || point.elementId}</div>
                                     <div className="text-xs text-gray-500">
                                         {point.deviceName || point.deviceId} · {point.elementId}
                                     </div>
                                 </th>
-                                <td className="px-3 py-2">
+                                <td className="whitespace-nowrap px-3 py-2">
+                                    {gatewayRegisterLayout(point).type}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2">
                                     {gatewayValueTypes[point.valueType] ?? '未知'}
                                 </td>
-                                <td className="px-3 py-2">4X{point.address + 2}</td>
+                                <td className="px-3 py-2">{`${gatewayRegisterLayout(point).prefix}${gatewayRegisterLayout(point).address}`}</td>
                                 <td className="px-3 py-2">
-                                    <strong>{`4X${addresses[index] + 2}`}</strong>
+                                    <strong>{`${gatewayRegisterLayout(point, addresses[index]).prefix}${gatewayRegisterLayout(point, addresses[index]).address}`}</strong>
                                 </td>
-                                <td className="px-3 py-2">4</td>
+                                <td className="px-3 py-2">
+                                    {gatewayRegisterLayout(point).quantity}
+                                </td>
                             </>
                         )}
                     />
@@ -3679,7 +3717,12 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             <Flex justify="space-between" align="center" gap={12} wrap>
                 <Space>
                     <strong>Modbus TCP 网关</strong>
-                    <Tag>只读 · Unit ID 1 · 功能码 03/04</Tag>
+                    <Tag>
+                        只读 · Unit ID 1 ·{' '}
+                        {points.data?.list.some((point) => point.registerType)
+                            ? '数值 03 / Bool 02'
+                            : '功能码 03/04'}
+                    </Tag>
                 </Space>
                 <Space>
                     {canConfig && (
@@ -3777,7 +3820,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     {!node.status.online || query.isError || points.isError ? ' · 上次读取' : ''}
                 </strong>
                 <span>
-                    地址按协议页标注 4X · 零基地址 · 高字在前
+                    1X 按位 · 4X 按字 · 零基地址 · 高字在前
                     {points.dataUpdatedAt > 0
                         ? ` · 读取于 ${formatDateTime(points.dataUpdatedAt)}`
                         : ''}
@@ -3797,7 +3840,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 loading={points.isFetching}
                 dataSource={points.data?.list ?? []}
                 columns={modbusGatewayColumns}
-                scroll={{ x: 2400, y: 360 }}
+                scroll={{ x: 2550, y: 360 }}
                 pagination={{
                     current: pointPage,
                     pageSize: 8,
@@ -3814,9 +3857,10 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 }}
             />
             <span>
-                地址是数值的起始地址，寄存器个数仅计算数值区；当前网关统一以 64 位存储，数值占 4
-                个寄存器。4X 使用功能码 03，3X/04 可读取相同地址。每点另预留类型、质量和时间，共 10
-                字。缓存值仅供本次读取参考，请检查质量与采样时间。源允许写入仅描述原设备协议，网关本身只读。
+                4X 数值区按数据类型占 1、2 或 4 个寄存器；Bool 使用 1X 离散输入，个数按位计算。
+                每点另预留类型、质量和时间，共 10 字，未使用的数值空间不计入个数。旧固件仍按实际的
+                64 位映射展示。 3X/04 保留旧版 64 位读取格式用于迁移。请按表中类型、地址和个数配置
+                PLC，并检查质量与采样时间。
             </span>
             {orderOpen && (
                 <ModbusGatewayOrderModal
