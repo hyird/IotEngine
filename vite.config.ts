@@ -41,7 +41,7 @@ export default defineConfig(({ mode }) => {
             },
             tailwindcss(),
             react(),
-            cssInjectedByJs(),
+            cssInjectedByJs({ relativeCSSInjection: true }),
         ],
         resolve: {
             alias: {
@@ -74,11 +74,10 @@ export default defineConfig(({ mode }) => {
         build: {
             outDir: '../build/web',
             emptyOutDir: true,
+            cssCodeSplit: true,
             chunkSizeWarningLimit: 9999,
             rollupOptions: {
                 output: {
-                    // Design intent: ship a single JS bundle (no code splitting).
-                    codeSplitting: false,
                     hashCharacters: 'hex',
                     entryFileNames: '[hash].js',
                     chunkFileNames: '[hash].js',

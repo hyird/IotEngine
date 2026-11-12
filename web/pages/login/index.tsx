@@ -8,7 +8,7 @@ import {
 import { Button, Form, Input, theme } from 'antd';
 import { useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { APP_NAME, getAppTitle } from '@/config/app';
+import { APP_NAME } from '@/config/app';
 import { DEFAULT_MANAGEMENT_PATH } from '@/routes/navigation';
 import { useAuthStore } from '@/store/auth_store';
 import { validateForm } from '@/utils/validation';
@@ -24,7 +24,6 @@ interface LocationState {
         pathname: string;
     };
 }
-const pageTitle = getAppTitle('登录系统');
 function LoginPage() {
     const [form] = Form.useForm<Auth.LoginRequest>();
     const navigate = useNavigate();
@@ -39,13 +38,6 @@ function LoginPage() {
             navigate(from, { replace: true });
         }
     }, [token, mutation.isPending, location.state, navigate]);
-    useEffect(() => {
-        const previousTitle = document.title;
-        document.title = pageTitle;
-        return () => {
-            document.title = previousTitle;
-        };
-    }, []);
     const onFinish = (values: Auth.LoginRequest) => {
         if (mutation.isPending) return;
         const validated = validateForm(form, loginSchema, values);
@@ -222,18 +214,17 @@ function LoginPage() {
                             </p>
                         </div>
 
-                        <Form<Auth.LoginRequest>
-                            form={form}
-                            layout="vertical"
-                            onFinish={onFinish}
-                            autoComplete="off"
-                        >
+                        <Form<Auth.LoginRequest> form={form} layout="vertical" onFinish={onFinish}>
                             <Form.Item label="用户名" name="username">
                                 <Input
                                     size="large"
                                     prefix={<UserOutlined />}
                                     placeholder="请输入用户名"
-                                    autoComplete="off"
+                                    autoComplete="username"
+                                    autoCapitalize="none"
+                                    autoCorrect="off"
+                                    spellCheck={false}
+                                    required
                                     name="login-username"
                                 />
                             </Form.Item>
@@ -242,7 +233,8 @@ function LoginPage() {
                                     size="large"
                                     prefix={<LockOutlined />}
                                     placeholder="请输入密码"
-                                    autoComplete="new-password"
+                                    autoComplete="current-password"
+                                    required
                                     name="login-password"
                                 />
                             </Form.Item>

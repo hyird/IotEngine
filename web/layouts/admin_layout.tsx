@@ -69,6 +69,7 @@ export interface AdminLayoutProps {
 
 export default function AdminLayout({ user, userLoading, features, onLogout }: AdminLayoutProps) {
     const [collapsed, setCollapsed] = useState(false);
+    const [breadcrumbOpen, setBreadcrumbOpen] = useState(false);
     const navigate = useNavigate();
     const location = useLocation();
     const { has } = usePermissions();
@@ -93,24 +94,33 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                   title:
                       siblingRoutes.length > 1 ? (
                           <Dropdown
-                              trigger={['hover']}
+                              trigger={['click']}
+                              open={breadcrumbOpen}
+                              onOpenChange={setBreadcrumbOpen}
+                              autoFocus
                               menu={{
                                   items: siblingRoutes.map((route) => ({
                                       key: route.path,
                                       label: route.title,
                                       disabled: route.path === location.pathname,
-                                      onClick: () => navigate(route.path),
+                                      onClick: () => {
+                                          setBreadcrumbOpen(false);
+                                          navigate(route.path);
+                                      },
                                   })),
                               }}
                           >
-                              <span
-                                  className="inline-flex cursor-pointer items-center gap-1 hover:opacity-75"
+                              <button
+                                  type="button"
+                                  aria-haspopup="menu"
+                                  aria-expanded={breadcrumbOpen}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded hover:opacity-75 focus-visible:outline-2 focus-visible:outline-offset-2"
                                   style={{ color: token.colorTextSecondary }}
                               >
                                   {navigationIcons[currentBreadcrumbGroup.icon]}
                                   {currentBreadcrumbGroup.title}
                                   <DownOutlined className="text-[10px]" />
-                              </span>
+                              </button>
                           </Dropdown>
                       ) : (
                           <span className="inline-flex items-center gap-1">

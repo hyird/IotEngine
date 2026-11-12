@@ -26,5 +26,8 @@ export function validateForm<T>(form: FormInstance, schema: ZodType<T>, values: 
         }))
     );
 
+    const firstError = errors.keys().next().value;
+    if (firstError) form.scrollToField(firstError, { focus: true, block: 'nearest' });
+
     return null;
 }

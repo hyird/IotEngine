@@ -6,9 +6,11 @@ import {
     Button,
     Divider,
     Form,
+    Grid,
     Input,
     InputNumber,
     Modal,
+    Pagination,
     Result,
     Select,
     Skeleton,
@@ -17,8 +19,8 @@ import {
     Table,
     Tag,
 } from 'antd';
-import type { ColumnsType, TablePaginationConfig } from 'antd/es/table';
-import { useEffect, useMemo, useState } from 'react';
+import type { ColumnsType } from 'antd/es/table';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
@@ -1177,6 +1179,7 @@ function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () => void
                             setRulePagination((prev) => ({ ...prev, page: 1 }));
                         }}
                         options={SEVERITY_OPTIONS}
+                        aria-label="告警级别"
                         className="w-[120px]"
                     />
                 </Space>
@@ -1325,6 +1328,19 @@ const AlertPage = () => {
     const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
     const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
     const [configModalOpen, setConfigModalOpen] = useState(false);
+    const compactPagination = !(Grid.useBreakpoint().sm ?? true);
+    const [tableBodyHeight, setTableBodyHeight] = useState(0);
+    const observeTableArea = useCallback((element: HTMLDivElement | null) => {
+        if (!element) return;
+        const header = element.querySelector<HTMLElement>('.ant-table-header');
+        const measure = () =>
+            setTableBodyHeight(Math.max(0, element.clientHeight - (header?.offsetHeight ?? 0)));
+        const observer = new ResizeObserver(measure);
+        observer.observe(element);
+        if (header) observer.observe(header);
+        measure();
+        return () => observer.disconnect();
+    }, []);
     const { modal } = App.useApp();
     const recordParams = {
         page: pagination.page,
@@ -1377,12 +1393,6 @@ const AlertPage = () => {
                 }),
         });
     };
-    const handleTableChange = (paginationConfig: TablePaginationConfig) => {
-        setPagination({
-            page: paginationConfig.current || 1,
-            pageSize: paginationConfig.pageSize || 20,
-        });
-    };
     const recordColumns: ColumnsType<Alert.RecordItem> = [
         { title: '设备', dataIndex: 'device_name', ellipsis: true, width: 120 },
         {
@@ -1428,103 +1438,127 @@ const AlertPage = () => {
         },
     ];
     return (
-        <PageContainer>
-            <LiveQueryError
-                error={recordsError ?? statsError ?? recordsConnectionError ?? statsConnectionError}
-                retry={
-                    recordsError || statsError
-                        ? () => Promise.all([retryRecords(), retryStats()])
-                        : recordsConnectionError
-                          ? retryRecords
-                          : retryStats
-                }
-            />
-            {/* 概要统计 + 管理入口 */}
-            <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
-                {statsLoading ? (
-                    <Skeleton.Input active size="small" style={{ width: 500 }} />
-                ) : (
-                    <Space size="middle" wrap>
-                        <span className="font-medium">
-                            活跃告警
-                            <span className="text-lg font-semibold ml-1">{stats?.total ?? 0}</span>
-                        </span>
-                        <Tag color="red">严重 {stats?.critical ?? 0}</Tag>
-                        <Tag color="orange">警告 {stats?.warning ?? 0}</Tag>
-                        <Tag color="blue">信息 {stats?.info ?? 0}</Tag>
-                        <Tag color="cyan">已确认 {stats?.acknowledged ?? 0}</Tag>
-                        <Tag color="green">今日恢复 {stats?.today_resolved ?? 0}</Tag>
-                        <Tag>今日新增 {stats?.today_new ?? 0}</Tag>
-                        <Tag>涉及设备 {stats?.affected_devices ?? 0}</Tag>
-                    </Space>
-                )}
-                <Button onClick={() => setConfigModalOpen(true)}>规则配置</Button>
-            </div>
-
-            {/* 记录筛选 + 操作 */}
-            <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
-                <Space wrap>
-                    <Select
-                        value={severity}
-                        onChange={(v) => {
-                            setSeverity(v);
-                            setPagination((prev) => ({ ...prev, page: 1 }));
-                        }}
-                        options={SEVERITY_OPTIONS}
-                        className="w-[120px]"
+        <PageContainer
+            header={
+                <>
+                    <LiveQueryError
+                        error={
+                            recordsError ??
+                            statsError ??
+                            recordsConnectionError ??
+                            statsConnectionError
+                        }
+                        retry={
+                            recordsError || statsError
+                                ? () => Promise.all([retryRecords(), retryStats()])
+                                : recordsConnectionError
+                                  ? retryRecords
+                                  : retryStats
+                        }
                     />
-                    <Select
-                        value={status}
-                        onChange={(v) => {
-                            setStatus(v);
-                            setPagination((prev) => ({ ...prev, page: 1 }));
-                        }}
-                        options={STATUS_OPTIONS}
-                        className="w-[120px]"
-                    />
-                </Space>
-                <Space>
-                    {canAck && selectedRowKeys.length > 0 && (
-                        <Button
-                            type="primary"
-                            onClick={onBatchAcknowledge}
-                            loading={batchAckMutation.isPending}
-                        >
-                            批量确认 ({selectedRowKeys.length})
-                        </Button>
-                    )}
-                </Space>
-            </div>
+                    {/* 概要统计 + 管理入口 */}
+                    <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
+                        {statsLoading ? (
+                            <Skeleton.Input
+                                active
+                                size="small"
+                                style={{ width: 'min(500px, 100%)' }}
+                            />
+                        ) : (
+                            <Space size="middle" wrap>
+                                <span className="font-medium">
+                                    活跃告警
+                                    <span className="text-lg font-semibold ml-1">
+                                        {stats?.total ?? 0}
+                                    </span>
+                                </span>
+                                <Tag color="red">严重 {stats?.critical ?? 0}</Tag>
+                                <Tag color="orange">警告 {stats?.warning ?? 0}</Tag>
+                                <Tag color="blue">信息 {stats?.info ?? 0}</Tag>
+                                <Tag color="cyan">已确认 {stats?.acknowledged ?? 0}</Tag>
+                                <Tag color="green">今日恢复 {stats?.today_resolved ?? 0}</Tag>
+                                <Tag>今日新增 {stats?.today_new ?? 0}</Tag>
+                                <Tag>涉及设备 {stats?.affected_devices ?? 0}</Tag>
+                            </Space>
+                        )}
+                        <Button onClick={() => setConfigModalOpen(true)}>规则配置</Button>
+                    </div>
 
-            {/* 告警记录表 */}
-            <Table<Alert.RecordItem>
-                rowKey="id"
-                columns={recordColumns}
-                dataSource={recordPage?.list || []}
-                loading={isLoading}
-                rowSelection={
-                    canAck
-                        ? {
-                              selectedRowKeys,
-                              onChange: (keys) => setSelectedRowKeys(keys as string[]),
-                              getCheckboxProps: (record) => ({
-                                  disabled: record.status !== 'active',
-                              }),
-                          }
-                        : undefined
-                }
-                pagination={{
-                    current: pagination.page,
-                    pageSize: pagination.pageSize,
-                    total: recordPage?.total || 0,
-                    showSizeChanger: true,
-                    showTotal: (total, range) => `${range[0]}-${range[1]} / 共 ${total} 条`,
-                }}
-                onChange={handleTableChange}
-                size="middle"
-                scroll={{ x: 'max-content' }}
-                sticky
-            />
+                    {/* 记录筛选 + 操作 */}
+                    <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
+                        <Space wrap>
+                            <Select
+                                value={severity}
+                                onChange={(v) => {
+                                    setSeverity(v);
+                                    setPagination((prev) => ({ ...prev, page: 1 }));
+                                }}
+                                options={SEVERITY_OPTIONS}
+                                aria-label="告警级别"
+                                className="w-[120px]"
+                            />
+                            <Select
+                                value={status}
+                                onChange={(v) => {
+                                    setStatus(v);
+                                    setPagination((prev) => ({ ...prev, page: 1 }));
+                                }}
+                                options={STATUS_OPTIONS}
+                                aria-label="告警状态"
+                                className="w-[120px]"
+                            />
+                        </Space>
+                        <Space>
+                            {canAck && selectedRowKeys.length > 0 && (
+                                <Button
+                                    type="primary"
+                                    onClick={onBatchAcknowledge}
+                                    loading={batchAckMutation.isPending}
+                                >
+                                    批量确认 ({selectedRowKeys.length})
+                                </Button>
+                            )}
+                        </Space>
+                    </div>
+                </>
+            }
+            footer={
+                <div className="flex justify-end">
+                    <Pagination
+                        current={pagination.page}
+                        pageSize={pagination.pageSize}
+                        total={recordPage?.total ?? 0}
+                        simple={compactPagination}
+                        showSizeChanger={!compactPagination}
+                        showTotal={compactPagination ? undefined : (total) => `共 ${total} 条`}
+                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                    />
+                </div>
+            }
+        >
+            {/* 表头和分页固定，只滚动表体。 */}
+            <div ref={observeTableArea} className="h-full min-h-0 overflow-hidden">
+                <Table<Alert.RecordItem>
+                    rowKey="id"
+                    columns={recordColumns}
+                    dataSource={recordPage?.list || []}
+                    loading={isLoading}
+                    rowSelection={
+                        canAck
+                            ? {
+                                  selectedRowKeys,
+                                  onChange: (keys) => setSelectedRowKeys(keys as string[]),
+                                  getCheckboxProps: (record) => ({
+                                      disabled: record.status !== 'active',
+                                  }),
+                              }
+                            : undefined
+                    }
+                    pagination={false}
+                    size="middle"
+                    scroll={{ x: 'max-content', y: tableBodyHeight }}
+                />
+            </div>
 
             {/* 规则配置弹窗 */}
             <RuleConfigModal open={configModalOpen} onClose={() => setConfigModalOpen(false)} />

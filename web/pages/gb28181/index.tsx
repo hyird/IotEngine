@@ -18,6 +18,7 @@ import {
     App,
     Badge,
     Button,
+    type ButtonProps,
     Card,
     Descriptions,
     Divider,
@@ -747,6 +748,17 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
         },
         [sendAction]
     );
+    useEffect(() => {
+        const stopWhenHidden = () => {
+            if (document.hidden) stopHolding();
+        };
+        window.addEventListener('blur', stopHolding);
+        document.addEventListener('visibilitychange', stopWhenHidden);
+        return () => {
+            window.removeEventListener('blur', stopHolding);
+            document.removeEventListener('visibilitychange', stopWhenHidden);
+        };
+    }, [stopHolding]);
     const startHolding = useCallback(
         (action: GB28181.PtzAction) => {
             if (disabled || holdingRef.current) return;
@@ -755,6 +767,30 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
         },
         [disabled, sendAction]
     );
+    function motionButtonProps(action: GB28181.PtzAction): ButtonProps {
+        return {
+            disabled,
+            onPointerDown: (event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                startHolding(action);
+            },
+            onPointerUp: stopHolding,
+            onPointerCancel: stopHolding,
+            onPointerLeave: stopHolding,
+            onBlur: stopHolding,
+            onKeyDown: (event) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                if (!event.repeat) startHolding(action);
+            },
+            onKeyUp: (event) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                stopHolding();
+            },
+        };
+    }
     const panel = (
         <div className="w-[240px] select-none space-y-3 rounded-lg bg-black/70 p-3 text-white shadow-xl backdrop-blur-md">
             <div className="flex items-center justify-between">
@@ -764,7 +800,7 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                 <Text className="!text-white/70 text-xs">速度 {speed}</Text>
             </div>
             <Text className="!text-white/70 block text-center text-xs">
-                按住方向或变倍按钮控制，松开即停止
+                按住方向或变倍按钮控制，也可按住 Enter 或空格；松开即停止
             </Text>
             <div>
                 <Slider
@@ -778,8 +814,10 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                 {PTZ_ACTIONS.map((item) => (
                     <Tooltip title={item.title} key={item.action}>
                         <Button
+                            {...(item.action === 'stop' ? {} : motionButtonProps(item.action))}
                             className={item.className}
                             icon={item.icon}
+                            aria-label={item.title}
                             disabled={disabled}
                             danger={item.action === 'stop'}
                             type={item.action === 'stop' ? 'primary' : 'default'}
@@ -791,46 +829,15 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                                       }
                                     : undefined
                             }
-                            onPointerDown={
-                                item.action === 'stop'
-                                    ? undefined
-                                    : (event) => {
-                                          event.preventDefault();
-                                          startHolding(item.action);
-                                      }
-                            }
-                            onPointerUp={item.action === 'stop' ? undefined : stopHolding}
-                            onPointerCancel={item.action === 'stop' ? undefined : stopHolding}
-                            onPointerLeave={item.action === 'stop' ? undefined : stopHolding}
                         />
                     </Tooltip>
                 ))}
             </div>
             <Space.Compact block>
-                <Button
-                    icon={<PlusOutlined />}
-                    disabled={disabled}
-                    onPointerDown={(event) => {
-                        event.preventDefault();
-                        startHolding('zoomin');
-                    }}
-                    onPointerUp={stopHolding}
-                    onPointerCancel={stopHolding}
-                    onPointerLeave={stopHolding}
-                >
+                <Button {...motionButtonProps('zoomin')} icon={<PlusOutlined />}>
                     变倍+
                 </Button>
-                <Button
-                    icon={<MinusOutlined />}
-                    disabled={disabled}
-                    onPointerDown={(event) => {
-                        event.preventDefault();
-                        startHolding('zoomout');
-                    }}
-                    onPointerUp={stopHolding}
-                    onPointerCancel={stopHolding}
-                    onPointerLeave={stopHolding}
-                >
+                <Button {...motionButtonProps('zoomout')} icon={<MinusOutlined />}>
                     变倍-
                 </Button>
             </Space.Compact>
