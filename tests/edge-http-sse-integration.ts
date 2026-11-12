@@ -169,7 +169,9 @@ try {
 
 
     let sequence = 1n, epoch = 0n, captures = 0, levelChanges = 0;
-    let gatewayChanges = 0;
+    let gatewayChanges = 0, gatewayOrderChanges = 0;
+    let gatewayDigest = Buffer.alloc(32, 0x11);
+    let gatewayAddresses = Array.from({length:9}, (_,i)=>i*10);
     let gatewaySettings = Buffer.concat([field(1, 0), field(2, 502), field(3, 'br-lan')]);
     const networks: Map<number, bigint | Buffer>[] = [];
     const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -178,7 +180,7 @@ try {
     device.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('Device hello timeout')), 10000);
-        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1), field(42, 1)])));
+        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1), field(42, 1), field(43, 1)])));
         device!.onerror = () => reject(Error('Device WebSocket failed'));
         device!.onmessage = event => {
             const message = decode(Buffer.from(event.data as ArrayBuffer));
@@ -199,18 +201,30 @@ try {
             if (message.has(91)) {
                 const request = decode(message.get(91) as Buffer);
                 const proposed = request.get(2) as Buffer | undefined;
-                const rejected = proposed && decode(proposed).get(2) === 1102n;
+                let rejected = Boolean(proposed && decode(proposed).get(2) === 1102n);
+                let orderApplied = false;
+                if (request.has(6)) {
+                    const order = decode(request.get(6) as Buffer);
+                    rejected = !(order.get(1) as Buffer).equals(gatewayDigest);
+                    if (!rejected) {
+                        const raw = order.get(2) as Buffer;
+                        const addresses = Array.from({length:raw.length/2},(_,i)=>raw.readUInt16BE(i*2));
+                        const destinations = [...addresses].sort((a,b)=>a-b), previous = [...gatewayAddresses];
+                        for (let i=0;i<addresses.length;i++) gatewayAddresses[previous.indexOf(addresses[i])] = destinations[i];
+                        gatewayOrderChanges++; orderApplied = true; gatewayDigest = Buffer.alloc(32,0x22);
+                    }
+                }
                 if (proposed && !rejected) { gatewaySettings = proposed; gatewayChanges++; }
                 const pointFields: Buffer[] = [];
                 const offset = Number(request.get(3) ?? 0n), limit = Number(request.get(5) ?? 0n);
                 if (request.get(4) === 1n) {
                     for (let index=offset;index<Math.min(9,offset+limit);index++) {
-                        const point = Buffer.concat([field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),field(8,1),field(9,'active'),field(10,index*10),field(11,10),field(12,4),field(13,1),field(14,1789516800000),field(15,'18446744073709551615'),field(16,'ABCD'),field(18,`holding:${index}`)]);
+                        const point = Buffer.concat([field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),field(8,1),field(9,'active'),field(10,gatewayAddresses[index]),field(11,10),field(12,4),field(13,1),field(14,1789516800000),field(15,'18446744073709551615'),field(16,'ABCD'),field(18,`holding:${index}`)]);
                         pointFields.push(field(5,point));
                     }
                     pointFields.push(field(6,9),field(7,offset));
                 }
-                device!.send(envelope(92, Buffer.concat([field(1, request.get(1) as Buffer), field(2, rejected ? 0 : 1), field(3, rejected ? 'bind failed' : 'ok'), field(4, gatewaySettings),...pointFields])));
+                device!.send(envelope(92, Buffer.concat([field(1, request.get(1) as Buffer), field(2, rejected ? 0 : 1), field(3, rejected ? 'bind failed' : 'ok'), field(4, gatewaySettings),field(8,orderApplied?1:0),field(9,gatewayDigest),field(10,1),...pointFields])));
             }
             if (message.has(74)) {
                 levelChanges++;
@@ -239,6 +253,19 @@ try {
     assert.equal(gatewayChanges, 1);
     await request('PUT', gatewayPath, {...gateway,port:1102}, 17020);
     assert.deepEqual(await request('GET', gatewayPath), gateway, 'failed apply preserves the actual configuration');
+    const orderBody = {expectedDigest:'11'.repeat(32),addresses:[10,0]};
+    await request('POST', gatewayPath+'/order', orderBody, 11004, '');
+    await request('POST', gatewayPath+'/order', orderBody, 11007, user);
+    await request('POST', gatewayPath+'/order', {...orderBody,addresses:[0,0]}, 17020);
+    await request('POST', gatewayPath+'/order', {...orderBody,addresses:[0,1]}, 17020);
+    assert.equal(gatewayOrderChanges,0);
+    await request('POST', gatewayPath+'/order', orderBody);
+    assert.equal(gatewayOrderChanges,1);
+    const reordered = await request('GET', gatewayPath+'/points?page=1&pageSize=8');
+    assert.equal(reordered.list[0].address,10); assert.equal(reordered.list[1].address,0);
+    assert.equal(reordered.orderSupported,true); assert.equal(reordered.mappingDigest,'22'.repeat(32));
+    await request('POST', gatewayPath+'/order', orderBody, 17020);
+    assert.equal(gatewayOrderChanges,1,'stale snapshot must not reorder twice');
     const disabled = {...gateway,enabled:false};
     assert.deepEqual(await request('PUT', gatewayPath, disabled), disabled);
     assert.equal(gatewayChanges, 2);

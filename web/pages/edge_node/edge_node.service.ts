@@ -16,6 +16,7 @@ import {
     configureDebugErrorNotification,
     configureNetwork,
     configureModbusGateway,
+    reorderModbusGateway,
     getModbusGateway,
     getModbusGatewayPoints,
     controlIo,
@@ -1062,6 +1063,60 @@ export const useIoControl = (id: string) =>
     });
 
 const modbusGatewayKey = (id: string) => ['edge', 'modbus-gateway', id] as const;
+
+export async function loadModbusGatewayOrder(id: string, signal?: AbortSignal) {
+    const first = await getModbusGatewayPoints(id, 1, signal);
+    if (!first.orderSupported || first.mappingDigest.length !== 64)
+        throw new Error('当前固件不支持拖拽排序，请升级节点固件');
+    if (first.total > 65536) throw new Error('节点点位总数无效');
+    const rows = [...first.list];
+    for (let page = 2; page <= Math.ceil(first.total / 8); page++) {
+        signal?.throwIfAborted();
+        const next = await getModbusGatewayPoints(id, page, signal);
+        if (
+            next.mappingDigest !== first.mappingDigest ||
+            next.total !== first.total ||
+            next.page !== page
+        )
+            throw new Error('读取期间映射发生变化，请重新读取');
+        rows.push(...next.list);
+    }
+    if (rows.length !== first.total) throw new Error('节点映射表不完整，请重新读取');
+    const points = rows
+        .filter((point) => point.hasMapping && point.state === 'active')
+        .sort((a, b) => a.address - b.address);
+    if (
+        new Set(points.map((point) => point.address)).size !== points.length ||
+        new Set(points.map((point) => `${point.deviceId}:${point.elementId}`)).size !==
+            points.length
+    )
+        throw new Error('节点映射表包含重复点位或地址');
+    return { points, digest: first.mappingDigest };
+}
+
+export const useModbusGatewayOrder = (id: string, enabled: boolean) =>
+    useQuery({
+        queryKey: [...modbusGatewayKey(id), 'order-preview'],
+        queryFn: ({ signal }) => loadModbusGatewayOrder(id, signal),
+        enabled,
+        retry: false,
+        refetchOnMount: 'always',
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        gcTime: 0,
+    });
+
+export function useReorderModbusGateway(id: string) {
+    const client = useQueryClient();
+    return useMutationWithMessage({
+        mutationFn: (data: Edge.ModbusGatewayOrder) => reorderModbusGateway(id, data),
+        successMessage: '节点已保存并应用寄存器排序，请同步更新 PLC/组态地址',
+        onSuccess: () => {
+            void client.invalidateQueries({ queryKey: [...modbusGatewayKey(id), 'points'] });
+        },
+    });
+}
+
 export const useModbusGateway = (id: string, online: boolean) =>
     useQuery({
         queryKey: modbusGatewayKey(id),

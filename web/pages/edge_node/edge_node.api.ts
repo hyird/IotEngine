@@ -17,6 +17,7 @@ import {
     logLevelSchema,
     modbusGatewaySchema,
     modbusGatewayPointsSchema,
+    modbusGatewayOrderSchema,
     logsQuerySchema,
     networkSchema,
     nodeGroupSchema,
@@ -283,3 +284,9 @@ export const getModbusGatewayPoints = async (id: string, page: number, signal?: 
         })
     );
 };
+
+export const reorderModbusGateway = async (id: string, data: Edge.ModbusGatewayOrder) =>
+    request.post<void>(
+        `${edgePath(id)}/modbus-gateway/order`,
+        modbusGatewayOrderSchema.parse(data)
+    );

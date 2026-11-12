@@ -24,6 +24,12 @@ export namespace Edge {
         total: number;
         page: number;
         pageSize: number;
+        mappingDigest: string;
+        orderSupported: boolean;
+    }
+    export interface ModbusGatewayOrder {
+        expectedDigest: string;
+        addresses: number[];
     }
     export interface ModbusGateway {
         enabled: boolean;

@@ -67,6 +67,7 @@
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.service.h"
 #include "service/utils/base64.h"
+#include "service/utils/crypto.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
@@ -1917,6 +1918,32 @@ class EdgeService {
     }
 
     template <typename Context>
+    ruvia::task<void> reorderModbusGateway(Context& c, std::string_view nodeId, const ModbusGatewayOrderBody& body) {
+        co_await requireNodeCapability(c, nodeId, "modbusGatewayOrder", "Modbus 网关拖拽排序（请升级节点固件）");
+        std::uint8_t digest[32]{};
+        if (!hex(body.template get<"expectedDigest">().view(), digest, sizeof(digest))) {
+            service::common::fail(17020, "映射版本无效", 400);
+        }
+        std::string addresses;
+        std::set<std::int64_t> unique;
+        for (const auto& item : body.template get<"addresses">()) {
+            const auto address = item.value_;
+            if (address < 0 || address > 65520 || address % 10 || !unique.insert(address).second) {
+                service::common::fail(17020, "排序地址无效或重复", 400);
+            }
+            addresses.push_back(static_cast<char>(address >> 8));
+            addresses.push_back(static_cast<char>(address & 255));
+        }
+        module_pb::ModbusGatewayRequest request;
+        request.mutable_order()->set_expected_digest(binary(digest, sizeof(digest)));
+        request.mutable_order()->set_addresses(addresses);
+        const auto result = co_await requestGateway(c, nodeId, request);
+        if (!result.order_applied()) {
+            service::common::fail(17020, "节点未确认应用寄存器排序，请重新读取映射表", 502);
+        }
+    }
+
+    template <typename Context>
     ruvia::task<ModbusGatewayPointsDto> modbusGatewayPoints(Context& c, std::string_view nodeId, const ModbusGatewayPointsQuery& query) {
         const auto page = query.template get<"page">().value_or(1);
         const auto pageSize = query.template get<"pageSize">().value_or(8);
@@ -1958,6 +1985,8 @@ class EdgeService {
         output.template set<"total">(static_cast<std::int64_t>(result.total()));
         output.template set<"page">(page);
         output.template set<"pageSize">(pageSize);
+        output.template set<"mappingDigest">(service::utils::hexEncode(reinterpret_cast<const unsigned char*>(result.mapping_digest().data()), result.mapping_digest().size()));
+        output.template set<"orderSupported">(result.order_supported());
         co_return output;
     }
 

@@ -400,4 +400,18 @@ export const modbusGatewayPointsSchema = z.object({
     total: z.number().int().nonnegative(),
     page: z.number().int().positive(),
     pageSize: z.number().int().min(1).max(8),
+    mappingDigest: z
+        .string()
+        .regex(/^([0-9a-f]{64})?$/)
+        .default(''),
+    orderSupported: z.boolean().default(false),
+});
+
+export const modbusGatewayOrderSchema = z.object({
+    expectedDigest: z.string().regex(/^[0-9a-f]{64}$/, '请重新读取映射表'),
+    addresses: z
+        .array(z.number().int().min(0).max(65520).multipleOf(10))
+        .min(2)
+        .max(6553)
+        .refine((addresses) => new Set(addresses).size === addresses.length, '排序地址不能重复'),
 });

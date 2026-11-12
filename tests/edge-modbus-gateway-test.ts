@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
-import { configureModbusGateway, getModbusGateway, getModbusGatewayPoints } from '../web/pages/edge_node/edge_node.api';
+import { configureModbusGateway, getModbusGateway, getModbusGatewayPoints, reorderModbusGateway } from '../web/pages/edge_node/edge_node.api';
+import { loadModbusGatewayOrder } from '../web/pages/edge_node/edge_node.service';
 import { modbusGatewaySchema } from '../web/pages/edge_node/edge_node.schema';
 
 const originalFetch = globalThis.fetch;
@@ -49,4 +50,39 @@ test('mapping page keeps exact integer text and uses an explicit HTTP page', asy
  expect(target).toBe(`/v1/edge/${id}/modbus-gateway/points?page=2&pageSize=8`);
  expect(page.list[0].value).toBe('18446744073709551615'); expect(page.list[0].address).toBe(10);
  await expect(getModbusGatewayPoints(id,0)).rejects.toThrow('页码无效');
+});
+
+test('confirmed drag order posts expected snapshot and rejects invalid addresses before I/O', async () => {
+    const calls: {url: string; body: unknown}[] = [];
+    globalThis.fetch = (async (input, init) => {
+        calls.push({url: String(input), body: JSON.parse(String(init?.body))});
+        return Response.json({code: 0, data: {message: 'ok'}});
+    }) as typeof fetch;
+    const order = {expectedDigest: 'a'.repeat(64), addresses: [20, 0, 10]};
+    await reorderModbusGateway(id, order);
+    expect(calls).toEqual([{url: `/v1/edge/${id}/modbus-gateway/order`, body: order}]);
+    for (const addresses of [[0,0], [0,1], [-10,0], [0,65530], [0], []])
+        await expect(reorderModbusGateway(id, {...order, addresses})).rejects.toThrow();
+    await expect(reorderModbusGateway(id, {...order, expectedDigest: ''})).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+    globalThis.fetch = (async () => Response.json({code:17020,message:'映射已变化'}, {status:502})) as typeof fetch;
+    await expect(reorderModbusGateway(id, order)).rejects.toThrow('映射已变化');
+});
+
+test('drag preview loads complete stable pages and excludes unsupported and disabled points', async () => {
+    const rows = Array.from({length: 10}, (_, i) => ({deviceId:id,elementId:`p${i}`,name:`点${i}`,unit:'',deviceName:'PLC',sourceProtocol:'Modbus',sourceType:'UINT64',hasMapping:true,state:i===2?'unsupported':i===3?'disabled':'active',address:(9-i)*10,words:10,valueType:4,quality:1,observedAtMs:1000,value:'42',byteOrder:'',writable:false,sourceAddress:''}));
+    let calls = 0;
+    let changed = false;
+    globalThis.fetch = (async (input) => {
+        calls++;
+        const page = Number(new URL(String(input), 'http://localhost').searchParams.get('page'));
+        return Response.json({list:rows.slice((page-1)*8,page*8),total:10,page,pageSize:8,mappingDigest:(changed && page===2?'b':'a').repeat(64),orderSupported:true});
+    }) as typeof fetch;
+    const result = await loadModbusGatewayOrder(id);
+    expect(calls).toBe(2);
+    expect(result.points.map((p) => p.address)).toEqual([0,10,20,30,40,50,80,90]);
+    changed = true;
+    await expect(loadModbusGatewayOrder(id)).rejects.toThrow('映射发生变化');
+    const controller = new AbortController(); controller.abort();
+    await expect(loadModbusGatewayOrder(id, controller.signal)).rejects.toThrow();
 });

@@ -45,6 +45,8 @@ interface SortableGroupListProps<T extends SortableItem> {
     /** 分组标题右侧的统计标签。 */
     groupMeta?: (items: T[]) => ReactNode;
     sectionClassName?: string;
+    /** 未分组时使用语义化表格；renderItem 返回 td，表头由调用方提供 tr。 */
+    tableHeader?: ReactNode;
     onReorder: (items: T[]) => Promise<unknown>;
 }
 
@@ -80,18 +82,25 @@ function SortableItemFrame<T extends SortableItem>({
     index,
     disabled,
     renderItem,
+    tableRow,
 }: {
     item: T;
     index: number;
     disabled: boolean;
     renderItem: SortableGroupListProps<T>['renderItem'];
+    tableRow: boolean;
 }) {
     const handle = useSortable({ id: item.id, disabled });
+    const Element = tableRow ? 'tr' : 'div';
     return (
-        <div
+        <Element
             ref={handle.setNodeRef}
             data-point-id={item.id}
-            className="h-full min-w-0"
+            className={
+                tableRow
+                    ? 'border-b border-[var(--ant-color-border-secondary)] focus-within:bg-[var(--ant-color-fill-quaternary)]'
+                    : 'h-full min-w-0'
+            }
             style={{
                 transform: CSS.Translate.toString(handle.transform),
                 transition: handle.transition,
@@ -110,7 +119,7 @@ function SortableItemFrame<T extends SortableItem>({
                 />,
                 index
             )}
-        </div>
+        </Element>
     );
 }
 
@@ -199,6 +208,7 @@ export function SortableGroupList<T extends SortableItem>({
     empty,
     groupMeta,
     sectionClassName = 'rounded-2xl border border-slate-200 bg-slate-50/70 p-4',
+    tableHeader,
     onReorder,
 }: SortableGroupListProps<T>) {
     const { message } = App.useApp();
@@ -330,18 +340,19 @@ export function SortableGroupList<T extends SortableItem>({
     };
 
     if (items.length === 0) return <>{empty ?? <Empty description="暂无配置项" />}</>;
+    const renderFrames = (sectionItems: T[], tableRow = false) =>
+        sectionItems.map((item) => (
+            <SortableItemFrame
+                key={item.id}
+                item={item}
+                index={layout.indices.get(item.id) ?? 0}
+                disabled={locked}
+                renderItem={renderItem}
+                tableRow={tableRow}
+            />
+        ));
     const renderGrid = (sectionItems: T[]) => (
-        <ItemGrid minItemWidth={minItemWidth}>
-            {sectionItems.map((item) => (
-                <SortableItemFrame
-                    key={item.id}
-                    item={item}
-                    index={layout.indices.get(item.id) ?? 0}
-                    disabled={locked}
-                    renderItem={renderItem}
-                />
-            ))}
-        </ItemGrid>
+        <ItemGrid minItemWidth={minItemWidth}>{renderFrames(sectionItems)}</ItemGrid>
     );
     return (
         <DndContext
@@ -377,6 +388,20 @@ export function SortableGroupList<T extends SortableItem>({
                                 </GroupSectionFrame>
                             ))}
                     </div>
+                ) : tableHeader ? (
+                    <section
+                        className="max-h-[45dvh] overflow-auto rounded-lg border border-[var(--ant-color-border-secondary)]"
+                        // biome-ignore lint/a11y/noNoninteractiveTabindex: 可聚焦的滚动区域允许键盘用户横向查看完整表格。
+                        tabIndex={0}
+                        aria-label="拖拽排序表格"
+                    >
+                        <table className="w-full min-w-[640px] border-separate border-spacing-0 text-left text-sm">
+                            <thead className="sticky top-0 z-10 bg-[var(--ant-color-bg-container)]">
+                                {tableHeader}
+                            </thead>
+                            <tbody>{renderFrames(layout.ordered, true)}</tbody>
+                        </table>
+                    </section>
                 ) : (
                     <div data-sortable-cards>{renderGrid(layout.ordered)}</div>
                 )}

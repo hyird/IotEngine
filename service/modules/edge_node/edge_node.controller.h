@@ -35,6 +35,7 @@ class EdgeController final {
     RUVIA_GET_WS("/debug", debugConnection, options);
     RUVIA_GET("/:id/modbus-gateway/points", modbusGatewayPoints, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::path_model<EdgeIdParams>, ruvia::query_model<ModbusGatewayPointsQuery>);
     RUVIA_GET("/:id/modbus-gateway", modbusGateway, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::path_model<EdgeIdParams>);
+    RUVIA_POST("/:id/modbus-gateway/order", reorderModbusGateway, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<EdgeIdParams>, ruvia::json_body<ModbusGatewayOrderBody>);
     RUVIA_PUT("/:id/modbus-gateway", configureModbusGateway, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<EdgeIdParams>, ruvia::json_body<ModbusGatewayBody>);
     RUVIA_ROUTES_END
 
@@ -494,6 +495,12 @@ class EdgeManagementController final {
         const auto& query = c.req().validated<ModbusGatewayPointsQuery>();
         const auto result = co_await EdgeService::instance().modbusGatewayPoints(request, c.req().validated<EdgeIdParams>().get<"id">().view(), query);
         co_return c.json(result);
+    }
+
+    ruvia::task<ruvia::http_response> reorderModbusGateway(ruvia::context& c) {
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_await EdgeService::instance().reorderModbusGateway(request, c.req().validated<EdgeIdParams>().get<"id">().view(), c.req().validated<ModbusGatewayOrderBody>());
+        co_return c.json(service::common::operation(c, "ok"));
     }
 
     ruvia::task<ruvia::http_response> configureModbusGateway(ruvia::context& c) {
