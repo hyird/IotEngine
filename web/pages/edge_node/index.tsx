@@ -3353,10 +3353,10 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
 
 const gatewayValueTypes: Record<number, string> = {
     0: '未知',
-    2: 'BOOL',
-    3: 'INT64',
-    4: 'UINT64',
-    5: 'DOUBLE',
+    2: 'Bool',
+    3: 'Int64',
+    4: 'UInt64',
+    5: 'Double',
 };
 const gatewayMappingStates: Record<string, string> = {
     active: '已映射',
@@ -3468,7 +3468,15 @@ const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
     },
     { title: '源协议', dataIndex: 'sourceProtocol', width: 100 },
     { title: '源地址 / 通道', dataIndex: 'sourceAddress', width: 180 },
-    { title: '源数据类型', dataIndex: 'sourceType', width: 110 },
+    {
+        title: '源数据类型',
+        dataIndex: 'sourceType',
+        width: 110,
+        render: (value: string) =>
+            value.replace(/[A-Z]+/g, (word) =>
+                word === 'UINT' ? 'UInt' : word[0] + word.slice(1).toLowerCase()
+            ),
+    },
     { title: '源字节序', dataIndex: 'byteOrder', width: 110, render: (value) => value || '-' },
     {
         title: '源允许写入',
