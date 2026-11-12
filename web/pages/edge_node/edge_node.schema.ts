@@ -355,3 +355,49 @@ export const ioControlSchema = z.object({
     value: z.boolean(),
     idempotencyKey: z.uuid(),
 });
+
+export const modbusGatewaySchema = z.object({
+    enabled: z.boolean(),
+    port: z.number().int().min(1, '端口必须在 1–65535 之间').max(65535, '端口必须在 1–65535 之间'),
+    interfaceName: z
+        .string()
+        .min(1, '请选择监听接口')
+        .max(15)
+        .regex(/^[a-zA-Z0-9_.:-]+$/, '接口名称无效'),
+});
+
+export const modbusGatewayPointSchema = z
+    .object({
+        deviceId: z.uuid(),
+        elementId: z.string().max(64),
+        name: z.string(),
+        unit: z.string(),
+        deviceName: z.string(),
+        sourceProtocol: z.string(),
+        sourceType: z.string(),
+        hasMapping: z.boolean(),
+        state: z.string(),
+        address: z.number().int().min(0).max(65535),
+        words: z.number().int().min(0).max(10),
+        valueType: z.number().int().min(0),
+        quality: z.number().int().min(0).max(3),
+        observedAtMs: z.number().int(),
+        value: z.string(),
+        byteOrder: z.string(),
+        writable: z.boolean(),
+        sourceAddress: z.string(),
+    })
+    .refine(
+        (point) =>
+            !point.hasMapping ||
+            (point.words === 10 &&
+                point.address % 10 === 0 &&
+                point.address + point.words <= 65536),
+        '寄存器映射范围无效'
+    );
+export const modbusGatewayPointsSchema = z.object({
+    list: z.array(modbusGatewayPointSchema).max(8),
+    total: z.number().int().nonnegative(),
+    page: z.number().int().positive(),
+    pageSize: z.number().int().min(1).max(8),
+});

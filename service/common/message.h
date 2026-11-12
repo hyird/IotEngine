@@ -190,6 +190,12 @@ inline std::string logSnapshotKey(std::string_view nodeId) {
     return "iot:edge:logs:snapshot:" + std::string(nodeId);
 }
 
+inline constexpr std::string_view kModbusGatewayOperation{ "modbus-gateway" };
+
+inline std::string modbusGatewayResultKey(const RedisChannelScope& scope, std::string_view nodeId, std::string_view requestId) {
+    return scope.name({ "edge:modbus-gateway:", nodeId, ":", requestId });
+}
+
 inline std::string logLevelResultKey(std::string_view requestId) {
     return "iot:edge:logs:level:" + std::string(requestId);
 }

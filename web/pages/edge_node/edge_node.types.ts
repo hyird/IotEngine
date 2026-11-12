@@ -1,4 +1,36 @@
 export namespace Edge {
+    export interface ModbusGatewayPoint {
+        deviceId: string;
+        elementId: string;
+        name: string;
+        unit: string;
+        deviceName: string;
+        sourceProtocol: string;
+        sourceType: string;
+        hasMapping: boolean;
+        state: string;
+        address: number;
+        words: number;
+        valueType: number;
+        quality: number;
+        observedAtMs: number;
+        value: string;
+        byteOrder: string;
+        writable: boolean;
+        sourceAddress: string;
+    }
+    export interface ModbusGatewayPoints {
+        list: ModbusGatewayPoint[];
+        total: number;
+        page: number;
+        pageSize: number;
+    }
+    export interface ModbusGateway {
+        enabled: boolean;
+        port: number;
+        interfaceName: string;
+    }
+
     export interface SerialSettings {
         baudRate: number;
         dataBits: number;

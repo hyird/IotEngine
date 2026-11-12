@@ -144,6 +144,7 @@ try {
         ['PUT',`/v1/edge/groups/${groups[0]}`,{name:`${tag}_a`,sortOrder:-1}],
         ['POST',`/v1/edge/${node}/network`,{interfaces:[]}], ['GET',`/v1/edge/events?nodeId=${node}&logs=true&limit=49`,undefined],
         ['PUT',`/v1/edge/${node}/logs/level`,{level:'trace'}],
+        ['PUT',`/v1/edge/${node}/modbus-gateway`,{enabled:true,port:0,interfaceName:'br-lan'}],
     ] as const) await request(method,path,data,10001);
     await request('PUT',`/v1/edge/groups/${groups[0]}`,null,10002);
     await request('GET','/v1/edge?page=9223372036854775000&pageSize=100',undefined,17003);
@@ -153,6 +154,9 @@ try {
     await request('GET','/v1/edge',undefined,0,user);
     await request('PUT', `/v1/edge/${node}/name`, { name: 'forbidden' }, 11007, user);
     await request('PUT', `/v1/edge/${node}/logs/level`, { level: 'warn' }, 11007, user);
+    await request('GET', `/v1/edge/${node}/modbus-gateway`, undefined, 11004, '');
+    await request('PUT', `/v1/edge/${node}/modbus-gateway`, {enabled:true,port:502,interfaceName:'br-lan'}, 11007, user);
+    await request('GET', `/v1/edge/${node}/modbus-gateway`, undefined, 17004);
     console.log('PASS Edge typed arguments, paging overflow and distinct query/edit/config permissions');
     const scoped = await openSnapshotSubscription(`/v1/edge/events?nodeId=${node}&logs=true&vpn=true`,token(user)); streams.push(scoped);
     const scopedEvents = [];
@@ -165,6 +169,8 @@ try {
 
 
     let sequence = 1n, epoch = 0n, captures = 0, levelChanges = 0;
+    let gatewayChanges = 0;
+    let gatewaySettings = Buffer.concat([field(1, 0), field(2, 502), field(3, 'br-lan')]);
     const networks: Map<number, bigint | Buffer>[] = [];
     const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
     const envelope = (tag: number, body: Buffer) => Buffer.concat([field(1, 6), field(2, bytes(crypto.randomUUID())), field(3, bytes(node)), field(4, bytes(platform)), field(5, epoch), field(6, Date.now()), field(8, sequence++), field(tag, body)]);
@@ -172,7 +178,7 @@ try {
     device.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('Device hello timeout')), 10000);
-        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1)])));
+        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1), field(42, 1)])));
         device!.onerror = () => reject(Error('Device WebSocket failed'));
         device!.onmessage = event => {
             const message = decode(Buffer.from(event.data as ArrayBuffer));
@@ -190,6 +196,22 @@ try {
                 const line = Buffer.concat([field(1, 1789516800000), field(2, 'warn'), field(3, 'fixture'), field(4, `capture-${captures}`), field(5, 'node-push')]);
                 device!.send(envelope(69, Buffer.concat([field(1, request.get(1) as Buffer), field(2, 1), field(4, line)])));
             }
+            if (message.has(91)) {
+                const request = decode(message.get(91) as Buffer);
+                const proposed = request.get(2) as Buffer | undefined;
+                const rejected = proposed && decode(proposed).get(2) === 1102n;
+                if (proposed && !rejected) { gatewaySettings = proposed; gatewayChanges++; }
+                const pointFields: Buffer[] = [];
+                const offset = Number(request.get(3) ?? 0n), limit = Number(request.get(5) ?? 0n);
+                if (request.get(4) === 1n) {
+                    for (let index=offset;index<Math.min(9,offset+limit);index++) {
+                        const point = Buffer.concat([field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),field(8,1),field(9,'active'),field(10,index*10),field(11,10),field(12,4),field(13,1),field(14,1789516800000),field(15,'18446744073709551615'),field(16,'ABCD'),field(18,`holding:${index}`)]);
+                        pointFields.push(field(5,point));
+                    }
+                    pointFields.push(field(6,9),field(7,offset));
+                }
+                device!.send(envelope(92, Buffer.concat([field(1, request.get(1) as Buffer), field(2, rejected ? 0 : 1), field(3, rejected ? 'bind failed' : 'ok'), field(4, gatewaySettings),...pointFields])));
+            }
             if (message.has(74)) {
                 levelChanges++;
                 const request = decode(message.get(74) as Buffer);
@@ -199,6 +221,28 @@ try {
     });
     await until(async () => Boolean(await redis.send('GET', [`iot:edge:session:${node}`])), 'Device session not registered');
     await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'networkConfigVersion'='3'`).length > 0, 'Hello capabilities not projected');
+    const gatewayPath = `/v1/edge/${node}/modbus-gateway`;
+    await request('GET', gatewayPath+'/points?page=0', undefined, 10001);
+    await request('GET', gatewayPath+'/points?pageSize=9', undefined, 10001);
+    const mappingPage = await request('GET', gatewayPath+'/points?page=1&pageSize=8');
+    assert.equal(mappingPage.total,9); assert.equal(mappingPage.list.length,8);
+    assert.equal(mappingPage.list[1].address,10); assert.equal(mappingPage.list[1].value,'18446744073709551615');
+    const mappingTail = await request('GET', gatewayPath+'/points?page=2&pageSize=8');
+    assert.equal(mappingTail.list.length,1); assert.equal(mappingTail.list[0].address,80);
+
+    assert.deepEqual(await request('GET', gatewayPath), {enabled:false,port:502,interfaceName:'br-lan'});
+    assert.equal(gatewayChanges, 0, 'GET must never change node configuration');
+    await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName:'bad interface'}, 17003);
+    const gateway = {enabled:true,port:1502,interfaceName:'br-lan'};
+    assert.deepEqual(await request('PUT', gatewayPath, gateway), gateway);
+    assert.deepEqual(await request('GET', gatewayPath, undefined, 0, user), gateway);
+    assert.equal(gatewayChanges, 1);
+    await request('PUT', gatewayPath, {...gateway,port:1102}, 17020);
+    assert.deepEqual(await request('GET', gatewayPath), gateway, 'failed apply preserves the actual configuration');
+    const disabled = {...gateway,enabled:false};
+    assert.deepEqual(await request('PUT', gatewayPath, disabled), disabled);
+    assert.equal(gatewayChanges, 2);
+    console.log('PASS Modbus gateway HTTP permissions, capability gating, read-only query, apply, disable and node rejection');
     await db`INSERT INTO edge_node_interface(node_id,name) VALUES(${node},'eth1')`;
     await request('POST', `/v1/edge/${node}/network`, { interfaces: [{ operation: 'upsert', name: 'lan', mode: 'dhcp', device: 'eth1' }], rollbackTimeoutSec: 45 });
     await until(async () => networks.length > 0, 'Network command not sent to connected device');

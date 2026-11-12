@@ -143,4 +143,10 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(completed_at, std::pmr::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true })
 );
 
+// 节点控制回执以 Redis String 保存 Protobuf 字节（日志、日志等级及网关配置）。
+// 固定 Hash ORM 无法映射该标量；键由 service::message::edge 定义，读取方不复制键名。
+struct NodeResultRecord final {
+    std::string protobufBytes;
+};
+
 } // namespace service::edge_node::entities

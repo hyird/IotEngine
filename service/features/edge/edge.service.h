@@ -1516,6 +1516,12 @@ class EdgeControlService final {
             if (parsed) {
                 *envelope.mutable_log_request() = std::move(request);
             }
+        } else if (operation == service::message::edge::kModbusGatewayOperation) {
+            pb::ModbusGatewayRequest request;
+            parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+            if (parsed) {
+                *envelope.mutable_modbus_gateway_request() = std::move(request);
+            }
         } else if (operation == "set-log-level") {
             pb::LogLevelRequest request;
             parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));

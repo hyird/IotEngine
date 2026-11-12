@@ -1811,8 +1811,9 @@ class EdgeService {
         ruvia::boxed_array<LogLineDto> lines(ruvia::model_options{ .resource_ = c.arena() });
         const auto payload = co_await c.redis().get(service::message::edge::logSnapshotKey(nodeId));
         if (payload) {
+            entities::NodeResultRecord snapshot{ std::string(payload->data(), payload->size()) };
             module_pb::LogResult result;
-            if (!result.ParseFromArray(payload->data(), static_cast<int>(payload->size()))) {
+            if (!result.ParseFromArray(snapshot.protobufBytes.data(), static_cast<int>(snapshot.protobufBytes.size()))) {
                 service::common::fail(17020, "节点日志快照解析失败", 502);
             }
             const auto limit = std::clamp<std::int64_t>(query.get<"limit">().value_or(48), 1, 48);
@@ -1873,7 +1874,7 @@ class EdgeService {
             service::common::fail(17020, "节点日志请求超时", 504);
         }
         module_pb::LogResult result;
-        if (!result.ParseFromArray(payload->data(), static_cast<int>(payload->size()))) {
+        if (!result.ParseFromArray(payload->protobufBytes.data(), static_cast<int>(payload->protobufBytes.size()))) {
             service::common::fail(17020, "节点日志回包解析失败", 502);
         }
         if (!result.success()) {
@@ -1892,6 +1893,71 @@ class EdgeService {
                 .template set<"detail">(line.detail());
         }
         output.template set<"lines">(std::move(lines));
+        co_return output;
+    }
+
+    template <typename Context>
+    ruvia::task<ModbusGatewayBody> modbusGateway(Context& c, std::string_view nodeId, const ModbusGatewayBody* settings = nullptr) {
+        module_pb::ModbusGatewayRequest request;
+        if (settings) {
+            const auto name = settings->template get<"interfaceName">().view();
+            if (name.empty() || name.size() > 15 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") != std::string_view::npos) {
+                service::common::fail(17003, "监听接口名称无效", 400);
+            }
+            request.mutable_settings()->set_enabled(settings->template get<"enabled">().value_);
+            request.mutable_settings()->set_port(static_cast<std::uint32_t>(settings->template get<"port">().value_));
+            request.mutable_settings()->set_interface_name(name.data(), name.size());
+        }
+        const auto result = co_await requestGateway(c, nodeId, request);
+        ModbusGatewayBody output(ruvia::model_options{ .resource_ = c.arena() });
+        output.template set<"enabled">(result.settings().enabled());
+        output.template set<"port">(static_cast<std::int64_t>(result.settings().port()));
+        output.template set<"interfaceName">(result.settings().interface_name());
+        co_return output;
+    }
+
+    template <typename Context>
+    ruvia::task<ModbusGatewayPointsDto> modbusGatewayPoints(Context& c, std::string_view nodeId, const ModbusGatewayPointsQuery& query) {
+        const auto page = query.template get<"page">().value_or(1);
+        const auto pageSize = query.template get<"pageSize">().value_or(8);
+        module_pb::ModbusGatewayRequest request;
+        request.set_include_points(true);
+        request.set_offset(static_cast<std::uint32_t>((page - 1) * pageSize));
+        request.set_limit(static_cast<std::uint32_t>(pageSize));
+        const auto result = co_await requestGateway(c, nodeId, request);
+        if (result.offset() != request.offset() || result.points_size() > pageSize) {
+            service::common::fail(17020, "节点映射表分页回包无效", 502);
+        }
+        ModbusGatewayPointsDto output(ruvia::model_options{ .resource_ = c.arena() });
+        ruvia::boxed_array<ModbusGatewayPointDto> rows(ruvia::model_options{ .resource_ = c.arena() });
+        for (const auto& point : result.points()) {
+            if (point.device_id().size() != 16) {
+                service::common::fail(17020, "节点映射表设备身份无效", 502);
+            }
+            auto& row = rows.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            row.template set<"deviceId">(service::common::uuidText(point.device_id()));
+            row.template set<"elementId">(point.element_id());
+            row.template set<"name">(point.name());
+            row.template set<"unit">(point.unit());
+            row.template set<"deviceName">(point.device_name());
+            row.template set<"sourceProtocol">(point.source_protocol());
+            row.template set<"sourceType">(point.source_type());
+            row.template set<"hasMapping">(point.has_mapping());
+            row.template set<"state">(point.state());
+            row.template set<"value">(point.value());
+            row.template set<"byteOrder">(point.byte_order());
+            row.template set<"writable">(point.writable());
+            row.template set<"sourceAddress">(point.source_address());
+            row.template set<"address">(static_cast<std::int64_t>(point.address()));
+            row.template set<"words">(static_cast<std::int64_t>(point.words()));
+            row.template set<"valueType">(static_cast<std::int64_t>(point.value_type()));
+            row.template set<"quality">(static_cast<std::int64_t>(point.quality()));
+            row.template set<"observedAtMs">(static_cast<std::int64_t>(point.observed_at_ms()));
+        }
+        output.template set<"list">(std::move(rows));
+        output.template set<"total">(static_cast<std::int64_t>(result.total()));
+        output.template set<"page">(page);
+        output.template set<"pageSize">(pageSize);
         co_return output;
     }
 
@@ -1924,7 +1990,7 @@ class EdgeService {
             service::common::fail(17020, "节点日志等级请求超时", 504);
         }
         module_pb::LogLevelResult result;
-        if (!result.ParseFromArray(payload->data(), static_cast<int>(payload->size()))) {
+        if (!result.ParseFromArray(payload->protobufBytes.data(), static_cast<int>(payload->protobufBytes.size()))) {
             service::common::fail(17020, "节点日志等级回包解析失败", 502);
         }
         if (!result.success()) {
@@ -1957,14 +2023,40 @@ class EdgeService {
     using Unary = ruvia::db_unary_operator;
     using Ids = service::message::live::ChangeSet::Ids;
 
+    template <typename Context>
+    static ruvia::task<module_pb::ModbusGatewayResult> requestGateway(Context& c, std::string_view nodeId, module_pb::ModbusGatewayRequest request) {
+        co_await requireNodeCapability(c, nodeId, "modbusGateway", "Modbus 网关远程配置（请升级节点固件）");
+        if (!co_await c.redis().get(service::message::edge::sessionKey(nodeId))) {
+            service::common::fail(17019, "节点当前离线", 409);
+        }
+        const auto requestId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
+        std::uint8_t bytes[16]{};
+        if (!service::common::uuidBytes(requestId, bytes)) {
+            service::common::fail(17020, "网关请求 ID 无效", 500);
+        }
+        request.set_request_id(binary(bytes, sizeof(bytes)));
+        const auto payload = co_await requestNodeResult(c, nodeId, service::message::edge::kModbusGatewayOperation, request, service::message::edge::modbusGatewayResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
+        if (!payload) {
+            service::common::fail(17020, "网关配置请求超时，请重新读取节点配置确认结果", 504);
+        }
+        module_pb::ModbusGatewayResult result;
+        if (!result.ParseFromArray(payload->protobufBytes.data(), static_cast<int>(payload->protobufBytes.size())) || !result.has_settings()) {
+            service::common::fail(17020, "网关配置回包解析失败", 502);
+        }
+        if (!result.success()) {
+            service::common::fail(17020, result.message(), 502);
+        }
+        co_return result;
+    }
+
     // Confirm the dedicated reply subscription before sending the request.
     // Lost notifications are recovered from the persisted result, never by
     // issuing the control request twice.
     template <typename Context, typename Request>
-    static ruvia::task<std::optional<std::string>> requestNodeResult(Context& c, std::string_view nodeId, std::string_view operation, const Request& request, const std::string& key) {
+    static ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(Context& c, std::string_view nodeId, std::string_view operation, const Request& request, const std::string& key) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         bool requested = false;
-        std::optional<std::string> result;
+        std::optional<entities::NodeResultRecord> result;
         while (!c.stop_token().stop_requested()) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
             if (remaining.count() <= 0) {
@@ -1979,7 +2071,7 @@ class EdgeService {
             bool disconnected = false;
             for (;;) {
                 if (const auto payload = co_await c.redis().get(key)) {
-                    result.emplace(payload->data(), payload->size());
+                    result.emplace(entities::NodeResultRecord{ std::string(payload->data(), payload->size()) });
                     break;
                 }
                 try {
@@ -2004,7 +2096,7 @@ class EdgeService {
         if (!c.stop_token().stop_requested()) {
             if (!result) {
                 if (const auto payload = co_await c.redis().get(key)) {
-                    result.emplace(payload->data(), payload->size());
+                    result.emplace(entities::NodeResultRecord{ std::string(payload->data(), payload->size()) });
                 }
             }
             (void)co_await c.redis().del(key);

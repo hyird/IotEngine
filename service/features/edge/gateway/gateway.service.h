@@ -53,7 +53,7 @@ end
 return redis.call('PUBLISH', KEYS[1], '')
 )lua";
 
-inline constexpr std::string_view kSaveLogLevelResultScript = R"lua(
+inline constexpr std::string_view kSaveNodeResultScript = R"lua(
 redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)
 return redis.call('PUBLISH', KEYS[1], '')
 )lua";
@@ -240,8 +240,15 @@ class GatewayService final {
             case pb::Envelope::kLogResult:
                 co_await saveLogResult(c, identity.nodeId, input.log_result());
                 break;
+            case pb::Envelope::kModbusGatewayResult:
+                if (input.modbus_gateway_result().request_id().size() == 16) {
+                    co_await saveNodeResult(c, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, service::common::uuidText(input.modbus_gateway_result().request_id())), input.modbus_gateway_result());
+                }
+                break;
             case pb::Envelope::kLogLevelResult:
-                co_await saveLogLevelResult(c, input.log_level_result());
+                if (input.log_level_result().request_id().size() == 16) {
+                    co_await saveNodeResult(c, service::message::edge::logLevelResultKey(service::common::uuidText(input.log_level_result().request_id())), input.log_level_result());
+                }
                 break;
             default:
                 break;
@@ -373,7 +380,7 @@ class GatewayService final {
         if (result.request_id().size() != 16) {
             co_return;
         }
-        LogResultRecord record;
+        NodeResultRecord record;
         if (!result.SerializeToString(&record.protobufBytes)) {
             co_return;
         }
@@ -389,21 +396,20 @@ class GatewayService final {
         }
     }
 
-    static ruvia::task<void> saveLogLevelResult(ruvia::context& c, const pb::LogLevelResult& result) {
+    template <typename Result>
+    static ruvia::task<void> saveNodeResult(ruvia::context& c, std::string key, const Result& result) {
         if (result.request_id().size() != 16) {
             co_return;
         }
-        LogResultRecord record;
+        NodeResultRecord record;
         if (!result.SerializeToString(&record.protobufBytes)) {
-            co_return;
+            throw std::runtime_error("cannot serialize node control result");
         }
-        const auto id = service::common::uuidText(result.request_id());
-        const auto key = service::message::edge::logLevelResultKey(id);
         const std::string_view keys[]{ key };
         const std::string_view args[]{ record.protobufBytes };
-        const auto saved = co_await c.redis().eval(kSaveLogLevelResultScript, keys, args);
+        const auto saved = co_await c.redis().eval(kSaveNodeResultScript, keys, args);
         if (saved.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("persist edge log level result", saved);
+            service::utils::redis::throwValue("persist edge control result", saved);
         }
     }
 

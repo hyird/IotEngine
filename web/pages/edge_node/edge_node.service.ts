@@ -15,6 +15,9 @@ import {
     closeTerminal,
     configureDebugErrorNotification,
     configureNetwork,
+    configureModbusGateway,
+    getModbusGateway,
+    getModbusGatewayPoints,
     controlIo,
     createEdgeGroup,
     createEdgeVpnPeer,
@@ -1056,4 +1059,41 @@ export const useIoControl = (id: string) =>
     useMutationWithMessage({
         mutationFn: (data: Edge.IoControl) => controlIo(id, data),
         successMessage: 'IO 控制已提交，请以执行结果和实时状态为准',
+    });
+
+const modbusGatewayKey = (id: string) => ['edge', 'modbus-gateway', id] as const;
+export const useModbusGateway = (id: string, online: boolean) =>
+    useQuery({
+        queryKey: modbusGatewayKey(id),
+        queryFn: ({ signal }) => getModbusGateway(id, signal),
+        enabled: online,
+        retry: false,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+    });
+export function useConfigureModbusGateway(id: string) {
+    const client = useQueryClient();
+    return useMutationWithMessage({
+        mutationFn: (data: Edge.ModbusGateway) => configureModbusGateway(id, data),
+        successMessage: '节点已保存并应用 Modbus 网关配置',
+        onSuccess: (data) => {
+            client.setQueryData(modbusGatewayKey(id), data);
+            void client.invalidateQueries({ queryKey: [...modbusGatewayKey(id), 'points'] });
+        },
+    });
+}
+
+export const useModbusGatewayPoints = (
+    id: string,
+    page: number,
+    revision: number,
+    enabled: boolean
+) =>
+    useQuery({
+        queryKey: [...modbusGatewayKey(id), 'points', page, revision],
+        queryFn: ({ signal }) => getModbusGatewayPoints(id, page, signal),
+        enabled,
+        retry: false,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
     });

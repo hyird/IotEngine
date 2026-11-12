@@ -52,6 +52,9 @@ import { VirtualGrid } from '@/components/virtual_grid';
 import { usePermissions } from '@/hooks/use_permission';
 import {
     dtuTraceHex,
+    useModbusGateway,
+    useModbusGatewayPoints,
+    useConfigureModbusGateway,
     useDtuChannels,
     useDtuDelete,
     useDtuSave,
@@ -83,6 +86,7 @@ import {
     firmwareUpgradeSchema,
     networkInterfaceSchema,
     networkSchema,
+    modbusGatewaySchema,
     nodeNameSchema,
     serialSettingsSchema,
 } from './edge_node.schema';
@@ -2268,6 +2272,18 @@ export function EdgeNodePage() {
                                         ) : null,
                                 },
                                 {
+                                    key: 'modbus_gateway',
+                                    label: 'Modbus 网关',
+                                    children:
+                                        detailTab === 'modbus_gateway' ? (
+                                            <ModbusGatewayPanel
+                                                key={detail.id}
+                                                node={detail}
+                                                canConfig={canConfig}
+                                            />
+                                        ) : null,
+                                },
+                                {
                                     key: 'config',
                                     label: '设备配置',
                                     children: (
@@ -3329,5 +3345,349 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                 )}
             </FormModal>
         </div>
+    );
+}
+
+const gatewayValueTypes: Record<number, string> = {
+    0: '未知',
+    2: 'BOOL',
+    3: 'INT64',
+    4: 'UINT64',
+    5: 'FLOAT64',
+};
+const gatewayMappingStates: Record<string, string> = {
+    active: '已映射',
+    disabled: '点位已停用',
+    gateway_disabled: '网关已关闭',
+    unsupported: '暂不支持映射',
+    unmapped: '尚未分配',
+    listener_error: '监听异常',
+};
+const gatewayQualityLabels: Record<number, string> = {
+    0: '尚未采集',
+    1: '有效',
+    2: '无效',
+    3: '超时',
+};
+const modbusGatewayColumns: ColumnsType<Edge.ModbusGatewayPoint> = [
+    {
+        title: '点位',
+        dataIndex: 'name',
+        width: 190,
+        render: (name, point) => (
+            <div>
+                <div>{name || point.elementId}</div>
+                <div className="break-all text-xs text-gray-500">{point.elementId}</div>
+            </div>
+        ),
+    },
+    {
+        title: '设备',
+        dataIndex: 'deviceName',
+        width: 180,
+        render: (name, point) => <Tooltip title={point.deviceId}>{name || point.deviceId}</Tooltip>,
+    },
+    {
+        title: '映射状态',
+        dataIndex: 'state',
+        width: 130,
+        render: (value) => (
+            <Tag
+                color={
+                    value === 'active'
+                        ? 'success'
+                        : value === 'listener_error'
+                          ? 'error'
+                          : value === 'unsupported'
+                            ? 'warning'
+                            : 'default'
+                }
+            >
+                {gatewayMappingStates[value] ?? value}
+            </Tag>
+        ),
+    },
+    {
+        title: '寄存器区间',
+        width: 140,
+        render: (_, point) =>
+            point.hasMapping ? `${point.address}–${point.address + point.words - 1}` : '-',
+    },
+    {
+        title: '数值地址',
+        width: 100,
+        render: (_, point) => (point.hasMapping ? point.address + 2 : '-'),
+    },
+    {
+        title: '映射值类型',
+        dataIndex: 'valueType',
+        width: 110,
+        render: (value, point) =>
+            point.state === 'unsupported' || !point.hasMapping
+                ? '-'
+                : (gatewayValueTypes[value] ?? '不支持'),
+    },
+    { title: '缓存值', dataIndex: 'value', width: 190, render: (value) => value || '-' },
+    { title: '单位', dataIndex: 'unit', width: 90, render: (value) => value || '-' },
+    {
+        title: '质量',
+        dataIndex: 'quality',
+        width: 100,
+        render: (value) => (
+            <Tag
+                color={value === 1 ? 'success' : value === 2 || value === 3 ? 'warning' : 'default'}
+            >
+                {gatewayQualityLabels[value] ?? value}
+            </Tag>
+        ),
+    },
+    {
+        title: '采样时间',
+        dataIndex: 'observedAtMs',
+        width: 180,
+        render: (value) => (value > 0 ? formatDateTime(value) : '-'),
+    },
+    {
+        title: '质量地址',
+        width: 100,
+        render: (_, point) => (point.hasMapping ? point.address + 1 : '-'),
+    },
+    {
+        title: '时间地址',
+        width: 100,
+        render: (_, point) => (point.hasMapping ? point.address + 6 : '-'),
+    },
+    { title: '源协议', dataIndex: 'sourceProtocol', width: 100 },
+    { title: '源地址 / 通道', dataIndex: 'sourceAddress', width: 180 },
+    { title: '源数据类型', dataIndex: 'sourceType', width: 110 },
+    { title: '源字节序', dataIndex: 'byteOrder', width: 110, render: (value) => value || '-' },
+    {
+        title: '源允许写入',
+        dataIndex: 'writable',
+        width: 100,
+        render: (value) => (value ? '是' : '否'),
+    },
+];
+
+function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: boolean }) {
+    const query = useModbusGateway(node.id, node.status.online);
+    const save = useConfigureModbusGateway(node.id);
+    const [pointPage, setPointPage] = useState(1);
+    const points = useModbusGatewayPoints(
+        node.id,
+        pointPage,
+        node.status.config?.activeVersion ?? 0,
+        node.status.online && query.isSuccess
+    );
+    const pointTotal = points.data?.total;
+    useEffect(() => {
+        if (pointTotal !== undefined && pointPage > Math.max(1, Math.ceil(pointTotal / 8)))
+            setPointPage(Math.max(1, Math.ceil(pointTotal / 8)));
+    }, [pointPage, pointTotal]);
+    async function refreshGateway() {
+        const result = await query.refetch();
+        if (!result.error) await points.refetch({ cancelRefetch: false });
+    }
+    const [open, setOpen] = useState(false);
+    const [form] = Form.useForm<Edge.ModbusGateway>();
+    const options = (node.interfaces ?? []).map((item) => ({
+        value: item.name,
+        label: `${item.displayName || item.name} (${item.name})`,
+    }));
+    if (query.data && !options.some((item) => item.value === query.data?.interfaceName))
+        options.push({
+            value: query.data.interfaceName,
+            label: `${query.data.interfaceName}（当前配置）`,
+        });
+    return (
+        <Space orientation="vertical" size="middle" className="w-full">
+            <Flex justify="space-between" align="center" gap={12} wrap>
+                <Space>
+                    <strong>Modbus TCP 网关</strong>
+                    <Tag>只读 · Unit ID 1 · 功能码 03/04</Tag>
+                </Space>
+                <Space>
+                    <Button
+                        disabled={!node.status.online || save.isPending}
+                        loading={query.isFetching}
+                        onClick={() => void refreshGateway()}
+                    >
+                        读取当前配置
+                    </Button>
+                    {canConfig && (
+                        <Button
+                            type="primary"
+                            disabled={
+                                !node.status.online ||
+                                !query.data ||
+                                query.isFetching ||
+                                query.isError
+                            }
+                            onClick={() => {
+                                if (query.data) {
+                                    save.reset();
+                                    form.setFieldsValue(query.data);
+                                    setOpen(true);
+                                }
+                            }}
+                        >
+                            配置网关
+                        </Button>
+                    )}
+                </Space>
+            </Flex>
+            {!node.status.online && (
+                <Alert type="warning" title="节点离线，连接恢复后可读取和配置网关。" showIcon />
+            )}
+            {query.error && (
+                <Alert
+                    type="error"
+                    title="无法读取网关配置"
+                    description={query.error.message}
+                    showIcon
+                />
+            )}
+            {query.isPending && node.status.online ? (
+                <Skeleton active />
+            ) : (
+                query.data && (
+                    <Descriptions bordered size="small" column={{ xs: 1, sm: 3 }}>
+                        <Descriptions.Item
+                            label={node.status.online && !query.error ? '节点配置' : '上次读取'}
+                        >
+                            {query.data.enabled ? (
+                                <Tag color="success">已启用</Tag>
+                            ) : (
+                                <Tag>已关闭</Tag>
+                            )}
+                        </Descriptions.Item>
+                        <Descriptions.Item label="监听接口">
+                            {query.data.interfaceName}
+                        </Descriptions.Item>
+                        <Descriptions.Item label="监听端口">{query.data.port}</Descriptions.Item>
+                    </Descriptions>
+                )
+            )}
+            <Alert
+                type="info"
+                title="按采集配置自动映射寄存器"
+                description="物理采集测点和设备 IO 自动生成地址；已有地址在增删测点后保持稳定。每点包含值、质量和采样时间。网关配置作用于整台节点，所有已接入平台共用。"
+                showIcon
+            />
+            <Flex justify="space-between" align="center" wrap gap={8}>
+                <strong>
+                    点位与寄存器映射（当前平台）
+                    {!node.status.online || query.isError || points.isError ? ' · 上次读取' : ''}
+                </strong>
+                <span>
+                    地址从 0 开始 · 每点 10 字 · 高字在前
+                    {points.dataUpdatedAt > 0
+                        ? ` · 读取于 ${formatDateTime(points.dataUpdatedAt)}`
+                        : ''}
+                </span>
+            </Flex>
+            {points.error && (
+                <Alert
+                    type="error"
+                    title="映射表读取失败"
+                    description={points.error.message}
+                    showIcon
+                />
+            )}
+            <Table<Edge.ModbusGatewayPoint>
+                rowKey={(point) => `${point.deviceId}:${point.elementId}`}
+                size="small"
+                loading={points.isFetching}
+                dataSource={points.data?.list ?? []}
+                columns={modbusGatewayColumns}
+                scroll={{ x: 2280, y: 360 }}
+                pagination={{
+                    current: pointPage,
+                    pageSize: 8,
+                    total: points.data?.total ?? 0,
+                    showSizeChanger: false,
+                    onChange: setPointPage,
+                    showTotal: (total) => `共 ${total} 个点位`,
+                }}
+                locale={{
+                    emptyText:
+                        node.status.online && query.isSuccess
+                            ? '节点尚未收到当前平台的点位配置'
+                            : '读取节点后查看映射表',
+                }}
+            />
+            <span>
+                包含节点收到的物理点和派生点；未支持、已停用及网关关闭的点位会单独标明。数值地址占 4
+                字，时间地址占 4
+                字；缓存值仅供本次读取参考，请检查质量与采样时间。源允许写入仅描述原设备协议，网关本身只读。
+            </span>
+            <FormModal
+                open={open}
+                title="Modbus 网关配置"
+                onCancel={() => {
+                    if (!save.isPending) setOpen(false);
+                }}
+                onOk={() => form.submit()}
+                confirmLoading={save.isPending}
+                okButtonProps={{ disabled: !canConfig || !node.status.online || query.isError }}
+                okText="保存并下发"
+                cancelButtonProps={{ disabled: save.isPending }}
+                closable={!save.isPending}
+                mask={{ closable: !save.isPending }}
+            >
+                <Form
+                    form={form}
+                    layout="vertical"
+                    disabled={save.isPending || !canConfig || !node.status.online || query.isError}
+                    onFinish={(values) => {
+                        if (!canConfig || !node.status.online || query.isError) return;
+                        const parsed = modbusGatewaySchema.safeParse(values);
+                        if (!parsed.success) return;
+                        save.mutate(parsed.data, { onSuccess: () => setOpen(false) });
+                    }}
+                >
+                    {save.error && (
+                        <Alert
+                            type="error"
+                            title="网关配置未应用"
+                            description={save.error.message}
+                            showIcon
+                        />
+                    )}
+                    <Form.Item name="enabled" label="启用 Modbus TCP 网关" valuePropName="checked">
+                        <Switch />
+                    </Form.Item>
+                    <Form.Item
+                        name="interfaceName"
+                        label="监听接口"
+                        rules={[{ required: true, message: '请选择监听接口' }]}
+                        extra="选择承载局域网地址的接口；网桥网络请选择桥接口。"
+                    >
+                        <Select options={options} showSearch={{ optionFilterProp: 'label' }} />
+                    </Form.Item>
+                    <Form.Item
+                        name="port"
+                        label="监听端口"
+                        rules={[
+                            { required: true, message: '请输入监听端口' },
+                            {
+                                type: 'integer',
+                                min: 1,
+                                max: 65535,
+                                message: '端口必须在 1–65535 之间',
+                            },
+                        ]}
+                    >
+                        <InputNumber min={1} max={65535} precision={0} className="w-full" />
+                    </Form.Item>
+                    <Alert
+                        type="warning"
+                        title="保存后节点立即应用"
+                        description="切换接口、端口或关闭网关会断开已有 Modbus 客户端。请确认客户端能访问所选接口，且防火墙允许该端口。"
+                        showIcon
+                    />
+                </Form>
+            </FormModal>
+        </Space>
     );
 }

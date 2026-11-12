@@ -15,6 +15,8 @@ import {
     firmwareUpgradeSchema,
     ioControlSchema,
     logLevelSchema,
+    modbusGatewaySchema,
+    modbusGatewayPointsSchema,
     logsQuerySchema,
     networkSchema,
     nodeGroupSchema,
@@ -259,3 +261,25 @@ export const observeIoState = (scope: Edge.EventScope) =>
     createSseSnapshotStream<Edge.IoState>('/v1/edge/events', eventParams(scope), 'io');
 export const controlIo = (id: string, data: Edge.IoControl) =>
     request.post<Edge.Task>(`${edgePath(id)}/io`, ioControlSchema.parse(data));
+
+export const getModbusGateway = async (id: string, signal?: AbortSignal) =>
+    modbusGatewaySchema.parse(
+        await request.get<Edge.ModbusGateway>(`${edgePath(id)}/modbus-gateway`, { signal })
+    );
+export const configureModbusGateway = async (id: string, data: Edge.ModbusGateway) =>
+    modbusGatewaySchema.parse(
+        await request.put<Edge.ModbusGateway>(
+            `${edgePath(id)}/modbus-gateway`,
+            modbusGatewaySchema.parse(data)
+        )
+    );
+
+export const getModbusGatewayPoints = async (id: string, page: number, signal?: AbortSignal) => {
+    if (!Number.isSafeInteger(page) || page < 1 || page > 536870911) throw new Error('页码无效');
+    return modbusGatewayPointsSchema.parse(
+        await request.get<Edge.ModbusGatewayPoints>(`${edgePath(id)}/modbus-gateway/points`, {
+            params: { page, pageSize: 8 },
+            signal,
+        })
+    );
+};
