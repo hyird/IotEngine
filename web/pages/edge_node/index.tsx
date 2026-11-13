@@ -31,6 +31,7 @@ import {
     sortableKeyboardCoordinates,
     useSortable,
 } from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
@@ -782,8 +783,12 @@ function SortableNode({
     return (
         <div
             ref={sortable.setNodeRef}
-            className="relative min-w-0 scroll-m-2 rounded-lg focus-within:ring-1 focus-within:ring-blue-400"
-            style={{ opacity: sortable.isDragging ? 0.35 : 1 }}
+            className="relative min-w-0 scroll-m-2 rounded-lg focus-within:ring-1 focus-within:ring-blue-400 motion-reduce:!transition-none"
+            style={{
+                transform: CSS.Translate.toString(sortable.transform),
+                transition: sortable.transition,
+                opacity: sortable.isDragging ? 0.35 : 1,
+            }}
         >
             {children(
                 node,
@@ -849,6 +854,14 @@ function EdgeNodeGrid({ nodes, disabled, onReorder, children }: NodeGridProps) {
     );
     const ids = useMemo(() => nodes.map(nodeKey), [nodes]);
     const [activeId, setActiveId] = useState<string>();
+    const [reducedMotion, setReducedMotion] = useState(false);
+    useEffect(() => {
+        const preference = window.matchMedia('(prefers-reduced-motion: reduce)');
+        const update = () => setReducedMotion(preference.matches);
+        update();
+        preference.addEventListener('change', update);
+        return () => preference.removeEventListener('change', update);
+    }, []);
     const activeNode = nodes.find((node) => node.id === activeId);
     const [announcement, setAnnouncement] = useState('');
     const [focusId, setFocusId] = useState<string>();
@@ -921,7 +934,7 @@ function EdgeNodeGrid({ nodes, disabled, onReorder, children }: NodeGridProps) {
                         )}
                     </VirtualGrid>
                 </SortableContext>
-                <DragOverlay dropAnimation={null}>
+                <DragOverlay dropAnimation={reducedMotion ? null : undefined}>
                     {activeNode ? (
                         <div
                             aria-hidden="true"
@@ -3985,7 +3998,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                             )}
                         </Descriptions.Item>
                         <Descriptions.Item label="监听接口">
-                            {query.data.interfaceName}
+                            {query.data.interfaceName || '未配置'}
                         </Descriptions.Item>
                         <Descriptions.Item label="监听端口">{query.data.port}</Descriptions.Item>
                         <Descriptions.Item label="从站 ID">{query.data.unitId}</Descriptions.Item>

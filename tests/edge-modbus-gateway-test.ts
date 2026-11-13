@@ -62,6 +62,18 @@ test('legacy settings remain readable without replacing the reported interface o
     expect(await getModbusGateway(id)).toEqual(settings);
 });
 
+test('an unconfigured disabled gateway remains readable without weakening save validation', async () => {
+    const settings = { enabled: false, port: 502, interfaceName: '', unitId: 1 };
+    let calls = 0;
+    globalThis.fetch = (async () => {
+        calls++;
+        return Response.json({ code: 0, data: settings });
+    }) as typeof fetch;
+    expect(await getModbusGateway(id)).toEqual(settings);
+    await expect(configureModbusGateway(id, settings)).rejects.toThrow();
+    expect(calls).toBe(1);
+});
+
 test('upgrade failures remain identifiable instead of being treated as saved settings', async () => {
     globalThis.fetch = (async () => Response.json({code:17004,message:'请升级节点固件'}, {status:409})) as typeof fetch;
     try {

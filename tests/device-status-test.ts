@@ -4,6 +4,7 @@ import {
     getDeviceCardElements,
     getExternalIoDerivedStart,
     isDeviceOnline,
+    mergeDeviceRealtimeSnapshot,
     sortDevices,
 } from '../web/pages/device/device.service';
 import { type Device } from '../web/pages/device/device.types';
@@ -85,6 +86,70 @@ test('MQTT cards exclude control-only values even when they have cached telemetr
     expect(getDeviceCardElements({ ...value, cardPointIds: undefined })).toHaveLength(4);
 });
 
+test('cached realtime values do not replace configured card metadata or point membership', () => {
+    const value = device({
+        cardPointIds: ['raw', 'shown', 'hidden', 'derived'],
+        elements: [
+            { id: 'raw', name: '新名称', value: 1, unit: 'm', group: '新分组', decimals: 2, scale: 0.01 },
+            { id: 'shown', name: '已显示', value: 2 },
+            { id: 'hidden', name: '已隐藏', value: 3, visible: false },
+            { id: 'derived', name: '新派生值', value: null, unit: 'm', group: '派生值' },
+        ],
+    });
+    const merged = mergeDeviceRealtimeSnapshot(value, {
+        id: value.id,
+        elements: [
+            { id: 'hidden', name: '旧隐藏名', value: 30, visible: true },
+            { id: 'raw', name: '旧名称', value: 10, unit: 'cm', group: '旧分组', decimals: 0, scale: 1 },
+            { id: 'removed', name: '已删除', value: 99 },
+            { id: 'shown', name: '旧显示名', value: 20, visible: false },
+        ],
+    });
+    expect(getDeviceCardElements(merged)).toEqual([
+        { ...value.elements?.[0], value: 10 },
+        { ...value.elements?.[1], value: 20 },
+        value.elements?.[3],
+    ]);
+    expect(merged.elements?.map((element) => element.id)).toEqual(['raw', 'shown', 'hidden', 'derived']);
+    expect(merged.elements?.[3]).toBe(value.elements?.[3]);
+    expect(value.elements?.[0].value).toBe(1);
+    expect(mergeDeviceRealtimeSnapshot(value, undefined)).toBe(value);
+});
+
+test('an explicitly empty configured point list is not repopulated from stale realtime values', () => {
+    const value = device({ elements: [] });
+    const merged = mergeDeviceRealtimeSnapshot(value, {
+        id: value.id,
+        elements: [{ id: 'removed', name: '已删除', value: 1 }],
+    });
+    expect(merged.elements).toBe(value.elements);
+    expect(getDeviceCardElements(merged)).toEqual([]);
+});
+
+test('only matching UUIDs receive live values including null and quality changes', () => {
+    const value = device({
+        elements: [
+            { id: 'raw', name: '配置名称', value: 1, quality: 'good' },
+            { name: '无 UUID 的配置点', value: 2 },
+        ],
+    });
+    const merged = mergeDeviceRealtimeSnapshot(value, {
+        id: value.id,
+        runtimeState: 'online',
+        reportTime: '2026-11-13T01:02:03Z',
+        elements: [
+            { name: '无 UUID 的实时点', value: 99 },
+            { id: 'raw', name: '旧配置名', value: null, quality: 'missing' },
+        ],
+    });
+    expect(merged.elements).toEqual([
+        { id: 'raw', name: '配置名称', value: null, quality: 'missing' },
+        value.elements?.[1],
+    ]);
+    expect(merged.runtimeState).toBe('online');
+    expect(merged.reportTime).toBe('2026-11-13T01:02:03Z');
+});
+
 test('external IO cards locate derived values after all configured native points', () => {
     const value = device({
         protocol_type: 'ExternalIO',
@@ -125,4 +190,14 @@ test('device cards sort by preferred drag order then persisted sort_order while 
     expect(reorderDevicesSchema.safeParse({ device_ids: [first.id, first.id] }).success).toBe(
         false
     );
+});
+
+test('status-only realtime updates preserve configured points and optional metadata remains compatible', () => {
+    const elements: Device.Element[] = [{ id: 'raw', name: '配置名称', value: 1 }];
+    const value = device({ elements });
+    expect(mergeDeviceRealtimeSnapshot(value, { id: value.id }).elements).toBe(elements);
+    expect(mergeDeviceRealtimeSnapshot(value, { id: value.id, elements: [] }).elements).toBe(elements);
+    expect(
+        mergeDeviceRealtimeSnapshot(device({}), { id: value.id, elements }).elements
+    ).toBe(elements);
 });

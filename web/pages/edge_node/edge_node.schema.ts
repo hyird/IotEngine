@@ -368,7 +368,7 @@ export const modbusGatewaySchema = z.object({
 });
 
 export const modbusGatewayResponseSchema = modbusGatewaySchema.extend({
-    interfaceName: networkDeviceSchema,
+    interfaceName: z.union([z.literal(''), networkDeviceSchema]),
 });
 
 export const modbusGatewayPointSchema = z

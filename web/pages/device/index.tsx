@@ -111,6 +111,7 @@ import {
     getHistoryChartValue,
     getHistoryPoint,
     isDeviceOnline,
+    mergeDeviceRealtimeSnapshot,
     sortDevices,
     summarizeDeviceCommandResult,
     useDeviceCommand,
@@ -2991,20 +2992,9 @@ const DevicePage = () => {
         const realtimeSnapshotById = new Map(
             (realtimeSnapshotData?.list ?? []).map((device) => [device.id, device] as const)
         );
-        const merged = (data?.list ?? EMPTY_DEVICE_LIST).map((device) => {
-            const snapshot = realtimeSnapshotById.get(device.id);
-            if (!snapshot) return device;
-            return {
-                ...device,
-                connected: snapshot.connected,
-                connectionState: snapshot.connectionState,
-                runtimeState: snapshot.runtimeState,
-                runtimeReason: snapshot.runtimeReason,
-                reportTime: snapshot.reportTime,
-                elements: snapshot.elements ?? device.elements,
-                edgeStatus: snapshot.edgeStatus ?? device.edgeStatus,
-            };
-        });
+        const merged = (data?.list ?? EMPTY_DEVICE_LIST).map((device) =>
+            mergeDeviceRealtimeSnapshot(device, realtimeSnapshotById.get(device.id))
+        );
         const ordered = sortDevices(merged, localDeviceOrder);
         // Keep unchanged card props stable when another device reports a value.
         return replaceEqualDeep(committedDevices.current, ordered);
