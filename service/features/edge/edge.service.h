@@ -1136,6 +1136,7 @@ class ConfigService final {
         const auto capabilityJson = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].value().value_or("{}"));
         const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu").value();
         const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(capabilityJson);
+        const bool derivedOutputTypes = static_cast<bool>(capabilityJson.template get<ruvia::bool_value>("derivedOutputTypes").value().value_or(ruvia::bool_value{ false }));
         const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").value();
         const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported").value() : std::nullopt;
         const bool externalIoSupported = externalIoSupportedValue && static_cast<bool>(*externalIoSupportedValue);
@@ -1178,14 +1179,14 @@ class ConfigService final {
                 (*calculations)[model.device.id] = externalIoSupported ? model.calculation : service::configuration::DerivedConfiguration{ model.device.calculationConfig, {} };
             }
         }
-        appendConfiguredDevices(items, devices, derivedFunctionLevel, externalIoSupported);
+        appendConfiguredDevices(items, devices, derivedFunctionLevel, externalIoSupported, derivedOutputTypes);
 
         co_return items;
     }
 
     // Edge 保留停用对象，显式发送 enabled=false；所有协议参数均来自 configuration。
     // derivedFunctionLevel 为节点固件的公式函数级别（0 不支持派生点）；超出级别的派生点拒绝整个配置，不降级下发。
-    static void appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported = false) {
+    static void appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported = false, bool derivedOutputTypes = false) {
         std::set<std::string> endpoints;
         for (const auto& model : devices) {
             const auto& definition = model.device;
@@ -1314,6 +1315,9 @@ class ConfigService final {
                 if (const auto gap = service::common::derivedFunctionGap(point, derivedFunctionLevel)) {
                     throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的" + *gap + "，请先升级边缘固件");
                 }
+                if (const auto gap = service::common::derivedOutputGap(point, derivedOutputTypes)) {
+                    throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的" + *gap);
+                }
                 pb::ConfigItem item;
                 item.set_kind(pb::CONFIG_ITEM_DERIVED_POINT);
                 auto* target = item.mutable_derived_point();
@@ -1324,6 +1328,10 @@ class ConfigService final {
                 target->set_kind(point.kind);
                 target->set_expression(point.expression);
                 target->set_boolean_result(point.valueType == "boolean");
+                if (derivedOutputTypes) {
+                    target->set_data_type(std::string(service::common::derivedDataType(point)));
+                    target->set_rounding(point.rounding);
+                }
                 target->set_source_alias(point.sourceAlias);
                 target->set_window_seconds(static_cast<std::uint32_t>(point.windowSeconds));
                 target->set_max_age_seconds(static_cast<std::uint32_t>(point.maxAgeSeconds));

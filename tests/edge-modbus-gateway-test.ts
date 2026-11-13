@@ -85,15 +85,71 @@ test('upgrade failures remain identifiable instead of being treated as saved set
     expect(isGatewayUpgradeError(new Error('请升级节点固件'))).toBe(false);
 });
 
-test('mapping page keeps exact integer text and uses an explicit HTTP page', async () => {
- const point = {deviceId:id,elementId:'counter',name:'累计值',unit:'',deviceName:'PLC',sourceProtocol:'Modbus',sourceType:'UINT64',hasMapping:true,state:'active',address:10,words:10,valueType:4,quality:1,observedAtMs:1789516800000,value:'18446744073709551615',byteOrder:'ABCD',writable:false,sourceAddress:'holding:100'};
- let target=''; globalThis.fetch=(async(input)=>{target=String(input);return Response.json({list:[point],total:9,page:2,pageSize:8});}) as typeof fetch;
- const page=await getModbusGatewayPoints(id,2);
- expect(target).toBe(`/v1/edge/${id}/modbus-gateway/points?page=2&pageSize=8`);
- expect(page.list[0].value).toBe('18446744073709551615'); expect(page.list[0].address).toBe(10);
- expect(page.list[0].registerType).toBe('');
- expect(page.list[0].valueWords).toBe(0);
- await expect(getModbusGatewayPoints(id,0)).rejects.toThrow('页码无效');
+test('all mapping pages form one complete snapshot without losing exact integer values', async () => {
+    const point = {deviceId:id,elementId:'counter',name:'累计值',unit:'',deviceName:'PLC',sourceProtocol:'Modbus',sourceType:'UINT64',hasMapping:true,state:'active',address:10,words:10,valueType:4,quality:1,observedAtMs:1789516800000,value:'18446744073709551615',byteOrder:'ABCD',writable:false,sourceAddress:'holding:100'};
+    const list = Array.from({length: 17}, (_, index) => ({
+        ...point, elementId:`counter-${index}`, address:index * 10,
+    }));
+    const pages: number[] = [];
+    globalThis.fetch = (async (input) => {
+        const page = Number(new URL(String(input), 'http://localhost').searchParams.get('page'));
+        pages.push(page);
+        return Response.json({
+            list:list.slice((page - 1) * 8, page * 8), total:list.length, page, pageSize:8,
+            mappingDigest:'a'.repeat(64), orderSupported:true,
+        });
+    }) as typeof fetch;
+    const snapshot = await getModbusGatewayPoints(id);
+    expect(snapshot.list.map(item => [item.elementId, item.address, item.value])).toEqual(
+        list.map(item => [item.elementId, item.address, item.value])
+    );
+    expect(snapshot.total).toBe(17);
+    expect(snapshot.mappingDigest).toBe('a'.repeat(64));
+    expect(snapshot.list[16].registerType).toBe('');
+    expect(snapshot.list[16].valueWords).toBe(0);
+    expect(pages).toEqual([1,2,3]);
+});
+
+test('mapping changes and incomplete continuation pages never return a partial snapshot', async () => {
+    const list = Array.from({length:9}, (_, index) => ({
+        ...nativePoint, elementId:`point-${index}`, address:index * 10,
+    }));
+    const continuation = {
+        list:list.slice(8), total:9, page:2, pageSize:8,
+        mappingDigest:'a'.repeat(64), orderSupported:true,
+    };
+    for (const [changes, reason] of [
+        [{mappingDigest:'b'.repeat(64)}, '网关映射已变化'],
+        [{total:10}, '网关映射已变化'],
+        [{list:[]}, '网关映射读取不完整'],
+        [{page:1}, '网关映射读取不完整'],
+        [{list:[list[0]]}, '网关映射包含重复点位'],
+    ] as const) {
+        let calls = 0;
+        globalThis.fetch = (async () => Response.json(++calls === 1
+            ? {...continuation,list:list.slice(0,8),page:1}
+            : {...continuation,...changes}
+        )) as typeof fetch;
+        await expect(getModbusGatewayPoints(id)).rejects.toThrow(reason);
+        expect(calls).toBe(2);
+    }
+});
+
+test('closing the mapping view cancels before requesting another node page', async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+        calls++;
+        controller.abort();
+        return Response.json({
+            list:Array.from({length:8}, (_, index) => ({
+                ...nativePoint, elementId:`point-${index}`, address:index * 10,
+            })),
+            total:9, page:1, pageSize:8,
+        });
+    }) as typeof fetch;
+    await expect(getModbusGatewayPoints(id, controller.signal)).rejects.toThrow();
+    expect(calls).toBe(1);
 });
 
 test('confirmed drag order posts expected snapshot and rejects invalid addresses before I/O', async () => {
@@ -125,7 +181,7 @@ test('native mappings use contiguous addresses from zero independently of sortin
         {...nativePoint, elementId:'next-bool', address:50, valueType:2, registerType:'DISCRETE_INPUT', valueAddress:1, valueWords:1},
     ];
     globalThis.fetch = (async () => Response.json({list,total:list.length,page:1,pageSize:8})) as typeof fetch;
-    const page = await getModbusGatewayPoints(id,1);
+    const page = await getModbusGatewayPoints(id);
     expect(page.list.map(p=>[p.address,p.registerType,p.valueAddress,p.valueWords])).toEqual([
         [0,'HOLDING_REGISTER',0,1], [10,'HOLDING_REGISTER',1,2],
         [20,'HOLDING_REGISTER',3,4], [30,'HOLDING_REGISTER',7,4],
@@ -143,7 +199,7 @@ test('native legacy firmware retains its actual sparse value addresses', async (
         {...nativePoint,elementId:'bool',address:30,valueType:2,registerType:'DISCRETE_INPUT',valueAddress:3},
     ];
     globalThis.fetch = (async () => Response.json({list,total:list.length,page:1,pageSize:8})) as typeof fetch;
-    const page = await getModbusGatewayPoints(id,1);
+    const page = await getModbusGatewayPoints(id);
     expect(page.list.map(p=>p.valueAddress)).toEqual([2,12,22,3]);
     expect(page.list.map(p=>p.address)).toEqual([0,10,20,30]);
 });
@@ -184,7 +240,7 @@ test('invalid native types, areas, widths and ranges are rejected by schema and 
     ]) {
         expect(modbusGatewayPointSchema.safeParse(point).success).toBe(false);
         response = {...response,list:[point]};
-        await expect(getModbusGatewayPoints(id,1)).rejects.toThrow();
+        await expect(getModbusGatewayPoints(id)).rejects.toThrow();
     }
 });
 

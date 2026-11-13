@@ -1,4 +1,5 @@
 import type { PageParams } from '@/types/pagination';
+import type { DerivedOutputConfig } from '@/utils/derived_point';
 /**
  * 协议配置类型定义
  */
@@ -176,7 +177,7 @@ export type Dlt645PointCreateDto = Omit<IndustrialPoint, 'id'> & { visible?: boo
 /** 历史数据存储策略：report 每次上报，change 数据变化时 */
 export const STORAGE_POLICIES = ['report', 'change'] as const;
 export type StoragePolicy = (typeof STORAGE_POLICIES)[number];
-export interface DerivedPoint {
+export interface DerivedPoint extends DerivedOutputConfig {
     id: string;
     name: string;
     group?: string;
@@ -185,7 +186,6 @@ export interface DerivedPoint {
     unitRules?: { condition: string; unit: string }[];
     sourceAlias?: string;
     kind: 'expression' | 'average' | 'minimum' | 'maximum';
-    valueType: 'number' | 'boolean';
     expression?: string;
     inputs: { alias: string; pointId: string }[];
     windowSeconds?: number;

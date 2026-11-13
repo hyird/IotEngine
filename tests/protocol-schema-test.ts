@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { saveDeviceSchema } from '../web/pages/device/device.schema';
 
 import {
     buildDeviceTypeBasicConfig,
@@ -8,6 +9,7 @@ import {
     getS7DeviceTypeFormValues,
     getSl651DeviceTypeFormValues,
     numberOrDefault,
+    protocolDerivedPoints,
 } from '../web/pages/protocol/protocol.service';
 import {
     compileMqttTemplate,
@@ -24,9 +26,16 @@ import {
     CONFIG_PROTOCOL_TYPES,
     DEVICE_TYPE_BASIC_CAPABILITIES,
     DEVICE_TYPE_BASIC_DEFAULTS,
+    type Protocol,
     type ProtocolType,
 } from '../web/pages/protocol/protocol.types';
-import { derivedPointSchema } from '../web/utils/derived_point';
+import {
+    convertDerivedOutput,
+    DERIVED_DATA_TYPES,
+    derivedDataType,
+    derivedPointSchema,
+    isDerivedInteger,
+} from '../web/utils/derived_point';
 import { orderPoints } from '../web/utils/point_order';
 
 const mqttPointId = '00000000-0000-7000-8000-000000000001';
@@ -431,4 +440,119 @@ test('派生值分组保存后重开和协议导入保留，清空返回未分�
     const invalid = derivedPointSchema.safeParse({ ...point, group: 42 });
     expect(invalid.success).toBe(false);
     if (!invalid.success) expect(invalid.error.issues[0].path).toEqual(['group']);
+});
+
+test('派生输出数据类型经保存、重开、导出导入后仍供真实协议消费者使用', () => {
+    const definition = {
+        id: '00000000-0000-4000-8000-000000000001',
+        name: '类型化压力',
+        kind: 'expression' as const,
+        valueType: 'number' as const,
+        unitMode: 'fixed' as const,
+        expression: 'x',
+        inputs: [{ alias: 'x', pointId: '00000000-0000-4000-8000-000000000002' }],
+        maxAgeSeconds: 300,
+        visible: false,
+    };
+    for (const dataType of DERIVED_DATA_TYPES) {
+        for (const rounding of isDerivedInteger(dataType) ? ['round', 'truncate'] as const : [undefined]) {
+            const saved = derivedPointSchema.parse({
+                ...definition, dataType, rounding,
+                valueType: dataType === 'BOOL' ? 'boolean' : 'number',
+            });
+            const reopened = derivedPointSchema.parse(JSON.parse(JSON.stringify(saved)));
+            const [imported] = parseProtocolImport(JSON.stringify([{
+                name: '输出类型', protocol: 'ExternalIO',
+                config: {
+                    storagePolicy: 'report',
+                    points: [{ id: definition.inputs[0].pointId, name: '压力', kind: 'AI', channel: 'AI0' }],
+                    derivedPoints: [reopened],
+                },
+            }]), 'ExternalIO');
+            const [consumed] = protocolDerivedPoints({
+                ...imported, id: 'model', enabled: true,
+            } as Protocol.Item);
+            expect(consumed.dataType).toBe(dataType);
+            expect(consumed.rounding).toBe(rounding);
+            expect(consumed.visible).toBe(false);
+            expect(convertDerivedOutput(1.75, consumed)).toBe(
+                dataType === 'BOOL' ? 'true' : isDerivedInteger(dataType)
+                    ? rounding === 'truncate' ? '1' : '2' : '1.75'
+            );
+        }
+    }
+    for (const valueType of ['number', 'boolean'] as const) {
+        const legacy = derivedPointSchema.parse({ ...definition, valueType });
+        expect(legacy.dataType).toBeUndefined();
+        expect(legacy.rounding).toBeUndefined();
+        expect(derivedDataType(legacy)).toBe(valueType === 'boolean' ? 'BOOL' : 'FLOAT64');
+        expect(convertDerivedOutput(-1.5, legacy)).toBe(valueType === 'boolean' ? 'true' : '-1.5');
+    }
+    expect(derivedPointSchema.safeParse({ ...definition, dataType: 'BOOL' }).success).toBe(false);
+    for (const dataType of ['FLOAT64', 'FLOAT32', 'BOOL'] as const) {
+        expect(derivedPointSchema.safeParse({
+            ...definition, dataType, rounding: 'round',
+            valueType: dataType === 'BOOL' ? 'boolean' : 'number',
+        }).success).toBe(false);
+    }
+});
+
+test('派生输出真实转换覆盖负半值、转换后越界和 64 位排他上限', () => {
+    const convert = (value: number, dataType: typeof DERIVED_DATA_TYPES[number],
+        rounding?: 'round' | 'truncate') => convertDerivedOutput(value, {
+        valueType: dataType === 'BOOL' ? 'boolean' : 'number', dataType, rounding,
+    });
+    expect(convert(-1.5, 'INT16')).toBe('-2');
+    expect(convert(1.5, 'INT16')).toBe('2');
+    expect(convert(-1.9, 'INT16', 'truncate')).toBe('-1');
+    expect(convert(-1.4999999999999998, 'INT16')).toBe('-1');
+    expect(convert(0.49999999999999994, 'INT16')).toBe('0');
+    expect(convert(-0.49, 'UINT16')).toBe('0');
+    expect(convert(-0.9, 'UINT16', 'truncate')).toBe('0');
+    expect(() => convert(-0.5, 'UINT16')).toThrow('overflow');
+    for (const [dataType, minimum, upper] of [
+        ['INT8', -128, 128], ['UINT8', 0, 256],
+        ['INT16', -32768, 32768], ['UINT16', 0, 65536],
+        ['INT32', -(2 ** 31), 2 ** 31], ['UINT32', 0, 2 ** 32],
+    ] as const) {
+        expect(convert(minimum, dataType)).toBe(String(minimum));
+        expect(convert(upper - 1, dataType)).toBe(String(upper - 1));
+        expect(convert(upper - 0.1, dataType, 'truncate')).toBe(String(upper - 1));
+        expect(() => convert(upper - 0.1, dataType)).toThrow('overflow');
+        expect(() => convert(minimum - 1, dataType)).toThrow('overflow');
+    }
+    expect(convert(-(2 ** 63), 'INT64')).toBe('-9223372036854775808');
+    expect(convert(2 ** 63 - 1024, 'INT64')).toBe('9223372036854774784');
+    expect(() => convert(2 ** 63, 'INT64')).toThrow('overflow');
+    expect(convert(2 ** 64 - 2048, 'UINT64')).toBe('18446744073709549568');
+    expect(() => convert(2 ** 64, 'UINT64')).toThrow('overflow');
+    expect(convert(0.1, 'FLOAT32')).toBe(String(Math.fround(0.1)));
+    expect(convert(0.1, 'FLOAT64')).toBe('0.1');
+    expect(() => convert(3.5e38, 'FLOAT32')).toThrow('overflow');
+    for (const value of [NaN, Infinity, -Infinity])
+        for (const dataType of DERIVED_DATA_TYPES)
+            expect(() => convert(value, dataType)).toThrow('overflow');
+});
+
+test('设备级派生值保存 DTO 保留标准类型与整数处理并拒绝冲突', () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const point = {
+        id, name: '计数', kind: 'expression', valueType: 'number',
+        dataType: 'INT8', rounding: 'truncate', expression: 'x',
+        unitMode: 'fixed', inputs: [{ alias: 'x', pointId: id }],
+        maxAgeSeconds: 300, visible: true,
+    };
+    const request = {
+        name: '设备', device_code: 'typed_output', link_id: id, protocol_config_id: id,
+        externalIo: { protocolConfigId: id, derivedPoints: [point] },
+    };
+    const saved = saveDeviceSchema.parse(request);
+    const reopened = saveDeviceSchema.parse(JSON.parse(JSON.stringify(saved)));
+    expect(reopened.externalIo?.derivedPoints?.[0]).toMatchObject({
+        dataType: 'INT8', rounding: 'truncate', valueType: 'number',
+    });
+    expect(saveDeviceSchema.safeParse({
+        ...request,
+        externalIo: { protocolConfigId: id, derivedPoints: [{ ...point, dataType: 'BOOL' }] },
+    }).success).toBe(false);
 });

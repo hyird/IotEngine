@@ -1,5 +1,6 @@
 #include <array>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -186,6 +187,89 @@ int main() {
             extrema.advance(samples, { { "pressure", { 10, "", 1000, "good" } } }, 1000);
             values = extrema.advance(samples, { { "pressure", { 40, "", 2000, "good" } } }, 2000);
             require(values.at("derived").value == (point.kind == "minimum" ? 10 : 40), "window extrema");
+        }
+        {
+            using service::common::convertDerivedOutput;
+            service::common::DerivedPoint typed;
+            typed.valueType = "number";
+            typed.kind = "expression";
+            typed.id = "typed";
+            typed.expression = "x";
+            typed.inputs = { { "x", "raw" } };
+            const auto overflow = [&](std::string_view type, double value) {
+                typed.dataType = type;
+                try {
+                    (void)convertDerivedOutput(typed, value);
+                    return false;
+                } catch (const std::domain_error& error) {
+                    return std::string_view(error.what()) == "overflow";
+                }
+            };
+            for (const auto& [type, bits] : std::array<std::pair<std::string_view, int>, 8>{ { { "INT8", 8 }, { "UINT8", 8 }, { "INT16", 16 }, { "UINT16", 16 }, { "INT32", 32 }, { "UINT32", 32 }, { "INT64", 64 }, { "UINT64", 64 } } }) {
+                const bool unsignedType = type.starts_with("UINT");
+                const double upper = std::ldexp(1.0, unsignedType ? bits : bits - 1);
+                const double lower = unsignedType ? 0 : -upper;
+                require(overflow(type, upper) && overflow(type, std::nextafter(lower, -std::numeric_limits<double>::infinity()) - 1), "integer bounds must reject without wrapping");
+                typed.dataType = type;
+                const auto scalar = convertDerivedOutput(typed, std::nextafter(upper, 0) - (bits < 64 ? 1 : 0));
+                require(unsignedType ? std::holds_alternative<std::uint64_t>(scalar) : std::holds_alternative<std::int64_t>(scalar), "integer output must retain signedness");
+            }
+            typed.dataType = "INT16";
+            require(std::get<std::int64_t>(convertDerivedOutput(typed, 1.5)) == 2 && std::get<std::int64_t>(convertDerivedOutput(typed, -1.5)) == -2, "half values round away from zero");
+            typed.rounding = "truncate";
+            require(std::get<std::int64_t>(convertDerivedOutput(typed, 1.9)) == 1 && std::get<std::int64_t>(convertDerivedOutput(typed, -1.9)) == -1, "truncate must round toward zero");
+            typed.rounding.clear();
+            require(overflow("INT16", 32767.5), "range checks must follow rounding");
+            require(overflow("FLOAT32", std::numeric_limits<double>::max()) && overflow("FLOAT64", std::numeric_limits<double>::infinity()), "nonfinite conversions must overflow");
+            typed.dataType = "FLOAT32";
+            require(std::get<double>(convertDerivedOutput(typed, 0.1)) == static_cast<double>(0.1F), "FLOAT32 must quantize the actual value");
+            require(overflow("FLOAT32", 0x1.ffffffp127) && overflow("FLOAT32", -0x1.ffffffp127), "FLOAT32 overflow midpoint must be rejected");
+            typed.dataType = "FLOAT32";
+            require(std::get<double>(convertDerivedOutput(typed, std::nextafter(0x1.ffffffp127, 0))) == 0x1.fffffep127, "FLOAT32 must round finite values below overflow midpoint to its maximum");
+            typed.dataType = "UINT64";
+            typed.expression = "18446744073709549568";
+            service::common::DerivedPoint downstream = typed;
+            downstream.id = "next";
+            downstream.dataType = "FLOAT64";
+            downstream.expression = "x";
+            downstream.inputs = { { "x", "typed" } };
+            State exact;
+            const auto outputs = Calculation({ typed, downstream }).advance(exact, { { "raw", { 1, "", 1, "good" } } }, 1);
+            const auto json = Calculation::pointJson(typed, outputs.at("typed"));
+            require(json.find("\"value\":18446744073709549568") != std::string::npos, "UINT64 JSON must be exact integer text");
+            const auto restoredExact = StateRecord::decode(StateRecord::encode(exact));
+            require(std::get<std::uint64_t>(*restoredExact.latest.at("typed").scalar) == 18446744073709549568ULL, "Redis state must preserve uint64 beyond INT64_MAX");
+            typed.dataType = "INT16";
+            typed.expression = "x / 2";
+            downstream.inputs = { { "x", "typed" } };
+            State chained;
+            const auto chain = Calculation({ typed, downstream }).advance(chained, { { "raw", { 3, "", 1, "good" } } }, 1);
+            require(chain.at("typed").value == 2 && chain.at("next").value == 2, "downstream must consume rounded output");
+            typed.dataType = "INT8";
+            State invalid;
+            const auto invalidOutputs = Calculation({ typed, downstream }).advance(invalid, { { "raw", { 1000, "", 1, "good" } } }, 1);
+            require(invalidOutputs.at("typed").quality == "overflow" && !invalidOutputs.at("typed").value && invalidOutputs.at("next").quality == "missing", "overflow must invalidate downstream input");
+            typed.dataType = "UINT8";
+            typed.rounding = "truncate";
+            require(std::get<std::uint64_t>(convertDerivedOutput(typed, -0.9)) == 0, "unsigned range checks must follow truncation");
+            typed.dataType = "BOOL";
+            typed.rounding.clear();
+            require(std::get<bool>(convertDerivedOutput(typed, -0.1)) && !std::get<bool>(convertDerivedOutput(typed, 0)), "BOOL must retain nonzero truth semantics");
+            typed.dataType = "INT16";
+            typed.kind = "average";
+            typed.sourceAlias = "x";
+            typed.windowSeconds = 10;
+            State roundedWindow;
+            const auto windowResult = Calculation({ typed }).advance(roundedWindow, { { "raw", { 1.5, "", 1, "good" } } }, 1);
+            require(windowResult.at("typed").value == 2 && std::holds_alternative<std::int64_t>(*windowResult.at("typed").scalar), "window outputs must use the same typed conversion");
+            typed.kind = "expression";
+            typed.dataType = "FLOAT64";
+            typed.expression = "1e308 * 2";
+            State nonfinite;
+            require(Calculation({ typed }).advance(nonfinite, { { "raw", { 1, "", 1, "good" } } }, 1).at("typed").quality == "overflow", "nonfinite expression result must retain overflow quality");
+            typed.expression = "sqrt(-1)";
+            State domain;
+            require(Calculation({ typed }).advance(domain, { { "raw", { 1, "", 1, "good" } } }, 1).at("typed").quality == "invalid", "domain errors must remain invalid");
         }
         std::cout << "派生公式、窗口、条件单位和数据有效性检查通过\n";
         return 0;

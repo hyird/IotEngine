@@ -286,15 +286,54 @@ export const configureModbusGateway = async (id: string, data: Edge.ModbusGatewa
         )
     );
 
-export const getModbusGatewayPoints = async (id: string, page: number, signal?: AbortSignal) => {
-    if (!Number.isSafeInteger(page) || page < 1 || page > 536870911) throw new Error('页码无效');
-    return modbusGatewayPointsSchema.parse(
-        await request.get<Edge.ModbusGatewayPoints>(`${edgePath(id)}/modbus-gateway/points`, {
-            params: { page, pageSize: 8 },
-            signal,
-            _silent: true,
-        })
-    );
+export const getModbusGatewayPoints = async (id: string, signal?: AbortSignal) => {
+    const pageSize = 8;
+    const readPage = async (page: number) =>
+        modbusGatewayPointsSchema.parse(
+            await request.get<Edge.ModbusGatewayPoints>(`${edgePath(id)}/modbus-gateway/points`, {
+                params: { page, pageSize },
+                signal,
+                _silent: true,
+            })
+        );
+    const first = await readPage(1);
+    if (
+        first.page !== 1 ||
+        first.pageSize !== pageSize ||
+        first.list.length !== Math.min(pageSize, first.total)
+    )
+        throw new Error('网关映射读取不完整，请重新读取');
+    const list = first.list;
+    const identities = new Set(list.map((point) => `${point.deviceId}:${point.elementId}`));
+    if (identities.size !== list.length) throw new Error('网关映射包含重复点位，请重新读取');
+    for (let page = 2; list.length < first.total; page++) {
+        signal?.throwIfAborted();
+        const next = await readPage(page);
+        if (
+            next.total !== first.total ||
+            next.mappingDigest !== first.mappingDigest ||
+            next.orderSupported !== first.orderSupported
+        )
+            throw new Error('网关映射已变化，请重新读取');
+        if (
+            next.page !== page ||
+            next.pageSize !== pageSize ||
+            next.list.length !== Math.min(pageSize, first.total - list.length)
+        )
+            throw new Error('网关映射读取不完整，请重新读取');
+        for (const point of next.list) {
+            const identity = `${point.deviceId}:${point.elementId}`;
+            if (identities.has(identity)) throw new Error('网关映射包含重复点位，请重新读取');
+            identities.add(identity);
+            list.push(point);
+        }
+    }
+    return {
+        list,
+        total: first.total,
+        mappingDigest: first.mappingDigest,
+        orderSupported: first.orderSupported,
+    };
 };
 
 export const reorderModbusGateway = async (id: string, data: Edge.ModbusGatewayOrder) =>

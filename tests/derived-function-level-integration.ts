@@ -79,7 +79,7 @@ async function connect(node: Node, level?: number) {
     node.socket = socket;
     const hello = Promise.withResolvers<void>();
     const timer = setTimeout(() => hello.reject(Error('Hello timeout')), 10000);
-    socket.onopen = () => socket.send(envelope(node, 20, Buffer.concat([field(1, node.imei), field(2, 'Ebyte T113-I ECM30'), field(3, '0.3.70'), field(11, 1), field(23, 1)])));
+    socket.onopen = () => socket.send(envelope(node, 20, Buffer.concat([field(1, node.imei), field(2, 'Ebyte T113-I ECM30'), field(3, node === current ? '0.3.89' : '0.3.70'), field(11, 1), field(23, 1), ...(node === current ? [field(45, 1)] : [])])));
     socket.onerror = () => hello.reject(Error('WebSocket error'));
     socket.onmessage = (event) => {
         const message = decode(Buffer.from(event.data as ArrayBuffer));
@@ -110,6 +110,10 @@ try {
     await connect(current, 2);
     assert.deepEqual((await db`SELECT capability->'derivedFunctionLevel' AS level FROM edge_node WHERE id=${legacy.id}`)[0].level, 1, 'firmware without the level field must be recorded as level 1');
     assert.deepEqual((await db`SELECT capability->'derivedFunctionLevel' AS level FROM edge_node WHERE id=${current.id}`)[0].level, 2);
+    assert.equal((await db`SELECT capability->'derivedOutputTypes' AS supported FROM edge_node WHERE id=${legacy.id}`)[0].supported, false);
+    assert.equal((await db`SELECT capability->'derivedOutputTypes' AS supported FROM edge_node WHERE id=${current.id}`)[0].supported, true);
+    assert.equal((await request('GET', `/v1/edge/${legacy.id}`, undefined)).data.capability.derivedOutputTypes, false);
+    assert.equal((await request('GET', `/v1/edge/${current.id}`, undefined)).data.capability.derivedOutputTypes, true);
 
     await request('POST', '/v1/protocol/configs', { name: `${tag}_basic`, protocol: 'Modbus', config: modelConfig('p * 2') });
     await request('POST', '/v1/protocol/configs', { name: `${tag}_extended`, protocol: 'Modbus', config: modelConfig(extendedFormula) });
@@ -132,6 +136,14 @@ try {
     assert.equal((await db`SELECT config->'derivedPoints'->0->>'expression' AS expression FROM protocol_config WHERE id=${basic}`)[0].expression, 'p * 2', 'rejected model edit was persisted');
     await request('PUT', `/v1/device/${legacyDevice}`, device(`${tag}_legacy_basic`, extended, legacy, '1'), 18002);
     assert.equal((await db`SELECT protocol_config_id::text AS id FROM device WHERE id=${legacyDevice}`)[0].id, basic);
+    for (const dataType of ['BOOL', 'DOUBLE', 'FLOAT64']) {
+        const point = { ...derived('p'), dataType, rounding: 'round' };
+        const invalid = await request('POST', '/v1/protocol/configs', { name: `${tag}_invalid_${dataType}`, protocol: 'Modbus', config: { ...modelConfig('p'), derivedPoints: [point] } }, 16004);
+        assert(invalid.message.includes('类型') || invalid.message.includes('整数'), invalid.message);
+    }
+    const typedRejection = await request('PUT', `/v1/protocol/configs/${basic}`, { config: { derivedPoints: [{ ...derived('p'), dataType: 'INT16', rounding: 'truncate' }] } }, 16004);
+    assert(typedRejection.message.includes('0.3.89') && typedRejection.message.includes(legacy.name), typedRejection.message);
+    assert.equal((await db`SELECT config->'derivedPoints'->0->>'dataType' AS type FROM protocol_config WHERE id=${basic}`)[0].type, null, 'rejected type edit must not mutate model');
 
     // 上报级别 2 的节点：可保存，配置下发包含扩展公式原文。
     await request('POST', '/v1/device', device(`${tag}_current_extended`, extended, current, '2'));
@@ -140,6 +152,17 @@ try {
     // 设备迁移到旧固件节点同样被拒绝。
     await request('PUT', `/v1/device/${currentDevice}`, device(`${tag}_current_extended`, extended, legacy, '2'), 18002);
     assert.equal((await db`SELECT l.edge_node_id::text AS node FROM device d JOIN link l ON l.id=d.link_id WHERE d.id=${currentDevice}`)[0].node, current.id);
+    const typed = { ...derived(extendedFormula), dataType: 'INT16', rounding: 'truncate' };
+    await request('PUT', `/v1/protocol/configs/${extended}`, { config: { derivedPoints: [typed] } });
+    await until(async () => current.items.map(decode).filter(item => item.has(19)).some(item => {
+        const point = decode(item.get(19) as Buffer);
+        return point.has(14) && (point.get(14) as Buffer).toString() === 'INT16' && (point.get(15) as Buffer).toString() === 'truncate';
+    }), 'typed output fields were not delivered');
+    await db`UPDATE edge_node SET capability=jsonb_set(capability,'{derivedOutputTypes}','false'::jsonb) WHERE id=${current.id}`;
+    await request('POST', `/v1/edge/${current.id}/sync`, {}, null);
+    const [typedState] = await db`SELECT status->'config'->>'message' AS message FROM edge_node WHERE id=${current.id}`;
+    assert(typedState.message.includes('0.3.89'), 'lost output capability must reject configuration, not send Double');
+    await db`UPDATE edge_node SET capability=jsonb_set(capability,'{derivedOutputTypes}','true'::jsonb) WHERE id=${current.id}`;
 
     // 固件降级为不上报级别：配置构建被拒绝并记录原因，不降级下发。
     reportCapability(current);

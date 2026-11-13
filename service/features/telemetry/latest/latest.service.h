@@ -262,8 +262,15 @@ for element_id, point in pairs(payload.values or {}) do
       if ok and type(decoded) == 'table' then previous = decoded end
     end
     local data_type = tostring(point.dataType or previous.dataType or '')
+    if point.derived == true and previous.dataType ~= nil and previous.dataType ~= '' then
+      data_type = tostring(previous.dataType)
+    end
     if point.value ~= nil and point.value ~= cjson.null then
-      value = point_value(point.value, data_type)
+      if point.derived == true and data_type ~= 'BOOL' and type(point.value_text) == 'string' then
+        value = point.value_text
+      else
+        value = point_value(point.value, data_type)
+      end
     end
     local current = number_or(previous.observedAt, -1)
     if observed_at >= current then
@@ -714,7 +721,11 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
                 writable = query.binary(query.call("lower", { query.coalesce({ query.binary(element, Op::json_get_text, query.value("writable")), query.value("false") }) }), Op::in, query.list({ query.value("true"), query.value("t"), query.value("1") }));
             }
         }
-        columns[3] = query.binary(element, Op::json_concat, query.call("jsonb_build_object", { query.cast(query.value("visible"), Type::text), query.coalesce({ visibility, query.binary(element, Op::json_get, query.value("visible")), query.cast(query.value("true"), Type::jsonb) }), query.cast(query.value("access"), Type::text), query.case_when({ { writable, query.value("rw") } }, query.value("ro")) }));
+        if (arrayKey == "derivedPoints") {
+            const auto type = query.coalesce({ query.binary(element, Op::json_get_text, query.value("dataType")), query.case_when({ { query.binary(query.binary(element, Op::json_get_text, query.value("valueType")), Op::equal, query.value("boolean")), query.value("BOOL") } }, query.value("FLOAT64")) });
+            columns[3] = query.binary(element, Op::json_concat, query.call("jsonb_build_object", { query.cast(query.value("dataType"), Type::text), type }));
+        }
+        columns[3] = query.binary(columns[3], Op::json_concat, query.call("jsonb_build_object", { query.cast(query.value("visible"), Type::text), query.coalesce({ visibility, query.binary(element, Op::json_get, query.value("visible")), query.cast(query.value("true"), Type::jsonb) }), query.cast(query.value("access"), Type::text), query.case_when({ { writable, query.value("rw") } }, query.value("ro")) }));
         const auto rowId = query.binary(protocol == "SL651" && arrayKey == "funcs" ? query.column("function") : element, Op::json_get_text, query.value("id"));
         columns.push_back(query.cast(query.value(protocol == "Modbus" ? 1 : protocol == "S7" ? 2
                                                      : protocol == "SL651"                   ? 3
@@ -765,7 +776,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         const auto kind = query.binary(element, Op::json_get_text, query.value("kind"));
         const auto currentUnit = query.coalesce({ query.null_if(query.binary(element, Op::json_get_text, query.value("unit")), query.value("")), query.value("uA") });
         const auto currentType = query.case_when({ { query.binary(currentUnit, Op::equal, query.value("mA")), query.value("DOUBLE") } }, query.value("INT64"));
-        const auto metadata = query.call("jsonb_build_object", { query.cast(query.value("visible"), Type::text), query.coalesce({ query.binary(element, Op::json_get, query.value("visible")), query.cast(query.value("true"), Type::jsonb) }), query.cast(query.value("access"), Type::text), query.case_when({ { writable, query.value("rw") } }, query.value("ro")), query.cast(query.value("unit"), Type::text), derived ? query.coalesce({ query.binary(element, Op::json_get_text, query.value("unit")), query.value("") }) : query.case_when({ { query.binary(kind, Op::equal, query.value("AI")), currentUnit } }, query.value("")), query.cast(query.value("dataType"), Type::text), derived ? query.value("") : query.case_when({ { query.binary(kind, Op::equal, query.value("AI")), currentType } }, query.value("BOOL")) });
+        const auto metadata = query.call("jsonb_build_object", { query.cast(query.value("visible"), Type::text), query.coalesce({ query.binary(element, Op::json_get, query.value("visible")), query.cast(query.value("true"), Type::jsonb) }), query.cast(query.value("access"), Type::text), query.case_when({ { writable, query.value("rw") } }, query.value("ro")), query.cast(query.value("unit"), Type::text), derived ? query.coalesce({ query.binary(element, Op::json_get_text, query.value("unit")), query.value("") }) : query.case_when({ { query.binary(kind, Op::equal, query.value("AI")), currentUnit } }, query.value("")), query.cast(query.value("dataType"), Type::text), derived ? query.coalesce({ query.binary(element, Op::json_get_text, query.value("dataType")), query.case_when({ { query.binary(query.binary(element, Op::json_get_text, query.value("valueType")), Op::equal, query.value("boolean")), query.value("BOOL") } }, query.value("FLOAT64")) }) : query.case_when({ { query.binary(kind, Op::equal, query.value("AI")), currentType } }, query.value("BOOL")) });
         query.select({ Device::column<"id">().expression(query, "d"), query.binary(Device::column<"protocol_params">().expression(query, "d"), Op::json_get_text, query.value("device_code")), query.cast(query.value("ExternalIO"), Type::text), query.binary(element, Op::json_concat, metadata), query.cast(query.value(6 + sourceKind), Type::integer), query.column("position", "entry"), query.cast(query.value(0), Type::big_int), query.cast(query.value(sourceKind == 2 ? 8 : 6), Type::integer), pointPosition(query, config, elementId) });
         return query;
     };

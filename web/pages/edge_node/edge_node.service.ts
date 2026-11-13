@@ -1144,15 +1144,10 @@ export function useConfigureModbusGateway(id: string) {
     });
 }
 
-export const useModbusGatewayPoints = (
-    id: string,
-    page: number,
-    revision: number,
-    enabled: boolean
-) =>
+export const useModbusGatewayPoints = (id: string, revision: number, enabled: boolean) =>
     useQuery({
-        queryKey: [...modbusGatewayKey(id), 'points', page, revision],
-        queryFn: ({ signal }) => getModbusGatewayPoints(id, page, signal),
+        queryKey: [...modbusGatewayKey(id), 'points', revision],
+        queryFn: ({ signal }) => getModbusGatewayPoints(id, signal),
         enabled,
         retry: false,
         refetchOnWindowFocus: false,

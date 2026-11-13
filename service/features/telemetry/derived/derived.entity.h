@@ -36,7 +36,12 @@ struct StateRecord final {
                 result += ',';
             }
             first = false;
-            result += utils::jsonQuoted(id) + ':' + Calculation::pointJson(definition, sample);
+            auto point = Calculation::pointJson(definition, sample);
+            if (sample.scalar) {
+                point.pop_back();
+                point += ",\"scalarType\":" + std::to_string(sample.scalar->index()) + '}';
+            }
+            result += utils::jsonQuoted(id) + ':' + point;
         }
         result += "},\"windows\":{";
         first = true;
@@ -69,6 +74,25 @@ struct StateRecord final {
             result.value = number->value_;
         } else if (const auto boolean = value.get<ruvia::bool_value>("value").value()) {
             result.value = static_cast<bool>(*boolean) ? 1 : 0;
+        }
+        // 保留整数的精确 JSON 表示；链式公式仍按既有 double 精度计算。
+        if (const auto signedValue = value.get<ruvia::int64>("value").value()) {
+            result.scalar = signedValue->value_;
+        } else if (const auto unsignedValue = value.get<ruvia::uint64>("value").value()) {
+            result.scalar = unsignedValue->value_;
+        } else if (const auto boolean = value.get<ruvia::bool_value>("value").value()) {
+            result.scalar = static_cast<bool>(*boolean);
+        } else if (result.value) {
+            result.scalar = *result.value;
+        }
+        if (const auto type = value.get<ruvia::int64>("scalarType").value(); type && result.value) {
+            if (type->value_ == 2) {
+                if (const auto integer = value.get<ruvia::uint64>("value").value()) {
+                    result.scalar = integer->value_;
+                }
+            } else if (type->value_ == 3) {
+                result.scalar = *result.value;
+            }
         }
         if (const auto unit = value.get<ruvia::string>("unit").value()) {
             result.unit = unit->view();

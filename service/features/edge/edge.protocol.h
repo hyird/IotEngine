@@ -241,6 +241,7 @@ class TelemetryValues final {
                 ",\"unit\":\"" + service::utils::jsonEscape(item.unit()) + "\"";
             if (item.derived()) {
                 output += ",\"derived\":true,\"visible\":" + std::string(item.hidden() ? "false" : "true") +
+                    ",\"value_text\":" + service::utils::jsonQuoted(valueJson) +
                     ",\"quality\":" + service::utils::jsonQuoted(item.quality()) + ",\"sample_time_ms\":" + std::to_string(item.sample_time_ms());
             } else if (protocol == pb::PROTOCOL_EXTERNAL_IO) {
                 output += ",\"visible\":" + std::string(item.hidden() ? "false" : "true");

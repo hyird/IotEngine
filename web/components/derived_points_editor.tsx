@@ -8,6 +8,7 @@ import {
     Form,
     Input,
     InputNumber,
+    Radio,
     Select,
     Space,
 } from 'antd';
@@ -17,10 +18,17 @@ import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
 import { PointAccessFields } from '@/components/point_access_fields';
 import { SortableGroupList } from '@/components/sortable_group_list';
+import {
+    convertDerivedOutput,
+    DERIVED_DATA_TYPES,
+    derivedDataType,
+    isDerivedInteger,
+    type DerivedOutputConfig,
+} from '@/utils/derived_point';
 import { FORMULA_BASIC_LEVEL, FORMULA_EDGE_FIRMWARE_NOTICE } from '@/utils/formula';
 import { normalizeGroupName } from '@/utils/group_key';
 
-export interface DerivedPointValue {
+export interface DerivedPointValue extends DerivedOutputConfig {
     id: string;
     name: string;
     group?: string;
@@ -29,7 +37,6 @@ export interface DerivedPointValue {
     unitRules?: { condition: string; unit: string }[];
     sourceAlias?: string;
     kind: 'expression' | 'average' | 'minimum' | 'maximum';
-    valueType: 'number' | 'boolean';
     expression?: string;
     inputs: { alias: string; pointId: string }[];
     windowSeconds?: number;
@@ -128,6 +135,7 @@ export function DerivedPointsEditor({
     const testRevision = useRef(0);
     const kind = Form.useWatch('kind', form);
     const unitMode = Form.useWatch('unitMode', form);
+    const dataType = Form.useWatch('dataType', form) as DerivedPointValue['dataType'];
     const inputs = Form.useWatch('inputs', form) as DerivedPointValue['inputs'] | undefined;
     const currentId = Form.useWatch('id', form);
     const invalidateTest = () => {
@@ -155,7 +163,7 @@ export function DerivedPointsEditor({
             });
             if (revision !== testRevision.current) return;
             const resultValue =
-                values.valueType === 'boolean' ? String(result.value !== 0) : String(result.value);
+                values.kind === 'expression' ? convertDerivedOutput(result.value, values) : '';
             const unitResult = `${result.unit || '无单位'}${values.unitMode === 'conditional' ? (result.matchedRule ? `（命中条件 ${result.matchedRule}）` : '（默认单位）') : ''}`;
             const level =
                 result.requiredFunctionLevel > FORMULA_BASIC_LEVEL
@@ -235,10 +243,9 @@ export function DerivedPointsEditor({
                     whole && values.unitMode === 'conditional' ? (values.unitRules ?? []) : [],
             });
             return {
-                value:
-                    !whole || values.valueType === 'boolean'
-                        ? String(result.value !== 0)
-                        : String(result.value),
+                value: whole
+                    ? convertDerivedOutput(result.value, values)
+                    : String(result.value !== 0),
                 unit: result.unit,
             };
         };
@@ -258,14 +265,22 @@ export function DerivedPointsEditor({
         setTestValues({});
         form.resetFields();
         const values = point ?? newDerivedPoint();
-        form.setFieldsValue({ ...values, group: normalizeGroupName(values.group) || undefined });
+        form.setFieldsValue({
+            ...values,
+            dataType: derivedDataType(values),
+            rounding: isDerivedInteger(derivedDataType(values))
+                ? (values.rounding ?? 'round')
+                : undefined,
+            group: normalizeGroupName(values.group) || undefined,
+        });
         setEditing(true);
     };
     useImperativeHandle(ref, () => ({ create: () => edit(), edit }));
     const submit = async () => {
         const values = await form.validateFields();
+        values.valueType = derivedDataType(values) === 'BOOL' ? 'boolean' : 'number';
+        if (!isDerivedInteger(derivedDataType(values))) values.rounding = undefined;
         if (values.kind !== 'expression') {
-            values.valueType = 'number';
             values.expression = undefined;
         } else values.windowSeconds = undefined;
         if (values.unitMode === 'fixed') values.unitRules = [];
@@ -303,9 +318,33 @@ export function DerivedPointsEditor({
                 form={form}
                 layout="vertical"
                 disabled={!editable || saving}
-                onValuesChange={invalidateTest}
+                onValuesChange={(changed: Partial<DerivedPointValue>) => {
+                    if (changed.dataType) {
+                        form.setFieldsValue({
+                            valueType: changed.dataType === 'BOOL' ? 'boolean' : 'number',
+                            rounding: isDerivedInteger(changed.dataType)
+                                ? (form.getFieldValue('rounding') ?? 'round')
+                                : undefined,
+                        });
+                    }
+                    if (
+                        changed.kind &&
+                        changed.kind !== 'expression' &&
+                        derivedDataType(form.getFieldsValue(true)) === 'BOOL'
+                    ) {
+                        form.setFieldsValue({
+                            valueType: 'number',
+                            dataType: 'FLOAT64',
+                            rounding: undefined,
+                        });
+                    }
+                    invalidateTest();
+                }}
             >
                 <Form.Item name="id" hidden>
+                    <Input />
+                </Form.Item>
+                <Form.Item name="valueType" hidden>
                     <Input />
                 </Form.Item>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
@@ -343,15 +382,39 @@ export function DerivedPointsEditor({
                     <Form.Item name="kind" label="计算方式">
                         <Select options={KIND_OPTIONS} />
                     </Form.Item>
-                    <Form.Item name="valueType" label="结果类型">
+                    <Form.Item
+                        name="dataType"
+                        label="数据类型"
+                        rules={[{ required: true }]}
+                        extra="整数采用固定 bit 位宽，浮点采用 IEEE 754 binary32 / binary64。转换后的值用于上报和后续计算；越界时无效。"
+                    >
                         <Select
-                            disabled={kind !== 'expression'}
-                            options={[
-                                { value: 'number', label: '数值' },
-                                { value: 'boolean', label: '布尔值' },
-                            ]}
+                            options={DERIVED_DATA_TYPES.map((value) => ({
+                                value,
+                                label:
+                                    value === 'BOOL'
+                                        ? 'BOOL（布尔值）'
+                                        : value.startsWith('FLOAT')
+                                          ? `${value}（IEEE 754，${value.slice(5)} bit）`
+                                          : `${value}（${value.startsWith('UINT') ? '无符号' : '有符号'}，${value.replace(/^\D+/, '')} bit）`,
+                                disabled: value === 'BOOL' && kind !== 'expression',
+                            }))}
                         />
                     </Form.Item>
+                    {dataType && isDerivedInteger(dataType) && (
+                        <Form.Item
+                            name="rounding"
+                            label="小数处理"
+                            extra="先处理小数再检查范围；四舍五入的半值远离零（-1.5 → -2），截断向零（-1.9 → -1）。公式仍采用 double 精度。"
+                        >
+                            <Radio.Group
+                                options={[
+                                    { value: 'round', label: '四舍五入' },
+                                    { value: 'truncate', label: '向零截断' },
+                                ]}
+                            />
+                        </Form.Item>
+                    )}
                 </div>
                 <Form.List name="inputs">
                     {(fields, { add, remove }) => (
@@ -571,12 +634,14 @@ export function DerivedPointsEditor({
                             试算公式
                         </Button>
                         {testResult && (
-                            <Alert
-                                className="mt-3"
-                                showIcon
-                                type={testResult.ok ? 'success' : 'error'}
-                                title={testResult.text}
-                            />
+                            <div role="status" aria-live="polite">
+                                <Alert
+                                    className="mt-3"
+                                    showIcon
+                                    type={testResult.ok ? 'success' : 'error'}
+                                    title={testResult.text}
+                                />
+                            </div>
                         )}
                     </Card>
                 )}

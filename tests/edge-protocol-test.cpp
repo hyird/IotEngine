@@ -42,6 +42,28 @@ void testModbusGatewayConfigWireContract() {
     require(decoded.ParseFromString(expected.substr(0, 10)) && decoded.unit_id() == 0, "legacy gateway wire must leave Unit ID absent for capability-aware API normalization");
 }
 
+void testDerivedOutputWireContract() {
+    namespace pb = service::edge::pb;
+    pb::Hello hello;
+    require(!hello.supports_derived_output_types(), "legacy Hello must default typed output capability to false");
+    hello.set_supports_derived_output_types(true);
+    require(hello.SerializeAsString() == std::string("\xe8\x02\x01", 3), "derived output capability must remain Hello field 45");
+    pb::DerivedPointConfig config;
+    config.set_data_type("INT16");
+    config.set_rounding("truncate");
+    require(config.SerializeAsString() == std::string("\x72\x05", 2) + "INT16" + std::string("\x7a\x08", 2) + "truncate", "derived output config fields must remain 14/15");
+    pb::TelemetryRecord record;
+    record.set_protocol(pb::PROTOCOL_MODBUS);
+    auto* point = record.add_values();
+    point->set_element_id("wide");
+    point->set_derived(true);
+    point->set_quality("good");
+    point->mutable_value()->set_kind(pb::VALUE_UNSIGNED);
+    point->mutable_value()->set_unsigned_value(18446744073709549568ULL);
+    const auto wireJson = service::edge::protocol::TelemetryValues::telemetryJson(record);
+    require(wireJson.find("\"value\":18446744073709549568") != std::string::npos && wireJson.find("\"value_text\":\"18446744073709549568\"") != std::string::npos, "edge uint64 derived output must retain exact JSON and latest text");
+}
+
 void testNetworkNanopbWireContract() {
     service::edge::pb::NetworkConfigRequest request;
     const std::array<std::uint8_t, 16> requestId{
@@ -515,6 +537,7 @@ int main() {
     require(!service::edge::protocol::validImei("490154203237519"), "bad IMEI accepted");
     testNetworkNanopbWireContract();
     testModbusGatewayConfigWireContract();
+    testDerivedOutputWireContract();
     testConfigItemNanopbWireContract();
     testEnvelopeRoundTrip();
     testCompatibleProtocolVersionContract();

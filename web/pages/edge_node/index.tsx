@@ -48,7 +48,6 @@ import {
     Input,
     InputNumber,
     Modal,
-    Pagination,
     Popconfirm,
     Progress,
     Result,
@@ -64,7 +63,16 @@ import {
     Upload,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import {
+    createContext,
+    memo,
+    useCallback,
+    useContext,
+    useEffect,
+    useLayoutEffect,
+    useMemo,
+    useState,
+} from 'react';
 import { FormModal } from '@/components/form_modal';
 import { SortableGroupHandle, SortableGroupList } from '@/components/sortable_group_list';
 import type { GroupFormValues } from '@/components/group_form_modal';
@@ -141,6 +149,11 @@ import {
 
 const EMPTY_GROUPS: Edge.GroupTreeItem[] = [];
 const EMPTY_NODES: Edge.Node[] = [];
+
+// 详情中的表格共用下半部分 Tabs 内容区的纵向滚动，仅保留表格横向滚动。
+const EdgeDetailTableStickyContext = createContext<
+    { getContainer: () => HTMLElement | Window } | undefined
+>(undefined);
 const toGroupFormValues = (group: Edge.GroupTreeItem): GroupFormValues => ({
     id: group.id,
     name: group.name,
@@ -173,6 +186,7 @@ function peerName(node: Edge.Node) {
 type RouteFormValues = Pick<EdgeVpn.RouteDto, 'virtualCidr'>;
 const VPN_MODAL_Z_INDEX = 1100;
 export function EdgeVpnPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) {
+    const detailTableSticky = useContext(EdgeDetailTableStickyContext);
     const { has } = usePermissions();
     const canQuery = has('iot:vpn:query');
     const canAdd = has('iot:vpn:add');
@@ -383,6 +397,7 @@ export function EdgeVpnPanel({ node, scope }: { node: Edge.Node; scope: Edge.Eve
                         dataSource={peer ? data.routes : []}
                         locale={{ emptyText: peer ? '暂无路由映射' : '请先开启节点 VPN 能力' }}
                         scroll={{ x: 'max-content' }}
+                        sticky={detailTableSticky}
                     />
                 </>
             )}
@@ -1364,6 +1379,7 @@ function TerminalModal({
     );
 }
 function NodeIoTab({ scope, canControl }: { scope: Edge.EventScope; canControl: boolean }) {
+    const detailTableSticky = useContext(EdgeDetailTableStickyContext);
     const { data, error, connectionError, isLoading, isFetching, refetch } = useEdgeIo(scope);
     const control = useIoControl(scope.nodeId ?? '');
     const [accepted, setAccepted] = useState<Record<string, string>>({});
@@ -1526,7 +1542,8 @@ function NodeIoTab({ scope, canControl }: { scope: Edge.EventScope; canControl: 
                 columns={columns}
                 dataSource={data?.channels}
                 pagination={false}
-                scroll={{ x: 870, y: 360 }}
+                sticky={detailTableSticky}
+                scroll={{ x: 'max-content' }}
             />
         </Flex>
     );
@@ -1541,6 +1558,16 @@ export function EdgeNodePage() {
     const canTerminal = has('iot:edge:terminal');
     const [searchText, setSearchText] = useState('');
     const scrollContainerRef = useRef<HTMLDivElement>(null);
+    const detailContentRef = useRef<HTMLDivElement>(null);
+    const detailTableSticky = useMemo(
+        () => ({
+            getContainer: () =>
+                detailContentRef.current?.querySelector<HTMLElement>(
+                    '.edge-node-detail-tab-scroll'
+                ) ?? window,
+        }),
+        []
+    );
     const [keyword, setKeyword] = useState('');
     const [status, setStatus] = useState<Edge.EnrollmentStatus>();
     const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
@@ -2397,6 +2424,16 @@ export function EdgeNodePage() {
                     },
                 }}
                 loading={detailLoading}
+                classNames={{ body: 'edge-node-detail-body' }}
+                styles={{
+                    body: {
+                        display: 'flex',
+                        flexDirection: 'column',
+                        minHeight: 0,
+                        minWidth: 0,
+                        overflow: 'clip',
+                    },
+                }}
             >
                 <LiveQueryError
                     error={detailError ?? detailConnectionError ?? inventoryConnectionError}
@@ -2404,483 +2441,527 @@ export function EdgeNodePage() {
                     loading={detailLoading}
                 />
                 {detail && (
-                    <>
-                        <Descriptions bordered size="small" column={{ xs: 1, sm: 2, lg: 3 }}>
-                            <Descriptions.Item label="IMEI">{detail.imei}</Descriptions.Item>
-                            <Descriptions.Item label="ICCID">
-                                <span className="break-all font-mono">
-                                    {detail.mobile.iccid || '-'}
-                                </span>
-                            </Descriptions.Item>
-                            <Descriptions.Item label="状态">
-                                {statusTag(detail.enrollmentStatus)}{' '}
-                                {detail.status.online ? (
-                                    <Tag color="success">在线</Tag>
-                                ) : (
-                                    <Tag>离线</Tag>
-                                )}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="型号">
-                                {detail.model || '-'}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="软件版本">
-                                {detail.softwareVersion || '-'}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="架构">
-                                {detail.architecture || '-'}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="OpenWrt">
-                                {detail.openwrtRelease || '-'}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="待上报队列">
-                                {detail.status.outbox.records} 条 /{' '}
-                                {formatBytes(detail.status.outbox.bytes)}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="今日流量">
-                                {trafficPair(detail.status.tcpTraffic, 'daily')}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="本月流量">
-                                {trafficPair(detail.status.tcpTraffic, 'monthly')}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="今日 VPN">
-                                {trafficPair(detail.status.vpnTraffic, 'daily')}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="本月 VPN">
-                                {trafficPair(detail.status.vpnTraffic, 'monthly')}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="ttyd">
-                                {detail.capability.terminal ? (
-                                    <Tag color="success">已检测</Tag>
-                                ) : (
-                                    <Tag>未安装</Tag>
-                                )}
-                            </Descriptions.Item>
-                            <Descriptions.Item label="最近上报">
-                                {formatDateTime(detail.status.lastSeenAt)}
-                            </Descriptions.Item>
-                        </Descriptions>
-                        <Tabs
-                            className="mt-4"
-                            activeKey={detailTab}
-                            onChange={setDetailTab}
-                            items={[
-                                ...(detail.capability.externalIo?.supported
-                                    ? [
-                                          {
-                                              key: 'io',
-                                              label: 'IO',
-                                              children: (
-                                                  <NodeIoTab
-                                                      key={detail.id}
-                                                      scope={eventScope}
-                                                      canControl={canConfig}
-                                                  />
-                                              ),
-                                          },
-                                      ]
-                                    : []),
-                                {
-                                    key: 'networks',
-                                    label: `逻辑接口 (${detail.networks?.length ?? 0})`,
-                                    children: (
-                                        <>
-                                            <Flex
-                                                justify="space-between"
-                                                align="center"
-                                                gap={12}
-                                                className="mb-3"
-                                            >
-                                                <span className="text-xs text-slate-500">
-                                                    查看逻辑接口及其物理网卡绑定关系。
-                                                </span>
-                                                {detail.enrollmentStatus === 'approved' &&
-                                                    canConfig && (
-                                                        <Tooltip
-                                                            title={
-                                                                detail.capability.networkConfig &&
-                                                                detail.capability
-                                                                    .networkConfigVersion >= 3
-                                                                    ? '集中编辑并原子下发网络配置'
-                                                                    : `节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70`
-                                                            }
-                                                        >
-                                                            <span>
-                                                                <Button
-                                                                    icon={<GlobalOutlined />}
-                                                                    disabled={
-                                                                        !detail.capability
-                                                                            .networkConfig ||
-                                                                        detail.capability
-                                                                            .networkConfigVersion <
-                                                                            3
-                                                                    }
-                                                                    onClick={() =>
-                                                                        void showNetworkManager(
-                                                                            detail
-                                                                        )
-                                                                    }
-                                                                >
-                                                                    管理网络接口
-                                                                </Button>
-                                                            </span>
-                                                        </Tooltip>
-                                                    )}
-                                            </Flex>
+                    <EdgeDetailTableStickyContext value={detailTableSticky}>
+                        <div
+                            ref={detailContentRef}
+                            className="flex min-h-0 min-w-0 flex-1 flex-col"
+                        >
+                            <Descriptions
+                                bordered
+                                size="small"
+                                column={{ xs: 2, sm: 2, lg: 3 }}
+                                className="shrink-0"
+                                styles={{
+                                    label: { padding: '4px 6px', fontSize: 12 },
+                                    content: {
+                                        padding: '4px 6px',
+                                        fontSize: 12,
+                                        overflowWrap: 'anywhere',
+                                    },
+                                }}
+                            >
+                                <Descriptions.Item label="IMEI">{detail.imei}</Descriptions.Item>
+                                <Descriptions.Item label="ICCID">
+                                    <span className="break-all font-mono">
+                                        {detail.mobile.iccid || '-'}
+                                    </span>
+                                </Descriptions.Item>
+                                <Descriptions.Item label="状态">
+                                    {statusTag(detail.enrollmentStatus)}{' '}
+                                    {detail.status.online ? (
+                                        <Tag color="success">在线</Tag>
+                                    ) : (
+                                        <Tag>离线</Tag>
+                                    )}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="型号">
+                                    {detail.model || '-'}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="软件版本">
+                                    {detail.softwareVersion || '-'}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="架构">
+                                    {detail.architecture || '-'}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="OpenWrt">
+                                    {detail.openwrtRelease || '-'}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="待上报队列">
+                                    {detail.status.outbox.records} 条 /{' '}
+                                    {formatBytes(detail.status.outbox.bytes)}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="今日流量">
+                                    {trafficPair(detail.status.tcpTraffic, 'daily')}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="本月流量">
+                                    {trafficPair(detail.status.tcpTraffic, 'monthly')}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="今日 VPN">
+                                    {trafficPair(detail.status.vpnTraffic, 'daily')}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="本月 VPN">
+                                    {trafficPair(detail.status.vpnTraffic, 'monthly')}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="ttyd">
+                                    {detail.capability.terminal ? (
+                                        <Tag color="success">已检测</Tag>
+                                    ) : (
+                                        <Tag>未安装</Tag>
+                                    )}
+                                </Descriptions.Item>
+                                <Descriptions.Item label="最近上报">
+                                    {formatDateTime(detail.status.lastSeenAt)}
+                                </Descriptions.Item>
+                            </Descriptions>
+                            <Tabs
+                                className="mt-3 min-h-0 min-w-0 flex-1 [&>.ant-tabs-body-holder]:flex [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-col"
+                                classNames={{ body: 'edge-node-detail-tab-scroll' }}
+                                styles={{
+                                    header: { flexShrink: 0 },
+                                    body: {
+                                        flex: '1 1 0',
+                                        minHeight: 0,
+                                        minWidth: 0,
+                                        overflow: 'auto',
+                                    },
+                                }}
+                                activeKey={detailTab}
+                                onChange={setDetailTab}
+                                items={[
+                                    ...(detail.capability.externalIo?.supported
+                                        ? [
+                                              {
+                                                  key: 'io',
+                                                  label: 'IO',
+                                                  children: (
+                                                      <NodeIoTab
+                                                          key={detail.id}
+                                                          scope={eventScope}
+                                                          canControl={canConfig}
+                                                      />
+                                                  ),
+                                              },
+                                          ]
+                                        : []),
+                                    {
+                                        key: 'networks',
+                                        label: `逻辑接口 (${detail.networks?.length ?? 0})`,
+                                        children: (
+                                            <>
+                                                <Flex
+                                                    justify="space-between"
+                                                    align="center"
+                                                    gap={12}
+                                                    className="mb-3"
+                                                >
+                                                    <span className="text-xs text-slate-500">
+                                                        查看逻辑接口及其物理网卡绑定关系。
+                                                    </span>
+                                                    {detail.enrollmentStatus === 'approved' &&
+                                                        canConfig && (
+                                                            <Tooltip
+                                                                title={
+                                                                    detail.capability
+                                                                        .networkConfig &&
+                                                                    detail.capability
+                                                                        .networkConfigVersion >= 3
+                                                                        ? '集中编辑并原子下发网络配置'
+                                                                        : `节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70`
+                                                                }
+                                                            >
+                                                                <span>
+                                                                    <Button
+                                                                        icon={<GlobalOutlined />}
+                                                                        disabled={
+                                                                            !detail.capability
+                                                                                .networkConfig ||
+                                                                            detail.capability
+                                                                                .networkConfigVersion <
+                                                                                3
+                                                                        }
+                                                                        onClick={() =>
+                                                                            void showNetworkManager(
+                                                                                detail
+                                                                            )
+                                                                        }
+                                                                    >
+                                                                        管理网络接口
+                                                                    </Button>
+                                                                </span>
+                                                            </Tooltip>
+                                                        )}
+                                                </Flex>
+                                                <Table
+                                                    rowKey="name"
+                                                    size="small"
+                                                    pagination={false}
+                                                    columns={networkInfoColumns}
+                                                    dataSource={detail.networks ?? []}
+                                                    sticky={detailTableSticky}
+                                                    scroll={{ x: 'max-content' }}
+                                                />
+                                            </>
+                                        ),
+                                    },
+                                    {
+                                        key: 'interfaces',
+                                        label: `物理网卡 (${physicalNetworkInterfaces(detail.interfaces ?? []).length})`,
+                                        children: (
                                             <Table
                                                 rowKey="name"
                                                 size="small"
                                                 pagination={false}
-                                                columns={networkInfoColumns}
-                                                dataSource={detail.networks ?? []}
-                                                scroll={{ x: 'max-content', y: 360 }}
+                                                columns={interfaceColumns}
+                                                dataSource={physicalNetworkInterfaces(
+                                                    detail.interfaces ?? []
+                                                )}
+                                                sticky={detailTableSticky}
+                                                scroll={{ x: 'max-content' }}
                                             />
-                                        </>
-                                    ),
-                                },
-                                {
-                                    key: 'interfaces',
-                                    label: `物理网卡 (${physicalNetworkInterfaces(detail.interfaces ?? []).length})`,
-                                    children: (
-                                        <Table
-                                            rowKey="name"
-                                            size="small"
-                                            pagination={false}
-                                            columns={interfaceColumns}
-                                            dataSource={physicalNetworkInterfaces(
-                                                detail.interfaces ?? []
-                                            )}
-                                            scroll={{ x: 'max-content', y: 360 }}
-                                        />
-                                    ),
-                                },
-                                {
-                                    key: 'serial',
-                                    label: `串口 (${detail.serialPorts?.length ?? 0})`,
-                                    children: (
-                                        <Table
-                                            rowKey="path"
-                                            size="small"
-                                            pagination={false}
-                                            columns={serialColumns}
-                                            dataSource={detail.serialPorts ?? []}
-                                            scroll={{ x: 'max-content', y: 360 }}
-                                        />
-                                    ),
-                                },
-                                {
-                                    key: 'dtu',
-                                    label: 'DTU 透传',
-                                    children:
-                                        detailTab === 'dtu' ? (
-                                            <DtuPanel node={detail} scope={eventScope} />
-                                        ) : null,
-                                },
-                                {
-                                    key: 'modbus_gateway',
-                                    label: 'Modbus 网关',
-                                    children:
-                                        detailTab === 'modbus_gateway' ? (
-                                            <ModbusGatewayPanel
-                                                key={detail.id}
-                                                node={detail}
-                                                canConfig={canConfig}
-                                            />
-                                        ) : null,
-                                },
-                                {
-                                    key: 'config',
-                                    label: '设备配置',
-                                    children: (
-                                        <>
-                                            <Flex
-                                                justify="space-between"
-                                                align="center"
-                                                gap={12}
-                                                className="mb-3"
-                                            >
-                                                <span className="text-xs text-slate-500">
-                                                    查看平台目标版本与节点实际应用版本。
-                                                </span>
-                                                {detail.enrollmentStatus === 'approved' &&
-                                                    canConfig &&
-                                                    detail.capability.deviceConfig && (
-                                                        <Button
-                                                            icon={<SyncOutlined />}
-                                                            loading={
-                                                                deviceConfigSync.isPending &&
-                                                                deviceConfigSync.variables ===
-                                                                    detail.id
-                                                            }
-                                                            onClick={() =>
-                                                                deviceConfigSync.mutate(detail.id)
-                                                            }
-                                                        >
-                                                            同步设备配置
-                                                        </Button>
-                                                    )}
-                                            </Flex>
-                                            <Descriptions bordered size="small" column={2}>
-                                                <Descriptions.Item label="状态">
-                                                    {statusTag(detail.status.config.state)}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="配置版本">
-                                                    {formatConfigVersions(
-                                                        detail.status.config.activeVersion,
-                                                        detail.status.config.desiredVersion
-                                                    )}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="节点已应用版本">
-                                                    {validConfigTimestamp(
-                                                        detail.status.config.activeVersion
-                                                    )
-                                                        ? detail.status.config.activeVersion
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="平台目标版本">
-                                                    {validConfigTimestamp(
-                                                        detail.status.config.desiredVersion
-                                                    )
-                                                        ? detail.status.config.desiredVersion
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="结果" span={2}>
-                                                    {detail.status.config.message || '-'}
-                                                </Descriptions.Item>
-                                            </Descriptions>
-                                        </>
-                                    ),
-                                },
-                                {
-                                    key: 'mobile',
-                                    label: '移动网络',
-                                    children: (
-                                        <>
-                                            <p className="mb-3 text-xs text-slate-500">
-                                                查看 SIM、信号、运营商与拨号状态。
-                                            </p>
-                                            <Descriptions bordered size="small" column={2}>
-                                                <Descriptions.Item label="4G 状态">
-                                                    {mobileState(detail)}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="SIM 状态">
-                                                    {simStateText(detail.mobile.simState)}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="ICCID" span={2}>
-                                                    <span className="break-all font-mono">
-                                                        {detail.mobile.iccid || '-'}
-                                                    </span>
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="运营商">
-                                                    {operatorName(detail.mobile.operator) || '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="信号">
-                                                    {detail.mobile.available
-                                                        ? `${detail.mobile.signal.percent}%${
-                                                              detail.mobile.signal.rssiDbm !== -1
-                                                                  ? ` · ${detail.mobile.signal.rssiDbm} dBm`
-                                                                  : ''
-                                                          }`
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="APN">
-                                                    {detail.mobile.apn || '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="网络注册">
-                                                    {detail.mobile.registered ? '已注册' : '未注册'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="IPv4">
-                                                    {detail.mobile.ipv4 || '-'}
-                                                </Descriptions.Item>
-                                            </Descriptions>
-                                        </>
-                                    ),
-                                },
-                                {
-                                    key: 'vpn',
-                                    label: 'VPN',
-                                    children: <EdgeVpnPanel node={detail} scope={eventScope} />,
-                                },
-                                {
-                                    key: 'tasks',
-                                    label: '任务记录',
-                                    children: (
-                                        <Table
-                                            rowKey="id"
-                                            size="small"
-                                            pagination={false}
-                                            columns={taskColumns}
-                                            dataSource={(detail.tasks ?? []).filter(
-                                                (item) => item.taskType !== 'firmware'
-                                            )}
-                                            scroll={{ x: 'max-content', y: 360 }}
-                                            locale={{ emptyText: '暂无任务记录' }}
-                                        />
-                                    ),
-                                },
-                                {
-                                    key: 'firmware',
-                                    label: '固件',
-                                    children: (
-                                        <>
-                                            <Flex
-                                                justify="space-between"
-                                                align="center"
-                                                gap={12}
-                                                className="mb-3"
-                                            >
-                                                <span className="text-xs text-slate-500">
-                                                    查看当前版本、刷写进度与历史升级记录。
-                                                </span>
-                                                {detail.enrollmentStatus === 'approved' &&
-                                                    canFirmware &&
-                                                    detail.capability.firmwareUpdate && (
-                                                        <Button
-                                                            danger
-                                                            icon={<UploadOutlined />}
-                                                            onClick={() => showFirmware(detail)}
-                                                        >
-                                                            上传固件并刷写
-                                                        </Button>
-                                                    )}
-                                            </Flex>
-                                            <Descriptions
-                                                bordered
+                                        ),
+                                    },
+                                    {
+                                        key: 'serial',
+                                        label: `串口 (${detail.serialPorts?.length ?? 0})`,
+                                        children: (
+                                            <Table
+                                                rowKey="path"
                                                 size="small"
-                                                column={2}
-                                                className="mb-3"
-                                            >
-                                                <Descriptions.Item label="当前版本">
-                                                    {detail.softwareVersion || '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="升级状态">
-                                                    {detail.firmware.state
-                                                        ? statusTag(detail.firmware.state)
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="当前进度" span={2}>
-                                                    {detail.firmware.state === 'accepted' ||
-                                                    detail.firmware.state === 'running' ? (
-                                                        <Progress
-                                                            percent={
-                                                                detail.firmware.progressPercent
-                                                            }
-                                                            size="small"
-                                                            status="active"
-                                                            format={(percent) =>
-                                                                `${percent ?? 0}% · ${formatBytes(detail.firmware.downloadedBytes)} / ${formatBytes(detail.firmware.totalBytes)}`
-                                                            }
-                                                        />
-                                                    ) : (
-                                                        detail.firmware.message || '-'
-                                                    )}
-                                                </Descriptions.Item>
-                                            </Descriptions>
+                                                pagination={false}
+                                                columns={serialColumns}
+                                                dataSource={detail.serialPorts ?? []}
+                                                sticky={detailTableSticky}
+                                                scroll={{ x: 'max-content' }}
+                                            />
+                                        ),
+                                    },
+                                    {
+                                        key: 'dtu',
+                                        label: 'DTU 透传',
+                                        children:
+                                            detailTab === 'dtu' ? (
+                                                <DtuPanel node={detail} scope={eventScope} />
+                                            ) : null,
+                                    },
+                                    {
+                                        key: 'modbus_gateway',
+                                        label: 'Modbus 网关',
+                                        children:
+                                            detailTab === 'modbus_gateway' ? (
+                                                <ModbusGatewayPanel
+                                                    key={detail.id}
+                                                    node={detail}
+                                                    canConfig={canConfig}
+                                                />
+                                            ) : null,
+                                    },
+                                    {
+                                        key: 'config',
+                                        label: '设备配置',
+                                        children: (
+                                            <>
+                                                <Flex
+                                                    justify="space-between"
+                                                    align="center"
+                                                    gap={12}
+                                                    className="mb-3"
+                                                >
+                                                    <span className="text-xs text-slate-500">
+                                                        查看平台目标版本与节点实际应用版本。
+                                                    </span>
+                                                    {detail.enrollmentStatus === 'approved' &&
+                                                        canConfig &&
+                                                        detail.capability.deviceConfig && (
+                                                            <Button
+                                                                icon={<SyncOutlined />}
+                                                                loading={
+                                                                    deviceConfigSync.isPending &&
+                                                                    deviceConfigSync.variables ===
+                                                                        detail.id
+                                                                }
+                                                                onClick={() =>
+                                                                    deviceConfigSync.mutate(
+                                                                        detail.id
+                                                                    )
+                                                                }
+                                                            >
+                                                                同步设备配置
+                                                            </Button>
+                                                        )}
+                                                </Flex>
+                                                <Descriptions bordered size="small" column={2}>
+                                                    <Descriptions.Item label="状态">
+                                                        {statusTag(detail.status.config.state)}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="配置版本">
+                                                        {formatConfigVersions(
+                                                            detail.status.config.activeVersion,
+                                                            detail.status.config.desiredVersion
+                                                        )}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="节点已应用版本">
+                                                        {validConfigTimestamp(
+                                                            detail.status.config.activeVersion
+                                                        )
+                                                            ? detail.status.config.activeVersion
+                                                            : '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="平台目标版本">
+                                                        {validConfigTimestamp(
+                                                            detail.status.config.desiredVersion
+                                                        )
+                                                            ? detail.status.config.desiredVersion
+                                                            : '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="结果" span={2}>
+                                                        {detail.status.config.message || '-'}
+                                                    </Descriptions.Item>
+                                                </Descriptions>
+                                            </>
+                                        ),
+                                    },
+                                    {
+                                        key: 'mobile',
+                                        label: '移动网络',
+                                        children: (
+                                            <>
+                                                <p className="mb-3 text-xs text-slate-500">
+                                                    查看 SIM、信号、运营商与拨号状态。
+                                                </p>
+                                                <Descriptions bordered size="small" column={2}>
+                                                    <Descriptions.Item label="4G 状态">
+                                                        {mobileState(detail)}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="SIM 状态">
+                                                        {simStateText(detail.mobile.simState)}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="ICCID" span={2}>
+                                                        <span className="break-all font-mono">
+                                                            {detail.mobile.iccid || '-'}
+                                                        </span>
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="运营商">
+                                                        {operatorName(detail.mobile.operator) ||
+                                                            '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="信号">
+                                                        {detail.mobile.available
+                                                            ? `${detail.mobile.signal.percent}%${
+                                                                  detail.mobile.signal.rssiDbm !==
+                                                                  -1
+                                                                      ? ` · ${detail.mobile.signal.rssiDbm} dBm`
+                                                                      : ''
+                                                              }`
+                                                            : '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="APN">
+                                                        {detail.mobile.apn || '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="网络注册">
+                                                        {detail.mobile.registered
+                                                            ? '已注册'
+                                                            : '未注册'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="IPv4">
+                                                        {detail.mobile.ipv4 || '-'}
+                                                    </Descriptions.Item>
+                                                </Descriptions>
+                                            </>
+                                        ),
+                                    },
+                                    {
+                                        key: 'vpn',
+                                        label: 'VPN',
+                                        children: <EdgeVpnPanel node={detail} scope={eventScope} />,
+                                    },
+                                    {
+                                        key: 'tasks',
+                                        label: '任务记录',
+                                        children: (
                                             <Table
                                                 rowKey="id"
                                                 size="small"
                                                 pagination={false}
                                                 columns={taskColumns}
                                                 dataSource={(detail.tasks ?? []).filter(
-                                                    (item) => item.taskType === 'firmware'
+                                                    (item) => item.taskType !== 'firmware'
                                                 )}
-                                                locale={{ emptyText: '暂无固件升级记录' }}
-                                                scroll={{ x: 'max-content', y: 300 }}
+                                                sticky={detailTableSticky}
+                                                scroll={{ x: 'max-content' }}
+                                                locale={{ emptyText: '暂无任务记录' }}
                                             />
-                                        </>
-                                    ),
-                                },
-                                {
-                                    key: 'events',
-                                    label: '运行事件',
-                                    children: !detail.status.online ? (
-                                        <Empty description="节点当前离线，无法读取运行事件" />
-                                    ) : !detail.capability.logs ? (
-                                        <Empty
-                                            description={`节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70 后查看运行事件`}
-                                        />
-                                    ) : (
-                                        <>
-                                            <Flex
-                                                justify="space-between"
-                                                align="center"
-                                                gap={12}
-                                                className="mb-3"
-                                            >
-                                                <Space>
-                                                    <Select<Edge.LogSetting>
-                                                        className="w-[140px]"
-                                                        placeholder="日志级别"
-                                                        title="默认 SILENT；其他级别开启后 5 分钟自动恢复，再次设置重新计时。"
-                                                        value={nodeLogLevel}
-                                                        loading={logLevelControl.isPending}
-                                                        disabled={!canConfig}
-                                                        onSelect={(value) => {
-                                                            setNodeLogLevel(value);
-                                                            if (selectedId)
-                                                                logLevelControl.mutate(
-                                                                    {
-                                                                        id: selectedId,
-                                                                        data: { level: value },
-                                                                    },
-                                                                    {
-                                                                        onSuccess: () =>
-                                                                            void refreshEventLogs(),
-                                                                        onError: () =>
-                                                                            setNodeLogLevel(
-                                                                                detail.status.log
-                                                                                    ?.level
-                                                                            ),
-                                                                    }
-                                                                );
-                                                        }}
-                                                        options={[
-                                                            { value: 'silent', label: 'SILENT' },
-                                                            { value: 'debug', label: 'DEBUG' },
-                                                            { value: 'info', label: 'INFO' },
-                                                            { value: 'warn', label: 'WARN' },
-                                                            { value: 'error', label: 'ERROR' },
-                                                        ]}
-                                                    />
-                                                    <Select<Edge.LogLevel>
-                                                        allowClear
-                                                        className="w-[140px]"
-                                                        placeholder="筛选级别"
-                                                        value={logLevel}
-                                                        onChange={(value) => setLogLevel(value)}
-                                                        options={[
-                                                            { value: 'debug', label: 'debug' },
-                                                            { value: 'info', label: 'info' },
-                                                            { value: 'warn', label: 'warn' },
-                                                            { value: 'error', label: 'error' },
-                                                        ]}
-                                                    />
-                                                </Space>
-                                                <Button
-                                                    icon={<ReloadOutlined />}
-                                                    loading={eventLogsLoading}
-                                                    onClick={() => void refreshEventLogs()}
+                                        ),
+                                    },
+                                    {
+                                        key: 'firmware',
+                                        label: '固件',
+                                        children: (
+                                            <>
+                                                <Flex
+                                                    justify="space-between"
+                                                    align="center"
+                                                    gap={12}
+                                                    className="mb-3"
                                                 >
-                                                    刷新
-                                                </Button>
-                                            </Flex>
-                                            <Table
-                                                rowKey={(item, index) =>
-                                                    `${item.time}-${item.source}-${index ?? 0}`
-                                                }
-                                                size="small"
-                                                pagination={false}
-                                                loading={eventLogsLoading}
-                                                columns={logColumns}
-                                                dataSource={eventLogs?.lines ?? []}
-                                                locale={{ emptyText: '暂无运行事件' }}
-                                                scroll={{ x: 'max-content', y: 420 }}
+                                                    <span className="text-xs text-slate-500">
+                                                        查看当前版本、刷写进度与历史升级记录。
+                                                    </span>
+                                                    {detail.enrollmentStatus === 'approved' &&
+                                                        canFirmware &&
+                                                        detail.capability.firmwareUpdate && (
+                                                            <Button
+                                                                danger
+                                                                icon={<UploadOutlined />}
+                                                                onClick={() => showFirmware(detail)}
+                                                            >
+                                                                上传固件并刷写
+                                                            </Button>
+                                                        )}
+                                                </Flex>
+                                                <Descriptions
+                                                    bordered
+                                                    size="small"
+                                                    column={2}
+                                                    className="mb-3"
+                                                >
+                                                    <Descriptions.Item label="当前版本">
+                                                        {detail.softwareVersion || '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="升级状态">
+                                                        {detail.firmware.state
+                                                            ? statusTag(detail.firmware.state)
+                                                            : '-'}
+                                                    </Descriptions.Item>
+                                                    <Descriptions.Item label="当前进度" span={2}>
+                                                        {detail.firmware.state === 'accepted' ||
+                                                        detail.firmware.state === 'running' ? (
+                                                            <Progress
+                                                                percent={
+                                                                    detail.firmware.progressPercent
+                                                                }
+                                                                size="small"
+                                                                status="active"
+                                                                format={(percent) =>
+                                                                    `${percent ?? 0}% · ${formatBytes(detail.firmware.downloadedBytes)} / ${formatBytes(detail.firmware.totalBytes)}`
+                                                                }
+                                                            />
+                                                        ) : (
+                                                            detail.firmware.message || '-'
+                                                        )}
+                                                    </Descriptions.Item>
+                                                </Descriptions>
+                                                <Table
+                                                    rowKey="id"
+                                                    size="small"
+                                                    pagination={false}
+                                                    columns={taskColumns}
+                                                    dataSource={(detail.tasks ?? []).filter(
+                                                        (item) => item.taskType === 'firmware'
+                                                    )}
+                                                    locale={{ emptyText: '暂无固件升级记录' }}
+                                                    sticky={detailTableSticky}
+                                                    scroll={{ x: 'max-content' }}
+                                                />
+                                            </>
+                                        ),
+                                    },
+                                    {
+                                        key: 'events',
+                                        label: '运行事件',
+                                        children: !detail.status.online ? (
+                                            <Empty description="节点当前离线，无法读取运行事件" />
+                                        ) : !detail.capability.logs ? (
+                                            <Empty
+                                                description={`节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70 后查看运行事件`}
                                             />
-                                        </>
-                                    ),
-                                },
-                            ]}
-                        />
-                    </>
+                                        ) : (
+                                            <>
+                                                <Flex
+                                                    justify="space-between"
+                                                    align="center"
+                                                    gap={12}
+                                                    className="mb-3"
+                                                >
+                                                    <Space>
+                                                        <Select<Edge.LogSetting>
+                                                            className="w-[140px]"
+                                                            placeholder="日志级别"
+                                                            title="默认 SILENT；其他级别开启后 5 分钟自动恢复，再次设置重新计时。"
+                                                            value={nodeLogLevel}
+                                                            loading={logLevelControl.isPending}
+                                                            disabled={!canConfig}
+                                                            onSelect={(value) => {
+                                                                setNodeLogLevel(value);
+                                                                if (selectedId)
+                                                                    logLevelControl.mutate(
+                                                                        {
+                                                                            id: selectedId,
+                                                                            data: { level: value },
+                                                                        },
+                                                                        {
+                                                                            onSuccess: () =>
+                                                                                void refreshEventLogs(),
+                                                                            onError: () =>
+                                                                                setNodeLogLevel(
+                                                                                    detail.status
+                                                                                        .log?.level
+                                                                                ),
+                                                                        }
+                                                                    );
+                                                            }}
+                                                            options={[
+                                                                {
+                                                                    value: 'silent',
+                                                                    label: 'SILENT',
+                                                                },
+                                                                { value: 'debug', label: 'DEBUG' },
+                                                                { value: 'info', label: 'INFO' },
+                                                                { value: 'warn', label: 'WARN' },
+                                                                { value: 'error', label: 'ERROR' },
+                                                            ]}
+                                                        />
+                                                        <Select<Edge.LogLevel>
+                                                            allowClear
+                                                            className="w-[140px]"
+                                                            placeholder="筛选级别"
+                                                            value={logLevel}
+                                                            onChange={(value) => setLogLevel(value)}
+                                                            options={[
+                                                                { value: 'debug', label: 'debug' },
+                                                                { value: 'info', label: 'info' },
+                                                                { value: 'warn', label: 'warn' },
+                                                                { value: 'error', label: 'error' },
+                                                            ]}
+                                                        />
+                                                    </Space>
+                                                    <Button
+                                                        icon={<ReloadOutlined />}
+                                                        loading={eventLogsLoading}
+                                                        onClick={() => void refreshEventLogs()}
+                                                    >
+                                                        刷新
+                                                    </Button>
+                                                </Flex>
+                                                <Table
+                                                    rowKey={(item, index) =>
+                                                        `${item.time}-${item.source}-${index ?? 0}`
+                                                    }
+                                                    size="small"
+                                                    pagination={false}
+                                                    loading={eventLogsLoading}
+                                                    columns={logColumns}
+                                                    dataSource={eventLogs?.lines ?? []}
+                                                    locale={{ emptyText: '暂无运行事件' }}
+                                                    sticky={detailTableSticky}
+                                                    scroll={{ x: 'max-content' }}
+                                                />
+                                            </>
+                                        ),
+                                    },
+                                ]}
+                            />
+                        </div>
+                    </EdgeDetailTableStickyContext>
                 )}
             </Drawer>
 
@@ -3305,6 +3386,7 @@ function DtuPacketInput({
 }
 
 function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) {
+    const detailTableSticky = useContext(EdgeDetailTableStickyContext);
     const { has } = usePermissions();
     const query = useDtuChannels(scope);
     const save = useDtuSave(node.id);
@@ -3465,7 +3547,8 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                 dataSource={channels}
                 columns={columns}
                 pagination={false}
-                scroll={{ x: 960, y: 320 }}
+                sticky={detailTableSticky}
+                scroll={{ x: 'max-content' }}
             />
             <FormModal
                 title="透传通道配置"
@@ -3740,7 +3823,16 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
                 ? gatewayRegisterLayout(point).quantity
                 : '-',
     },
-    { title: '值', dataIndex: 'value', render: (value) => value || '-' },
+    {
+        title: '值',
+        dataIndex: 'value',
+        render: (value: string, point) => {
+            if (!value) return '-';
+            if (point.valueType !== 5 && point.valueType !== 10) return value;
+            const numeric = Number(value);
+            return Number.isFinite(numeric) ? numeric.toFixed(2) : value;
+        },
+    },
     { title: '单位', dataIndex: 'unit', render: (value) => value || '-' },
     { title: '源协议', dataIndex: 'sourceProtocol' },
     { title: '源地址 / 通道', dataIndex: 'sourceAddress' },
@@ -3780,30 +3872,23 @@ const gatewayRegisterGroups = [
 ] as const;
 
 function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: boolean }) {
+    const detailTableSticky = useContext(EdgeDetailTableStickyContext);
     const canEdit = canConfig && node.capability.modbusGatewayConfig === true;
     const query = useModbusGateway(node.id, node.status.online);
     const save = useConfigureModbusGateway(node.id);
     const reorder = useReorderModbusGateway(node.id);
-    const [pointPage, setPointPage] = useState(1);
     const points = useModbusGatewayPoints(
         node.id,
-        pointPage,
         node.status.config?.activeVersion ?? 0,
         node.status.online && query.isSuccess
     );
-    const pointTotal = points.data?.total;
-    useEffect(() => {
-        if (pointTotal !== undefined && pointPage > Math.max(1, Math.ceil(pointTotal / 8)))
-            setPointPage(Math.max(1, Math.ceil(pointTotal / 8)));
-    }, [pointPage, pointTotal]);
     const [orderPreview, setOrderPreview] = useState<{
         nodeId: string;
-        page: number;
         digest: string;
         readAt: number;
         rows: GatewaySortRow[];
     }>();
-    const pageRows = useMemo(
+    const mappingRows = useMemo(
         () =>
             [...(points.data?.list ?? [])]
                 .sort((a, b) =>
@@ -3824,11 +3909,10 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
     );
     const rows =
         orderPreview?.nodeId === node.id &&
-        orderPreview.page === pointPage &&
         orderPreview.digest === points.data?.mappingDigest &&
         orderPreview.readAt === points.dataUpdatedAt
             ? orderPreview.rows
-            : pageRows;
+            : mappingRows;
     const canSort =
         canEdit &&
         node.status.online &&
@@ -3868,7 +3952,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
     );
     async function savePointOrder(group: GatewayRegisterGroup, next: GatewaySortRow[]) {
         if (!canSort || !points.data) return;
-        const source = pageRows.filter((point) => gatewayRegisterGroup(point) === group);
+        const source = mappingRows.filter((point) => gatewayRegisterGroup(point) === group);
         const active = source.filter(gatewayPointSortable);
         const desired = next.filter(gatewayPointSortable);
         if (
@@ -3884,12 +3968,11 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             return { ...desired[index++], addressPending: true };
         });
         let groupIndex = 0;
-        const reordered = pageRows.map((point) =>
+        const reordered = mappingRows.map((point) =>
             gatewayRegisterGroup(point) === group ? reorderedGroup[groupIndex++] : point
         );
         setOrderPreview({
             nodeId: node.id,
-            page: pointPage,
             digest: points.data.mappingDigest,
             readAt: points.dataUpdatedAt,
             rows: reordered,
@@ -3924,51 +4007,73 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
     if (isGatewayUpgradeError(query.error))
         return <Alert type="info" title="请升级节点固件" role="status" showIcon />;
     return (
-        <div className="flex w-full flex-col gap-4">
-            <Flex justify="space-between" align="center" gap={12} wrap>
-                <Space>
+        <div className="flex min-w-0 w-full flex-col gap-4">
+            <section
+                aria-label="Modbus TCP 网关配置摘要与操作"
+                // biome-ignore lint/a11y/noNoninteractiveTabindex: 横向滚动区域须可聚焦，供键盘用户用方向键查看全部配置与按钮。
+                tabIndex={0}
+                className="min-w-0 max-w-full overflow-x-auto"
+            >
+                <Flex align="center" gap={12} className="w-max min-w-full whitespace-nowrap">
                     <strong>Modbus TCP 网关</strong>
-                    {query.data && <Tag>Unit ID {query.data.unitId}</Tag>}
-                </Space>
-                <Space>
-                    <Button
-                        disabled={!node.status.online || save.isPending || reorder.isPending}
-                        loading={query.isFetching}
-                        onClick={() => void refreshGateway()}
-                    >
-                        读取当前配置
-                    </Button>
-                    {canConfig && !needsConfigUpgrade && (
-                        <Button
-                            type="primary"
-                            disabled={
-                                !node.status.online ||
-                                !query.data ||
-                                query.isFetching ||
-                                query.isError ||
-                                reorder.isPending
-                            }
-                            onClick={() => {
-                                if (query.data) {
-                                    save.reset();
-                                    form.resetFields();
-                                    form.setFieldsValue({
-                                        ...query.data,
-                                        interfaceName: options.some(
-                                            (item) => item.value === query.data?.interfaceName
-                                        )
-                                            ? query.data.interfaceName
-                                            : undefined,
-                                    });
-                                    setOpen(true);
-                                }
-                            }}
-                        >
-                            配置网关
-                        </Button>
+                    {query.data && (
+                        <>
+                            <span>
+                                {(!node.status.online || query.isError) && '上次读取：'}
+                                {query.data.enabled ? (
+                                    <Tag color="success" className="m-0">
+                                        已启用
+                                    </Tag>
+                                ) : (
+                                    <Tag className="m-0">已关闭</Tag>
+                                )}
+                            </span>
+                            <span>
+                                逻辑接口：{query.data.interfaceName || '未配置'}:{query.data.port}
+                            </span>
+                            <span>从站 ID：{query.data.unitId}</span>
+                        </>
                     )}
-                </Space>
-            </Flex>
+                    <Space className="ms-auto shrink-0">
+                        <Button
+                            disabled={!node.status.online || save.isPending || reorder.isPending}
+                            loading={query.isFetching}
+                            onClick={() => void refreshGateway()}
+                        >
+                            读取当前配置
+                        </Button>
+                        {canConfig && !needsConfigUpgrade && (
+                            <Button
+                                type="primary"
+                                disabled={
+                                    !node.status.online ||
+                                    !query.data ||
+                                    query.isFetching ||
+                                    query.isError ||
+                                    reorder.isPending
+                                }
+                                onClick={() => {
+                                    if (query.data) {
+                                        save.reset();
+                                        form.resetFields();
+                                        form.setFieldsValue({
+                                            ...query.data,
+                                            interfaceName: options.some(
+                                                (item) => item.value === query.data?.interfaceName
+                                            )
+                                                ? query.data.interfaceName
+                                                : undefined,
+                                        });
+                                        setOpen(true);
+                                    }
+                                }}
+                            >
+                                配置网关
+                            </Button>
+                        )}
+                    </Space>
+                </Flex>
+            </section>
             {canConfig && needsConfigUpgrade && (
                 <Alert type="info" title="请升级节点固件" role="status" showIcon />
             )}
@@ -3983,32 +4088,14 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     showIcon
                 />
             )}
-            {query.isPending && node.status.online ? (
-                <Skeleton active />
-            ) : (
-                query.data && (
-                    <Descriptions bordered size="small" column={{ xs: 1, sm: 3 }}>
-                        <Descriptions.Item
-                            label={node.status.online && !query.error ? '节点配置' : '上次读取'}
-                        >
-                            {query.data.enabled ? (
-                                <Tag color="success">已启用</Tag>
-                            ) : (
-                                <Tag>已关闭</Tag>
-                            )}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="监听接口">
-                            {query.data.interfaceName || '未配置'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="监听端口">{query.data.port}</Descriptions.Item>
-                        <Descriptions.Item label="从站 ID">{query.data.unitId}</Descriptions.Item>
-                    </Descriptions>
-                )
-            )}
+            {query.isPending && node.status.online && <Skeleton active />}
             <Flex justify="space-between" align="center" wrap gap={8}>
                 <strong>
                     点位映射
                     {!node.status.online || query.isError || points.isError ? ' · 上次读取' : ''}
+                    {points.data && (
+                        <span className="ms-2 font-normal">共 {points.data.total} 个点位</span>
+                    )}
                 </strong>
                 <span>
                     {points.dataUpdatedAt > 0
@@ -4050,7 +4137,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     <section key={group.key} aria-label={group.label}>
                         <Flex align="center" gap={8} className="mb-2">
                             <Tag color={group.color}>{group.label}</Tag>
-                            <span>当前页 {group.rows.length} 个点位</span>
+                            <span>{group.rows.length} 个点位</span>
                         </Flex>
                         <SortableGroupList<GatewaySortRow>
                             items={group.rows}
@@ -4066,31 +4153,14 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                                 className: '[&_.ant-table-cell]:whitespace-nowrap',
                                 loading: points.isFetching || reorder.isPending,
                                 columns,
-                                scroll: { x: 'max-content', y: 360 },
+                                sticky: detailTableSticky,
+                                scroll: { x: 'max-content' },
                                 pagination: false,
                             }}
                         />
                     </section>
                 ))
             )}
-            <Flex
-                justify="end"
-                className="sticky bottom-0 z-10 bg-[var(--ant-color-bg-container,white)] py-2"
-            >
-                <Pagination
-                    current={pointPage}
-                    pageSize={8}
-                    total={points.data?.total ?? 0}
-                    disabled={reorder.isPending}
-                    showSizeChanger={false}
-                    onChange={(page) => {
-                        setPointPage(page);
-                        setOrderPreview(undefined);
-                        reorder.reset();
-                    }}
-                    showTotal={(total) => `共 ${total} 个点位`}
-                />
-            </Flex>
             <FormModal
                 open={open}
                 title="Modbus 网关配置"

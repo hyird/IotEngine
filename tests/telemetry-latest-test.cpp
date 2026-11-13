@@ -108,6 +108,23 @@ ruvia::task<void> verifyLatest(const ruvia::redis_handle& redis) {
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "last_report_at_ms")) == std::to_string(now + 3) && (co_await field(redis, service::message::telemetry::runtimeKey("device-b"), "last_report_at_ms")) == std::to_string(now + 4), "multi-device batch notification did not expose every persisted report");
     co_await expectQuiet(redis, subscription, channel);
 
+    // Lua cjson numbers are doubles: derived value_text must retain uint64 and
+    // FLOAT32 quantization, while generic wire SIGNED/UNSIGNED must not replace
+    // the configured physical output width.
+    (void)co_await command(redis, { "HSET", service::message::telemetry::latestKey("device-a"), "wide", R"({"dataType":"UINT64","access":"ro"})" });
+    auto typed = report("device-a", now + 5);
+    typed.source = "derived";
+    typed.valuesJson = R"({"values":{"wide":{"value":18446744073709549568,"value_text":"18446744073709549568","dataType":"UNSIGNED","derived":true,"quality":"good"},"float":{"value":0.10000000149011612,"value_text":"0.10000000149011612","dataType":"FLOAT32","derived":true,"quality":"good"}}})";
+    co_await latest::update(redis, kChannels, { typed }, "collector-test-instance");
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto wideText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "wide");
+    const auto wide = ruvia::json_value::parse(wideText);
+    require(wide.get<ruvia::string>("value").value()->view() == "18446744073709549568" && wide.get<ruvia::string>("dataType").value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
+    const auto floatText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "float");
+    const auto floatValue = ruvia::json_value::parse(floatText);
+    require(floatValue.get<ruvia::string>("value").value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
+    co_await expectQuiet(redis, subscription, channel);
+
     // Due online deadline: claim, mark stale and publish the expired id once.
     (void)co_await command(redis, { "HSET", service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1" });
     (void)co_await command(redis, { "ZADD", latest::onlineDeadlinesKey(), "1", "device-a" });

@@ -1034,6 +1034,14 @@ class ProtocolService {
         if (!valueType) {
             service::common::fail(16004, "派生点字段无效: valueType", 400);
         }
+        const auto& dataType = point.get<"dataType">();
+        const auto type = dataType ? dataType->view() : (valueType->view() == "boolean" ? std::string_view("BOOL") : std::string_view("FLOAT64"));
+        if ((type == "BOOL") != (valueType->view() == "boolean")) {
+            service::common::fail(16004, "派生点数据类型与结果类型不一致", 400);
+        }
+        if (point.get<"rounding">() && !service::common::derivedIntegerType(type)) {
+            service::common::fail(16004, "只有整数派生点可以设置四舍五入或截断", 400);
+        }
         const bool formula = kind->view() == "expression";
         const auto& expression = point.get<"expression">();
         if (formula && (!expression || expression->view().empty())) {
@@ -1761,8 +1769,13 @@ class ProtocolService {
     }
 
     static std::optional<EdgeDerivedGap> edgeDerivedGap(const ruvia::db_row& row, const std::vector<service::common::DerivedPoint>& points) {
-        const auto level = service::common::derivedFunctionLevel(ruvia::json_value::parse(row[2].value().value_or("{}")));
+        const auto capability = ruvia::json_value::parse(row[2].value().value_or("{}"));
+        const auto level = service::common::derivedFunctionLevel(capability);
+        const bool outputTypes = static_cast<bool>(capability.get<ruvia::bool_value>("derivedOutputTypes").value().value_or(ruvia::bool_value{ false }));
         for (const auto& point : points) {
+            if (const auto gap = service::common::derivedOutputGap(point, outputTypes)) {
+                return EdgeDerivedGap{ level, "设备「" + std::string(row[0].value().value_or("")) + "」所在边缘节点「" + std::string(row[1].value().value_or("")) + "」" + *gap };
+            }
             if (const auto gap = service::common::derivedFunctionGap(point, level)) {
                 return EdgeDerivedGap{ level, "设备「" + std::string(row[0].value().value_or("")) + "」所在边缘节点「" + std::string(row[1].value().value_or("")) + "」" + *gap + "，请升级该节点固件" };
             }

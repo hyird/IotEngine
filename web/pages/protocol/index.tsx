@@ -49,7 +49,7 @@ import { PageContainer } from '@/components/page_container';
 import { PointAccessFields } from '@/components/point_access_fields';
 import { SortableGroupList } from '@/components/sortable_group_list';
 import { usePermissions } from '@/hooks/use_permission';
-import { derivedPointSchema } from '@/utils/derived_point';
+import { derivedDataType, derivedPointSchema, isDerivedInteger } from '@/utils/derived_point';
 import { normalizeGroupName } from '@/utils/group_key';
 import { orderPoints } from '@/utils/point_order';
 import { createUuid } from '@/utils/uuid';
@@ -717,7 +717,10 @@ function ProtocolPointsCards<T extends NativePoint>({
                     point.unit && <Tag>{point.unit}</Tag>
                 )}
                 {point.kind !== 'expression' && <Tag>{point.windowSeconds} 秒窗口</Tag>}
-                <Tag>{point.valueType === 'boolean' ? '布尔值' : '数值'}</Tag>
+                <Tag>{derivedDataType(point)}</Tag>
+                {isDerivedInteger(derivedDataType(point)) && (
+                    <Tag>{point.rounding === 'truncate' ? '向零截断' : '四舍五入'}</Tag>
+                )}
                 {!point.visible && <Tag>隐藏</Tag>}
             </Space>
             <div className="break-all text-xs leading-5 text-slate-500">

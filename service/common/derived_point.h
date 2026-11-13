@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -11,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <ruvia/web/model.h>
@@ -36,6 +38,8 @@ struct DerivedPoint {
     std::string kind;
     std::string expression;
     std::string valueType;
+    std::string dataType;
+    std::string rounding;
     std::vector<std::pair<std::string, std::string>> inputs;
     std::int64_t windowSeconds{};
     std::int64_t maxAgeSeconds{ 300 };
@@ -46,7 +50,66 @@ RUVIA_MODEL(DerivedPointInputConfig, RUVIA_OPTIONAL_FIELD(alias, ruvia::string),
 
 RUVIA_MODEL(DerivedPointUnitRuleConfig, RUVIA_OPTIONAL_FIELD(condition, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string));
 
-RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::string), RUVIA_OPTIONAL_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(expression, ruvia::string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD(visible, ruvia::bool_value));
+RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::string), RUVIA_OPTIONAL_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(expression, ruvia::string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD(visible, ruvia::bool_value));
+
+using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;
+
+inline std::string_view derivedDataType(const DerivedPoint& point) {
+    return point.dataType.empty() ? (point.valueType == "boolean" ? "BOOL" : "FLOAT64") : std::string_view(point.dataType);
+}
+
+inline bool derivedIntegerType(std::string_view type) {
+    return type == "INT8" || type == "UINT8" || type == "INT16" || type == "UINT16" || type == "INT32" || type == "UINT32" || type == "INT64" || type == "UINT64";
+}
+
+// double 计算结果先舍入再检查半开边界，避免 INT64/UINT64 最大值转 double 后上溢。
+inline DerivedScalar convertDerivedOutput(const DerivedPoint& point, double value) {
+    if (!std::isfinite(value)) {
+        throw std::domain_error("overflow");
+    }
+    const auto type = derivedDataType(point);
+    if (type == "BOOL") {
+        return value != 0;
+    }
+    if (derivedIntegerType(type)) {
+        value = point.rounding == "truncate" ? std::trunc(value) : std::round(value);
+        const bool unsignedType = type.starts_with("UINT");
+        const int bits = type.ends_with("8") ? 8 : type.ends_with("16") ? 16
+            : type.ends_with("32")                                      ? 32
+                                                                        : 64;
+        const double upper = std::ldexp(1.0, unsignedType ? bits : bits - 1);
+        const double lower = unsignedType ? 0.0 : -upper;
+        if (value < lower || value >= upper) {
+            throw std::domain_error("overflow");
+        }
+        if (unsignedType) {
+            return static_cast<std::uint64_t>(value);
+        }
+        return static_cast<std::int64_t>(value);
+    }
+    if (type == "FLOAT32") {
+        // binary32 的有限最大值与溢出舍入中点。先判界，避免越界浮点转换；
+        // 最大值与中点之间按最近偶数舍入回最大值，不是业务钳位。
+        constexpr double maximum = 0x1.fffffep127;
+        constexpr double overflowMidpoint = 0x1.ffffffp127;
+        const double magnitude = std::fabs(value);
+        if (magnitude >= overflowMidpoint) {
+            throw std::domain_error("overflow");
+        }
+        value = magnitude > maximum ? std::copysign(maximum, value) : static_cast<double>(static_cast<float>(value));
+    } else if (type != "FLOAT64") {
+        throw std::domain_error("overflow");
+    }
+    return value;
+}
+
+inline std::optional<std::string> derivedOutputGap(const DerivedPoint& point, bool supported) {
+    const auto type = derivedDataType(point);
+    if (!supported && (type != (point.valueType == "boolean" ? "BOOL" : "FLOAT64") || !point.rounding.empty())) {
+        return "派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本";
+    }
+    return std::nullopt;
+}
 
 enum class DerivedPointErrorCode {
     malformed,          // derivedPoints 不是派生点对象数组
@@ -123,6 +186,8 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
         point.unitMode = text(item.get<"unitMode">(), "fixed");
         point.kind = text(item.get<"kind">());
         point.valueType = text(item.get<"valueType">());
+        point.dataType = text(item.get<"dataType">());
+        point.rounding = text(item.get<"rounding">());
         point.expression = text(item.get<"expression">());
         // sourceAlias 只对窗口计算有意义，公式派生点不携带。
         if (point.kind != "expression") {

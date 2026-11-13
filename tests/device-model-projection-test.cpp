@@ -300,6 +300,21 @@ void testDerivedFunctionLevel() {
     model.derivedPoints.front().unitRules.clear();
     require(rejection(1).empty(), "basic formulas must still reach level 1 firmware");
     require(service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})")) == 1 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})")) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse("{}")) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})")) == 2 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})")) == 0, "capability level decoding changed");
+    require(item->derived_point().data_type().empty() && item->derived_point().rounding().empty(), "legacy nodes must not receive unsupported output fields");
+    model.derivedPoints.front().dataType = "FLOAT64";
+    require(rejection(1).empty(), "explicit standard FLOAT64 remains expressible by legacy Double");
+    for (const auto type : { "INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "INT64", "UINT64", "FLOAT32" }) {
+        auto& point = model.derivedPoints.front();
+        point.dataType = type;
+        point.rounding = service::common::derivedIntegerType(type) ? "truncate" : "";
+        require(rejection(2).find("0.3.89") != std::string::npos, "legacy firmware must reject typed output with upgrade advice");
+        std::vector<pb::ConfigItem> typedItems;
+        service::edge::ConfigService::appendConfiguredDevices(typedItems, { model }, 2, false, true);
+        const auto typed = std::ranges::find_if(typedItems, [](const auto& value) {
+            return value.kind() == pb::CONFIG_ITEM_DERIVED_POINT;
+        });
+        require(typed != typedItems.end() && typed->derived_point().data_type() == type && typed->derived_point().rounding() == point.rounding, "typed output wire fields must preserve type and rounding");
+    }
 }
 
 void testNumericPointValues() {

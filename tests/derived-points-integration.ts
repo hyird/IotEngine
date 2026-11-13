@@ -5,6 +5,7 @@ const db=new Bun.SQL(databaseUrl),redis=new Bun.RedisClient(redisUrl);
 const uuid=()=>crypto.randomUUID(), admin='00000000-0000-7000-8000-000000000002';
 const link=uuid(),target=uuid(),model=uuid(),device=uuid(),pressure=uuid(),mode=uuid(),derived=uuid(),average=uuid(),extended=uuid();
 const slLink=uuid(),slModel=uuid(),slDevice=uuid(),slFunc=uuid(),slFirst=uuid(),slSecond=uuid(),slDerived=uuid();
+const rounded=uuid(),truncated=uuid(),float32=uuid(),signed64=uuid(),unsigned64=uuid(),overflow=uuid(),chained=uuid();
 const encode=(v:unknown)=>Buffer.from(JSON.stringify(v)).toString('base64url'), now=Math.floor(Date.now()/1000);
 const unsigned=`${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'derived-test',token_type:'access',iat:now,exp:now+3600})}`;
 const token=`${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
@@ -35,7 +36,14 @@ try {
     const definition={id:derived,name:'normalized pressure',group:'计算指标',kind:'expression',valueType:'number',expression:'if(mode == 1, p / 1000, p)',inputs:[{alias:'p',pointId:pressure},{alias:'mode',pointId:mode}],unit:'kPa',unitMode:'conditional',unitRules:[{condition:'mode == 1',unit:'MPa'}],maxAgeSeconds:3,visible:true};
     // Collector 链路由平台计算，扩展函数库不受边缘固件级别限制：scale(2500, 0, 3000, 0, 100) + bitand(2500, 15) = 87.333…
     const extendedPoint={...definition,id:extended,name:'scaled percent',expression:'round(scale(p, 0, 3000, 0, 100) + bitand(p, 15), 2)',inputs:[{alias:'p',pointId:pressure}],unit:'%',unitMode:'fixed',unitRules:[],maxAgeSeconds:10};
-    const config={storagePolicy:'report',readInterval:1,byteOrder:'BIG_ENDIAN',registers,derivedPoints:[definition,{...definition,id:average,name:'average',kind:'average',sourceAlias:'p',windowSeconds:2,unitMode:'fixed',unitRules:[],unit:'kPa',inputs:[{alias:'p',pointId:pressure}],maxAgeSeconds:10},extendedPoint],pointVisibility:{[pressure]:false}};
+    const typed=(id:string,dataType:string,expression:string,rounding?:string)=>({...extendedPoint,id,name:id,dataType,expression,...(rounding?{rounding}:{})});
+    const typedPoints=[
+        typed(rounded,'INT16','-1.5'),typed(truncated,'INT16','-1.9','truncate'),
+        typed(float32,'FLOAT32','0.1'),typed(signed64,'INT64','-9223372036854775808'),
+        typed(unsigned64,'UINT64','18446744073709549568'),typed(overflow,'UINT8','256'),
+        {...typed(chained,'FLOAT64','x * 10'),inputs:[{alias:'x',pointId:rounded}]},
+    ];
+    const config={storagePolicy:'report',readInterval:1,byteOrder:'BIG_ENDIAN',registers,derivedPoints:[definition,{...definition,id:average,name:'average',kind:'average',sourceAlias:'p',windowSeconds:2,unitMode:'fixed',unitRules:[],unit:'kPa',inputs:[{alias:'p',pointId:pressure}],maxAgeSeconds:10},extendedPoint,...typedPoints],pointVisibility:{[pressure]:false}};
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
     const endpoint={transport:'tcp',mode:'TCP Client',ip:'',port:0,targets:[{id:target,name:'derived fixture',ip:'127.0.0.1',port:server.port,status:'enabled'}]};
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${link},${link},'Modbus',${endpoint}::jsonb,'enabled','collector',${admin})`;
@@ -43,6 +51,15 @@ try {
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${device},${link},${model},${params}::jsonb,${admin})`;
     await http('PUT',`/v1/device/${device}/debug`,{enabled:true});
     await until(async()=>{const points=await latest();return points[derived]?.value===2500 && points[derived]?.unit==='kPa' && points[average]?.value===2500 && points[extended]?.value===87.33;},'collector did not calculate initial derived values');
+    await until(async()=>{const points=await latest();return points[rounded]?.value===-2 && points[truncated]?.value===-1 && points[float32]?.value===Math.fround(0.1) && points[chained]?.value===-20 && points[overflow]?.quality==='overflow' && points[overflow]?.value===null;},'typed outputs were not used by storage/downstream calculations');
+    const exact=await db`SELECT data->'values'->${signed64}->>'value' AS signed,data->'values'->${unsigned64}->>'value' AS unsigned FROM device_data WHERE device_id=${device} AND (data->'values') ? ${unsigned64} ORDER BY report_time DESC,id DESC LIMIT 1`;
+    assert.equal(exact[0].signed,'-9223372036854775808');
+    assert.equal(exact[0].unsigned,'18446744073709549568');
+    await http('PUT',`/v1/protocol/configs/${model}`,{config});
+    await until(async()=> {
+        const value=await redis.send('HGET',[`iot:v2:device:${device}:latest`,rounded]);
+        return value!==null && JSON.parse(String(value)).dataType==='INT16';
+    },'device point metadata discarded the declared derived output type');
     unitMode=1;
     await until(async()=>{const points=await latest();return points[derived]?.value===2.5 && points[derived]?.unit==='MPa';},'value/unit snapshot did not change together');
     const histories=await db`SELECT data FROM device_data WHERE device_id=${device}`;
