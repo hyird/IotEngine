@@ -205,7 +205,7 @@ void testModuleExecutorDetection() {
     for (const auto* allowed : {
              "// std::thread example;",
              "std::thread::id owner;",
-             "auto client = context.http_client();" }) {
+             "auto client = context.client();" }) {
         require(!declaresPrivateExecutor(allowed), "non-owning worker usage was rejected");
     }
 }

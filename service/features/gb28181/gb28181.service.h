@@ -396,7 +396,7 @@ class GbProjectionService {
             co_return;
         }
         std::vector<std::string> arguments{ "ZADD", std::string(control_protocol::stream::kOwnerDeadlines), "NX" };
-        ruvia::db_query deviceQuery(context.pool());
+        ruvia::db_query deviceQuery(ruvia::process_resource());
         auto deviceQueryBuilder = context.db().template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
         deviceQueryBuilder.select({ { "id", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) } }).where(deviceQuery.binary(deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()), ruvia::db_binary_operator::equal, deviceQuery.value(true)));
         for (const auto& row : co_await deviceQueryBuilder.get_raw_many()) {
@@ -406,7 +406,7 @@ class GbProjectionService {
                 arguments.push_back(control_protocol::stream::ownerDeadlineMember(control_protocol::stream::kDeviceDeadlineKind, id));
             }
         }
-        ruvia::db_query streamQuery(context.pool());
+        ruvia::db_query streamQuery(ruvia::process_resource());
         auto streamQueryBuilder = context.db().template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
         streamQueryBuilder.select({ { "app", streamQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) }, { "stream", streamQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) }, { "schema", streamQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) } }).where(streamQuery.binary(streamQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()), ruvia::db_binary_operator::equal, streamQuery.value(true)));
         for (const auto& row : co_await streamQueryBuilder.get_raw_many()) {
@@ -488,7 +488,7 @@ class GbProjectionService {
         {
             auto transaction = co_await context.db().begin_transaction();
             co_await transaction.advisory_lock(id, service::message::lock::kGb28181OwnerSeed);
-            ruvia::db_query currentQuery(context.pool());
+            ruvia::db_query currentQuery(ruvia::process_resource());
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
             currentQueryBuilder.select({ { "online", currentQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) } }).where(currentQuery.binary(currentQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, currentQuery.value(id))).set_lock({ .mode_ = ruvia::db_row_lock::update });
             const auto current = co_await currentQueryBuilder.get_raw_many();
@@ -501,7 +501,7 @@ class GbProjectionService {
                 co_await transaction.commit();
                 co_return;
             }
-            ruvia::db_query updateQuery(context.pool());
+            ruvia::db_query updateQuery(ruvia::process_resource());
             auto updateQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().update_builder();
             updateQueryBuilder.set(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">(), updateQuery.value(false)).set(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"updated_at">(), updateQuery.call("now")).where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, updateQuery.value(id))).and_where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()), ruvia::db_binary_operator::equal, updateQuery.value(true)));
             (void)co_await updateQueryBuilder.execute();
@@ -518,7 +518,7 @@ class GbProjectionService {
         {
             auto transaction = co_await context.db().begin_transaction();
             co_await transaction.advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
-            ruvia::db_query currentQuery(context.pool());
+            ruvia::db_query currentQuery(ruvia::process_resource());
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
             currentQueryBuilder.select({ { "online", currentQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) } }).where(currentQuery.binary(currentQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()), ruvia::db_binary_operator::equal, currentQuery.value(app))).and_where(currentQuery.binary(currentQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()), ruvia::db_binary_operator::equal, currentQuery.value(stream))).and_where(currentQuery.binary(currentQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()), ruvia::db_binary_operator::equal, currentQuery.value(schema))).set_lock({ .mode_ = ruvia::db_row_lock::update });
             const auto current = co_await currentQueryBuilder.get_raw_many();
@@ -531,7 +531,7 @@ class GbProjectionService {
                 co_await transaction.commit();
                 co_return;
             }
-            ruvia::db_query updateQuery(context.pool());
+            ruvia::db_query updateQuery(ruvia::process_resource());
             auto updateQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().update_builder();
             updateQueryBuilder.set(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">(), updateQuery.value(false)).set(service::gb28181::persistence::Gb28181StreamEntity::column_name<"reader_count">(), updateQuery.value(0)).set(service::gb28181::persistence::Gb28181StreamEntity::column_name<"updated_at">(), updateQuery.call("now")).where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()), ruvia::db_binary_operator::equal, updateQuery.value(app))).and_where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()), ruvia::db_binary_operator::equal, updateQuery.value(stream))).and_where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()), ruvia::db_binary_operator::equal, updateQuery.value(schema))).and_where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()), ruvia::db_binary_operator::equal, updateQuery.value(true)));
             (void)co_await updateQueryBuilder.execute();
@@ -583,7 +583,7 @@ class GbProjectionService {
     static ruvia::task<ProjectionSnapshot> hydrate(ruvia::web_worker_context& context) {
         ProjectionSnapshot snapshot;
         std::unordered_map<std::string, std::size_t> deviceIndexes;
-        ruvia::db_query deviceQuery(context.pool());
+        ruvia::db_query deviceQuery(ruvia::process_resource());
         auto deviceQueryBuilder = context.db().template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
         deviceQueryBuilder.select({ { "id", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) }, { "name", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"name">()) }, { "custom_name", deviceQuery.coalesce({ deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"custom_name">()), deviceQuery.value(std::string_view{}) }) }, { "manufacturer", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"manufacturer">()) }, { "remote_address", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"remote_address">()) }, { "registration_source", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"registration_source">()) }, { "online", deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) }, { "last_seen_at", deviceQuery.call("iot_utc_timestamp", { deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"last_seen_at">()) }) } }).order_by(deviceQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()));
         const auto devices = co_await deviceQueryBuilder.get_raw_many();
@@ -610,7 +610,7 @@ class GbProjectionService {
             snapshot.devices.push_back(std::move(device));
         }
 
-        ruvia::db_query channelQuery(context.pool());
+        ruvia::db_query channelQuery(ruvia::process_resource());
         auto channelQueryBuilder = context.db().template repository<service::gb28181::persistence::Gb28181ChannelEntity>().query_builder();
         channelQueryBuilder.select({ { "device_id", channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">()) }, { "id", channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()) }, { "name", channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"name">()) }, { "custom_name", channelQuery.coalesce({ channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">()), channelQuery.value(std::string_view{}) }) }, { "manufacturer", channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"manufacturer">()) }, { "online", channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"online">()) }, { "ptz_type", channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"ptz_type">()) } }).order_by(channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">())).add_order_by(channelQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()));
         const auto channels = co_await channelQueryBuilder.get_raw_many();
@@ -744,7 +744,7 @@ class GbProjectionService {
     ) {
         auto transaction = co_await context.db().begin_transaction();
         co_await transaction.advisory_lock(device.id, service::message::lock::kGb28181OwnerSeed);
-        ruvia::db_query cursorQuery(context.pool());
+        ruvia::db_query cursorQuery(ruvia::process_resource());
         auto cursorQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
         cursorQueryBuilder.select({ { "projection_cursor", cursorQuery.binary(cursorQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"projection_cursor">()), ruvia::db_binary_operator::greater_equal, projectionCursor(cursorQuery, streamMessageId)) } }).where(cursorQuery.binary(cursorQuery.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, cursorQuery.value(device.id))).set_lock({ .mode_ = ruvia::db_row_lock::update });
         const auto cursor = co_await cursorQueryBuilder.get_raw_many();
@@ -769,7 +769,7 @@ class GbProjectionService {
 
         if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog) ||
             changes.contains(device::DeviceChange::DeviceName)) {
-            ruvia::db_query query(context.pool());
+            ruvia::db_query query(ruvia::process_resource());
             using Entity = persistence::Gb28181DeviceEntity;
             const std::array<std::string_view, 9> columns{ Entity::column_name<"id">(), Entity::column_name<"name">(), Entity::column_name<"custom_name">(), Entity::column_name<"manufacturer">(), Entity::column_name<"remote_address">(), Entity::column_name<"registration_source">(), Entity::column_name<"online">(), Entity::column_name<"last_seen_at">(), Entity::column_name<"updated_at">() };
             ruvia::db_values_builder values(columns);
@@ -825,13 +825,13 @@ class GbProjectionService {
                 if (channel.customName.empty()) {
                     continue;
                 }
-                ruvia::db_query updateQuery(context.pool());
+                ruvia::db_query updateQuery(ruvia::process_resource());
                 auto updateQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181ChannelEntity>().update_builder();
                 updateQueryBuilder.set(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">(), updateQuery.value(channel.customName)).set(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"updated_at">(), updateQuery.call("now")).where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">()), ruvia::db_binary_operator::equal, updateQuery.value(device.id))).and_where(updateQuery.binary(updateQuery.column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()), ruvia::db_binary_operator::equal, updateQuery.value(channel.id)));
                 (void)co_await updateQueryBuilder.execute();
             }
         }
-        ruvia::db_query cursorUpdate(context.pool());
+        ruvia::db_query cursorUpdate(ruvia::process_resource());
         auto cursorUpdateBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().update_builder();
         cursorUpdateBuilder.set(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"projection_cursor">(), projectionCursor(cursorUpdate, streamMessageId)).where(cursorUpdate.binary(cursorUpdate.column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, cursorUpdate.value(device.id)));
         (void)co_await cursorUpdateBuilder.execute();
@@ -850,7 +850,7 @@ class GbProjectionService {
             media::StreamStatus::identity(stream.app, stream.stream, stream.schema);
         auto transaction = co_await context.db().begin_transaction();
         co_await transaction.advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
-        ruvia::db_query cursorQuery(context.pool());
+        ruvia::db_query cursorQuery(ruvia::process_resource());
         auto cursorQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
         cursorQueryBuilder.select({ { "projection_cursor", cursorQuery.binary(cursorQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"projection_cursor">()), ruvia::db_binary_operator::greater_equal, projectionCursor(cursorQuery, streamMessageId)) } }).where(cursorQuery.binary(cursorQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()), ruvia::db_binary_operator::equal, cursorQuery.value(stream.app))).and_where(cursorQuery.binary(cursorQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()), ruvia::db_binary_operator::equal, cursorQuery.value(stream.stream))).and_where(cursorQuery.binary(cursorQuery.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()), ruvia::db_binary_operator::equal, cursorQuery.value(stream.schema))).set_lock({ .mode_ = ruvia::db_row_lock::update });
         const auto cursor = co_await cursorQueryBuilder.get_raw_many();
@@ -871,7 +871,7 @@ class GbProjectionService {
             co_await transaction.commit();
             co_return false;
         }
-        ruvia::db_query upsert(context.pool());
+        ruvia::db_query upsert(ruvia::process_resource());
         const std::array<std::string_view, 6> upsertColumns{ "app", "stream", "schema", "online", "reader_count", "updated_at" };
         auto upsertBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().insert_builder();
         ruvia::db_values_builder upsertValues(upsertColumns);
@@ -893,7 +893,7 @@ class GbProjectionService {
         );
         upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(conflict);
         (void)co_await upsertBuilder.execute();
-        ruvia::db_query cursorUpdate(context.pool());
+        ruvia::db_query cursorUpdate(ruvia::process_resource());
         auto cursorUpdateBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().update_builder();
         cursorUpdateBuilder.set(service::gb28181::persistence::Gb28181StreamEntity::column_name<"projection_cursor">(), projectionCursor(cursorUpdate, streamMessageId)).where(cursorUpdate.binary(cursorUpdate.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()), ruvia::db_binary_operator::equal, cursorUpdate.value(stream.app))).and_where(cursorUpdate.binary(cursorUpdate.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()), ruvia::db_binary_operator::equal, cursorUpdate.value(stream.stream))).and_where(cursorUpdate.binary(cursorUpdate.column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()), ruvia::db_binary_operator::equal, cursorUpdate.value(stream.schema)));
         (void)co_await cursorUpdateBuilder.execute();
@@ -1188,7 +1188,7 @@ class GbControlService final {
             const auto state = co_await GbProjectionService::loadState(context.redis());
             co_return control_protocol::successJson<service::message::gb28181::HealthResponse>(
                 healthJson(context, state),
-                context.pool()
+                ruvia::process_resource()
             );
         }
 
@@ -1198,14 +1198,14 @@ class GbControlService final {
             GbControlService::requireEnabled(enabled);
             const auto snapshot = co_await GbProjectionService::loadSnapshot(context);
             ruvia::boxed_array<service::message::gb28181::Device> items(
-                ruvia::model_options{ .resource_ = context.pool() }
+                ruvia::model_options{ .resource_ = ruvia::process_resource() }
             );
             for (const auto& device : snapshot.devices) {
-                items.emplace_back(control_protocol::deviceJson(context.pool(), device));
+                items.emplace_back(control_protocol::deviceJson(ruvia::process_resource(), device));
             }
-            service::message::gb28181::DeviceList result(ruvia::model_options{ .resource_ = context.pool() });
+            service::message::gb28181::DeviceList result(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             result.set<"items">(std::move(items));
-            co_return control_protocol::successJson<service::message::gb28181::DeviceListResponse>(std::move(result), context.pool());
+            co_return control_protocol::successJson<service::message::gb28181::DeviceListResponse>(std::move(result), ruvia::process_resource());
         }
 
         if (operation == control_protocol::kCatalogOperation ||
@@ -1287,9 +1287,9 @@ class GbControlService final {
     static constexpr std::string_view kCollectorStreamTtlSeconds{ "600" };
 
     static service::message::gb28181::Health healthJson(ruvia::web_worker_context& context, const ConfigProjectionRecord& state) {
-        const ruvia::model_options options{ .resource_ = context.pool() };
-        auto ports = ruvia::from_json<service::message::gb28181::MediaPorts>(state.mediaPorts, { .resource_ = context.pool() });
-        auto capabilities = ruvia::from_json<service::message::gb28181::MediaCapabilities>(state.mediaCapabilities, { .resource_ = context.pool() });
+        const ruvia::model_options options{ .resource_ = ruvia::process_resource() };
+        auto ports = ruvia::from_json<service::message::gb28181::MediaPorts>(state.mediaPorts, { .resource_ = ruvia::process_resource() });
+        auto capabilities = ruvia::from_json<service::message::gb28181::MediaCapabilities>(state.mediaCapabilities, { .resource_ = ruvia::process_resource() });
         service::message::gb28181::Health result(options);
         result.set<"status">(state.mediaStarted ? "ok" : (state.enabled ? "error" : "disabled"))
             .set<"service">("iot-engine-gb28181")

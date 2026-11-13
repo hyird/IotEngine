@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory_resource>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,7 @@ namespace service::config {
 inline const std::vector<ruvia::db_migration> kSchemaMigrations{
     ruvia::db_migration({
         .id_ = "0001_initial",
-        .sql_ = std::string(R"sql(DO $initial$
+        .sql_ = std::pmr::string(R"sql(DO $initial$
 BEGIN
 CREATE EXTENSION IF NOT EXISTS timescaledb WITH SCHEMA public;
 EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'UTC');
@@ -2305,6 +2306,19 @@ CREATE TRIGGER refresh_mqtt_device_identity AFTER UPDATE OF config ON public.pro
 CREATE TRIGGER vpn_peer_edge_selection_revision AFTER INSERT OR DELETE OR UPDATE ON public.vpn_peer_edge_selection FOR EACH ROW EXECUTE FUNCTION public.vpn_peer_edge_selection_revision();
 END;
 $initial$;)sql"),
+    }),
+    ruvia::db_migration({
+        .id_ = "0002_edge_node_sort_order",
+        .sql_ = std::pmr::string(R"sql(DO $node_order$
+BEGIN
+ALTER TABLE public.edge_node
+    ADD COLUMN sort_order integer DEFAULT 0 NOT NULL,
+    ADD CONSTRAINT edge_node_sort_order_check CHECK (sort_order >= 0);
+CREATE INDEX idx_edge_node_sort_order
+    ON public.edge_node (sort_order, created_at DESC, id);
+END;
+$node_order$;
+)sql"),
     }),
 };
 // clang-format on

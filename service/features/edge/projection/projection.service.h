@@ -919,7 +919,7 @@ class ProjectionService final {
         );
         const auto capability = query.call(
             "jsonb_build_object",
-            { jsonKey("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), jsonKey("modbusGateway"), boolean(hello.supports_modbus_gateway()), jsonKey("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), jsonKey("networkConfig"), boolean(hello.supports_network_config()), jsonKey("firmwareUpdate"), boolean(hello.supports_firmware_update()), jsonKey("firmwareStream"), boolean(hello.supports_firmware_stream()), jsonKey("platformConfig"), boolean(hello.supports_platform_config()), jsonKey("deviceConfig"), boolean(hello.supports_device_config()), jsonKey("networkConfigVersion"), integer(hello.network_config_version()), jsonKey("modemControl"), boolean(hello.supports_modem_control()), jsonKey("commandStartBefore"), boolean(hello.supports_command_start_before()), jsonKey("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), jsonKey("externalIo"), query.cast(query.value(R"({"supported":false,"channels":[]})"), ruvia::db_data_type::jsonb), jsonKey("logs"), boolean(hello.supports_logs()), jsonKey("terminal"), boolean(false), jsonKey("serialDebug"), boolean(false), jsonKey("vpn"), vpn }
+            { jsonKey("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()), jsonKey("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), jsonKey("modbusGateway"), boolean(hello.supports_modbus_gateway()), jsonKey("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), jsonKey("networkConfig"), boolean(hello.supports_network_config()), jsonKey("firmwareUpdate"), boolean(hello.supports_firmware_update()), jsonKey("firmwareStream"), boolean(hello.supports_firmware_stream()), jsonKey("platformConfig"), boolean(hello.supports_platform_config()), jsonKey("deviceConfig"), boolean(hello.supports_device_config()), jsonKey("networkConfigVersion"), integer(hello.network_config_version()), jsonKey("modemControl"), boolean(hello.supports_modem_control()), jsonKey("commandStartBefore"), boolean(hello.supports_command_start_before()), jsonKey("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), jsonKey("externalIo"), query.cast(query.value(R"({"supported":false,"channels":[]})"), ruvia::db_data_type::jsonb), jsonKey("logs"), boolean(hello.supports_logs()), jsonKey("terminal"), boolean(false), jsonKey("serialDebug"), boolean(false), jsonKey("vpn"), vpn }
         );
         const auto signal = query.call(
             "jsonb_build_object",
@@ -1415,8 +1415,8 @@ class ProjectionService final {
         const auto protocols = jsonArray(supported);
         // Firmware without the level field reports 0: derived support means level 1.
         const std::int64_t derivedLevel = report.supports_derived_points() ? (std::max)(report.derived_function_level(), std::uint32_t{ service::utils::Expression::kBasicFunctionLevel }) : 0;
-        ExternalIoCapability io(ruvia::model_options{ .resource_ = context.pool() });
-        ruvia::array<ExternalIoChannelCapability> channels(ruvia::model_options{ .resource_ = context.pool() });
+        ExternalIoCapability io(ruvia::model_options{ .resource_ = ruvia::process_resource() });
+        ruvia::array<ExternalIoChannelCapability> channels(ruvia::model_options{ .resource_ = ruvia::process_resource() });
         std::set<std::string> channelNames;
         if (report.external_io_channels_size() > 15) {
             throw std::runtime_error("too many external IO channels");
@@ -1434,7 +1434,7 @@ class ProjectionService final {
                 !channelNames.insert(source.channel()).second || (kind != "DO" && source.controllable())) {
                 throw std::runtime_error("invalid external IO capability");
             }
-            auto& channel = channels.emplace_back(ruvia::model_options{ .resource_ = context.pool() });
+            auto& channel = channels.emplace_back(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             channel.set<"channel">(source.channel()).set<"kind">(kind).set<"available">(source.available()).set<"controllable">(source.controllable());
         }
         io.set<"supported">(report.supports_external_io()).set<"channels">(std::move(channels));
@@ -1485,9 +1485,9 @@ class ProjectionService final {
         if (report.has_vpn() && report.vpn().supports_vpn() && !vpnPublicKey.empty()) {
             // vpn_peer activation, bridge route allocation and Hub reconciliation
             // belong to the VPN feature; it receives the reported key as an event.
-            service::message::vpn::EdgeCapability capability(ruvia::model_options{ .resource_ = context.pool() });
+            service::message::vpn::EdgeCapability capability(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey);
-            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability, context.pool()));
+            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability, ruvia::process_resource()));
         }
     }
 
@@ -1544,13 +1544,13 @@ class ProjectionService final {
             if (!configVersion) {
                 continue;
             }
-            service::message::vpn::EdgeConfigResult event(ruvia::model_options{ .resource_ = context.pool() });
+            service::message::vpn::EdgeConfigResult event(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             event.set<"peerId">(row[0].value().value_or(std::string_view{}))
                 .set<"configVersion">(*configVersion)
                 .set<"enabled">(row[1].value().value_or(std::string_view{ "true" }) != "false")
                 .set<"applied">(applied)
                 .set<"errorMessage">(std::string_view(result.error_message()));
-            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeConfigResultOperation, service::message::rpc::encode(event, context.pool()));
+            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeConfigResultOperation, service::message::rpc::encode(event, ruvia::process_resource()));
         }
     }
 
@@ -2065,8 +2065,8 @@ class ProjectionService final {
         if (!session || session->epoch != epoch) {
             co_return;
         }
-        service::message::edge::IoSnapshot snapshot(ruvia::model_options{ .resource_ = context.pool() });
-        ruvia::array<service::message::edge::IoChannelState> channels(ruvia::model_options{ .resource_ = context.pool() });
+        service::message::edge::IoSnapshot snapshot(ruvia::model_options{ .resource_ = ruvia::process_resource() });
+        ruvia::array<service::message::edge::IoChannelState> channels(ruvia::model_options{ .resource_ = ruvia::process_resource() });
         std::set<std::string> names;
         for (const auto& channel : status.channels()) {
             const auto kind = channel.kind() == pb::EXTERNAL_IO_DI ? "DI" : channel.kind() == pb::EXTERNAL_IO_DO ? "DO"
@@ -2075,7 +2075,7 @@ class ProjectionService final {
             if (!*kind || channel.channel().empty() || channel.channel().size() > 16 || !names.insert(channel.channel()).second) {
                 throw std::runtime_error("invalid IO channel");
             }
-            auto& row = channels.emplace_back(ruvia::model_options{ .resource_ = context.pool() });
+            auto& row = channels.emplace_back(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             row.set<"channel">(channel.channel()).set<"kind">(kind).set<"available">(channel.available()).set<"controllable">(channel.controllable() && channel.kind() == pb::EXTERNAL_IO_DO);
             if (channel.available()) {
                 if (channel.kind() == pb::EXTERNAL_IO_AI) {
@@ -2104,7 +2104,7 @@ class ProjectionService final {
         const auto leaseKey = service::message::edge::sessionKey(nodeId);
         const auto topic = service::message::live::channel(context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kEdgeIo);
         const auto timestamp = std::to_string(status.observed_at_ms());
-        persistence::IoStateEntity stored(ruvia::model_options{ .resource_ = context.pool() });
+        persistence::IoStateEntity stored(ruvia::model_options{ .resource_ = ruvia::process_resource() });
         stored.set<"sequence">(std::to_string(sequence)).set<"node_id">(nodeId).set<"session">(*lease).set<"observed_at_ms">(status.observed_at_ms()).set<"snapshot">(std::string_view(json.data(), json.size()));
         const auto document = ruvia::to_json(stored);
         const std::string_view keys[]{ key, leaseKey, topic };
@@ -2123,7 +2123,7 @@ class ProjectionService final {
         if (!google::protobuf::util::MessageToJsonString(result, &json).ok()) {
             throw std::runtime_error("cannot encode IO result");
         }
-        ruvia::db_query query(context.pool());
+        ruvia::db_query query(ruvia::process_resource());
         auto update = context.db().repository<Task>().update_builder();
         const auto state = protocol::commandResultDomainState(result.state(), result.write_ack_missing(), result.message());
         update.set(Task::column_name<"status">(), query.value(result.write_ack_missing() ? "running" : state == "SUCCEEDED" ? "succeeded"
@@ -2157,7 +2157,7 @@ class ProjectionService final {
         }
         using Operation = service::command::persistence::CommandOperationEntity;
         using Attempt = service::command::persistence::CommandAttemptEntity;
-        ruvia::db_query operationQuery(context.pool());
+        ruvia::db_query operationQuery(ruvia::process_resource());
         auto operationBuilder = context.db().template repository<Operation>().query_builder("o");
         using Model = service::configuration::persistence::ProtocolConfigEntity;
         operationBuilder.select({ { "protocol", Operation::column<"protocol">().expression(operationQuery, "o") }, { "elements", operationQuery.cast(Operation::column<"elements">().expression(operationQuery, "o"), ruvia::db_data_type::text) }, { "model_id", operationQuery.cast(Model::column<"id">().expression(operationQuery, "m"), ruvia::db_data_type::text) }, { "storage_policy", config::detail::textDefault(operationQuery, config::detail::jsonText(operationQuery, Model::column<"config">().expression(operationQuery, "m"), "storagePolicy"), "report") } })

@@ -1,11 +1,14 @@
+#include <algorithm>
 #include <array>
 #include <asio/ip/tcp.hpp>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <ruvia/core/event_loop_pool.h>
@@ -19,6 +22,8 @@ using namespace std::chrono_literals;
 using service::gb28181::MediaProxyService;
 
 namespace {
+constexpr std::string_view kOffer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=media-proxy-test\r\n";
+
 void require(bool value, const char* message) {
     if (!value) {
         throw std::runtime_error(message);
@@ -40,8 +45,31 @@ class Origin final {
 
     std::atomic_bool cancelled{ false };
     std::atomic_bool failed{ false };
+    std::atomic_int redirectRequests{ 0 };
 
   private:
+    static std::string_view header(std::string_view request, std::string_view name) {
+        auto start = request.find("\r\n") + 2;
+        for (;;) {
+            const auto end = request.find("\r\n", start);
+            if (end == std::string_view::npos || end == start) {
+                return {};
+            }
+            const auto line = request.substr(start, end - start);
+            const auto colon = line.find(':');
+            if (colon == name.size() && std::equal(name.begin(), name.end(), line.begin(), [](unsigned char left, unsigned char right) {
+                    return std::tolower(left) == std::tolower(right);
+                })) {
+                auto value = line.substr(colon + 1);
+                while (value.starts_with(' ')) {
+                    value.remove_prefix(1);
+                }
+                return value;
+            }
+            start = end + 2;
+        }
+    }
+
     bool send(asio::ip::tcp::socket& socket, std::string_view bytes, std::stop_token stop) {
         const auto deadline = std::chrono::steady_clock::now() + 10s;
         while (!bytes.empty() && !stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
@@ -76,7 +104,15 @@ class Origin final {
                 std::string request;
                 std::array<char, 4096> buffer{};
                 const auto deadline = std::chrono::steady_clock::now() + 5s;
-                while (request.find("\r\n\r\n") == std::string::npos && !stop.stop_requested()) {
+                while (!stop.stop_requested()) {
+                    const auto headEnd = request.find("\r\n\r\n");
+                    if (headEnd != std::string::npos) {
+                        const auto length = header(request, "Content-Length");
+                        const auto bodySize = length.empty() ? 0U : std::stoul(std::string(length));
+                        if (request.size() >= headEnd + 4 + bodySize) {
+                            break;
+                        }
+                    }
                     require(std::chrono::steady_clock::now() < deadline, "origin request timed out");
                     const auto size = socket.read_some(asio::buffer(buffer), error);
                     if (error == asio::error::would_block || error == asio::error::try_again) {
@@ -89,6 +125,9 @@ class Origin final {
                     request.append(buffer.data(), size);
                     require(request.size() < 65536, "origin request exceeded limit");
                 }
+                if (stop.stop_requested()) {
+                    break;
+                }
                 if (request.find("/rtp/playlist.m3u8?token=test") != std::string::npos) {
                     const std::string body = "#EXTM3U\nsegment.ts\n";
                     (void)send(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body, stop);
@@ -96,6 +135,22 @@ class Origin final {
                     const std::string body(3U * 1024U * 1024U, 'm');
                     require(send(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n", stop), "large response head failed");
                     require(send(socket, body, stop), "large response failed");
+                } else if (request.starts_with("POST /index/api/webrtc?app=rtp&stream=test HTTP/1.1\r\n")) {
+                    require(header(request, "Content-Type") == "application/sdp", "WebRTC request content type was lost");
+                    require(header(request, "Accept") == "application/json", "WebRTC request Accept was lost");
+                    require(std::string_view(request).substr(request.find("\r\n\r\n") + 4) == kOffer, "WebRTC POST body was changed");
+                    const std::string body = R"({"code":0,"sdp":"answer"})";
+                    (void)send(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body, stop);
+                } else if (request.starts_with("GET /rtp/segment.ts HTTP/1.1\r\n")) {
+                    require(header(request, "Range") == "bytes=2-5", "media Range request was lost");
+                    const std::string body("a\0bc", 4);
+                    (void)send(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp2t\r\nContent-Range: bytes 2-5/10\r\nAccept-Ranges: bytes\r\nConnection: close\r\nContent-Length: 4\r\n\r\n" + body, stop);
+                } else if (request.starts_with("GET /rtp/redirect.live.flv HTTP/1.1\r\n")) {
+                    ++redirectRequests;
+                    (void)send(socket, "HTTP/1.1 302 Found\r\nLocation: /rtp/redirected.live.flv\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 5\r\n\r\nmoved", stop);
+                } else if (request.starts_with("GET /rtp/redirected.live.flv HTTP/1.1\r\n")) {
+                    ++redirectRequests;
+                    (void)send(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 8\r\n\r\nfollowed", stop);
                 } else if (request.find("/rtp/cancel.live.flv") != std::string::npos) {
                     (void)send(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n", stop);
                     const std::string body(32U * 1024U, 'c');
@@ -139,31 +194,58 @@ class TestMediaProxyController final {
     RUVIA_CONTROLLER_GROUP("/media")
     RUVIA_ROUTES_BEGIN(TestMediaProxyController)
     RUVIA_GET("/*", proxy);
+    RUVIA_POST("/index/api/webrtc", proxy);
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<void> proxy(ruvia::context& c) { co_await MediaProxyService::forward(c); }
+    ruvia::task<void> proxy(ruvia::context& c) {
+        const auto owner = std::this_thread::get_id();
+        require(c.worker().is_current(), "media forwarding started outside its Worker");
+        co_await MediaProxyService::forward(c);
+        require(owner == std::this_thread::get_id() && c.worker().is_current(), "media forwarding left its Worker");
+    }
 };
 
-ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port) {
-    ruvia::http_client client(loop, { .scheme_ = ruvia::http_scheme::http, .host_ = "127.0.0.1", .port_ = port, .request_timeout_ = 5s, .max_response_bytes_ = 4U * 1024U * 1024U });
+ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin& origin) {
+    const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
+    ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s, .max_response_bytes_ = 4U * 1024U * 1024U });
     {
-        const auto http = client.handle();
+        const auto http = client.client();
         {
-            auto response = co_await http.send({ .target_ = "/media/rtp/playlist.m3u8?token=test" });
+            auto response = co_await http.get("/media/rtp/playlist.m3u8?token=test").send();
             require(response.status().value() == 200, "HLS proxy status failed");
             require(response.header("Cache-Control") == "no-cache", "media response headers were lost");
-            const auto body = co_await response.body().read_all();
-            require(std::string_view(reinterpret_cast<const char*>(body.bytes().data()), body.size()) == "#EXTM3U\nsegment.ts?token=test\n", "HLS child URL did not retain authorization");
+            const auto body = co_await response.bytes();
+            require(body.text() == "#EXTM3U\nsegment.ts?token=test\n", "HLS child URL did not retain authorization");
         }
         {
-            auto response = co_await http.send({ .target_ = "/media/rtp/large.live.flv" });
-            const auto body = co_await response.body().read_all(4U * 1024U * 1024U);
+            auto response = co_await http.get("/media/rtp/large.live.flv").send();
+            const auto body = co_await response.bytes(4U * 1024U * 1024U);
             require(body.size() == 3U * 1024U * 1024U && body.bytes().front() == std::byte{ 'm' } && body.bytes().back() == std::byte{ 'm' }, "media stream was truncated at the proxy buffering limit");
         }
         {
-            auto response = co_await http.send({ .target_ = "/media/rtp/cancel.live.flv" });
-            require((co_await response.body().read()).has_value(), "cancellable media stream did not start");
+            auto response = co_await http.post("/media/index/api/webrtc?app=rtp&stream=test").header("Content-Type", "application/sdp").header("Accept", "application/json").body(kOffer).send();
+            require(response.status().value() == 200 && response.header("Content-Type") == "application/json", "WebRTC response metadata was lost");
+            const auto body = co_await response.bytes();
+            require(body.text() == R"({"code":0,"sdp":"answer"})", "WebRTC response body was changed");
+        }
+        {
+            auto response = co_await http.get("/media/rtp/segment.ts").header("Range", "bytes=2-5").send();
+            require(response.status().value() == 206, "media partial response status was lost");
+            require(response.header("Content-Range") == "bytes 2-5/10" && response.header("Accept-Ranges") == "bytes", "media partial response headers were lost");
+            const auto body = co_await response.bytes();
+            require(body.text() == std::string_view("a\0bc", 4), "media partial response binary body was changed");
+        }
+        {
+            auto response = co_await http.get("/media/rtp/redirect.live.flv").redirects(0).send();
+            require(response.status().value() == 302, "media proxy followed an upstream redirect");
+            require(response.header("Location") == "/rtp/redirected.live.flv", "media redirect Location was lost");
+            const auto body = co_await response.bytes();
+            require(body.text() == "moved" && origin.redirectRequests.load() == 1, "media redirect body changed or upstream was followed");
+        }
+        {
+            auto response = co_await http.get("/media/rtp/cancel.live.flv").send();
+            require((co_await response.read()).has_value(), "cancellable media stream did not start");
         }
     }
     co_await client.shutdown();
@@ -183,7 +265,8 @@ int main() {
         reservation.close();
         std::promise<void> ready;
         auto started = ready.get_future();
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 2 }).http_client({ .alias_ = "gb-media", .config_ = { .scheme_ = ruvia::http_scheme::http, .host_ = "127.0.0.1", .port_ = origin.port(), .connection_count_ = 2, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U } }).on_start([&] {
+        const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 2 }).client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_count_ = 2, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -201,7 +284,7 @@ int main() {
         started.get();
         ruvia::event_loop_pool clientPool({ .loop_count_ = 1 });
         clientPool.start();
-        clientPool.loop(0).start(verifyProxy(clientPool.loop(0), port)).get();
+        clientPool.loop(0).start(verifyProxy(clientPool.loop(0), port, origin)).get();
         clientPool.stop();
         clientPool.join();
         const auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -214,7 +297,7 @@ int main() {
         if (serverError) {
             std::rethrow_exception(serverError);
         }
-        std::cout << "media proxy HLS, long stream, and cancellation tests passed\n";
+        std::cout << "media proxy HLS, POST, Range, redirect, long stream, Worker and cancellation tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         app.stop();

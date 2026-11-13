@@ -8,7 +8,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <ruvia/web/context.h>
 #include <ruvia/web/http_client.h>
@@ -553,22 +552,19 @@ class MediaProxyService final {
         if (!query.empty()) {
             target += '?' + query;
         }
-        std::vector<ruvia::http_header_view> headers;
+        auto upstreamRequest = context.client("gb-media").request(request.method(), target);
+        upstreamRequest.redirects(0);
         for (const auto name : { "Content-Type", "Accept", "Range" }) {
             if (const auto value = request.header(name)) {
-                headers.emplace_back(name, *value);
+                upstreamRequest.header(name, *value);
             }
         }
-        std::string body;
         if (request.method() == "POST") {
-            body.assign(co_await request.text());
+            upstreamRequest.body(co_await request.text());
         }
-        const auto content = request.method() == "POST"
-            ? ruvia::http_client_request_content_view::bytes(body)
-            : ruvia::http_client_request_content_view::none();
         // The registered client, upstream socket, and response body all belong to
         // the accepting Service Worker. Ruvia supplies cancellation and backpressure.
-        auto upstream = co_await context.http_client("gb-media").send({ .method_ = request.method(), .target_ = target, .headers_ = headers, .content_ = content });
+        auto upstream = co_await upstreamRequest.send();
         if (upstream.status().value() < 200 || upstream.status().value() > 599) {
             service::common::fail(10002, "媒体服务返回了无效状态", 502);
         }
@@ -581,10 +577,9 @@ class MediaProxyService final {
 
         // Upstream failures before the head commits still become error responses.
         auto& writer = context.stream();
-        if (upstreamPath.ends_with(".m3u8")) {
-            const auto playlist = co_await upstream.body().read_all(2U * 1024U * 1024U);
-            const std::string_view playlistText(reinterpret_cast<const char*>(playlist.bytes().data()), playlist.size());
-            const auto rewritten = rewriteHlsPlaylist(playlistText, query);
+        if (upstream.ok() && upstreamPath.ends_with(".m3u8")) {
+            const auto playlist = co_await upstream.text(2U * 1024U * 1024U);
+            const auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
             }
@@ -593,7 +588,7 @@ class MediaProxyService final {
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
             }
-            co_await upstream.body().pipe_to(writer);
+            co_await upstream.stream().pipe_to(writer);
         }
         if (!writer.aborted()) {
             co_await writer.end();
@@ -612,7 +607,7 @@ class MediaProxyService final {
         return name == "content-type" || name == "cache-control" ||
             name == "content-range" || name == "accept-ranges" || name == "etag" ||
             name == "last-modified" || name == "access-control-allow-origin" ||
-            name == "access-control-expose-headers";
+            name == "access-control-expose-headers" || name == "location";
     }
 
     static std::string percentEncode(std::string_view value) {

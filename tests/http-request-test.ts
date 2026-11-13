@@ -61,6 +61,23 @@ describe('HTTP business requests', () => {
         await expect(client.get('/v1/roles')).rejects.toThrow('failed');
         expect(calls).toBe(1);
     });
+
+    test('silent capability failures remain available for inline feedback without a global notice', async () => {
+        const notices: Error[] = [];
+        const client = new HttpClient({
+            token: () => null,
+            refresh: async () => false,
+            fetch: (async () => json({ code: 17004, message: 'capability unavailable' }, 409)) as typeof fetch,
+            reportError: (error) => notices.push(error),
+        });
+        const failure = await client.get('/v1/edge/node/modbus-gateway', { _silent: true }).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(HttpRequestError);
+        expect((failure as HttpRequestError).code).toBe(17004);
+        expect((failure as HttpRequestError).status).toBe(409);
+        expect(notices).toEqual([]);
+        await expect(client.get('/v1/edge/node/modbus-gateway')).rejects.toBeInstanceOf(HttpRequestError);
+        expect(notices).toHaveLength(1);
+    });
 });
 
 

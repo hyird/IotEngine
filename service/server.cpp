@@ -641,13 +641,7 @@ void configureServer(
         .redis(ruvia::redis_registration_config{
             .config_ = std::move(components.serviceRedis),
         })
-        .http_client({ .alias_ = "link-public-ip", .config_ = {
-                                                       .scheme_ = ruvia::http_scheme::http,
-                                                       .host_ = "ip.sb",
-                                                       .port_ = 80,
-                                                       .max_response_bytes_ = 64U * 1024U,
-                                                       .user_agent_ = "curl/8.0",
-                                                   } })
+        .client({ .alias_ = "link-public-ip", .base_url_ = "http://ip.sb", .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" })
         .on_start(std::move(applicationStart))
         .on_stop([applicationLifecycle, observability] {
             // Keep runtime diagnostics alive until every component has stopped.
@@ -694,14 +688,8 @@ int main(int argc, char* argv[]) {
             // port-zero configuration uses the actual bound SDK listener port.
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
-            app.http_client({ .alias_ = "gb-media", .config_ = {
-                                                        .scheme_ = ruvia::http_scheme::http,
-                                                        .host_ = "127.0.0.1",
-                                                        .port_ = service::gb28181::media::sdkSupervisor().ports().http,
-                                                        .connection_count_ = 64,
-                                                        .request_timeout_ = std::nullopt,
-                                                        .max_response_bytes_ = 2U * 1024U * 1024U,
-                                                    } });
+            const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
+            app.client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_count_ = 64, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,

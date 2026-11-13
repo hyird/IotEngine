@@ -297,11 +297,10 @@ class LinkService {
             co_return cachedPublicIp_;
         }
         try {
-            const std::array<ruvia::http_header_view, 1> headers{ { { "Accept", "text/plain" } } };
-            auto response = co_await c.http_client("link-public-ip").send({ .headers_ = headers });
+            auto response = co_await c.client("link-public-ip").get("/").header("Accept", "text/plain").redirects(0).send();
             if (response.status().value() == 200) {
-                const auto body = co_await response.body().read_all(64U * 1024U);
-                const auto resolved = parsePublicIp(std::string_view(reinterpret_cast<const char*>(body.bytes().data()), body.size()));
+                const auto body = co_await response.text(64U * 1024U);
+                const auto resolved = parsePublicIp(body.text());
                 if (!resolved.empty()) {
                     cachedPublicIp_ = resolved;
                     publicIpCachedAt_ = std::chrono::steady_clock::now();
@@ -550,7 +549,7 @@ return result
         if (co_await DebugIdle::leased(c.redis(), debugKeys(id))) {
             co_return;
         }
-        auto lookup = expiredDebugQuery(c.db(), c.pool(), id);
+        auto lookup = expiredDebugQuery(c.db(), ruvia::process_resource(), id);
         const auto rows = co_await lookup.get_raw_many();
         if (rows.empty() || rows.front()[0].value().value_or("") != "t") {
             co_return;
@@ -559,7 +558,7 @@ return result
         const auto edgeNodeId = std::string(rows.front()[2].value().value_or(""));
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        auto lockedLookup = expiredDebugQuery(transaction, c.pool(), id);
+        auto lockedLookup = expiredDebugQuery(transaction, ruvia::process_resource(), id);
         lockedLookup.set_lock(ruvia::db_lock_options{});
         const auto current = co_await lockedLookup.get_raw_many();
         if (current.empty() || current.front()[0].value().value_or("") != "t") {
@@ -570,7 +569,7 @@ return result
             co_await transaction.commit();
             co_return;
         }
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query(ruvia::process_resource());
         auto queryBuilder = transaction.template repository<entities::LinkEntity>().update_builder();
         queryBuilder.set(entities::LinkEntity::column_name<"debug_enabled">(), query.value(false)).set(entities::LinkEntity::column_name<"updated_at">(), query.call("now")).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(query)).and_where(query.binary(entities::LinkEntity::column<"debug_enabled">().expression(query), ruvia::db_binary_operator::equal, query.value(true))).returning({ { "id", entities::LinkEntity::column<"id">().expression(query) } });
         const auto queryRows = co_await queryBuilder.get_raw_many();
@@ -1000,7 +999,7 @@ return result
         if (!service::common::isUuid(nodeId)) {
             co_return false;
         }
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query(ruvia::process_resource());
         auto queryBuilder = c.db().template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
         queryBuilder.select({ { "enrollment_status", service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">().expression(query) }, { "capability", db::jsonText(query, service::edge_node::entities::EdgeNodeEntity::column<"capability">().expression(query), "deviceConfig") } }).where((service::edge_node::entities::EdgeNodeEntity::column<"id">() == nodeId).expression(query));
         const auto rows = co_await queryBuilder.get_raw_many();

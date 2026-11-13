@@ -13,6 +13,7 @@
 #include <ruvia/web/controller.h>
 #include <ruvia/web/http_client.h>
 
+#include "service/middleware/request_context.h"
 #include "service/modules/link/link.service.h"
 
 using namespace std::chrono_literals;
@@ -90,9 +91,18 @@ class Origin final {
                     require(request.size() < 65536, "origin request exceeded limit");
                 }
                 ++requests;
-                require(request.starts_with("GET / HTTP/1.1\r\n"), "public IP request target changed");
+                const bool redirected = request.starts_with("GET /redirected HTTP/1.1\r\n");
+                require(request.starts_with("GET / HTTP/1.1\r\n") || (scenario.load() == 7 && redirected), "public IP request target changed");
                 require(request.find("text/plain") != std::string::npos, "missing text Accept header");
                 const int selected = scenario.load();
+                if (selected == 7) {
+                    const std::string body = "203.0.113.9";
+                    const std::string head = redirected
+                        ? "HTTP/1.1 200 OK\r\n"
+                        : "HTTP/1.1 302 Found\r\nLocation: /redirected\r\n";
+                    (void)send(socket, head + "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body, stop);
+                    continue;
+                }
                 if (selected == 5) {
                     continue;
                 }
@@ -128,30 +138,33 @@ class PublicIpTestController final {
   private:
     ruvia::task<ruvia::http_response> ip(ruvia::context& context) {
         const auto owner = std::this_thread::get_id();
+        service::middleware::RequestContext request(context, "public-ip-test");
+        require(request.worker().is_current(), "public IP request started outside its Worker");
         service::link::LinkService service;
-        const auto first = co_await service.publicIp(context);
+        const auto first = co_await service.publicIp(request);
         if (!first.empty()) {
-            require(co_await service.publicIp(context) == first, "cached IP changed");
+            require(co_await service.publicIp(request) == first, "cached IP changed");
         }
-        require(owner == std::this_thread::get_id(), "public IP query left its Worker");
+        require(owner == std::this_thread::get_id() && request.worker().is_current(), "public IP query left its Worker");
         co_return context.text(std::string_view(first));
     }
 };
 
 ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Origin& origin) {
-    ruvia::http_client client(loop, { .scheme_ = ruvia::http_scheme::http, .host_ = "127.0.0.1", .port_ = port, .request_timeout_ = 5s });
+    const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
+    ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s });
     {
-        const auto http = client.handle();
-        for (int scenario = 0; scenario != 7; ++scenario) {
+        const auto http = client.client();
+        for (int scenario = 0; scenario != 8; ++scenario) {
             origin.scenario = scenario;
             const auto before = origin.requests.load();
-            auto response = co_await http.send({ .target_ = "/test/ip" });
+            auto response = co_await http.get("/test/ip").send();
             require(response.status().value() == 200, "public IP handler failed");
-            const auto body = co_await response.body().read_all();
+            const auto body = co_await response.bytes();
             const std::string_view expected = scenario == 0 ? "203.0.113.7" : scenario == 4 ? "2001:db8::1"
                                                                                             : "";
-            require(std::string_view(reinterpret_cast<const char*>(body.bytes().data()), body.size()) == expected, "public IP response validation failed");
-            require(origin.requests.load() == before + 1, "cached query reached upstream again");
+            require(body.text() == expected, "public IP response validation failed");
+            require(origin.requests.load() == before + 1, "public IP query repeated upstream or followed a redirect");
         }
     }
     co_await client.shutdown();
@@ -169,7 +182,8 @@ int main() {
         reservation.close();
         std::promise<void> ready;
         auto started = ready.get_future();
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 2 }).http_client({ .alias_ = "link-public-ip", .config_ = { .scheme_ = ruvia::http_scheme::http, .host_ = "127.0.0.1", .port_ = origin.port(), .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" } }).on_start([&] {
+        const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 2 }).client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }).on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {

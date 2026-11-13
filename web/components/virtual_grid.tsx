@@ -66,6 +66,8 @@ export interface VirtualStackProps<T> {
     /** 行间距（px）。 */
     gap?: number;
     overscan?: number;
+    /** 将指定稳定键的项目滚入视口；清空后不再跟随。 */
+    scrollToKey?: string;
 }
 
 /** 在最近的纵向滚动容器内虚拟渲染的单列列表。 */
@@ -74,6 +76,7 @@ export function VirtualStack<T>({
     getItemKey,
     children,
     className,
+    scrollToKey,
     estimateSize = 320,
     gap = 16,
     overscan = 4,
@@ -87,6 +90,11 @@ export function VirtualStack<T>({
         overscan,
         scrollMargin,
     });
+    useLayoutEffect(() => {
+        if (!scrollElement || scrollToKey === undefined) return;
+        const index = items.findIndex((item) => getItemKey(item) === scrollToKey);
+        if (index >= 0) virtualizer.scrollToIndex(index, { align: 'auto' });
+    }, [getItemKey, items, scrollElement, scrollToKey, virtualizer]);
     return (
         <div className={className}>
             <div
@@ -170,6 +178,7 @@ export function VirtualGrid<T>({
     estimateSize = 220,
     gap = 12,
     overscan,
+    scrollToKey,
 }: VirtualGridProps<T>) {
     const widthRef = useRef<HTMLDivElement>(null);
     const [columnCount, setColumnCount] = useState(1);
@@ -201,6 +210,11 @@ export function VirtualGrid<T>({
         }),
         [columnCount, gap]
     );
+    const scrollRowKey =
+        scrollToKey === undefined
+            ? undefined
+            : rows.find((row) => row.cells.some((cell) => getItemKey(cell.item) === scrollToKey))
+                  ?.key;
     return (
         <div ref={widthRef} className={className}>
             <VirtualStack
@@ -209,6 +223,7 @@ export function VirtualGrid<T>({
                 estimateSize={estimateSize}
                 gap={gap}
                 overscan={overscan}
+                scrollToKey={scrollRowKey}
             >
                 {(row) => (
                     <div className={rowClassName} style={rowStyle}>

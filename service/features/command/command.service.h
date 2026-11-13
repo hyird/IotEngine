@@ -356,7 +356,7 @@ class SubmissionService final {
         if (operation != "submit") {
             common::fail(18010, "Unknown command operation", 400);
         }
-        const auto request = ruvia::from_json<service::message::command::SubmitRequest>(payload, { .resource_ = context.pool() });
+        const auto request = ruvia::from_json<service::message::command::SubmitRequest>(payload, { .resource_ = ruvia::process_resource() });
         CommandSubmission submission{
             .actor = std::string(request.get<"actor">().view()),
             .idempotencyKey = std::string(request.get<"idempotencyKey">().view()),
@@ -371,14 +371,14 @@ class SubmissionService final {
             submission.elements.emplace_back(std::string(pair[0].view()), std::string(pair[1].view()));
         }
         const auto commandIds = co_await submit(context, submission, stop);
-        const ruvia::model_options options{ .resource_ = context.pool() };
+        const ruvia::model_options options{ .resource_ = ruvia::process_resource() };
         ruvia::array<ruvia::string> ids(options);
         for (const auto& id : commandIds) {
             ids.emplace_back(id);
         }
         service::message::command::SubmitResult result(options);
         result.set<"commandIds">(std::move(ids));
-        co_return service::message::rpc::encode(result, context.pool());
+        co_return service::message::rpc::encode(result, ruvia::process_resource());
     }
 
     // 同一 actor 与幂等键重复提交时返回已接受的命令 ID；设备或负载不同则拒绝（18014）。
@@ -677,23 +677,33 @@ class SubmissionService final {
         const auto& device = models.front().device;
         const auto& ioPoints = models.front().externalIo;
         const auto ioPoint = std::find_if(ioPoints.begin(), ioPoints.end(), [&](const auto& point) {
-            return std::ranges::any_of(requested, [&](const auto& value) { return value.elementId == point.id; });
+            return std::ranges::any_of(requested, [&](const auto& value) {
+                return value.elementId == point.id;
+            });
         });
         if (ioPoint != ioPoints.end()) {
             if (requested.size() != 1 || requested.front().elementId != ioPoint->id || ioPoint->kind != "DO") {
                 service::common::fail(18010, "外部 IO 命令必须单独选择一个可写 DO 点位", 400);
             }
             auto value = requested.front().value;
-            if (value == "true") value = "1";
-            if (value == "false") value = "0";
-            if (value != "0" && value != "1") service::common::fail(18010, "DO 值必须为 0 或 1", 400);
+            if (value == "true") {
+                value = "1";
+            }
+            if (value == "false") {
+                value = "0";
+            }
+            if (value != "0" && value != "1") {
+                service::common::fail(18010, "DO 值必须为 0 或 1", 400);
+            }
             using Node = service::edge::persistence::EdgeNodeEntity;
             ruvia::db_query capability;
             auto capabilityBuilder = transaction.template repository<Node>().query_builder();
             capabilityBuilder.select({ { "capability", Node::column<"capability">().expression(capability) } })
                 .where((Node::column<"id">() == nodeId).expression(capability));
             const auto rows = co_await capabilityBuilder.get_raw_many();
-            if (rows.empty()) service::common::fail(18010, "边缘节点不存在", 400);
+            if (rows.empty()) {
+                service::common::fail(18010, "边缘节点不存在", 400);
+            }
             const auto root = ruvia::json_value::parse(rows.front()[0].value().value_or("{}"));
             const auto io = root.get<ruvia::json_value>("externalIo").value();
             bool allowed = false;
@@ -707,7 +717,9 @@ class SubmissionService final {
                     });
                 }
             }
-            if (!allowed) service::common::fail(18010, "节点未声明可用的外部 IO 输出", 409);
+            if (!allowed) {
+                service::common::fail(18010, "节点未声明可用的外部 IO 输出", 409);
+            }
             PendingDispatch dispatch;
             auto& task = dispatch.task;
             task.messageId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
@@ -734,9 +746,10 @@ class SubmissionService final {
             element->mutable_expected()->set_kind(service::edge::pb::VALUE_STRING);
             element->mutable_expected()->set_string_value(value);
             dispatch.listPayload = service::edge::protocol::encode(envelope);
-            if (dispatch.listPayload.empty()) service::common::fail(18010, "边缘命令编码失败", 500);
-            co_return Prepared{ .queue = service::message::edge::commandQueueKey(nodeId), .kind = PendingQueueKind::List,
-                .dispatches = { std::move(dispatch) }, .maximum = 1024, .nodeId = std::string(nodeId) };
+            if (dispatch.listPayload.empty()) {
+                service::common::fail(18010, "边缘命令编码失败", 500);
+            }
+            co_return Prepared{ .queue = service::message::edge::commandQueueKey(nodeId), .kind = PendingQueueKind::List, .dispatches = { std::move(dispatch) }, .maximum = 1024, .nodeId = std::string(nodeId) };
         }
         service::collector::command::ResolvedCommand resolved;
         try {

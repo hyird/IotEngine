@@ -10,6 +10,7 @@ const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const admin = '00000000-0000-7000-8000-000000000002';
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
 const node = crypto.randomUUID(), pending = crypto.randomUUID();
+const reconnectPeer = crypto.randomUUID();
 const user = crypto.randomUUID(), role = crypto.randomUUID();
 const tag = `edge_event_${crypto.randomUUID()}`;
 const groups: string[] = [];
@@ -20,11 +21,12 @@ function token(id: string) {
     const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id, username: id, token_type: 'access', iat: now, exp: now + 3600 })}`;
     return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
 }
-async function request(method: string, path: string, data?: unknown, code = 0, actor = admin) {
+async function request(method: string, path: string, data?: unknown, code = 0, actor = admin, status?: number) {
     const response = await fetch(apiBase + path, {method, headers: {'Content-Type':'application/json', ...(actor ? {Authorization:`Bearer ${token(actor)}`} : {})}, body:data === undefined ? undefined : JSON.stringify(data), signal:AbortSignal.timeout(15000)});
     const reply = await response.json() as {code:number;message:string;data:any};
     assert.equal(reply.code, code, `${method} ${path}: ${JSON.stringify(reply)}`);
     assert.equal(response.ok, code===0);
+    if (status !== undefined) assert.equal(response.status,status, `${method} ${path}: HTTP status`);
     return reply.data;
 }
 async function subscribe(path: string, eventName: string) {
@@ -97,6 +99,7 @@ try {
     assert.equal(filtered.total, 1);
     assert.equal(filtered.list[0].id, node);
     assert.equal(filtered.list[0].groupId, groups[2]);
+    assert.equal(filtered.list[0].sortOrder,0, 'new nodes expose the persisted default card order');
     await request('DELETE', `/v1/edge/groups/${groups[2]}`, undefined, 17004);
     await request('PUT', `/v1/edge/${node}/group`, { groupId: '' });
     assert((await request('GET',`/v1/edge?groupId=ungrouped&keyword=${tag}`)).list.some((row: { id: string }) => row.id === node));
@@ -144,7 +147,7 @@ try {
         ['PUT',`/v1/edge/groups/${groups[0]}`,{name:`${tag}_a`,sortOrder:-1}],
         ['POST',`/v1/edge/${node}/network`,{interfaces:[]}], ['GET',`/v1/edge/events?nodeId=${node}&logs=true&limit=49`,undefined],
         ['PUT',`/v1/edge/${node}/logs/level`,{level:'trace'}],
-        ['PUT',`/v1/edge/${node}/modbus-gateway`,{enabled:true,port:0,interfaceName:'br-lan'}],
+        ['PUT',`/v1/edge/${node}/modbus-gateway`,{enabled:true,port:0,interfaceName:'lan'}],
     ] as const) await request(method,path,data,10001);
     await request('PUT',`/v1/edge/groups/${groups[0]}`,null,10002);
     await request('GET','/v1/edge?page=9223372036854775000&pageSize=100',undefined,17003);
@@ -152,10 +155,80 @@ try {
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:query"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await request('GET','/v1/edge',undefined,0,user);
+    await request('PUT', '/v1/edge/order', {nodeIds:[node]}, 11007, user, 403);
+    await request('PUT', '/v1/edge/order', {nodeIds:[node]}, 11004, '', 401);
+    const orderedNodes = Array.from({length:4}, () => ({id:crypto.randomUUID(),imei:imei()}));
+    const foreignNode = {id:crypto.randomUUID(),imei:imei(),platform:crypto.randomUUID()};
+    for (let index=0;index<orderedNodes.length;index++) {
+        await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,sort_order,group_id)
+            VALUES(${orderedNodes[index].id},${platform},${orderedNodes[index].imei},${tag + '_sort'},'approved',${(index+1)*10},${groups[index%groups.length]})`;
+    }
+    await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,sort_order)
+        VALUES(${foreignNode.id},${foreignNode.platform},${foreignNode.imei},${tag + '_foreign_sort'},'approved',25)`;
+    const beforeSort = await db`SELECT id,sort_order,group_id,updated_at FROM edge_node ORDER BY sort_order,created_at DESC,id`;
+    for (const body of [{}, {nodeIds:[]}, {nodeIds:null}, {nodeIds:[null]}, {nodeIds:Array(1001).fill(node)}]) {
+        await request('PUT', '/v1/edge/order', body, 10001);
+    }
+    for (const nodeIds of [[node,node], [node,node.toUpperCase()], [node,'invalid']]) {
+        await request('PUT', '/v1/edge/order', {nodeIds}, 17003);
+    }
+    await request('PUT', '/v1/edge/order', {nodeIds:[orderedNodes[0].id,crypto.randomUUID()]}, 17001);
+    assert.deepEqual(await db`SELECT id,sort_order,group_id,updated_at FROM edge_node ORDER BY sort_order,created_at DESC,id`, beforeSort, 'invalid lists must not partially write');
+    const sorting = await subscribe('/v1/edge/events', 'nodes');
+    const snapshot = (await sorting.next()).data as {id:string;sortOrder:number;groupId:string}[];
+    const sortingView = new Map(snapshot.map(row => [row.id,row]));
+    await db`UPDATE sys_role SET permissions='["iot:edge:query","iot:edge:edit"]'::jsonb WHERE id=${role}`;
+    const selectedOrder = [orderedNodes[3].id,orderedNodes[0].id,foreignNode.id];
+    await request('PUT', '/v1/edge/order', {nodeIds:selectedOrder}, 0, user);
+    const afterSort = await db`SELECT id,sort_order,group_id,updated_at FROM edge_node ORDER BY sort_order,created_at DESC,id`;
+    const expectedInventory = beforeSort.map((row: {id:string}) => row.id);
+    let nextSelected = 0;
+    for (let index=0;index<expectedInventory.length;index++) {
+        if (selectedOrder.includes(expectedInventory[index])) expectedInventory[index] = selectedOrder[nextSelected++];
+    }
+    assert.deepEqual(afterSort.map((row: {id:string}) => row.id), expectedInventory, 'partial reorder must exchange only submitted nodes slots');
+    const oldGroups = new Map(beforeSort.map((row: {id:string;group_id:string|null}) => [row.id,row.group_id]));
+    const oldUpdatedAt = new Map(beforeSort.map((row: {id:string;updated_at:Date}) => [row.id,row.updated_at]));
+    for (const row of afterSort) {
+        assert.equal(row.group_id,oldGroups.get(row.id), 'reorder must never change groups');
+        assert.deepEqual(row.updated_at,oldUpdatedAt.get(row.id), 'reorder must not change unrelated fields');
+    }
+    const persistedRanks = new Map(afterSort.map((row: {id:string;sort_order:number}) => [row.id,row.sort_order]));
+    while (orderedNodes.some(row => sortingView.get(row.id)?.sortOrder !== persistedRanks.get(row.id))) {
+        const event = await sorting.next();
+        if (event.data) {
+            sortingView.clear();
+            for (const row of event.data) sortingView.set(row.id,row);
+        } else {
+            for (const row of event.delta.upsert) sortingView.set(row.id,row);
+            for (const id of event.delta.remove) sortingView.delete(id);
+        }
+    }
+    await sorting.close();
+    const expectedSubset = expectedInventory.filter((id:string) => orderedNodes.some(row => row.id===id));
+    for (let refresh=0;refresh<2;refresh++) {
+        const page = await request('GET', `/v1/edge?keyword=${tag}_sort`);
+        assert.deepEqual(page.list.map((row: {id:string}) => row.id),expectedSubset);
+        for (const row of page.list) assert.equal(row.sortOrder,persistedRanks.get(row.id));
+    }
+    const refreshedSorting = await subscribe('/v1/edge/events', 'nodes');
+    const refreshedNodes = (await refreshedSorting.next()).data as {id:string}[];
+    assert.deepEqual(refreshedNodes.map(row => row.id),expectedInventory, 'a fresh SSE subscription must retain the full global slot order');
+    assert.deepEqual(refreshedNodes.filter(row => orderedNodes.some(node => node.id===row.id)).map(row => row.id),expectedSubset);
+    await refreshedSorting.close();
+    await request('PUT', '/v1/edge/order', {nodeIds:selectedOrder});
+    await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${role}`;
+    await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
+    await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${reconnectPeer},${platform},${imei()},${tag + '_reconnect_peer'},'approved')`;
+    await request('PUT', '/v1/edge/order', {nodeIds:[node,reconnectPeer]});
+    await request('PUT', '/v1/edge/order', {nodeIds:[reconnectPeer,node]});
+    const persistedCardRank = (await request('GET', `/v1/edge/${node}`)).sortOrder;
+    assert(persistedCardRank > 0, 'reconnect fixture must exercise a non-default persisted rank');
+    console.log('PASS persistent global Edge card subset ordering across platforms, refresh/SSE, edit authorization, validation and unchanged groups');
     await request('PUT', `/v1/edge/${node}/name`, { name: 'forbidden' }, 11007, user);
     await request('PUT', `/v1/edge/${node}/logs/level`, { level: 'warn' }, 11007, user);
     await request('GET', `/v1/edge/${node}/modbus-gateway`, undefined, 11004, '');
-    await request('PUT', `/v1/edge/${node}/modbus-gateway`, {enabled:true,port:502,interfaceName:'br-lan'}, 11007, user);
+    await request('PUT', `/v1/edge/${node}/modbus-gateway`, {enabled:true,port:502,interfaceName:'lan'}, 11007, user);
     await request('GET', `/v1/edge/${node}/modbus-gateway`, undefined, 17004);
     console.log('PASS Edge typed arguments, paging overflow and distinct query/edit/config permissions');
     const scoped = await openSnapshotSubscription(`/v1/edge/events?nodeId=${node}&logs=true&vpn=true`,token(user)); streams.push(scoped);
@@ -172,20 +245,32 @@ try {
     let gatewayChanges = 0, gatewayOrderChanges = 0;
     let gatewayDigest = Buffer.alloc(32, 0x11);
     let gatewayAddresses = Array.from({length:9}, (_,i)=>i*10);
+    const gatewayWidths = [1, 4, 2, 1, 4, 4, 4, 4, 4];
     let gatewaySettings = Buffer.concat([field(1, 0), field(2, 502), field(3, 'br-lan')]);
+    const gatewayRequests: Map<number, bigint | Buffer>[] = [];
     const networks: Map<number, bigint | Buffer>[] = [];
     const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
     const envelope = (tag: number, body: Buffer) => Buffer.concat([field(1, 6), field(2, bytes(crypto.randomUUID())), field(3, bytes(node)), field(4, bytes(platform)), field(5, epoch), field(6, Date.now()), field(8, sequence++), field(tag, body)]);
-    device = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
-    device.binaryType = 'arraybuffer';
-    await new Promise<void>((resolve, reject) => {
+    const connect = async (supportsGatewayConfig: boolean) => {
+        device = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
+        device.binaryType = 'arraybuffer';
+        const {promise, resolve, reject} = Promise.withResolvers<void>();
         const timer = setTimeout(() => reject(Error('Device hello timeout')), 10000);
-        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1), field(42, 1), field(43, 1)])));
+        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1), field(42, 1), field(43, 1), ...(supportsGatewayConfig ? [field(44, 1)] : [])])));
         device!.onerror = () => reject(Error('Device WebSocket failed'));
         device!.onmessage = event => {
             const message = decode(Buffer.from(event.data as ArrayBuffer));
             assert.deepEqual(message.get(4), bytes(platform), 'Every outbound frame must retain the connected platform identity');
-            if (message.has(21)) { epoch = message.get(5) as bigint; clearTimeout(timer); resolve(); }
+            if (message.has(21)) {
+                epoch = message.get(5) as bigint;
+                if (supportsGatewayConfig) {
+                    device!.send(envelope(26, Buffer.concat([
+                        ...['br-lan', 'eth0'].map(name => field(1, Buffer.concat([field(1, name), field(4, 1)]))),
+                        field(5, Buffer.concat([field(1, 'lan'), field(2, 1), field(3, 'br-lan'), field(4, 1), field(5, 1)])),
+                    ])));
+                }
+                clearTimeout(timer); resolve();
+            }
             if (message.has(80)) device!.send(envelope(81, message.get(80) as Buffer));
             if (message.has(60)) {
                 const request = decode(message.get(60) as Buffer);
@@ -200,6 +285,7 @@ try {
             }
             if (message.has(91)) {
                 const request = decode(message.get(91) as Buffer);
+                gatewayRequests.push(request);
                 const proposed = request.get(2) as Buffer | undefined;
                 let rejected = Boolean(proposed && decode(proposed).get(2) === 1102n);
                 let orderApplied = false;
@@ -219,7 +305,21 @@ try {
                 const offset = Number(request.get(3) ?? 0n), limit = Number(request.get(5) ?? 0n);
                 if (request.get(4) === 1n) {
                     for (let index=offset;index<Math.min(9,offset+limit);index++) {
-                        const point = Buffer.concat([field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),field(8,1),field(9,'active'),field(10,gatewayAddresses[index]),field(11,10),field(12,index===0?6:index===2?10:index===3?2:4),field(13,1),field(14,1789516800000),field(15,index===0?'123':index===2?'1.5':index===3?'true':'18446744073709551615'),field(16,'ABCD'),field(18,`holding:${index}`),field(19,index===3?'DISCRETE_INPUT':'HOLDING_REGISTER'),field(20,index===3?gatewayAddresses[index]/10:gatewayAddresses[index]+2),field(21,index===0||index===3?1:index===2?2:4)]);
+                        let valueAddress = 0;
+                        for (let other = 0; other < gatewayAddresses.length; other++) {
+                            if (index !== 3 && other !== 3 && gatewayAddresses[other] < gatewayAddresses[index])
+                                valueAddress += gatewayWidths[other];
+                        }
+                        const point = Buffer.concat([
+                            field(1,bytes(node)),field(2,`point-${index}`),field(3,`counter-${index}`),
+                            field(5,'fixture-device'),field(6,'Modbus'),field(7,'UINT64'),
+                            field(8,1),field(9,'active'),field(10,gatewayAddresses[index]),field(11,10),
+                            field(12,index===0?6:index===2?10:index===3?2:4),field(13,1),field(14,1789516800000),
+                            field(15,index===0?'123':index===2?'1.5':index===3?'true':'18446744073709551615'),
+                            field(16,'ABCD'),field(18,`holding:${index}`),
+                            field(19,index===3?'DISCRETE_INPUT':'HOLDING_REGISTER'),
+                            field(20,valueAddress),field(21,gatewayWidths[index]),
+                        ]);
                         pointFields.push(field(5,point));
                     }
                     pointFields.push(field(6,9),field(7,offset));
@@ -232,27 +332,76 @@ try {
                 device!.send(envelope(75, Buffer.concat([field(1, request.get(1) as Buffer), field(2, 1), field(3, request.get(2) as Buffer)])));
             }
         };
-    });
+        await promise;
+    };
+    await connect(false);
     await until(async () => Boolean(await redis.send('GET', [`iot:edge:session:${node}`])), 'Device session not registered');
-    await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'networkConfigVersion'='3'`).length > 0, 'Hello capabilities not projected');
+    await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'networkConfigVersion'='3' AND capability->>'modbusGatewayConfig'='false'`).length > 0, 'Legacy Hello capabilities not projected');
+    assert.equal((await request('GET', `/v1/edge/${node}`)).sortOrder, persistedCardRank, 'Hello must not reset the saved card order');
     const gatewayPath = `/v1/edge/${node}/modbus-gateway`;
+    assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, false);
+    assert.deepEqual(await request('GET', gatewayPath), {enabled:false,port:502,interfaceName:'br-lan',unitId:1});
+    const oldRequestCount = gatewayRequests.length;
+    await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName:'lan',unitId:17}, 17004);
+    assert.equal(gatewayRequests.length, oldRequestCount, 'legacy firmware must not receive new configuration writes');
+    assert.equal((await request('GET', gatewayPath+'/points')).total, 9, 'legacy mapping reads remain available');
+    const closed = Promise.withResolvers<void>();
+    device!.onclose = () => closed.resolve();
+    device!.close();
+    await closed.promise;
+    await until(async () => !await redis.send('GET', [`iot:edge:session:${node}`]), 'Legacy session not removed');
+    epoch = 0n; sequence = 1n;
+    await connect(true);
+    await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'modbusGatewayConfig'='true'`).length > 0, 'Config Hello capability not projected');
+    await until(async () => (await db`SELECT 1 FROM edge_node_network WHERE node_id=${node} AND name='lan'`).length > 0, 'Logical interface report not projected');
+    assert.equal((await request('GET', `/v1/edge/${node}`)).sortOrder, persistedCardRank, 'reconnect and interface reports must retain the saved card order');
+    assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, true);
+    await request('GET', gatewayPath, undefined, 17020);
+    for (const unitId of [0, 248, 4294967295]) {
+        gatewaySettings = Buffer.concat([field(1, 0),field(2, 502),field(3, 'lan'),field(4, unitId)]);
+        await request('GET', gatewayPath, undefined, 17020);
+    }
+    gatewaySettings = Buffer.concat([field(1, 0),field(2, 502),field(3, 'lan'),field(4, 1)]);
     await request('GET', gatewayPath+'/points?page=0', undefined, 10001);
     await request('GET', gatewayPath+'/points?pageSize=9', undefined, 10001);
     const mappingPage = await request('GET', gatewayPath+'/points?page=1&pageSize=8');
     assert.equal(mappingPage.total,9); assert.equal(mappingPage.list.length,8);
-    assert.equal(mappingPage.list[0].valueWords,1); assert.equal(mappingPage.list[0].valueAddress,2);
+    assert.equal(mappingPage.list[0].valueWords,1); assert.equal(mappingPage.list[0].valueAddress,0);
+    assert.deepEqual(mappingPage.list.map((point: {valueAddress: number}) => point.valueAddress),[0,1,5,0,7,11,15,19]);
     assert.equal(mappingPage.list[2].valueWords,2); assert.equal(mappingPage.list[3].registerType,'DISCRETE_INPUT');
     assert.equal(mappingPage.list[1].address,10); assert.equal(mappingPage.list[1].value,'18446744073709551615');
     const mappingTail = await request('GET', gatewayPath+'/points?page=2&pageSize=8');
     assert.equal(mappingTail.list.length,1); assert.equal(mappingTail.list[0].address,80);
 
-    assert.deepEqual(await request('GET', gatewayPath), {enabled:false,port:502,interfaceName:'br-lan'});
+    assert.deepEqual(await request('GET', gatewayPath), {enabled:false,port:502,interfaceName:'lan',unitId:1});
     assert.equal(gatewayChanges, 0, 'GET must never change node configuration');
-    await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName:'bad interface'}, 17003);
-    const gateway = {enabled:true,port:1502,interfaceName:'br-lan'};
+    const rejectedRequestCount = gatewayRequests.length;
+    await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${pending},${platform},${pendingIdentity},${tag + '_pending'},'pending')`;
+    await request('PUT', `/v1/edge/${pending}/modbus-gateway`, {enabled:true,port:502,interfaceName:'lan',unitId:17}, 17002);
+    await request('PUT', `/v1/edge/${crypto.randomUUID()}/modbus-gateway`, {enabled:true,port:502,interfaceName:'lan',unitId:17}, 17001);
+    for (const interfaceName of ['bad interface', 'br-lan']) {
+        await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName,unitId:17}, 10001);
+    }
+    await db`INSERT INTO edge_node_network(node_id,name,address_mode,device) VALUES(${pending},'wan','dhcp','eth9')`;
+    for (const interfaceName of ['eth0', 'wan', 'unknown']) {
+        await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName,unitId:17}, 17003);
+    }
+    for (const unitId of [null, 0, 248, -1, 1.5, '17', true, 4294967297]) {
+        await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName:'lan',unitId}, 10001);
+    }
+    assert.equal(gatewayRequests.length, rejectedRequestCount, 'invalid requests must not reach the device');
+    const oldApiBody = {enabled:true,port:1502,interfaceName:'lan'};
+    assert.deepEqual(await request('PUT', gatewayPath, oldApiBody), {...oldApiBody,unitId:1});
+    assert.equal(decode(gatewayRequests.at(-1)!.get(2) as Buffer).get(4), 1n, 'missing HTTP Unit ID must be sent explicitly as 1');
+    assert.deepEqual(await request('PUT', gatewayPath, {...oldApiBody,unitId:247}), {...oldApiBody,unitId:247});
+    assert.equal(decode(gatewayRequests.at(-1)!.get(2) as Buffer).get(4), 247n);
+    const gateway = {...oldApiBody,unitId:17};
     assert.deepEqual(await request('PUT', gatewayPath, gateway), gateway);
+    const appliedRequest = decode(gatewayRequests.at(-1)!.get(2) as Buffer);
+    assert.equal(appliedRequest.get(4), 17n);
+    assert.equal((appliedRequest.get(3) as Buffer).toString(), 'lan', 'wire interface must remain the logical interface name');
     assert.deepEqual(await request('GET', gatewayPath, undefined, 0, user), gateway);
-    assert.equal(gatewayChanges, 1);
+    assert.equal(gatewayChanges, 3);
     await request('PUT', gatewayPath, {...gateway,port:1102}, 17020);
     assert.deepEqual(await request('GET', gatewayPath), gateway, 'failed apply preserves the actual configuration');
     const orderBody = {expectedDigest:'11'.repeat(32),addresses:[10,0]};
@@ -265,13 +414,14 @@ try {
     assert.equal(gatewayOrderChanges,1);
     const reordered = await request('GET', gatewayPath+'/points?page=1&pageSize=8');
     assert.equal(reordered.list[0].address,10); assert.equal(reordered.list[1].address,0);
+    assert.equal(reordered.list[0].valueAddress,4); assert.equal(reordered.list[1].valueAddress,0);
     assert.equal(reordered.orderSupported,true); assert.equal(reordered.mappingDigest,'22'.repeat(32));
     await request('POST', gatewayPath+'/order', orderBody, 17020);
     assert.equal(gatewayOrderChanges,1,'stale snapshot must not reorder twice');
     const disabled = {...gateway,enabled:false};
     assert.deepEqual(await request('PUT', gatewayPath, disabled), disabled);
-    assert.equal(gatewayChanges, 2);
-    console.log('PASS Modbus gateway HTTP permissions, capability gating, read-only query, apply, disable and node rejection');
+    assert.equal(gatewayChanges, 4);
+    console.log('PASS Modbus gateway HTTP/WS logical interfaces, Unit ID validation/default/wire reply, legacy capability reads, permissions and node rejection');
     await db`INSERT INTO edge_node_interface(node_id,name) VALUES(${node},'eth1')`;
     await request('POST', `/v1/edge/${node}/network`, { interfaces: [{ operation: 'upsert', name: 'lan', mode: 'dhcp', device: 'eth1' }], rollbackTimeoutSec: 45 });
     await until(async () => networks.length > 0, 'Network command not sent to connected device');
@@ -325,7 +475,8 @@ try {
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;
     await db`DELETE FROM edge_node WHERE name LIKE ${tag + '_inventory%'}`;
-    await db`DELETE FROM edge_node WHERE id IN (${node},${pending})`;
+    await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
+    await db`DELETE FROM edge_node WHERE id IN (${node},${pending},${reconnectPeer})`;
     for (const id of groups.reverse()) await db`DELETE FROM edge_node_group WHERE id=${id}`;
     await redis.send('DEL', [`iot:edge:auth:${identity}`, `iot:edge:auth:${pendingIdentity}`, `iot:edge:logs:snapshot:${node}`]);
     await db.close(); redis.close();

@@ -1429,7 +1429,7 @@ class EdgeControlService final {
   public:
     static ruvia::task<std::optional<std::chrono::milliseconds>> expirePendingIo(ruvia::web_worker_context& context) {
         using Task = persistence::EdgeTaskEntity;
-        ruvia::db_query query(context.pool());
+        ruvia::db_query query(ruvia::process_resource());
         const auto pending = (Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending")).expression(query);
         const auto deadline = query.cast(config::detail::jsonText(query, Task::column<"request">().expression(query), "startBeforeMs"), ruvia::db_data_type::big_int);
         const auto now = query.binary(query.extract(ruvia::db_date_part::epoch, query.call("clock_timestamp")), ruvia::db_binary_operator::multiply, query.value(std::int64_t{ 1000 }));

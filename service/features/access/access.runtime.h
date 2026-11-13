@@ -289,7 +289,7 @@ class DeliveryRuntime final {
             std::vector<DeliveryAttempt> attempts(selected.size());
             ruvia::task_scope scope(
                 context.worker(),
-                ruvia::task_scope_options{ .resource_ = context.pool() }
+                ruvia::task_scope_options{ .resource_ = ruvia::process_resource() }
             );
             for (std::size_t index = 0; index < selected.size(); ++index) {
                 const auto messageIndex = selected[index]->indexes[selected[index]->next];
@@ -361,7 +361,7 @@ class DeliveryRuntime final {
             const auto end = std::min(targets.size(), offset + kTargetConcurrency);
             ruvia::task_scope scope(
                 context.worker(),
-                ruvia::task_scope_options{ .resource_ = context.pool() }
+                ruvia::task_scope_options{ .resource_ = ruvia::process_resource() }
             );
             for (auto index = offset; index < end; ++index) {
                 scope.spawn(deliverTarget(context, http, *targets[index], delivery, stop));

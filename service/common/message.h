@@ -990,6 +990,8 @@ inline constexpr std::int64_t kCommandIdempotencySeed{ 0 };
 // 数据同步规则写入（名称唯一与成环校验串行化）与规则设备投影刷新。
 inline constexpr std::int64_t kDataSyncRuleWrite{ 734625 };
 inline constexpr std::int64_t kDataSyncProjection{ 734626 };
+// 节点卡片部分排序的槽位置换，在所有 Service Worker / 实例间串行化。
+inline constexpr std::int64_t kEdgeNodeOrder{ 734627 };
 
 } // namespace service::message::lock
 

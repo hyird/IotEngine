@@ -43,6 +43,8 @@ struct ProcessConfig final {
         config.database.acquire_timeout_ = std::chrono::seconds(2);
         config.database.connect_timeout_ = std::chrono::seconds(5);
         config.database.query_timeout_ = std::chrono::seconds(30);
+        // 保留逐语句超时，不为大型事务和历史迁移新增整段截止时间。
+        config.database.transaction_timeout_ = std::nullopt;
         config.redis.tls_.mode_ = ruvia::client_tls_mode::disabled;
         if (const auto value = env.get("REDIS_HOST")) {
             config.redis.host_.assign(*value);

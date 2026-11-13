@@ -71,12 +71,14 @@ set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
 set(RUVIA_ENABLE_POSTGRESQL ON CACHE BOOL "" FORCE)
 set(RUVIA_ENABLE_REDIS ON CACHE BOOL "" FORCE)
 set(RUVIA_ENABLE_JWT ON CACHE BOOL "" FORCE)
+set(RUVIA_ENABLE_HTTP2 OFF CACHE BOOL "" FORCE)
+set(RUVIA_ENABLE_HTTP3 OFF CACHE BOOL "" FORCE)
 
 # Ruvia resolves its packages from this project's vcpkg manifest.
 FetchContent_Declare(ruvia
-    # v1.0.0
-    URL https://github.com/hyird/Ruvia/archive/refs/tags/v1.0.0.tar.gz
-    URL_HASH SHA256=81e73b9f181649b406ff5ed9dc041fbebc10a89b3a98df7c2deac7a158f7d35f)
+    # Fixed upstream commit; the former v1.0.0 tag is no longer available.
+    URL https://github.com/hyird/Ruvia/archive/c9537f42dc20ac30dc8caa4b3fbac962d3455d0c.tar.gz
+    URL_HASH SHA256=40684559d5c8422d4fdfc07e6d555d4db47e05e6be546feb12ea9af1fbe174a1)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb

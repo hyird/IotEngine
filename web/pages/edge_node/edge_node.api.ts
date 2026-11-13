@@ -16,6 +16,7 @@ import {
     ioControlSchema,
     logLevelSchema,
     modbusGatewaySchema,
+    modbusGatewayResponseSchema,
     modbusGatewayPointsSchema,
     modbusGatewayOrderSchema,
     logsQuerySchema,
@@ -34,6 +35,12 @@ export async function getPlmnNames(signal?: AbortSignal): Promise<Record<string,
     if (!response.ok) throw new Error('运营商名称表加载失败');
     return response.json();
 }
+
+export const reorderEdgeNodes = async (nodeIds: string[]) => {
+    const ids = nodeIds.map((id) => edgeIdSchema.parse(id));
+    if (ids.length < 2 || new Set(ids).size !== ids.length) throw new Error('节点排序无效');
+    await request.put<void>('/v1/edge/order', { nodeIds: ids }, { _silent: true });
+};
 
 const edgePath = (id: string) => `/v1/edge/${edgeIdSchema.parse(id)}`;
 const eventParams = (scope?: Edge.EventScope) => ({
@@ -264,14 +271,18 @@ export const controlIo = (id: string, data: Edge.IoControl) =>
     request.post<Edge.Task>(`${edgePath(id)}/io`, ioControlSchema.parse(data));
 
 export const getModbusGateway = async (id: string, signal?: AbortSignal) =>
-    modbusGatewaySchema.parse(
-        await request.get<Edge.ModbusGateway>(`${edgePath(id)}/modbus-gateway`, { signal })
+    modbusGatewayResponseSchema.parse(
+        await request.get<Edge.ModbusGateway>(`${edgePath(id)}/modbus-gateway`, {
+            signal,
+            _silent: true,
+        })
     );
 export const configureModbusGateway = async (id: string, data: Edge.ModbusGateway) =>
-    modbusGatewaySchema.parse(
+    modbusGatewayResponseSchema.parse(
         await request.put<Edge.ModbusGateway>(
             `${edgePath(id)}/modbus-gateway`,
-            modbusGatewaySchema.parse(data)
+            modbusGatewaySchema.parse(data),
+            { _silent: true }
         )
     );
 
@@ -281,6 +292,7 @@ export const getModbusGatewayPoints = async (id: string, page: number, signal?: 
         await request.get<Edge.ModbusGatewayPoints>(`${edgePath(id)}/modbus-gateway/points`, {
             params: { page, pageSize: 8 },
             signal,
+            _silent: true,
         })
     );
 };
@@ -288,5 +300,6 @@ export const getModbusGatewayPoints = async (id: string, page: number, signal?: 
 export const reorderModbusGateway = async (id: string, data: Edge.ModbusGatewayOrder) =>
     request.post<void>(
         `${edgePath(id)}/modbus-gateway/order`,
-        modbusGatewayOrderSchema.parse(data)
+        modbusGatewayOrderSchema.parse(data),
+        { _silent: true }
     );

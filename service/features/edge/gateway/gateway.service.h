@@ -294,7 +294,7 @@ class GatewayService final {
         }
         if (result.envelope.has_command_request() && !result.envelope.command_request().node_io_channel().empty()) {
             using Task = persistence::EdgeTaskEntity;
-            ruvia::db_query query(c.pool());
+            ruvia::db_query query(ruvia::process_resource());
             auto claim = c.db().repository<Task>().update_builder();
             const auto id = service::common::uuidText(result.envelope.command_request().command_id());
             const auto deadline = query.cast(config::detail::jsonText(query, Task::column<"request">().expression(query), "startBeforeMs"), ruvia::db_data_type::big_int);
@@ -440,7 +440,7 @@ class GatewayService final {
     ) {
         using Attempt = service::command::persistence::CommandAttemptEntity;
         using Operation = service::command::persistence::CommandOperationEntity;
-        ruvia::db_query claim(context.pool());
+        ruvia::db_query claim(ruvia::process_resource());
         using Binary = ruvia::db_binary_operator;
         const auto deadlineMs = claim.cast(
             claim.call("floor", { claim.binary(claim.extract(ruvia::db_date_part::epoch, claim.column(Attempt::column_name<"deadline">(), "a")), Binary::multiply, claim.value(1000)) }),
@@ -485,7 +485,7 @@ class GatewayService final {
         using Firmware = service::edge::persistence::EdgeFirmwareEntity;
         using Task = service::edge::persistence::EdgeTaskEntity;
         using Binary = ruvia::db_binary_operator;
-        ruvia::db_query firmware(context.pool());
+        ruvia::db_query firmware(ruvia::process_resource());
         auto firmwareBuilder = context.db().template repository<Task>().query_builder("task");
         firmwareBuilder.select({ { "storage_path", firmware.column(Firmware::column_name<"storage_path">(), "firmware") }, { "size_bytes", firmware.column(Firmware::column_name<"size_bytes">(), "firmware") } }).template join<Firmware>(ruvia::db_join_type::inner, "firmware", firmware.binary(firmware.cast(firmware.column(Firmware::column_name<"id">(), "firmware"), ruvia::db_data_type::text), Binary::equal, firmware.binary(firmware.column(Task::column_name<"request">(), "task"), Binary::json_get_text, firmware.value("firmware_id")))).and_where(firmware.binary(firmware.column(Task::column_name<"id">(), "task"), Binary::equal, firmware.cast(firmware.value(requestId), ruvia::db_data_type::uuid))).and_where(firmware.binary(firmware.column(Task::column_name<"node_id">(), "task"), Binary::equal, firmware.cast(firmware.value(nodeId), ruvia::db_data_type::uuid))).and_where(firmware.binary(firmware.column(Task::column_name<"task_type">(), "task"), Binary::equal, firmware.value("firmware"))).limit(1);
         const auto rows = co_await firmwareBuilder.get_raw_many();

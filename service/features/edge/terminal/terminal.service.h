@@ -175,7 +175,7 @@ class TerminalService final {
         if (stop.stop_requested()) {
             service::common::fail(17018, "终端操作已取消", 409);
         }
-        const auto input = ruvia::from_json<service::message::terminal::Request>(payload, { .resource_ = c.pool() });
+        const auto input = ruvia::from_json<service::message::terminal::Request>(payload, { .resource_ = ruvia::process_resource() });
 
         const auto node = std::string(input.get<"nodeId">().view()), id = std::string(input.get<"sessionId">().view()), user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view());
         if (!service::common::isUuid(node) || !service::common::isUuid(id) || !service::common::isUuid(user) || !service::common::isUuid(connection)) {
@@ -221,9 +221,9 @@ class TerminalService final {
             message->set_columns(columns);
             message->set_rows(rows);
             co_await enqueueBrowserInput(c, binding, id, open);
-            service::message::terminal::OpenReply reply(ruvia::model_options{ .resource_ = c.pool() });
+            service::message::terminal::OpenReply reply(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             reply.set<"id">(id);
-            co_return service::message::rpc::encode(reply, c.pool());
+            co_return service::message::rpc::encode(reply, ruvia::process_resource());
         }
         const auto stored = co_await c.redis().get(bindingKey);
         if (!stored && operation == "terminal-close") {
@@ -256,7 +256,7 @@ class TerminalService final {
             co_return "{}";
         }
         if (operation == "terminal-events") {
-            ruvia::boxed_array<service::message::terminal::Event> events(ruvia::model_options{ .resource_ = c.pool() });
+            ruvia::boxed_array<service::message::terminal::Event> events(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             const auto outputKey = service::message::terminal::terminalOutputKey(node, id);
             const auto& after = input.get<"after">();
             const auto& ready = input.get<"ready">();
@@ -293,9 +293,9 @@ class TerminalService final {
                     service::common::fail(17018, "终端输出类型无效", 502);
                 }
             }
-            service::message::terminal::EventsReply reply(ruvia::model_options{ .resource_ = c.pool() });
+            service::message::terminal::EventsReply reply(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             reply.set<"events">(std::move(events)).set<"more">(more);
-            co_return service::message::rpc::encode(reply, c.pool());
+            co_return service::message::rpc::encode(reply, ruvia::process_resource());
         }
         if (operation == "terminal-input-status") {
             const auto& sequence = input.get<"sequence">();
@@ -309,9 +309,9 @@ class TerminalService final {
             if (status != InputAckStatus::Acknowledged && co_await c.redis().get(TerminalBrowserRecord::remoteClosedKey(id))) {
                 service::common::fail(17019, "节点已关闭终端", 409);
             }
-            service::message::terminal::InputStatusReply reply(ruvia::model_options{ .resource_ = c.pool() });
+            service::message::terminal::InputStatusReply reply(ruvia::model_options{ .resource_ = ruvia::process_resource() });
             reply.set<"acknowledged">(status == InputAckStatus::Acknowledged);
-            co_return service::message::rpc::encode(reply, c.pool());
+            co_return service::message::rpc::encode(reply, ruvia::process_resource());
         }
         auto command = envelope();
         if (operation == "terminal-write") {

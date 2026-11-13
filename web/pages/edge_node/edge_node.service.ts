@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutationWithMessage, useSaveMutation } from '@/hooks/use_mutation';
 import { useSnapshotQuery } from '@/hooks/use_snapshot_query';
 import { DebugOperationError } from '@/lib/edge_debug_connection';
+import { HttpRequestError } from '@/lib/http';
 import { refreshAccessToken } from '@/pages/login/login.service';
 import { getMessageInstance } from '@/providers/message_context_bridge';
 import { useAuthStore } from '@/store/auth_store';
@@ -43,6 +44,7 @@ import {
     openTerminal,
     queryEdgeList,
     renameEdge,
+    reorderEdgeNodes,
     resizeTerminal,
     reuseFirmware,
     revokeEdgeVpnPeer,
@@ -402,6 +404,48 @@ export function useSerialDebug(nodeId: string, path: string) {
         reconnect: () => setAttempt((value) => value + 1),
         clear: () => setFrames([]),
     };
+}
+/** Replace only participating slots; unrelated groups keep their exact positions. */
+export function replaceEdgeNodeOrder(current: readonly string[], ordered: readonly string[]) {
+    const participants = new Set(ordered);
+    const present = new Set(current);
+    if (participants.size !== ordered.length || ordered.some((id) => !present.has(id)))
+        throw new Error('节点列表已变化，请刷新后重试');
+    let index = 0;
+    return current.map((id) => (participants.has(id) ? ordered[index++] : id));
+}
+
+export function sortEdgeNodes(nodes: readonly Edge.Node[], order: readonly string[] = []) {
+    const ranks = new Map(order.map((id, index) => [id, index]));
+    return [...nodes].sort((a, b) => {
+        const left = ranks.get(a.id);
+        const right = ranks.get(b.id);
+        if (left !== undefined || right !== undefined)
+            return (left ?? Number.MAX_SAFE_INTEGER) - (right ?? Number.MAX_SAFE_INTEGER);
+        return (
+            (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
+            b.createdAt.localeCompare(a.createdAt) ||
+            a.id.localeCompare(b.id)
+        );
+    });
+}
+
+/** A rejected save returns to the prior order, never committing a local-only success. */
+export async function persistEdgeNodeOrder(
+    current: readonly string[],
+    ordered: readonly string[],
+    preview: (ids: string[]) => void
+) {
+    const previous = [...current];
+    const next = replaceEdgeNodeOrder(current, ordered);
+    preview(next);
+    try {
+        await reorderEdgeNodes([...ordered]);
+        return next;
+    } catch (error) {
+        preview(previous);
+        throw error;
+    }
 }
 export function buildEdgeNodeGroupView(
     groups: Edge.GroupTreeItem[],
@@ -1063,6 +1107,10 @@ export const useIoControl = (id: string) =>
     });
 
 const modbusGatewayKey = (id: string) => ['edge', 'modbus-gateway', id] as const;
+
+export function isGatewayUpgradeError(error: unknown) {
+    return error instanceof HttpRequestError && error.code === 17004;
+}
 
 export function useReorderModbusGateway(id: string) {
     const client = useQueryClient();

@@ -814,7 +814,7 @@ class DeviceService {
         if (co_await service::link::DebugIdle::leased(c.redis(), debugIdleKeys(id))) {
             co_return;
         }
-        ruvia::db_query lookup(c.pool());
+        ruvia::db_query lookup(ruvia::process_resource());
         auto lookupBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("d");
         lookupBuilder.select({ { "debug_enabled", lookup.column(service::device::entities::DeviceEntity::column_name<"debug_enabled">(), "d") }, { "created_by", lookup.column(service::device::entities::DeviceEntity::column_name<"created_by">(), "d") }, { "edge_node_id", lookup.coalesce({ lookup.cast(lookup.column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l"), ruvia::db_data_type::text), lookup.value("") }) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", lookup.binary(lookup.column(service::link::entities::LinkEntity::column_name<"id">(), "l"), ruvia::db_binary_operator::equal, lookup.column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d"))).where(db::andAll(lookup, lookup.binary(lookup.column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ruvia::db_binary_operator::equal, db::uuid(lookup, id)), lookup.unary(ruvia::db_unary_operator::is_null, lookup.column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d"))));
         const auto rows = co_await lookupBuilder.get_raw_many();
@@ -825,7 +825,7 @@ class DeviceService {
         const auto edgeNodeId = std::string(rows.front()[2].value().value_or(""));
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query(ruvia::process_resource());
         auto queryBuilder = transaction.template repository<service::device::entities::DeviceEntity>().update_builder();
         queryBuilder.set(service::device::entities::DeviceEntity::column_name<"debug_enabled">(), query.value(false)).set(service::device::entities::DeviceEntity::column_name<"updated_at">(), query.call("now")).where((service::device::entities::DeviceEntity::column<"id">() == id && service::device::entities::DeviceEntity::column<"deleted_at">().is_null()).expression(query));
         (void)co_await queryBuilder.execute();

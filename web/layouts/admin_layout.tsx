@@ -114,7 +114,7 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                                   type="button"
                                   aria-haspopup="menu"
                                   aria-expanded={breadcrumbOpen}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded hover:opacity-75 focus-visible:outline-2 focus-visible:outline-offset-2"
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded border-0 bg-transparent p-0 align-top hover:opacity-75 focus-visible:outline-2 focus-visible:outline-offset-2"
                                   style={{ color: token.colorTextSecondary }}
                               >
                                   {navigationIcons[currentBreadcrumbGroup.icon]}
@@ -123,7 +123,7 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                               </button>
                           </Dropdown>
                       ) : (
-                          <span className="inline-flex items-center gap-1">
+                          <span className="inline-flex items-center gap-1 align-top">
                               {navigationIcons[currentBreadcrumbGroup.icon]}
                               {currentBreadcrumbGroup.title}
                           </span>
@@ -132,7 +132,7 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
               {
                   title: (
                       <span
-                          className="inline-flex items-center gap-1 font-medium"
+                          className="inline-flex items-center gap-1 align-top font-medium"
                           style={{ color: token.colorText }}
                       >
                           {currentBreadcrumbRoute?.title}
@@ -143,7 +143,7 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
         : [
               {
                   title: (
-                      <span className="inline-flex items-center gap-1">
+                      <span className="inline-flex items-center gap-1 align-top">
                           <AppstoreOutlined />
                           运营控制台
                       </span>

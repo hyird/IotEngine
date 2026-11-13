@@ -3,21 +3,19 @@
 #include <string>
 #include <type_traits>
 
-#include <ruvia/web/testing.h>
 #include <ruvia/web/controller.h>
+#include <ruvia/web/testing.h>
 
+#include "service/middleware/request_context.h"
 #include "service/modules/device/device.types.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/modules/gb28181/gb28181.types.h"
 #include "service/modules/system/user/user.types.h"
 #include "service/utils/json.h"
-#include "service/middleware/request_context.h"
 
 namespace {
 static_assert(std::is_same_v<ruvia::task<ruvia::http_response>::value_type, ruvia::http_response>);
-RUVIA_MODEL(CreatedResponse,
-    RUVIA_REQUIRED_FIELD(created, ruvia::bool_value),
-    RUVIA_REQUIRED_FIELD(name, ruvia::string));
+RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, ruvia::bool_value), RUVIA_REQUIRED_FIELD(name, ruvia::string));
 
 class ValidationRoutes final {
   public:
@@ -28,6 +26,7 @@ class ValidationRoutes final {
     RUVIA_PUT("/devices", updateDevice, ruvia::json_body<service::device::UpdateDeviceBody>);
     RUVIA_POST("/debug", debug, ruvia::json_body<service::device::DeviceDebugBody>);
     RUVIA_POST("/network", network, ruvia::json_body<service::edge_node::NetworkBody>);
+    RUVIA_POST("/gateway", gateway, ruvia::json_body<service::edge_node::ModbusGatewayBody>);
     RUVIA_POST("/user", createUser, ruvia::json_body<service::user::CreateUserBody>);
     RUVIA_GET("/users", query, ruvia::query_model<service::user::UserListQuery>);
     RUVIA_GET("/device/:deviceId", device, ruvia::path_model<service::gb28181::GbDeviceParams>);
@@ -37,9 +36,13 @@ class ValidationRoutes final {
   private:
     ruvia::task<ruvia::http_response> typedResponse(ruvia::context& c) {
         service::middleware::RequestContext request(c, "test-user");
-        if (request.arena() == c.arena()) throw std::runtime_error("业务操作未隔离临时内存");
+        if (request.arena() == c.arena()) {
+            throw std::runtime_error("业务操作未隔离临时内存");
+        }
         service::middleware::RequestContext snapshot(c, "test-user");
-        if (snapshot.arena() == c.arena()) throw std::runtime_error("事件快照未隔离临时内存");
+        if (snapshot.arena() == c.arena()) {
+            throw std::runtime_error("事件快照未隔离临时内存");
+        }
         CreatedResponse response(ruvia::model_options{ .resource_ = request.arena() });
         response.set<"created">(true).set<"name">(std::string(8192, 'x') + "设备\"一");
         c.draft().status(ruvia::http_status::created);
@@ -50,30 +53,41 @@ class ValidationRoutes final {
 
         co_return c.text("accepted");
     }
+
     ruvia::task<ruvia::http_response> updateDevice(ruvia::context& c) {
 
         co_return c.text("accepted");
     }
+
     ruvia::task<ruvia::http_response> network(ruvia::context& c) {
 
         co_return c.text("accepted");
     }
+
+    ruvia::task<ruvia::http_response> gateway(ruvia::context& c) {
+        co_return c.json(c.req().validated<service::edge_node::ModbusGatewayBody>());
+    }
+
     ruvia::task<ruvia::http_response> createUser(ruvia::context& c) {
 
         co_return c.text("accepted");
     }
+
     ruvia::task<ruvia::http_response> device(ruvia::context& c) {
 
         co_return c.text("accepted");
     }
+
     ruvia::task<ruvia::http_response> channel(ruvia::context& c) {
 
         co_return c.text("accepted");
     }
+
     ruvia::task<ruvia::http_response> debug(ruvia::context& c) {
 
         co_return c.text(std::string_view(c.req().validated<service::device::DeviceDebugBody>().get<"enabled">() ? "on" : "off"));
     }
+
     ruvia::task<ruvia::http_response> query(ruvia::context& c) {
         const auto& body = c.req().validated<service::user::UserListQuery>();
         const auto page = std::to_string(body.get<"page">()->value_);
@@ -81,13 +95,11 @@ class ValidationRoutes final {
     }
 };
 
-void expect(ruvia::test_app& app, const ruvia::test_request& request, int status,
-            std::string_view message = {}) {
+void expect(ruvia::test_app& app, const ruvia::test_request& request, int status, std::string_view message = {}) {
     const auto response = app.request(request);
     if (response.status().value() != status ||
         (!message.empty() && response.body().find(message) == std::string_view::npos)) {
-        throw std::runtime_error("请求校验结果不符: " + std::to_string(response.status().value()) +
-                                 " " + std::string(response.body()));
+        throw std::runtime_error("请求校验结果不符: " + std::to_string(response.status().value()) + " " + std::string(response.body()));
     }
 }
 } // namespace
@@ -108,7 +120,7 @@ int main() {
         expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":""})"), 400);
         expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":"01994172-9ad0-7000-8000-000000000001"})"), 200);
         expect(app, ruvia::test_request::post("/validation/debug").json(R"({"enabled":false})"), 200, "off");
-        for (const auto body : {"{}", R"({"enabled":null})", R"({"enabled":"false"})", R"({"enabled":true,"enabled":false})", "{"}) {
+        for (const auto body : { "{}", R"({"enabled":null})", R"({"enabled":"false"})", R"({"enabled":true,"enabled":false})", "{" }) {
             expect(app, ruvia::test_request::post("/validation/debug").json(body), 400);
         }
         expect(app, ruvia::test_request::post("/validation/debug").body(R"({"enabled":false})", "text/plain"), 415);
@@ -118,6 +130,14 @@ int main() {
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[{"operation":"upsert","name":"bad-name"}]})"), 400, "interfaces[0].name");
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[{"operation":"upsert","name":"lan","prefixLength":31}]})"), 400, "interfaces[0].prefixLength");
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[null]})"), 400);
+        expect(app, ruvia::test_request::post("/validation/gateway").json(R"({"enabled":true,"port":502,"interfaceName":"lan"})"), 200, R"("unitId":1)");
+        for (const auto unitId : { 1, 247 }) {
+            expect(app, ruvia::test_request::post("/validation/gateway").json(std::string(R"({"enabled":true,"port":502,"interfaceName":"lan","unitId":)") + std::to_string(unitId) + "}"), 200, std::string(R"("unitId":)") + std::to_string(unitId));
+        }
+        for (const auto unitId : { "null", "0", "248", "-1", "1.5", "\"1\"", "true", "4294967297" }) {
+            expect(app, ruvia::test_request::post("/validation/gateway").json(std::string(R"({"enabled":true,"port":502,"interfaceName":"lan","unitId":)") + unitId + "}"), 400, "unitId");
+        }
+        expect(app, ruvia::test_request::post("/validation/gateway").json(R"({"enabled":true,"port":502,"interfaceName":"br-lan"})"), 400, "interfaceName");
         expect(app, ruvia::test_request::post("/validation/user").json(R"({"username":"tester","password":"123456","role_ids":["role"],"email":"invalid"})"), 400, "email");
         expect(app, ruvia::test_request::get("/validation/users"), 200, "1");
         expect(app, ruvia::test_request::get("/validation/users?page=2&pageSize=100"), 200, "2");

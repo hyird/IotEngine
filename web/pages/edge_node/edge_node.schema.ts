@@ -359,11 +359,16 @@ export const ioControlSchema = z.object({
 export const modbusGatewaySchema = z.object({
     enabled: z.boolean(),
     port: z.number().int().min(1, '端口必须在 1–65535 之间').max(65535, '端口必须在 1–65535 之间'),
-    interfaceName: z
-        .string()
-        .min(1, '请选择监听接口')
-        .max(15)
-        .regex(/^[a-zA-Z0-9_.:-]+$/, '接口名称无效'),
+    interfaceName: logicalInterfaceNameSchema,
+    unitId: z
+        .number()
+        .int()
+        .min(1, '从站 ID 必须在 1–247 之间')
+        .max(247, '从站 ID 必须在 1–247 之间'),
+});
+
+export const modbusGatewayResponseSchema = modbusGatewaySchema.extend({
+    interfaceName: networkDeviceSchema,
 });
 
 export const modbusGatewayPointSchema = z
@@ -412,12 +417,17 @@ export const modbusGatewayPointSchema = z
             10: 2,
         };
         return (
-            point.valueWords === (quantity[point.valueType] ?? 0) &&
-            point.registerType ===
-                (point.valueType === 2 ? 'DISCRETE_INPUT' : 'HOLDING_REGISTER') &&
-            point.valueAddress === (point.valueType === 2 ? point.address / 10 : point.address + 2)
+            point.valueWords === quantity[point.valueType] &&
+            point.registerType === (point.valueType === 2 ? 'DISCRETE_INPUT' : 'HOLDING_REGISTER')
         );
-    }, '数据类型、寄存器区和占用数量不一致');
+    }, '数据类型、寄存器区和占用数量不一致')
+    .refine(
+        (point) =>
+            !point.hasMapping ||
+            !point.registerType ||
+            point.valueAddress + point.valueWords <= 65536,
+        '主寄存器映射范围无效'
+    );
 export const modbusGatewayPointsSchema = z.object({
     list: z.array(modbusGatewayPointSchema).max(8),
     total: z.number().int().nonnegative(),

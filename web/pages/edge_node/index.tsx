@@ -1,6 +1,7 @@
 import {
     ApartmentOutlined,
     CheckOutlined,
+    HolderOutlined,
     CloudServerOutlined,
     CodeOutlined,
     DeleteOutlined,
@@ -13,6 +14,23 @@ import {
     SyncOutlined,
     UploadOutlined,
 } from '@ant-design/icons';
+import {
+    closestCenter,
+    DndContext,
+    DragOverlay,
+    KeyboardSensor,
+    PointerSensor,
+    useSensor,
+    useSensors,
+    type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+    arrayMove,
+    rectSortingStrategy,
+    SortableContext,
+    sortableKeyboardCoordinates,
+    useSortable,
+} from '@dnd-kit/sortable';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
@@ -22,6 +40,7 @@ import {
     Button,
     Descriptions,
     Drawer,
+    Dropdown,
     Empty,
     Flex,
     Form,
@@ -44,16 +63,20 @@ import {
     Upload,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { SortableGroupHandle, SortableGroupList } from '@/components/sortable_group_list';
 import type { GroupFormValues } from '@/components/group_form_modal';
 import { GroupTreePanel } from '@/components/group_tree_panel';
 import { LiveQueryError } from '@/components/live_query_error';
 import { VirtualGrid } from '@/components/virtual_grid';
+import { useAuthStore } from '@/store/auth_store';
 import { usePermissions } from '@/hooks/use_permission';
 import {
     dtuTraceHex,
+    persistEdgeNodeOrder,
+    sortEdgeNodes,
+    isGatewayUpgradeError,
     useModbusGateway,
     useModbusGatewayPoints,
     useReorderModbusGateway,
@@ -117,7 +140,6 @@ import {
 
 const EMPTY_GROUPS: Edge.GroupTreeItem[] = [];
 const EMPTY_NODES: Edge.Node[] = [];
-const getNodeKey = (node: Edge.Node) => node.id;
 const toGroupFormValues = (group: Edge.GroupTreeItem): GroupFormValues => ({
     id: group.id,
     name: group.name,
@@ -425,7 +447,6 @@ type NetworkDraftItem = Edge.NetworkConfig & {
 };
 const EDGE_CARD_GRID_CLASS =
     'grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
-const EDGE_CARD_MIN_WIDTH = 240;
 const EDGE_DETAIL_DRAWER_Z_INDEX = 1000;
 const EDGE_ACTION_MODAL_Z_INDEX = EDGE_DETAIL_DRAWER_Z_INDEX + 100;
 function groupSelectOptions(groups: Edge.GroupTreeItem[]): {
@@ -611,10 +632,12 @@ const EdgeNodeCard = memo(
         node,
         operatorName,
         onOpen,
+        dragHandle,
     }: {
         node: Edge.Node;
         operatorName: (value: string) => string;
         onOpen: (node: Edge.Node) => void;
+        dragHandle?: ReactNode;
     }) => {
         const status = node.status;
         const nodeTitle = node.name || node.hostname || '未命名节点';
@@ -633,6 +656,7 @@ const EdgeNodeCard = memo(
                                 gap={6}
                                 className="w-full min-w-0"
                             >
+                                {dragHandle}
                                 <Tooltip title={nodeTitle}>
                                     <span className="min-w-0 flex-1 truncate whitespace-nowrap pr-1 text-left text-[13px] leading-4">
                                         {nodeTitle}
@@ -681,7 +705,7 @@ const EdgeNodeCard = memo(
                         </div>
                     }
                     items={buildNodeCardItems(node, operatorName)}
-                    column={3}
+                    column={2}
                     extra={
                         <div className="flex w-full flex-col gap-1">
                             {firmwareActive && (
@@ -710,6 +734,211 @@ const EdgeNodeCard = memo(
         );
     }
 );
+const nodeKey = (node: Edge.Node) => node.id;
+interface NodeGridProps {
+    nodes: Edge.Node[];
+    disabled: boolean;
+    onReorder: (ids: string[]) => Promise<boolean>;
+    children: (node: Edge.Node, handle?: ReactNode) => ReactNode;
+}
+
+function SortableNode({
+    node,
+    ids,
+    disabled,
+    onReorder,
+    children,
+    focusRequested,
+    onFocusRestored,
+}: {
+    node: Edge.Node;
+    ids: string[];
+    disabled: boolean;
+    onReorder: NodeGridProps['onReorder'];
+    children: NodeGridProps['children'];
+    focusRequested: boolean;
+    onFocusRestored: () => void;
+}) {
+    const sortable = useSortable({ id: node.id, disabled });
+    const index = ids.indexOf(node.id);
+    const handleRef = useRef<HTMLButtonElement>(null);
+    const registerHandle = useCallback(
+        (element: HTMLButtonElement | null) => {
+            handleRef.current = element;
+            sortable.setActivatorNodeRef(element);
+        },
+        [sortable.setActivatorNodeRef]
+    );
+    useLayoutEffect(() => {
+        if (!focusRequested || disabled) return;
+        const handle = handleRef.current;
+        const focused = document.activeElement;
+        if (handle && (!focused || focused === document.body || focused === handle)) {
+            handle.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            handle.focus({ preventScroll: true });
+        }
+        onFocusRestored();
+    }, [disabled, focusRequested, onFocusRestored]);
+    return (
+        <div
+            ref={sortable.setNodeRef}
+            className="relative min-w-0 scroll-m-2 rounded-lg focus-within:ring-1 focus-within:ring-blue-400"
+            style={{ opacity: sortable.isDragging ? 0.35 : 1 }}
+        >
+            {children(
+                node,
+                <Dropdown
+                    disabled={disabled}
+                    trigger={['click']}
+                    menu={{
+                        items: [
+                            { key: 'first', label: '移到分区首位', disabled: index === 0 },
+                            { key: 'previous', label: '向前移动', disabled: index === 0 },
+                            { key: 'next', label: '向后移动', disabled: index === ids.length - 1 },
+                            {
+                                key: 'last',
+                                label: '移到分区末位',
+                                disabled: index === ids.length - 1,
+                            },
+                        ],
+                        onClick: ({ key, domEvent }) => {
+                            domEvent.stopPropagation();
+                            const target =
+                                key === 'first'
+                                    ? 0
+                                    : key === 'last'
+                                      ? ids.length - 1
+                                      : index + (key === 'previous' ? -1 : 1);
+                            void onReorder(arrayMove(ids, index, target));
+                        },
+                    }}
+                >
+                    <Button
+                        ref={registerHandle}
+                        type="text"
+                        size="small"
+                        icon={<HolderOutlined />}
+                        disabled={disabled}
+                        aria-label={`排序节点 ${node.name || node.imei}`}
+                        data-node-sort-id={node.id}
+                        title={
+                            disabled
+                                ? '搜索筛选中或保存期间暂不可排序'
+                                : '拖动排序；空格抓取、方向键移动；点击选择移动位置'
+                        }
+                        className="!h-6 !w-6 shrink-0 !cursor-grab !p-0 active:!cursor-grabbing"
+                        style={{
+                            touchAction: 'none',
+                            userSelect: 'none',
+                            WebkitUserSelect: 'none',
+                        }}
+                        {...sortable.attributes}
+                        {...sortable.listeners}
+                        onClick={(event) => event.stopPropagation()}
+                    />
+                </Dropdown>
+            )}
+        </div>
+    );
+}
+
+function EdgeNodeGrid({ nodes, disabled, onReorder, children }: NodeGridProps) {
+    const sensors = useSensors(
+        useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+        useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+    );
+    const ids = useMemo(() => nodes.map(nodeKey), [nodes]);
+    const [activeId, setActiveId] = useState<string>();
+    const activeNode = nodes.find((node) => node.id === activeId);
+    const [announcement, setAnnouncement] = useState('');
+    const [focusId, setFocusId] = useState<string>();
+    const focusRestored = useCallback(() => setFocusId(undefined), []);
+    useEffect(() => {
+        if (focusId && !ids.includes(focusId)) setFocusId(undefined);
+    }, [focusId, ids]);
+    function requestSortFocus(id: string) {
+        const focused = document.activeElement;
+        if (
+            !focused ||
+            focused === document.body ||
+            focused.getAttribute('data-node-sort-id') === id ||
+            focused.closest('[role="menu"]')
+        )
+            setFocusId(id);
+    }
+    async function saveOrder(ordered: string[], focusedId: string) {
+        const saved = await onReorder(ordered);
+        requestSortFocus(focusedId);
+        return saved;
+    }
+    const finish = async ({ active, over }: DragEndEvent) => {
+        setActiveId(undefined);
+        if (disabled || !over || active.id === over.id) return;
+        const from = ids.indexOf(String(active.id));
+        const to = ids.indexOf(String(over.id));
+        if (from < 0 || to < 0) return;
+        setAnnouncement(`已移动至第 ${to + 1} 位，正在保存`);
+        const saved = await saveOrder(arrayMove(ids, from, to), String(active.id));
+        setAnnouncement(saved ? `已移动至第 ${to + 1} 位，排序已保存` : '排序未保存，已恢复原顺序');
+    };
+    return (
+        <div className="relative">
+            <DndContext
+                sensors={sensors}
+                collisionDetection={closestCenter}
+                onDragStart={({ active }) => setActiveId(String(active.id))}
+                onDragEnd={finish}
+                onDragCancel={({ active }) => {
+                    setActiveId(undefined);
+                    setAnnouncement('已取消排序');
+                    requestSortFocus(String(active.id));
+                }}
+            >
+                <SortableContext items={ids} strategy={rectSortingStrategy}>
+                    <VirtualGrid
+                        items={nodes}
+                        getItemKey={nodeKey}
+                        minItemWidth={240}
+                        maxColumns={5}
+                        gap={8}
+                        estimateSize={270}
+                        overscan={4}
+                        className="mt-2"
+                        scrollToKey={focusId}
+                    >
+                        {(node) => (
+                            <SortableNode
+                                key={node.id}
+                                node={node}
+                                ids={ids}
+                                disabled={disabled || nodes.length < 2}
+                                onReorder={(ordered) => saveOrder(ordered, node.id)}
+                                focusRequested={focusId === node.id}
+                                onFocusRestored={focusRestored}
+                            >
+                                {children}
+                            </SortableNode>
+                        )}
+                    </VirtualGrid>
+                </SortableContext>
+                <DragOverlay dropAnimation={null}>
+                    {activeNode ? (
+                        <div
+                            aria-hidden="true"
+                            inert
+                            className="pointer-events-none max-w-full rounded-lg shadow-xl"
+                        >
+                            {children(activeNode)}
+                        </div>
+                    ) : null}
+                </DragOverlay>
+                <span role="status" className="sr-only">
+                    {announcement}
+                </span>
+            </DndContext>
+        </div>
+    );
+}
 export function SerialDebugModal({
     nodeId,
     path,
@@ -1303,6 +1532,9 @@ export function EdgeNodePage() {
     const [status, setStatus] = useState<Edge.EnrollmentStatus>();
     const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
     const [selectedId, setSelectedId] = useState<string>();
+    const [detailDrawerSize, setDetailDrawerSize] = useState(
+        'clamp(min(640px, 100vw), 960px, 100vw)'
+    );
     const [detailTab, setDetailTab] = useState('networks');
     const [renamingNode, setRenamingNode] = useState<Edge.Node>();
     const [groupingNode, setGroupingNode] = useState<Edge.Node>();
@@ -1350,16 +1582,64 @@ export function EdgeNodePage() {
     const { data: edgeGroups = EMPTY_GROUPS, isLoading: groupsLoading } = useEdgeGroupTree();
     const groupSave = useEdgeGroupSave();
     const groupDelete = useEdgeGroupDelete();
-    const groupView = useMemo(
+    const orderOwner = useAuthStore((state) => state.user?.id);
+    const [cardOrder, setCardOrder] = useState<{ owner?: string; ids: string[] }>();
+    const [orderPending, setOrderPending] = useState(false);
+    const orderLock = useRef(false);
+    const serverNodes = useMemo(() => sortEdgeNodes(data ?? EMPTY_NODES), [data]);
+    const orderedNodes = useMemo(
         () =>
-            buildEdgeNodeGroupView(
-                edgeGroups,
-                data ?? EMPTY_NODES,
-                selectedGroupId,
-                keyword,
-                status
+            sortEdgeNodes(
+                serverNodes,
+                cardOrder && cardOrder.owner === orderOwner ? cardOrder.ids : []
             ),
-        [edgeGroups, data, selectedGroupId, keyword, status]
+        [serverNodes, cardOrder, orderOwner]
+    );
+    useEffect(() => {
+        if (!cardOrder || orderPending) return;
+        const expected = new Set(cardOrder.ids);
+        const received = serverNodes.filter((node) => expected.has(node.id)).map((node) => node.id);
+        const present = new Set(received);
+        const wanted = cardOrder.ids.filter((id) => present.has(id));
+        if (cardOrder.owner !== orderOwner || wanted.every((id, index) => received[index] === id))
+            setCardOrder(undefined);
+    }, [cardOrder, orderOwner, orderPending, serverNodes]);
+    async function handleReorderNodes(items: Edge.Node[], ids: string[]) {
+        if (!canEdit || keyword.trim() || searchText.trim() || status || orderLock.current)
+            return false;
+        const sectionIds = new Set(items.map((node) => node.id));
+        if (ids.length !== items.length || ids.some((id) => !sectionIds.has(id))) return false;
+        const owner = orderOwner;
+        const previous = cardOrder;
+        orderLock.current = true;
+        setOrderPending(true);
+        try {
+            await persistEdgeNodeOrder(
+                orderedNodes.map((node) => node.id),
+                ids,
+                (next) => {
+                    if (useAuthStore.getState().user?.id === owner)
+                        setCardOrder({ owner, ids: next });
+                }
+            );
+            if (useAuthStore.getState().user?.id === owner) message.success('节点顺序已保存');
+            return true;
+        } catch (error) {
+            if (useAuthStore.getState().user?.id === owner) {
+                setCardOrder(previous);
+                message.error(
+                    `排序保存失败，已恢复原顺序：${error instanceof Error ? error.message : String(error)}`
+                );
+            }
+            return false;
+        } finally {
+            orderLock.current = false;
+            setOrderPending(false);
+        }
+    }
+    const groupView = useMemo(
+        () => buildEdgeNodeGroupView(edgeGroups, orderedNodes, selectedGroupId, keyword, status),
+        [edgeGroups, orderedNodes, selectedGroupId, keyword, status]
     );
     const nodeCountByGroup = useMemo(() => {
         const counts = new Map<string, number>();
@@ -1812,24 +2092,23 @@ export function EdgeNodePage() {
         { title: '详情', dataIndex: 'detail', render: (value) => value || '-' },
     ];
     const renderNodeCards = (items: Edge.Node[]) => (
-        <VirtualGrid
-            items={items}
-            getItemKey={getNodeKey}
-            minItemWidth={EDGE_CARD_MIN_WIDTH}
-            maxColumns={5}
-            gap={8}
-            estimateSize={270}
-            className="mt-2"
+        <EdgeNodeGrid
+            nodes={items}
+            disabled={
+                !canEdit || Boolean(keyword.trim() || searchText.trim() || status) || orderPending
+            }
+            onReorder={(ids) => handleReorderNodes(items, ids)}
         >
-            {(node) => (
+            {(node, dragHandle) => (
                 <EdgeNodeCard
                     key={node.id}
                     node={node}
+                    dragHandle={dragHandle}
                     operatorName={operatorName}
                     onOpen={showDetail}
                 />
             )}
-        </VirtualGrid>
+        </EdgeNodeGrid>
     );
     const renderSectionStats = (
         items: Edge.Node[],
@@ -2094,7 +2373,16 @@ export function EdgeNodePage() {
                         </Flex>
                     ) : undefined
                 }
-                size="min(960px, 92vw)"
+                size={detailDrawerSize}
+                resizable={{
+                    onResize: (size) => {
+                        const percent = Math.min(
+                            100,
+                            Math.max(0, (size / window.innerWidth) * 100)
+                        );
+                        setDetailDrawerSize(`clamp(min(640px, 100vw), ${percent}vw, 100vw)`);
+                    },
+                }}
                 loading={detailLoading}
             >
                 <LiveQueryError
@@ -3363,18 +3651,14 @@ const gatewayValueTypes: Record<number, string> = {
     9: 'UInt32',
     10: 'Float32',
 };
-function gatewayRegisterLayout(point: Edge.ModbusGatewayPoint, slotAddress = point.address) {
-    const discrete = point.registerType === 'DISCRETE_INPUT';
-    return {
-        prefix: discrete ? '1X' : '4X',
-        address:
-            slotAddress === point.address && point.registerType
-                ? (point.valueAddress ?? (discrete ? slotAddress / 10 : slotAddress + 2))
-                : discrete
-                  ? slotAddress / 10
-                  : slotAddress + 2,
-        quantity: point.registerType ? (point.valueWords ?? 0) : 4,
-    };
+function gatewayRegisterLayout(point: Edge.ModbusGatewayPoint) {
+    if (point.registerType)
+        return {
+            prefix: point.registerType === 'DISCRETE_INPUT' ? '1X' : '4X',
+            address: point.valueAddress,
+            quantity: point.valueWords,
+        };
+    return { prefix: '4X', address: point.address + 2, quantity: 4 };
 }
 const gatewayMappingStates: Record<string, string> = {
     active: '已映射',
@@ -3384,17 +3668,10 @@ const gatewayMappingStates: Record<string, string> = {
     unmapped: '尚未分配',
     listener_error: '监听异常',
 };
-const gatewayQualityLabels: Record<number, string> = {
-    0: '尚未采集',
-    1: '有效',
-    2: '无效',
-    3: '超时',
-};
 const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
     {
         title: '点位',
         dataIndex: 'name',
-        width: 190,
         render: (name, point) => (
             <div>
                 <div>{name || point.elementId}</div>
@@ -3405,13 +3682,11 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
     {
         title: '设备',
         dataIndex: 'deviceName',
-        width: 180,
         render: (name, point) => <Tooltip title={point.deviceId}>{name || point.deviceId}</Tooltip>,
     },
     {
         title: '映射状态',
         dataIndex: 'state',
-        width: 130,
         render: (value) => (
             <Tag
                 color={
@@ -3431,7 +3706,6 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
     {
         title: '数据类型',
         dataIndex: 'valueType',
-        width: 110,
         render: (value, point) =>
             point.state === 'unsupported' || !point.hasMapping
                 ? '-'
@@ -3439,77 +3713,44 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
     },
     {
         title: '地址',
-        width: 100,
         render: (_, point) =>
             point.hasMapping && point.state !== 'unsupported'
-                ? `${gatewayRegisterLayout(point).prefix}${gatewayRegisterLayout(point).address}`
+                ? point.addressPending
+                    ? '待确认'
+                    : `${gatewayRegisterLayout(point).prefix}${gatewayRegisterLayout(point).address}`
                 : '-',
     },
     {
         title: '寄存器个数',
-        width: 110,
         render: (_, point) =>
             point.hasMapping && point.state !== 'unsupported'
                 ? gatewayRegisterLayout(point).quantity
                 : '-',
     },
-    { title: '缓存值', dataIndex: 'value', width: 190, render: (value) => value || '-' },
-    { title: '单位', dataIndex: 'unit', width: 90, render: (value) => value || '-' },
-    {
-        title: '质量',
-        dataIndex: 'quality',
-        width: 100,
-        render: (value) => (
-            <Tag
-                color={value === 1 ? 'success' : value === 2 || value === 3 ? 'warning' : 'default'}
-            >
-                {gatewayQualityLabels[value] ?? value}
-            </Tag>
-        ),
-    },
-    {
-        title: '采样时间',
-        dataIndex: 'observedAtMs',
-        width: 180,
-        render: (value) => (value > 0 ? formatDateTime(value) : '-'),
-    },
-    {
-        title: '质量地址',
-        width: 100,
-        render: (_, point) => (point.hasMapping ? `4X${point.address + 1}` : '-'),
-    },
-    {
-        title: '时间地址',
-        width: 100,
-        render: (_, point) => (point.hasMapping ? `4X${point.address + 6}` : '-'),
-    },
-    {
-        title: '整点预留区间',
-        width: 140,
-        render: (_, point) =>
-            point.hasMapping ? `4X${point.address}–${point.address + point.words - 1}` : '-',
-    },
-    { title: '源协议', dataIndex: 'sourceProtocol', width: 100 },
-    { title: '源地址 / 通道', dataIndex: 'sourceAddress', width: 180 },
+    { title: '值', dataIndex: 'value', render: (value) => value || '-' },
+    { title: '单位', dataIndex: 'unit', render: (value) => value || '-' },
+    { title: '源协议', dataIndex: 'sourceProtocol' },
+    { title: '源地址 / 通道', dataIndex: 'sourceAddress' },
     {
         title: '源数据类型',
         dataIndex: 'sourceType',
-        width: 110,
         render: (value: string) =>
             value.replace(/[A-Z]+/g, (word) =>
                 word === 'UINT' ? 'UInt' : word[0] + word.slice(1).toLowerCase()
             ),
     },
-    { title: '源字节序', dataIndex: 'byteOrder', width: 110, render: (value) => value || '-' },
     {
         title: '源允许写入',
         dataIndex: 'writable',
-        width: 100,
         render: (value) => (value ? '是' : '否'),
     },
 ];
 
-type GatewaySortRow = Edge.ModbusGatewayPoint & { id: string; sortable: boolean };
+type GatewaySortRow = Edge.ModbusGatewayPoint & {
+    id: string;
+    sortable: boolean;
+    addressPending?: boolean;
+};
 const gatewayPointSortable = (point: Edge.ModbusGatewayPoint) =>
     point.hasMapping && point.state === 'active';
 type GatewayRegisterGroup = 'holding' | 'discrete' | 'unmapped';
@@ -3526,6 +3767,7 @@ const gatewayRegisterGroups = [
 ] as const;
 
 function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: boolean }) {
+    const canEdit = canConfig && node.capability.modbusGatewayConfig === true;
     const query = useModbusGateway(node.id, node.status.online);
     const save = useConfigureModbusGateway(node.id);
     const reorder = useReorderModbusGateway(node.id);
@@ -3545,6 +3787,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
         nodeId: string;
         page: number;
         digest: string;
+        readAt: number;
         rows: GatewaySortRow[];
     }>();
     const pageRows = useMemo(
@@ -3569,11 +3812,12 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
     const rows =
         orderPreview?.nodeId === node.id &&
         orderPreview.page === pointPage &&
-        orderPreview.digest === points.data?.mappingDigest
+        orderPreview.digest === points.data?.mappingDigest &&
+        orderPreview.readAt === points.dataUpdatedAt
             ? orderPreview.rows
             : pageRows;
     const canSort =
-        canConfig &&
+        canEdit &&
         node.status.online &&
         query.data?.enabled &&
         points.data?.orderSupported &&
@@ -3589,28 +3833,25 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             gatewayRegisterGroups
                 .map((group) => ({
                     ...group,
-                    rows: rows
-                        .filter((point) => gatewayRegisterGroup(point) === group.key)
-                        .sort((a, b) => a.address - b.address),
+                    rows: rows.filter((point) => gatewayRegisterGroup(point) === group.key),
                 }))
                 .filter((group) => group.rows.length > 0),
         [rows]
     );
     const columns = useMemo<ColumnsType<GatewaySortRow>>(
         () =>
-            canConfig
+            canEdit
                 ? [
                       {
                           title: '排序',
                           key: 'sort',
-                          width: 52,
                           fixed: 'left',
                           render: () => <SortableGroupHandle />,
                       },
                       ...modbusGatewayColumns,
                   ]
                 : modbusGatewayColumns,
-        [canConfig]
+        [canEdit]
     );
     async function savePointOrder(group: GatewayRegisterGroup, next: GatewaySortRow[]) {
         if (!canSort || !points.data) return;
@@ -3627,13 +3868,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
         let index = 0;
         const reorderedGroup = source.map((point) => {
             if (!gatewayPointSortable(point)) return point;
-            const slot = active[index].address;
-            const target = desired[index++];
-            return {
-                ...target,
-                address: slot,
-                valueAddress: target.registerType === 'DISCRETE_INPUT' ? slot / 10 : slot + 2,
-            };
+            return { ...desired[index++], addressPending: true };
         });
         let groupIndex = 0;
         const reordered = pageRows.map((point) =>
@@ -3643,6 +3878,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             nodeId: node.id,
             page: pointPage,
             digest: points.data.mappingDigest,
+            readAt: points.dataUpdatedAt,
             rows: reordered,
         });
         try {
@@ -3651,7 +3887,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 addresses: desired.map((point) => point.address),
             });
         } catch (error) {
-            setOrderPreview(undefined);
+            if (isGatewayUpgradeError(error)) return;
             throw error;
         }
     }
@@ -3667,26 +3903,19 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
     }
     const [open, setOpen] = useState(false);
     const [form] = Form.useForm<Edge.ModbusGateway>();
-    const options = (node.interfaces ?? []).map((item) => ({
-        value: item.name,
-        label: `${item.displayName || item.name} (${item.name})`,
-    }));
-    if (query.data && !options.some((item) => item.value === query.data?.interfaceName))
-        options.push({
-            value: query.data.interfaceName,
-            label: `${query.data.interfaceName}（当前配置）`,
-        });
+    const options = (node.networks ?? [])
+        .filter((item) => modbusGatewaySchema.shape.interfaceName.safeParse(item.name).success)
+        .map((item) => ({ value: item.name, label: item.name }));
+    const needsConfigUpgrade =
+        !node.capability.modbusGatewayConfig || isGatewayUpgradeError(save.error);
+    if (isGatewayUpgradeError(query.error))
+        return <Alert type="info" title="请升级节点固件" role="status" showIcon />;
     return (
         <div className="flex w-full flex-col gap-4">
             <Flex justify="space-between" align="center" gap={12} wrap>
                 <Space>
                     <strong>Modbus TCP 网关</strong>
-                    <Tag>
-                        只读 · Unit ID 1 ·{' '}
-                        {points.data?.list.some((point) => point.registerType)
-                            ? '数值 03 / Bool 02'
-                            : '功能码 03/04'}
-                    </Tag>
+                    {query.data && <Tag>Unit ID {query.data.unitId}</Tag>}
                 </Space>
                 <Space>
                     <Button
@@ -3696,7 +3925,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     >
                         读取当前配置
                     </Button>
-                    {canConfig && (
+                    {canConfig && !needsConfigUpgrade && (
                         <Button
                             type="primary"
                             disabled={
@@ -3709,7 +3938,15 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                             onClick={() => {
                                 if (query.data) {
                                     save.reset();
-                                    form.setFieldsValue(query.data);
+                                    form.resetFields();
+                                    form.setFieldsValue({
+                                        ...query.data,
+                                        interfaceName: options.some(
+                                            (item) => item.value === query.data?.interfaceName
+                                        )
+                                            ? query.data.interfaceName
+                                            : undefined,
+                                    });
                                     setOpen(true);
                                 }
                             }}
@@ -3719,6 +3956,9 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     )}
                 </Space>
             </Flex>
+            {canConfig && needsConfigUpgrade && (
+                <Alert type="info" title="请升级节点固件" role="status" showIcon />
+            )}
             {!node.status.online && (
                 <Alert type="warning" title="节点离线，连接恢复后可读取和配置网关。" showIcon />
             )}
@@ -3748,28 +3988,25 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                             {query.data.interfaceName}
                         </Descriptions.Item>
                         <Descriptions.Item label="监听端口">{query.data.port}</Descriptions.Item>
+                        <Descriptions.Item label="从站 ID">{query.data.unitId}</Descriptions.Item>
                     </Descriptions>
                 )
             )}
-            <Alert
-                type="info"
-                title="按采集配置自动映射寄存器"
-                description="物理采集测点和设备 IO 自动生成地址；已有地址在增删测点后保持稳定。每点包含值、质量和采样时间。网关配置作用于整台节点，所有已接入平台共用。寄存器按类型分组，行首手柄可随时拖拽当前页同组点位，松开后立即保存新地址，请同步更新 PLC/组态。"
-                showIcon
-            />
             <Flex justify="space-between" align="center" wrap gap={8}>
                 <strong>
-                    点位与寄存器映射（当前平台）
+                    点位映射
                     {!node.status.online || query.isError || points.isError ? ' · 上次读取' : ''}
                 </strong>
                 <span>
-                    1X 按位 · 4X 按字 · 零基地址 · 高字在前
                     {points.dataUpdatedAt > 0
-                        ? ` · 读取于 ${formatDateTime(points.dataUpdatedAt)}`
+                        ? `读取于 ${formatDateTime(points.dataUpdatedAt)}`
                         : ''}
                 </span>
             </Flex>
-            {points.error && (
+            {[points.error, reorder.error].some(isGatewayUpgradeError) && (
+                <Alert type="info" title="请升级节点固件" role="status" showIcon />
+            )}
+            {points.error && !isGatewayUpgradeError(points.error) && (
                 <Alert
                     type="error"
                     title="映射表读取失败"
@@ -3777,7 +4014,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     showIcon
                 />
             )}
-            {reorder.error && (
+            {reorder.error && !isGatewayUpgradeError(reorder.error) && (
                 <Alert
                     type="error"
                     showIcon
@@ -3812,9 +4049,11 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                             onReorder={(next) => savePointOrder(group.key, next)}
                             table={{
                                 size: 'small',
+                                tableLayout: 'auto',
+                                className: '[&_.ant-table-cell]:whitespace-nowrap',
                                 loading: points.isFetching || reorder.isPending,
                                 columns,
-                                scroll: { x: canConfig ? 2452 : 2400, y: 360 },
+                                scroll: { x: 'max-content', y: 360 },
                                 pagination: false,
                             }}
                         />
@@ -3839,12 +4078,6 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     showTotal={(total) => `共 ${total} 个点位`}
                 />
             </Flex>
-            <span>
-                4X 数值区按数据类型占 1、2 或 4 个寄存器；Bool 使用 1X 离散输入，个数按位计算。
-                每点另预留类型、质量和时间，共 10 字，未使用的数值空间不计入个数。旧固件仍按实际的
-                64 位映射展示。 3X/04 保留旧版 64 位读取格式用于迁移。请按表中类型、地址和个数配置
-                PLC，并检查质量与采样时间。
-            </span>
             <FormModal
                 open={open}
                 title="Modbus 网关配置"
@@ -3853,7 +4086,10 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 }}
                 onOk={() => form.submit()}
                 confirmLoading={save.isPending}
-                okButtonProps={{ disabled: !canConfig || !node.status.online || query.isError }}
+                okButtonProps={{
+                    disabled:
+                        !canEdit || needsConfigUpgrade || !node.status.online || query.isError,
+                }}
                 okText="保存并下发"
                 cancelButtonProps={{ disabled: save.isPending }}
                 closable={!save.isPending}
@@ -3862,15 +4098,34 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 <Form
                     form={form}
                     layout="vertical"
-                    disabled={save.isPending || !canConfig || !node.status.online || query.isError}
+                    initialValues={{ unitId: 1 }}
+                    disabled={
+                        save.isPending ||
+                        !canEdit ||
+                        needsConfigUpgrade ||
+                        !node.status.online ||
+                        query.isError
+                    }
                     onFinish={(values) => {
-                        if (!canConfig || !node.status.online || query.isError) return;
+                        if (!canEdit || needsConfigUpgrade || !node.status.online || query.isError)
+                            return;
                         const parsed = modbusGatewaySchema.safeParse(values);
-                        if (!parsed.success) return;
+                        if (!parsed.success) {
+                            form.setFields(
+                                parsed.error.issues.map((issue) => ({
+                                    name: issue.path[0] as keyof Edge.ModbusGateway,
+                                    errors: [issue.message],
+                                }))
+                            );
+                            return;
+                        }
                         save.mutate(parsed.data, { onSuccess: () => setOpen(false) });
                     }}
                 >
-                    {save.error && (
+                    {needsConfigUpgrade && (
+                        <Alert type="info" title="请升级节点固件" role="status" showIcon />
+                    )}
+                    {save.error && !isGatewayUpgradeError(save.error) && (
                         <Alert
                             type="error"
                             title="网关配置未应用"
@@ -3884,8 +4139,15 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     <Form.Item
                         name="interfaceName"
                         label="监听接口"
-                        rules={[{ required: true, message: '请选择监听接口' }]}
-                        extra="选择承载局域网地址的接口；网桥网络请选择桥接口。"
+                        rules={[
+                            { required: true, message: '请选择监听接口' },
+                            {
+                                validator: (_, value) =>
+                                    options.some((item) => item.value === value)
+                                        ? Promise.resolve()
+                                        : Promise.reject(new Error('请选择节点已有的逻辑接口')),
+                            },
+                        ]}
                     >
                         <Select options={options} showSearch={{ optionFilterProp: 'label' }} />
                     </Form.Item>
@@ -3904,12 +4166,28 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     >
                         <InputNumber min={1} max={65535} precision={0} className="w-full" />
                     </Form.Item>
-                    <Alert
-                        type="warning"
-                        title="保存后节点立即应用"
-                        description="切换接口、端口或关闭网关会断开已有 Modbus 客户端。请确认客户端能访问所选接口，且防火墙允许该端口。"
-                        showIcon
-                    />
+                    <Form.Item
+                        name="unitId"
+                        label="从站 ID"
+                        rules={[
+                            { required: true, message: '请输入从站 ID' },
+                            {
+                                type: 'integer',
+                                min: 1,
+                                max: 247,
+                                message: '从站 ID 必须在 1–247 之间',
+                            },
+                        ]}
+                    >
+                        <InputNumber
+                            min={1}
+                            max={247}
+                            step={1}
+                            inputMode="numeric"
+                            className="w-full"
+                        />
+                    </Form.Item>
+                    <Alert type="warning" title="修改配置会断开现有连接" showIcon />
                 </Form>
             </FormModal>
         </div>

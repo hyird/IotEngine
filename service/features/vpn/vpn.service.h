@@ -948,7 +948,7 @@ class VpnHubService final {
         }
 
         if (operation == contract::kSyncEdgeRoutesOperation) {
-            const auto request = ruvia::from_json<contract::EdgeRouteSync>(payload, { .resource_ = context.pool() });
+            const auto request = ruvia::from_json<contract::EdgeRouteSync>(payload, { .resource_ = ruvia::process_resource() });
             if (!service::common::isUuid(request.get<"peerId">().view()) ||
                 !service::common::isUuid(request.get<"networkId">().view()) ||
                 !service::common::isUuid(request.get<"edgeNodeId">().view()) ||
@@ -964,7 +964,7 @@ class VpnHubService final {
             if (result.supported && !result.configured && result.code != "hub_config_missing") {
                 service::common::fail(21005, "VPN Hub reconciliation failed: " + result.message, 503);
             }
-            co_return runtimeStatusJson(result, context.pool());
+            co_return runtimeStatusJson(result, ruvia::process_resource());
         }
 
         if (operation == contract::kRemovePeerOperation) {
@@ -973,7 +973,7 @@ class VpnHubService final {
         }
 
         if (operation == contract::kEdgeCapabilityOperation) {
-            const auto request = ruvia::from_json<contract::EdgeCapability>(payload, { .resource_ = context.pool() });
+            const auto request = ruvia::from_json<contract::EdgeCapability>(payload, { .resource_ = ruvia::process_resource() });
             if (!service::common::isUuid(request.get<"nodeId">().view()) ||
                 !service::common::wireguard::validManagedKey(request.get<"publicKey">().view())) {
                 service::common::fail(10002, "VPN Edge 能力通知无效", 400);
@@ -989,7 +989,7 @@ class VpnHubService final {
         }
 
         if (operation == contract::kEdgeConfigResultOperation) {
-            const auto request = ruvia::from_json<contract::EdgeConfigResult>(payload, { .resource_ = context.pool() });
+            const auto request = ruvia::from_json<contract::EdgeConfigResult>(payload, { .resource_ = ruvia::process_resource() });
             if (!service::common::isUuid(request.get<"peerId">().view())) {
                 service::common::fail(10002, "VPN Edge 配置结果无效", 400);
             }

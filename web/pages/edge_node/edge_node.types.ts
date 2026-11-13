@@ -38,6 +38,7 @@ export namespace Edge {
         enabled: boolean;
         port: number;
         interfaceName: string;
+        unitId: number;
     }
 
     export interface SerialSettings {
@@ -152,6 +153,7 @@ export namespace Edge {
         };
         serialDebug?: boolean;
         networkConfig: boolean;
+        modbusGatewayConfig?: boolean;
         networkConfigVersion: number;
         firmwareUpdate: boolean;
         deviceConfig: boolean;
@@ -279,6 +281,7 @@ export namespace Edge {
         name: string;
         groupId: string;
         groupName: string;
+        sortOrder?: number;
         model: string;
         softwareVersion: string;
         hostname: string;

@@ -10,7 +10,7 @@
 #include <thread>
 
 #include <ruvia/core/event_loop_pool.h>
-#include <ruvia/core/memory/memory_pool.h>
+#include <ruvia/core/memory/request_memory.h>
 #include <ruvia/web/app.h>
 #include <ruvia/web/controller.h>
 #include <ruvia/web/db/db.h>
@@ -64,10 +64,8 @@ bool adjacent(const void* first, const void* second) {
 }
 
 ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::uint16_t databasePort, std::uint16_t redisPort) {
-    ruvia::worker_memory worker;
     std::array<std::byte, 64 * 1024> buffer{};
-    ruvia::request_memory request(worker, buffer);
-    check(request.upstream_resource() == worker.resource(), "request memory does not borrow its worker pool");
+    ruvia::request_memory request(buffer.size(), buffer);
 
     ruvia::db_config databaseConfig;
     databaseConfig.driver_ = ruvia::db_driver::postgresql;
@@ -198,7 +196,7 @@ class OperationMemoryController final {
             }
             {
                 service::middleware::RequestContext request(connection, "memory-test");
-                check(request.pool() == connection.pool(), "operation pool is not worker owned");
+                check(request.pool() == connection.pool(), "operation storage does not use the connection allocator");
                 (void)request.arena()->allocate(2048, 1);
             }
             const auto* after = connection.arena()->allocate(1, 1);
@@ -216,12 +214,13 @@ class OperationMemoryController final {
 };
 
 ruvia::task<void> verifyHttpRequest(ruvia::event_loop loop, std::uint16_t port) {
-    ruvia::http_client client(loop, { .scheme_ = ruvia::http_scheme::http, .host_ = "127.0.0.1", .port_ = port, .request_timeout_ = std::chrono::seconds(5) });
+    const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
+    ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = std::chrono::seconds(5) });
     {
-        const auto http = client.handle();
-        auto response = co_await http.send({ .target_ = "/operation-memory" });
-        const auto body = co_await response.body().read_all();
-        check(response.status() == ruvia::http_status::ok && std::string_view(reinterpret_cast<const char*>(body.bytes().data()), body.size()) == R"({"value":"operation storage released"})", "serialized result did not survive operation storage release");
+        const auto http = client.client();
+        auto response = co_await http.get("/operation-memory").send();
+        const auto body = co_await response.bytes();
+        check(response.status() == ruvia::http_status::ok && body.text() == R"({"value":"operation storage released"})", "serialized result did not survive operation storage release");
     }
     co_await client.shutdown();
 }

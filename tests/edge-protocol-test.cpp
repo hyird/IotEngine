@@ -24,6 +24,24 @@ void require(bool condition, std::string_view message) {
     std::exit(1);
 }
 
+void testModbusGatewayConfigWireContract() {
+    service::edge::pb::Hello hello;
+    require(!hello.supports_modbus_gateway_config(), "legacy Hello unexpectedly permits new gateway configuration");
+    hello.set_supports_modbus_gateway_config(true);
+    require(hello.SerializeAsString() == std::string("\xe0\x02\x01", 3), "gateway configuration capability moved from Hello field 44");
+
+    service::edge::pb::ModbusGatewaySettings settings;
+    settings.set_enabled(true);
+    settings.set_port(502);
+    settings.set_interface_name("lan");
+    settings.set_unit_id(247);
+    const std::string expected("\x08\x01\x10\xf6\x03\x1a\x03lan\x20\xf7\x01", 13);
+    require(settings.SerializeAsString() == expected, "gateway settings changed existing tags or Unit ID field 4");
+    service::edge::pb::ModbusGatewaySettings decoded;
+    require(decoded.ParseFromString(expected) && decoded.interface_name() == "lan" && decoded.unit_id() == 247, "gateway Unit ID did not survive the wire");
+    require(decoded.ParseFromString(expected.substr(0, 10)) && decoded.unit_id() == 0, "legacy gateway wire must leave Unit ID absent for capability-aware API normalization");
+}
+
 void testNetworkNanopbWireContract() {
     service::edge::pb::NetworkConfigRequest request;
     const std::array<std::uint8_t, 16> requestId{
@@ -496,6 +514,7 @@ int main() {
     require(service::edge::protocol::validImei("490154203237518"), "valid IMEI rejected");
     require(!service::edge::protocol::validImei("490154203237519"), "bad IMEI accepted");
     testNetworkNanopbWireContract();
+    testModbusGatewayConfigWireContract();
     testConfigItemNanopbWireContract();
     testEnvelopeRoundTrip();
     testCompatibleProtocolVersionContract();

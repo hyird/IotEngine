@@ -476,7 +476,7 @@ class TelemetryService {
     static ruvia::task<void> persistSnapshotDerived(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace = false) {
         using Data = persistence::DeviceDataEntity;
         if (replace) {
-            ruvia::db_query q(context.pool());
+            ruvia::db_query q(ruvia::process_resource());
             auto remove = transaction.template repository<Data>().delete_builder();
             remove.where(((Data::column<"connection_id">() == nodeId) && (Data::column<"device_id">() == deviceId) && (Data::column<"configuration_digest">() == digest) && (Data::column<"source">() == "derived")).expression(q));
             (void)co_await remove.execute();
@@ -498,17 +498,17 @@ class TelemetryService {
         for (const auto& value : messages) {
             deviceIds.insert(value.deviceId);
         }
-        ruvia::db_query requestedDevices(context.pool());
+        ruvia::db_query requestedDevices(ruvia::process_resource());
         for (const auto deviceId : deviceIds) {
             requestedDevices.values({ requestedDevices.cast(requestedDevices.value(deviceId), Type::uuid) });
         }
-        ruvia::db_query locks(context.pool());
+        ruvia::db_query locks(ruvia::process_resource());
         auto locksBuilder = transaction.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().query_builder("requested");
 
         const std::array<ruvia::borrowed_text, 1> sourceColumns9{ { "device_id" } };
         locksBuilder.with("requested", requestedDevices, { .columns_ = sourceColumns9 }).select({ { "acquired_lock", locks.call("pg_advisory_xact_lock", { locks.call("hashtextextended", { locks.cast(locks.column("device_id"), Type::text), locks.cast(locks.value(service::message::lock::kTelemetryDeviceSeed), Type::big_int) }) }) } }).from_cte("requested").add_order_by(locks.column("device_id", "requested"));
         (void)co_await locksBuilder.get_raw_many();
-        ruvia::db_query deviceRows(context.pool());
+        ruvia::db_query deviceRows(ruvia::process_resource());
         deviceRows.select(deviceRows.column("device_id")).from("requested");
         const std::array<std::string_view, 1> seedColumns{ service::telemetry::persistence::DeviceDataIngestStateEntity::column_name<"device_id">() };
         auto seedBuilder = transaction.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().insert_builder();
@@ -517,7 +517,7 @@ class TelemetryService {
         const std::array<ruvia::borrowed_text, 1> conflictColumns11{ { service::telemetry::persistence::DeviceDataIngestStateEntity::column_name<"device_id">() } };
         seedBuilder.with("requested", requestedDevices, { .columns_ = sourceColumns10 }).insert_from(seedColumns, deviceRows).on_conflict({ .conflict_paths_ = conflictColumns11, .do_nothing_ = true });
         (void)co_await seedBuilder.execute();
-        auto persisted = persistenceQuery(transaction, context.pool(), messages, authoritativeDerivedHistory);
+        auto persisted = persistenceQuery(transaction, ruvia::process_resource(), messages, authoritativeDerivedHistory);
         (void)co_await persisted.get_raw_many();
     }
 };

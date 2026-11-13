@@ -166,7 +166,7 @@ class GatewayRuntime final {
         // dispatcher wakes only sessions accepted by this worker.
         ruvia::task_scope egressScope(
             c.worker(),
-            ruvia::task_scope_options{ .resource_ = c.pool() }
+            ruvia::task_scope_options{ .resource_ = ruvia::process_resource() }
         );
         auto live = std::make_shared<LiveSession>(LiveSession{
             .context = &c,
