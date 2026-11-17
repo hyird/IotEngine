@@ -425,7 +425,7 @@ class Session final : public ProtocolSession,
         const auto& remoteCode = request->deviceCode;
         const auto& station = stationHeaders_.at(normalizedCode);
         if (remoteCode != normalizedCode || normalizeCode(command.deviceCode) != remoteCode ||
-            request->centerCode != station.centerCode || request->password != station.password)
+            request->password != station.password)
             return {{.kind = ProtocolActionKind::FailCommand,
                      .connectionId = connectionId_,
                      .commandId = std::move(command.id),
@@ -780,10 +780,9 @@ class Session final : public ProtocolSession,
             (parsed->body.size() < 8 || detail::readBe16(parsed->body, 0) == 0 ||
              !detail::reportTimeMilliseconds(parsed->body, device->second->timezone)))
             return {};
-        // 地址、中心站及密码固定在实际接入的连接内，响应不能跨会话匹配。
+        // 测站地址及密码固定在实际接入的连接内；中心站地址不参与匹配。
         const auto known = stationHeaders_.find(parsed->deviceCode);
-        if (known != stationHeaders_.end() &&
-            (known->second.centerCode != parsed->centerCode || known->second.password != parsed->password))
+        if (known != stationHeaders_.end() && known->second.password != parsed->password)
             return {};
         if (known == stationHeaders_.end()) {
             auto header = *parsed;
@@ -889,7 +888,6 @@ class Session final : public ProtocolSession,
             return std::nullopt;
         parsed.deviceCode = *code;
         parsed.centerCode = frame[parsed.upstream ? 2U : 7U];
-        if (parsed.centerCode == 0) return std::nullopt;
         parsed.password = {frame[8], frame[9]};
         parsed.functionCode = frame[10];
         parsed.multiPacket = stx == 0x16;

@@ -937,8 +937,12 @@ void testSl651() {
     collector::ProtocolEngine engine(sessionFactories());
     engine.reload(snapshot);
     (void)engine.connected({ .connectionId = "sl-connection", .linkId = "sl-link", .remoteAddress = "127.0.0.1:10001", .sessionEpoch = 1 });
-    const auto frame =
+    auto frame =
         slFrame(0x32, { 0x00, 0x01, 0x24, 0x01, 0x02, 0x03, 0x04, 0x05, 0x39, 0x12, 0x12, 0x34 });
+    frame[2] = 0;
+    const auto reportCrc = crc16(std::span<const std::uint8_t>(frame).first(frame.size() - 2));
+    frame[frame.size() - 2] = static_cast<std::uint8_t>(reportCrc >> 8U);
+    frame.back() = static_cast<std::uint8_t>(reportCrc);
     collector::IngressPacket packet{ .messageId = "sl-ingress",
                                      .linkId = "sl-link",
                                      .connectionId = "sl-connection",
@@ -953,6 +957,10 @@ void testSl651() {
     require(parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ frame }, "SL651 raw frame was not preserved as a one-item array");
     require(parsed.valuesJson.find("12.34") != std::string::npos, "SL651 BCD element was not parsed");
     require(parsed.observedAtMs == 1704135845000, "SL651 device-local report time was not converted from UTC+8 to UTC");
+    const auto acknowledgements = engine.parsedPublished(
+        "sl-connection", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
+    require(first(acknowledgements, collector::ProtocolActionKind::Send).bytes[7] == 0,
+            "SL651 acknowledgement changed the zero center address");
 
     packet.payload = slFrame(0x4C);
     const auto responseActions = engine.consume(packet);
@@ -964,6 +972,7 @@ void testSl651() {
     // Downlink direction occupies the high nibble of the length field; refresh the CRC.
     commandFrame[2] = 0x00;
     commandFrame[6] = 0x01;
+    commandFrame[7] = 0xFF; // 中心站地址不参与与首帧（零地址）的匹配。
     commandFrame[11] = 0x80;
     commandFrame[commandFrame.size() - 3] = 0x05;
     const auto commandCrc =
@@ -989,7 +998,7 @@ void testSl651() {
           .elements = { { .elementId = "request-value", .value = "12.34" } } }
     );
     const auto& generatedSl651 = first(commandActions, collector::ProtocolActionKind::Send).bytes;
-    require(generatedSl651[2] == 0x00 && generatedSl651[6] == 0x01 && generatedSl651[7] == 0x01 && generatedSl651[10] == 0x4C, "SL651 element command did not use the iot-manager default address header");
+    require(generatedSl651[2] == 0x00 && generatedSl651[6] == 0x01 && generatedSl651[7] == 0x00 && generatedSl651[10] == 0x4C, "SL651 element command did not preserve the station header with zero center address");
     const std::array<std::uint8_t, 4> encodedSl651Value{ 0x39, 0x12, 0x12, 0x34 };
     require(std::search(generatedSl651.begin(), generatedSl651.end(), encodedSl651Value.begin(), encodedSl651Value.end()) != generatedSl651.end(), "SL651 element command did not encode its guide and BCD value");
     packet.payload = slFrame(0x4C, { 0, 3, 0x24, 1, 2, 3, 4, 7 });
