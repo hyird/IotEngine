@@ -32,9 +32,11 @@
 
 namespace service::middleware {
 
+inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" } };
+
 template <typename Model>
 std::string modelJson(const Model& model) {
-    return std::string(ruvia::to_json(model));
+    return ruvia::to_json(model);
 }
 
 // Success envelope around an already serialized JSON value.
@@ -348,9 +350,9 @@ inline bool cancelled(const std::exception& failure) {
     return system != nullptr && system->code() == std::errc::operation_canceled;
 }
 
-inline std::string failurePayload(ruvia::context& context, const ruvia::http_error& failure) {
+inline std::string failurePayload(const ruvia::http_error& failure) {
     const auto info = failure.info();
-    return modelJson(service::common::error(context, service::common::errorCode(info.code(), info.status().value()), info.message()));
+    return modelJson(service::common::error(service::common::errorCode(info.code(), info.status().value()), info.message()));
 }
 
 inline constexpr std::string_view kInterrupted{ "{\"code\":10004,\"message\":\"实时订阅已中断\"}" };
@@ -400,7 +402,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
                 if (subscription.stop_token().stop_requested()) {
                     co_return std::string{};
                 }
-                co_return live_detail::failurePayload(context, failure);
+                co_return live_detail::failurePayload(failure);
             } catch (const std::exception& failure) {
                 if (subscription.stop_token().stop_requested() && live_detail::cancelled(failure)) {
                     co_return std::string{};
@@ -418,7 +420,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
                 if (subscription.stop_token().stop_requested()) {
                     co_return std::nullopt;
                 }
-                co_return live_detail::failurePayload(context, failure);
+                co_return live_detail::failurePayload(failure);
             } catch (const std::exception& failure) {
                 if (subscription.stop_token().stop_requested() && live_detail::cancelled(failure)) {
                     co_return std::nullopt;
@@ -428,8 +430,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
             }
         };
         checkToken();
-        const ruvia::http_header_view responseHeaders432[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" } };
-        auto stream = context.stream_sse({ .headers_ = responseHeaders432 });
+        auto stream = context.stream_sse({ .headers_ = kSseHeaders });
         if (co_await stream.commit() == ruvia::stream_commit_result::completed) {
             co_return;
         }
@@ -450,7 +451,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
                     try {
                         checkToken();
                     } catch (const ruvia::http_error& failure) {
-                        error = live_detail::failurePayload(context, failure);
+                        error = live_detail::failurePayload(failure);
                     }
                     if (!error.empty()) {
                         co_await stream.write({ .data_ = error, .event_ = "error" });
@@ -520,14 +521,18 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
             try {
                 checkToken();
             } catch (const ruvia::http_error& failure) {
-                error = live_detail::failurePayload(context, failure);
+                error = live_detail::failurePayload(failure);
             }
             if (!error.empty()) {
                 co_await stream.write({ .data_ = error, .event_ = "error" });
                 co_return;
             }
             if (woke == LiveWait::TimedOut && subscription.ready()) {
-                co_await onKeepalive();
+                if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive>) {
+                    co_await onKeepalive();
+                } else {
+                    onKeepalive();
+                }
                 co_await context.stream().write(": keepalive\n\n");
             }
         }
@@ -536,8 +541,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
 
 template <typename CheckToken>
 ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken) {
-    co_await serveLive(context, std::move(userId), std::move(channels), std::move(checkToken), []() -> ruvia::task<void> {
-        co_return;
+    return serveLive(context, std::move(userId), std::move(channels), std::move(checkToken), [] {
     });
 }
 

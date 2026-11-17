@@ -1,13 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <db_entity.h>
 #include <map>
-#include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
-
-#include <db_entity.h>
 
 #include "service/utils/number.h"
 
@@ -16,16 +14,16 @@ namespace service::link::entities {
 // Collector 快照含 target:<UUID>:* 动态字段，固定字段 Redis ORM 无法直接映射。
 // 键为 service::message::collector 的 linkOwnerKey 与 linkRuntimePrefix。
 struct LinkRuntimeRecord {
-    std::map<std::string, std::string> fields;
+    std::map<std::string, std::string, std::less<>> fields;
 
     [[nodiscard]] std::string text(std::string_view name, std::string_view fallback = {}) const {
-        const auto current = fields.find(std::string(name));
+        const auto current = fields.find(name);
         return current == fields.end() ? std::string(fallback) : current->second;
     }
 
     [[nodiscard]] std::int64_t integer(std::string_view name) const {
         const auto value = text(name);
-        return service::utils::parseInt64(std::optional<std::string_view>{value}).value_or(0);
+        return service::utils::parseInt64(std::optional<std::string_view>{ value }).value_or(0);
     }
 };
 

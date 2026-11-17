@@ -32,18 +32,14 @@ class LinkController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<LinkDebugPacketsResponse> queryDebugPackets(ruvia::context& c, service::middleware::RequestContext& request, std::string_view linkId) {
-        co_return service::common::ok<LinkDebugPacketsResponse>(request, co_await LinkService::instance().debugPackets(request, linkId));
-    }
-
     ruvia::task<ruvia::http_response> setDebug(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await LinkService::instance().setDebug(request, id(c), c.req().validated<LinkDebugBody>().get<"enabled">());
-        co_return c.json(service::common::operation(c, "调试设置已保存"));
+        co_return c.json(service::common::operation("调试设置已保存"));
     }
 
-    static std::string id(ruvia::context& c) {
-        return std::string(c.req().validated<LinkIdParams>().get<"id">().view());
+    static std::string_view id(ruvia::context& c) {
+        return c.req().validated<LinkIdParams>().get<"id">().view();
     }
 
     static std::optional<std::string> text(const std::optional<ruvia::string>& value) {
@@ -52,7 +48,7 @@ class LinkController final {
 
     ruvia::task<ruvia::http_response> list(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<LinkPageResponse>(request, co_await queryPage(c, request)));
+        co_return c.json(service::common::ok<LinkPageResponse>(co_await queryPage(c, request)));
     }
 
     ruvia::task<void> linkEvents(ruvia::context& c) {
@@ -67,7 +63,7 @@ class LinkController final {
             } else {
                 visible->assign({});
             }
-            co_return service::middleware::modelJson(service::common::ok<LinkPageResponse>(request, std::move(page)));
+            co_return service::middleware::modelJson(service::common::ok<LinkPageResponse>(std::move(page)));
         };
         // 边缘链路仅在有设备使用时列出，设备增删改换链路会改变其可见性。
         auto linksUpdate = [&c, visible, linksSnapshot](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
@@ -104,10 +100,10 @@ class LinkController final {
         bool debugAuthorized = false;
         if (const auto& value = c.req().validated<LinkEventsQuery>().get<"debugLinkId">()) {
             debugId = std::string(value->view());
-            auto snapshot = [this, &c, &debugAuthorized, linkId = debugId](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+            auto snapshot = [&debugAuthorized, linkId = debugId](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                 debugAuthorized = false;
                 co_await service::middleware::requirePermission(request, "iot:link:edit");
-                const auto payload = service::middleware::modelJson(co_await queryDebugPackets(c, request, linkId));
+                const auto payload = service::middleware::modelJson(service::common::ok<LinkDebugPacketsResponse>(co_await LinkService::instance().debugPackets(request, linkId)));
                 debugAuthorized = true;
                 co_return payload;
             };
@@ -148,37 +144,37 @@ class LinkController final {
 
     static ruvia::task<LinkPageDataDto> queryPage(ruvia::context& c, service::middleware::RequestContext& request) {
         const auto& query = c.req().validated<LinkListQuery>();
-        co_return co_await LinkService::instance().list(request, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), text(query.get<"keyword">()), text(query.get<"mode">()), text(query.get<"protocol">()), text(query.get<"status">()));
+        return LinkService::instance().list(request, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), text(query.get<"keyword">()), text(query.get<"mode">()), text(query.get<"protocol">()), text(query.get<"status">()));
     }
 
     ruvia::task<ruvia::http_response> enums(ruvia::context& c) {
-        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<LinkEnumsResponse>(request, LinkService::instance().enums(request)));
+        (void)service::middleware::requireAuth(c);
+        co_return c.json(service::common::ok<LinkEnumsResponse>(LinkService::instance().enums()));
     }
 
     ruvia::task<ruvia::http_response> publicIp(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         PublicIpDto result{};
         result.set<"ip">(co_await LinkService::instance().publicIp(request));
-        co_return c.json(service::common::ok<PublicIpResponse>(request, std::move(result)));
+        co_return c.json(service::common::ok<PublicIpResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await LinkService::instance().create(request, c.req().validated<SaveLinkBody>());
-        co_return c.json(service::common::operation(c, "创建成功"));
+        co_return c.json(service::common::operation("创建成功"));
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await LinkService::instance().update(request, id(c), c.req().validated<SaveLinkBody>());
-        co_return c.json(service::common::operation(c, "更新成功"));
+        co_return c.json(service::common::operation("更新成功"));
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await LinkService::instance().remove(request, id(c));
-        co_return c.json(service::common::operation(c, "删除成功"));
+        co_return c.json(service::common::operation("删除成功"));
     }
 };
 

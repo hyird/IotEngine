@@ -33,24 +33,26 @@ ruvia::task<std::string> addAndWake(
         throw std::invalid_argument("Redis Stream message must contain fields");
     }
     const auto wakeStream = service::message::workerWakeStream(workerIndex, instance);
-    const std::vector<std::string> keyStore{
-        std::string(stream),
+    const auto streamChannel = service::message::consumer::inputChannel(scope, stream);
+    const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
+    const std::string_view keys[]{
+        stream,
         wakeStream,
-        service::message::consumer::inputChannel(scope, stream),
-        service::message::consumer::inputChannel(scope, wakeStream)
+        streamChannel,
+        wakeChannel
     };
-    std::vector<std::string> argumentStore{
-        std::to_string(maxLength),
-        std::to_string(service::message::kWorkerWakeCapacity),
-        std::string(service::message::workerStreamTaskName(task))
+    const auto maxLengthText = std::to_string(maxLength);
+    const auto wakeCapacityText = std::to_string(service::message::kWorkerWakeCapacity);
+    std::vector<std::string_view> arguments{
+        maxLengthText,
+        wakeCapacityText,
+        service::message::workerStreamTaskName(task)
     };
-    argumentStore.reserve(argumentStore.size() + fields.size() * 2);
+    arguments.reserve(arguments.size() + fields.size() * 2);
     for (const auto& field : fields) {
-        argumentStore.push_back(field.name);
-        argumentStore.push_back(field.value);
+        arguments.push_back(field.name);
+        arguments.push_back(field.value);
     }
-    const std::vector<std::string_view> keys(keyStore.begin(), keyStore.end());
-    const std::vector<std::string_view> arguments(argumentStore.begin(), argumentStore.end());
     const auto reply = co_await redis.eval(kAddAndWakeScript, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::string) {
         service::utils::redis::throwValue("atomic XADD/wake", reply);
@@ -95,10 +97,7 @@ ruvia::task<std::string> publishAndWake(
     std::size_t maxLength,
     std::string_view instance
 ) {
-    if (maxLength == 0) {
-        maxLength = 10000;
-    }
-    co_return co_await addAndWake(redis, scope, stream, fields, workerIndex, task, maxLength, instance);
+    return addAndWake(redis, scope, stream, fields, workerIndex, task, maxLength == 0 ? 10000 : maxLength, instance);
 }
 
 template <typename Redis>
@@ -199,27 +198,30 @@ return 1
     for (const auto& publication : publications) {
         argumentCount += 3 + publication.fields.size() * 2;
     }
-    std::vector<std::string> ownedArguments;
-    ownedArguments.reserve(argumentCount);
-    ownedArguments.emplace_back(inputGroup);
-    ownedArguments.emplace_back(inputId);
-    ownedArguments.emplace_back(inputConsumer);
+    std::vector<std::string> numberStore;
+    numberStore.reserve(publications.size() * 2);
+    std::vector<std::string_view> arguments;
+    arguments.reserve(argumentCount);
+    arguments.push_back(inputGroup);
+    arguments.push_back(inputId);
+    arguments.push_back(inputConsumer);
     for (const auto& publication : publications) {
-        ownedArguments.push_back(
+        numberStore.push_back(
             std::to_string(publication.maxLength == 0 ? 10000 : publication.maxLength)
         );
-        ownedArguments.push_back(std::to_string(publication.fields.size()));
-        ownedArguments.push_back(
+        arguments.push_back(numberStore.back());
+        numberStore.push_back(std::to_string(publication.fields.size()));
+        arguments.push_back(numberStore.back());
+        arguments.push_back(
             publication.wake
-                ? std::string(service::message::workerStreamTaskName(publication.wake->task))
-                : std::string{}
+                ? service::message::workerStreamTaskName(publication.wake->task)
+                : std::string_view{}
         );
         for (const auto& field : publication.fields) {
-            ownedArguments.push_back(field.name);
-            ownedArguments.push_back(field.value);
+            arguments.push_back(field.name);
+            arguments.push_back(field.value);
         }
     }
-    const std::vector<std::string_view> arguments(ownedArguments.begin(), ownedArguments.end());
     const auto reply = co_await redis.eval(kPublishAllAndAcknowledgeScript, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("atomic XPENDING/XADD/XACK/XDEL", reply);

@@ -33,29 +33,6 @@ void check(bool condition, const char* message) {
     }
 }
 
-class CountingResource final : public std::pmr::memory_resource {
-  public:
-    std::size_t live() const noexcept { return live_; }
-
-  private:
-    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
-        auto* value = std::pmr::new_delete_resource()->allocate(bytes, alignment);
-        ++live_;
-        return value;
-    }
-
-    void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) override {
-        --live_;
-        std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
-    }
-
-    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
-        return this == &other;
-    }
-
-    std::size_t live_{};
-};
-
 bool adjacent(const void* first, const void* second) {
     const auto left = reinterpret_cast<std::uintptr_t>(first);
     const auto right = reinterpret_cast<std::uintptr_t>(second);
@@ -164,7 +141,6 @@ class OperationMemoryController final {
     ruvia::task<ruvia::http_response> probe(ruvia::context& connection) {
         std::array<std::byte, 64 * 1024> buffer{};
         std::pmr::monotonic_buffer_resource arena(buffer.data(), buffer.size());
-        CountingResource operationStorage;
         for (int index = 0; index != 2000; ++index) {
             const auto* before = arena.allocate(1, 1);
             {
@@ -177,14 +153,8 @@ class OperationMemoryController final {
             }
             {
                 service::middleware::RequestContext request(connection, "memory-test");
-                check(request.pool() == std::pmr::get_default_resource(), "operation storage does not use the public default allocator");
-                check(request.arena() != &arena, "operation storage reused the enclosing arena");
-                std::pmr::string temporary(std::string(2048, 't'), &operationStorage);
-                check(operationStorage.live() != 0, "operation storage probe did not allocate");
-                std::pmr::string scoped(temporary, request.arena());
-                check(scoped.size() == 2048, "operation arena lost its temporary value");
+                check(request.userId == "memory-test", "request context lost its actor");
             }
-            check(operationStorage.live() == 0, "HTTP operation storage was not reclaimed");
             const auto* after = arena.allocate(1, 1);
             check(adjacent(before, after), "operation storage advanced the HTTP request arena");
         }

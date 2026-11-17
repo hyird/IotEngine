@@ -3,7 +3,8 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <memory_resource>
+#include <db_entity.h>
+#include <model.h>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -11,9 +12,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#include <db_entity.h>
-#include <model.h>
 
 #include "service/common/message.h"
 

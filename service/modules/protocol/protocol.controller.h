@@ -35,23 +35,20 @@ class ProtocolController final {
 
   private:
     ruvia::task<ruvia::http_response> externalIoModels(ruvia::context& c) {
-        const auto models = ProtocolService::externalIoModels();
-        co_return c.json(service::common::ok<ExternalIoModelsResponse>(c, models));
+        co_return c.json(service::common::ok<ExternalIoModelsResponse>(ProtocolService::externalIoModels()));
     }
 
-    static std::string id(ruvia::context& c) {
-        return std::string(c.req().validated<ProtocolIdParams>().get<"id">().view());
+    static std::string_view id(ruvia::context& c) {
+        return c.req().validated<ProtocolIdParams>().get<"id">().view();
     }
 
     ruvia::task<ruvia::http_response> list(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& query = c.req().validated<ProtocolListQuery>();
         const auto& protocolValue = query.get<"protocol">();
-        const auto protocol = protocolValue ? std::optional<std::string>(protocolValue->view()) : std::nullopt;
+        const auto protocol = protocolValue ? std::optional<std::string_view>(protocolValue->view()) : std::nullopt;
         const auto data = co_await ProtocolService::instance().list(request, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), protocol);
-        const auto payload = service::middleware::dataJson(data);
-        const ruvia::http_header_view responseHeaders54[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders54 });
+        co_return service::common::jsonBody(c, service::middleware::dataJson(data));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c) {
@@ -61,59 +58,52 @@ class ProtocolController final {
         if (!protocol) {
             service::common::fail(16003, "protocol 不能为空", 400);
         }
-        const auto data = co_await ProtocolService::instance().options(request, std::string(protocol->view()), static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()));
-        const auto payload = service::middleware::dataJson(data);
-        const ruvia::http_header_view responseHeaders66[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders66 });
+        const auto data = co_await ProtocolService::instance().options(request, protocol->view(), static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(data));
     }
 
     ruvia::task<ruvia::http_response> detail(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto data = co_await ProtocolService::instance().detail(request, id(c));
-        const auto payload = service::middleware::dataJson(data);
-        const ruvia::http_header_view responseHeaders73[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders73 });
+        co_return service::common::jsonBody(c, service::middleware::dataJson(data));
     }
 
     ruvia::task<ruvia::http_response> testExpression(ruvia::context& c) {
-        const auto result = ProtocolService::testExpression(c.req().validated<ExpressionTestBody>());
-        co_return c.json(service::common::ok<ExpressionTestResponse>(c, result));
+        co_return c.json(service::common::ok<ExpressionTestResponse>(ProtocolService::testExpression(c.req().validated<ExpressionTestBody>())));
     }
 
     ruvia::task<ruvia::http_response> validateExpression(ruvia::context& c) {
-        const auto result = ProtocolService::validateExpression(c.req().validated<ExpressionValidateBody>());
-        auto response = service::common::ok<ExpressionValidateResponse>(c, result);
+        auto response = service::common::ok<ExpressionValidateResponse>(ProtocolService::validateExpression(c.req().validated<ExpressionValidateBody>()));
         response.set<"message">("校验通过");
         co_return c.json(response);
     }
 
     ruvia::task<ruvia::http_response> previewMqtt(ruvia::context& c) {
-        const auto result = ProtocolService::previewMqtt(c.req().validated<MqttPreviewBody>());
-        co_return c.json(service::common::ok<MqttPreviewResponse>(c, result));
+        co_return c.json(service::common::ok<MqttPreviewResponse>(ProtocolService::previewMqtt(c.req().validated<MqttPreviewBody>())));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolService::instance().create(request, c.req().validated<CreateProtocolBody>());
-        co_return c.json(service::common::operation(c, "创建成功"));
+        co_return c.json(service::common::operation("创建成功"));
     }
 
     ruvia::task<ruvia::http_response> createDlt645Point(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolService::instance().createDlt645Point(request, id(c), c.req().validated<CreateDlt645PointBody>());
-        co_return c.json(service::common::operation(c, "点位已添加"));
+        co_return c.json(service::common::operation("点位已添加"));
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolService::instance().update(request, id(c), c.req().validated<UpdateProtocolBody>());
-        co_return c.json(service::common::operation(c, "更新成功"));
+        co_return c.json(service::common::operation("更新成功"));
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolService::instance().remove(request, id(c));
-        co_return c.json(service::common::operation(c, "删除成功"));
+        co_return c.json(service::common::operation("删除成功"));
     }
 };
 

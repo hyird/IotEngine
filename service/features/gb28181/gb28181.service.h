@@ -343,7 +343,7 @@ class GbProjectionService {
     // Northbound queries read the durable Service projection directly.  The
     // Collector never exposes its in-memory registry to HTTP workers.
     static ruvia::task<ProjectionSnapshot> loadSnapshot(ruvia::web_worker_context& context) {
-        co_return co_await hydrate(context);
+        return hydrate(context);
     }
 
     // Owner leases are tracked in a deadline set scored by Redis time.  Every
@@ -930,12 +930,11 @@ class GbControlService final {
     // Creates the consumer group of a Collector incarnation stream and
     // refreshes its lifetime.
     static ruvia::task<void> ensureCollectorStream(const ruvia::redis_executor& redis, std::string_view stream, std::string_view group) {
-        co_await service::utils::redis::ensureGroup(redis, stream, group, std::chrono::seconds(600));
+        return service::utils::redis::ensureGroup(redis, stream, group, std::chrono::seconds(600));
     }
 
     static ruvia::task<void> refreshCollectorStream(const ruvia::redis_executor& redis, std::string_view stream) {
-        const std::vector<std::string> arguments{ "EXPIRE", std::string(stream), std::string(kCollectorStreamTtlSeconds) };
-        const auto refreshed = co_await redis.command(std::vector<std::string_view>(arguments.begin(), arguments.end()));
+        const auto refreshed = co_await redis.command("EXPIRE", stream, kCollectorStreamTtlSeconds);
         if (refreshed.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("GB28181 Collector stream lifetime", refreshed);
         }

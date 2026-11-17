@@ -46,8 +46,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
     auto transaction = co_await context.db().begin_transaction();
     co_await transaction.advisory_lock(service::message::lock::kAccessSessionProjection);
     if (onlyIfMissing) {
-        const std::vector<std::string> activeArguments{ "GET", std::string(service::message::access::session::kActiveVersionKey) };
-        const auto active = co_await context.redis().command(std::vector<std::string_view>(activeArguments.begin(), activeArguments.end()));
+        const auto active = co_await context.redis().command("GET", service::message::access::session::kActiveVersionKey);
         if (!active.is_null()) {
             if (active.kind() != ruvia::redis_value::kind_type::string) {
                 service::utils::redis::throwValue(
@@ -90,17 +89,12 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
         (void)co_await context.redis().command(std::vector<std::string_view>(command.begin(), command.end()));
     }
     if (rows.empty()) {
-        const std::vector<std::string> readyArguments{ "HSET", versionKey, "__ready", "1" };
-        (void)co_await context.redis().command(std::vector<std::string_view>(readyArguments.begin(), readyArguments.end()));
+        (void)co_await context.redis().command("HSET", versionKey, "__ready", "1");
     }
-    const std::vector<std::string> expireArguments{ "EXPIRE", versionKey, "600" };
-    (void)co_await context.redis().command(std::vector<std::string_view>(expireArguments.begin(), expireArguments.end()));
+    (void)co_await context.redis().command("EXPIRE", versionKey, "600");
 
-    const std::string activeKey(service::message::access::session::kActiveVersionKey);
-    const std::string_view keys[]{ activeKey, versionKey };
-    const std::string prefix(service::message::access::session::kVersionPrefix);
-    const std::string grace = "120";
-    const std::string_view args[]{ version, prefix, grace };
+    const std::string_view keys[]{ service::message::access::session::kActiveVersionKey, versionKey };
+    const std::string_view args[]{ version, service::message::access::session::kVersionPrefix, "120" };
     const auto reply = co_await context.redis().eval(persistence::kSessionActivateScript, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::string) {
         service::utils::redis::throwValue("activate access-session projection", reply);
@@ -111,8 +105,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
 
 template <typename Context>
 ruvia::task<void> ensure(Context& context) {
-    const std::vector<std::string> activeArguments{ "GET", std::string(service::message::access::session::kActiveVersionKey) };
-    const auto active = co_await context.redis().command(std::vector<std::string_view>(activeArguments.begin(), activeArguments.end()));
+    const auto active = co_await context.redis().command("GET", service::message::access::session::kActiveVersionKey);
     if (!active.is_null()) {
         if (active.kind() != ruvia::redis_value::kind_type::string) {
             service::utils::redis::throwValue(
@@ -492,8 +485,7 @@ class DeliveryService final {
     }
 
     static ruvia::task<std::string> realtimeData(ruvia::web_worker_context& context, std::string_view deviceId, const DeviceCatalog& device) {
-        const std::vector<std::string> arguments{ "HGETALL", service::message::telemetry::latestKey(deviceId) };
-        const auto reply = co_await context.redis().command(std::vector<std::string_view>(arguments.begin(), arguments.end()));
+        const auto reply = co_await context.redis().command("HGETALL", service::message::telemetry::latestKey(deviceId));
         auto record = LatestValuesRecord::decode(reply);
         std::vector<LatestValuesRecord::Point> points;
         points.reserve(record.latest.size());
@@ -567,8 +559,7 @@ class DeliveryService final {
     template <typename Redis>
     static ruvia::task<std::set<std::string, std::less<>>>
     completedTargets(const Redis& redis, const Delivery& delivery) {
-        const std::vector<std::string> replyArguments{ "HKEYS", DeliveryProgressRecord::key(delivery.eventType, delivery.id) };
-        const auto reply = co_await redis.command(std::vector<std::string_view>(replyArguments.begin(), replyArguments.end()));
+        const auto reply = co_await redis.command("HKEYS", DeliveryProgressRecord::key(delivery.eventType, delivery.id));
         if (reply.kind() != ruvia::redis_value::kind_type::array) {
             utils::redis::throwValue("read webhook delivery progress", reply);
         }
@@ -577,26 +568,35 @@ class DeliveryService final {
 
     static ruvia::task<void> enqueueResult(ruvia::web_worker_context& context, const Target& target, const Delivery& delivery, const DeliveryResponse& response, bool success) {
         const auto error = service::utils::sanitize(response.error, 1000);
-        const auto status = success ? "success" : "failed";
+        const auto status = success ? std::string_view{ "success" } : std::string_view{ "failed" };
         const auto logId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
         const auto responseJson = (target.mqtt ? std::string("{\"qos\":1,\"acknowledged\":") + (success ? "true" : "false") : "{\"httpStatus\":" + std::to_string(response.status)) +
             ",\"body\":" + service::utils::jsonQuoted(service::utils::sanitize(response.body, 2000)) +
             (error.empty() ? "" : ",\"error\":" + service::utils::jsonQuoted(error)) + "}";
+        const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         const auto resultStream = service::message::access::stream::deliveryResult();
-        const auto wakeStream = service::message::workerWakeStream(std::nullopt, context.worker_state<std::optional<common::WorkerIdentity>>().value().instanceId);
-        const std::vector<std::string> keyStore{
+        const auto progressKey = DeliveryProgressRecord::key(delivery.eventType, delivery.id);
+        const auto wakeStream = service::message::workerWakeStream(std::nullopt, identity.instanceId);
+        const auto resultInputChannel = service::message::consumer::inputChannel(identity.channels, resultStream);
+        const auto wakeInputChannel = service::message::consumer::inputChannel(identity.channels, wakeStream);
+        const std::string_view keys[]{
             resultStream,
-            DeliveryProgressRecord::key(delivery.eventType, delivery.id),
+            progressKey,
             wakeStream,
-            service::message::consumer::inputChannel(context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, resultStream),
-            service::message::consumer::inputChannel(context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, wakeStream)
+            resultInputChannel,
+            wakeInputChannel
         };
-        const std::vector<std::string> argumentStore{
+        const auto ttlSeconds = std::to_string(kDeliveryProgressTtlSeconds);
+        const auto wakeCapacity = std::to_string(service::message::kWorkerWakeCapacity);
+        const auto targetUrl = target.mqtt ? target.url + "/" + service::message::openMqttTopic(delivery.deviceId) : target.url;
+        const auto httpStatus = std::to_string(response.status);
+        const auto completedAt = std::to_string(service::message::utcNowMilliseconds());
+        const std::string_view arguments[]{
             target.id,
             "100000",
-            std::to_string(kDeliveryProgressTtlSeconds),
-            std::to_string(service::message::kWorkerWakeCapacity),
-            std::string(service::message::workerStreamTaskName(service::message::WorkerStreamTask::Webhook)),
+            ttlSeconds,
+            wakeCapacity,
+            service::message::workerStreamTaskName(service::message::WorkerStreamTask::Webhook),
             (success || !target.mqtt) ? "1" : "0",
             "log_id",
             logId,
@@ -609,9 +609,9 @@ class DeliveryService final {
             "status",
             status,
             "target",
-            target.mqtt ? target.url + "/" + service::message::openMqttTopic(delivery.deviceId) : target.url,
+            targetUrl,
             "http_status",
-            std::to_string(response.status),
+            httpStatus,
             "device_id",
             delivery.deviceId,
             "device_code",
@@ -623,10 +623,8 @@ class DeliveryService final {
             "response_payload",
             responseJson,
             "completed_at_ms",
-            std::to_string(service::message::utcNowMilliseconds()),
+            completedAt,
         };
-        const std::vector<std::string_view> keys(keyStore.begin(), keyStore.end());
-        const std::vector<std::string_view> arguments(argumentStore.begin(), argumentStore.end());
         const auto reply = co_await context.redis().eval(service::access::persistence::kDeliveryResultScript, keys, arguments);
         if (!reply.is_null() && reply.kind() != ruvia::redis_value::kind_type::string) {
             utils::redis::throwValue("enqueue webhook result", reply);

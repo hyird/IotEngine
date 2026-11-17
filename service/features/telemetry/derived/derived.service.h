@@ -2,14 +2,13 @@
 
 #include <map>
 #include <optional>
+#include <redis_executor.h>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <redis_executor.h>
 
 #include "service/common/message.h"
 #include "service/features/messaging/messaging.transport.h"
@@ -148,8 +147,7 @@ class DerivedService final {
             keys.push_back(receipt);
         }
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
-            const std::vector<std::string> previousArguments{ "GET", device.stateKey };
-            const auto previous = co_await redis.command(std::vector<std::string_view>(previousArguments.begin(), previousArguments.end()));
+            const auto previous = co_await redis.command("GET", device.stateKey);
             if (previous.kind() != ruvia::redis_value::kind_type::null && previous.kind() != ruvia::redis_value::kind_type::string) {
                 utils::redis::throwValue("derived state read", previous);
             }
@@ -323,8 +321,7 @@ class DerivedService final {
             keys.push_back(receipt);
         }
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
-            const std::vector<std::string_view> get{ "GET", device.stateKey };
-            const auto previous = co_await redis.command(get);
+            const auto previous = co_await redis.command("GET", device.stateKey);
             if (previous.kind() != ruvia::redis_value::kind_type::null && previous.kind() != ruvia::redis_value::kind_type::string) {
                 utils::redis::throwValue("derived state read", previous);
             }

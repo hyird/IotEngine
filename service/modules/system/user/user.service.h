@@ -33,13 +33,13 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<UserPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string> keyword, std::optional<std::string> status) {
+    ruvia::task<UserPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> keyword, std::optional<std::string_view> status) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
         ruvia::db_find_options options;
         options.where_ = entities::UserEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
-            const auto pattern = "%" + *keyword + "%";
+            const auto pattern = "%" + std::string(*keyword) + "%";
             options.where_ =
                 std::move(options.where_) && (entities::UserEntity::column<"username">().ilike(pattern) || entities::UserEntity::column<"nickname">().ilike(pattern) || entities::UserEntity::column<"email">().ilike(pattern));
         }
@@ -72,11 +72,11 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<UserOptionDto>> options(Context& c, std::optional<std::string> keyword) {
+    ruvia::task<ruvia::boxed_array<UserOptionDto>> options(Context& c, std::optional<std::string_view> keyword) {
         auto where = entities::UserEntity::column<"deleted_at">().is_null() &&
             entities::UserEntity::column<"status">() == "enabled";
         if (keyword && !keyword->empty()) {
-            const auto pattern = "%" + *keyword + "%";
+            const auto pattern = "%" + std::string(*keyword) + "%";
             where = std::move(where) && (entities::UserEntity::column<"username">().ilike(pattern) || entities::UserEntity::column<"nickname">().ilike(pattern));
         }
         ruvia::db_find_options options;
@@ -98,7 +98,7 @@ class UserService {
 
     template <typename Context>
     ruvia::task<void> create(Context& c, const CreateUserBody& body) {
-        const std::string username(body.get<"username">().view());
+        const auto username = body.get<"username">().view();
         ruvia::db_find_options exists;
         exists.where_ = entities::UserEntity::column<"username">() == username &&
             entities::UserEntity::column<"deleted_at">().is_null();
@@ -110,16 +110,16 @@ class UserService {
 
         const std::string passwordHash =
             service::utils::hashPassword(body.get<"password">().view());
-        const std::string nickname =
-            body.get<"nickname">() ? std::string(body.get<"nickname">()->view()) : "";
-        const std::string phone =
-            body.get<"phone">() ? std::string(body.get<"phone">()->view()) : "";
-        const std::string email =
-            body.get<"email">() ? std::string(body.get<"email">()->view()) : "";
-        const std::string status =
-            body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";
-        const std::string departmentId =
-            body.get<"departmentId">() ? std::string(body.get<"departmentId">()->view()) : "";
+        const auto nickname =
+            body.get<"nickname">() ? body.get<"nickname">()->view() : std::string_view{};
+        const auto phone =
+            body.get<"phone">() ? body.get<"phone">()->view() : std::string_view{};
+        const auto email =
+            body.get<"email">() ? body.get<"email">()->view() : std::string_view{};
+        const auto status =
+            body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
+        const auto departmentId =
+            body.get<"departmentId">() ? body.get<"departmentId">()->view() : std::string_view{};
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         auto tx = co_await c.db().begin_transaction();
         entities::UserEntity user;
@@ -285,17 +285,17 @@ class UserService {
 
     template <typename Context>
     ruvia::task<void> validateRoles(Context& c, const ruvia::array<ruvia::string>& roleIds) {
-        std::set<std::string, std::less<>> seenRoleIds;
+        std::set<std::string_view, std::less<>> seenRoleIds;
         for (const auto& roleId : roleIds) {
-            if (!service::common::isUuid(roleId.view())) {
+            const auto roleIdView = roleId.view();
+            if (!service::common::isUuid(roleIdView)) {
                 service::common::fail(12005, "角色 ID 必须是 UUID", 400);
             }
-            const std::string roleIdValue(roleId.view());
-            if (!seenRoleIds.emplace(roleIdValue).second) {
+            if (!seenRoleIds.emplace(roleIdView).second) {
                 service::common::fail(12005, "角色不能重复", 400);
             }
             ruvia::db_find_options options;
-            options.where_ = db::activeId<service::role::entities::RoleEntity>(roleIdValue) &&
+            options.where_ = db::activeId<service::role::entities::RoleEntity>(roleIdView) &&
                 service::role::entities::RoleEntity::column<"status">() == "enabled";
             if (!co_await c.db().template repository<service::role::entities::RoleEntity>().exists(options)) {
                 service::common::fail(12005, "包含无效角色", 400);

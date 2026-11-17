@@ -11,7 +11,6 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <memory_resource>
 #include <optional>
 #include <redis_executor.h>
 #include <set>
@@ -194,7 +193,7 @@ class CollectorWorker final {
     [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisBlocking_; }
 
     [[nodiscard]] ruvia::task<void> shutdownRedis() {
-        co_await redisClient_->shutdown();
+        return redisClient_->shutdown();
     }
 
   private:

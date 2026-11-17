@@ -159,12 +159,16 @@ inline std::vector<std::string> payloadRecords(std::string_view input, std::stri
         if (!parsed.has_value()) {
             throw std::invalid_argument("JSON 无效或记录路径不存在");
         }
-        const auto records = jsonField(parsed.value(), recordsPath);
-        if (!records) {
-            throw std::invalid_argument("JSON 无效或记录路径不存在");
+        std::optional<ruvia::json_value> nested;
+        if (!recordsPath.empty()) {
+            nested = jsonField(parsed.value(), recordsPath);
+            if (!nested) {
+                throw std::invalid_argument("JSON 无效或记录路径不存在");
+            }
         }
-        if (records->is_array()) {
-            (void)records->for_each_element([&](const auto& record) {
+        const auto& records = nested ? *nested : parsed.value();
+        if (records.is_array()) {
+            (void)records.for_each_element([&](const auto& record) {
                 if (result.size() >= 256) {
                     throw std::invalid_argument("单条消息最多 256 条设备记录");
                 }
@@ -172,7 +176,7 @@ inline std::vector<std::string> payloadRecords(std::string_view input, std::stri
                 return true;
             });
         } else {
-            result.emplace_back(records->view());
+            result.emplace_back(records.view());
         }
     } else if (format == "text") {
         for (const auto record : splitPayload(input, recordDelimiter)) {

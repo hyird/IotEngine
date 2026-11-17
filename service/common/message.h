@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
-#include <memory_resource>
 #include <model.h>
 #include <optional>
 #include <set>
@@ -372,7 +371,7 @@ inline std::int64_t effectiveObservedAt(std::int64_t observedAtMs, std::int64_t 
     return observedAtMs;
 }
 
-inline std::string toHex(const std::vector<std::uint8_t>& bytes) {
+inline std::string toHex(std::span<const std::uint8_t> bytes) {
     static constexpr std::array<char, 16> digits{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
     std::string result;
     result.reserve(bytes.size() * 2);

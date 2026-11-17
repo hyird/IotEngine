@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <db_repository.h>
-#include <memory_resource>
 #include <string_view>
 
 namespace service::common::database {
@@ -13,52 +12,52 @@ ruvia::db_predicate activeId(std::string_view id) {
         Entity::template column<"deleted_at">().is_null();
 }
 
-inline ruvia::db_expression emptyText(ruvia::db_query& query, std::string_view column, std::string_view table = {}) {
+inline ruvia::db_expr emptyText(std::string_view column, std::string_view table = {}) {
     const auto value = ruvia::db_expr::column(column, table).cast(ruvia::db_data_type::text);
-    return ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") }).expression(query);
+    return ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") });
 }
 
-inline ruvia::db_expression nullableUuid(ruvia::db_query& query, std::string_view value) {
-    return ruvia::db_expr::null_if(ruvia::db_expr::value(value), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid).expression(query);
+inline ruvia::db_expr nullableUuid(std::string_view value) {
+    return ruvia::db_expr::null_if(ruvia::db_expr::value(value), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid);
 }
 
-inline ruvia::db_expression text(ruvia::db_query& query, const ruvia::db_expr& value) {
-    return ruvia::db_expr(value).cast(ruvia::db_data_type::text).expression(query);
+inline ruvia::db_expr text(const ruvia::db_expr& value) {
+    return value.cast(ruvia::db_data_type::text);
 }
 
-inline ruvia::db_expression text(ruvia::db_query& query, std::string_view value) {
-    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::text).expression(query);
+inline ruvia::db_expr text(std::string_view value) {
+    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::text);
 }
 
-inline ruvia::db_expression boolean(ruvia::db_query& query, bool value) {
-    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::boolean).expression(query);
+inline ruvia::db_expr boolean(bool value) {
+    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::boolean);
 }
 
-inline ruvia::db_expression integer(ruvia::db_query& query, std::int64_t value) {
-    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::integer).expression(query);
+inline ruvia::db_expr integer(std::int64_t value) {
+    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::integer);
 }
 
-inline ruvia::db_expression uuid(ruvia::db_query& query, std::string_view value) {
-    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::uuid).expression(query);
+inline ruvia::db_expr uuid(std::string_view value) {
+    return ruvia::db_expr::value(value).cast(ruvia::db_data_type::uuid);
 }
 
 // object -> 'key'
-inline ruvia::db_expression jsonValue(ruvia::db_query& query, const ruvia::db_expr& object, std::string_view key) {
-    return ruvia::db_expr::binary(object, ruvia::db_binary_operator::json_get, text(query, key)).expression(query);
+inline ruvia::db_expr jsonValue(const ruvia::db_expr& object, std::string_view key) {
+    return ruvia::db_expr::binary(object, ruvia::db_binary_operator::json_get, text(key));
 }
 
 // object ->> 'key'
-inline ruvia::db_expression jsonText(ruvia::db_query& query, const ruvia::db_expr& object, std::string_view key) {
-    return ruvia::db_expr::binary(object, ruvia::db_binary_operator::json_get_text, text(query, key)).expression(query);
+inline ruvia::db_expr jsonText(const ruvia::db_expr& object, std::string_view key) {
+    return ruvia::db_expr::binary(object, ruvia::db_binary_operator::json_get_text, text(key));
 }
 
-inline ruvia::db_expression andAll(ruvia::db_query& query, const ruvia::db_expr& first, const ruvia::db_expr& second) {
-    return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, second).expression(query);
+inline ruvia::db_expr andAll(const ruvia::db_expr& first, const ruvia::db_expr& second) {
+    return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, second);
 }
 
 template <typename... Expressions>
-ruvia::db_expression andAll(ruvia::db_query& query, const ruvia::db_expr& first, const ruvia::db_expr& second, Expressions... rest) {
-    return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, andAll(query, second, rest...)).expression(query);
+ruvia::db_expr andAll(const ruvia::db_expr& first, const ruvia::db_expr& second, const Expressions&... rest) {
+    return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, andAll(second, rest...));
 }
 
 } // namespace service::common::database

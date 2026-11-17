@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <model.h>
 #include <optional>
 #include <set>
 #include <span>
@@ -14,8 +15,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-
-#include <model.h>
 
 #include "service/common/uuid.h"
 #include "service/utils/expression.h"
@@ -258,7 +257,7 @@ inline std::optional<std::string> derivedFunctionGap(const DerivedPoint& point, 
 // 按依赖拓扑排序；设备级配置可引用其他来源的采集点和派生点。
 inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& config, std::span<const ruvia::json_value> sources = {}) {
     auto points = decodeDerivedPoints(config);
-    std::set<std::string> physical;
+    std::set<std::string, std::less<>> physical;
     // UUID 的文本大小写在数据库中表示同一个点；跨来源时必须按同一身份检查冲突。
     const auto canonicalId = [](std::string_view id) {
         std::string result(id);
@@ -271,10 +270,10 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
         }
         return result;
     };
-    std::set<std::string> canonicalPhysical;
+    std::set<std::string, std::less<>> canonicalPhysical;
     const auto collectSource = [&](const ruvia::json_value& source) {
-        std::set<std::string> sourceIds;
-        std::set<std::string> canonicalSourceIds;
+        std::set<std::string, std::less<>> sourceIds;
+        std::set<std::string, std::less<>> canonicalSourceIds;
         const auto collect = [&](const ruvia::json_value& array) {
             (void)array.for_each_element([&](const ruvia::json_value& value) {
                 if (const auto id = value.get<ruvia::string>("id").value()) {
@@ -319,8 +318,8 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
         auto sourcePoints = decodeDerivedPoints(source);
         points.insert(points.end(), std::make_move_iterator(sourcePoints.begin()), std::make_move_iterator(sourcePoints.end()));
     }
-    std::map<std::string, std::size_t> index;
-    std::set<std::string> canonicalDerived;
+    std::map<std::string, std::size_t, std::less<>> index;
+    std::set<std::string, std::less<>> canonicalDerived;
     for (std::size_t i = 0; i < points.size(); ++i) {
         const auto canonical = canonicalId(points[i].id);
         if (physical.contains(points[i].id) || (!sources.empty() && canonicalPhysical.contains(canonical))) {
@@ -350,7 +349,7 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
             }
         }
         visited[i] = 2;
-        ordered.push_back(points[i]);
+        ordered.push_back(std::move(points[i]));
     };
     for (std::size_t i = 0; i < points.size(); ++i) {
         visit(visit, i);

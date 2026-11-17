@@ -7,7 +7,6 @@
 #include <edge.pb.h>
 #include <filesystem>
 #include <functional>
-#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <utility>

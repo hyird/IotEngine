@@ -28,7 +28,6 @@ class EventProbe final {
   private:
     ruvia::task<service::edge_node::debug::EventResult> echo(service::edge_node::debug::EventContext& c, const EchoBody& body) {
         require(c.connection.worker().is_current(), "event migrated to another worker");
-        require(c.arena() != c.pool(), "debug invocation reused the shared allocation resource");
         require(c.request.event == "echo.read", "event identity changed");
         auto& workerUuidState = c.connection.worker_state<service::common::UuidV7State>();
         require(&c.worker_state<service::common::UuidV7State>() == &workerUuidState, "debug event did not borrow its accepting worker's UUID state");

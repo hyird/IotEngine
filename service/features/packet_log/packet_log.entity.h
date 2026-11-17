@@ -1,9 +1,7 @@
 #pragma once
-#include <memory_resource>
+#include <redis_orm.h>
 #include <string>
 #include <string_view>
-
-#include <redis_orm.h>
 
 namespace service::packet_log {
 // 轮次与报文的原子更新使用 Redis Lua；公开 ORM 无法表达多 Hash/ZSET 事务。

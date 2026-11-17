@@ -6,14 +6,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <redis_executor.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <utility>
 #include <vector>
-
-#include <task.h>
-#include <redis_executor.h>
 
 #include "service/common/uuid.h"
 #include "service/features/edge/session/session.entity.h"
@@ -89,8 +88,7 @@ ruvia::task<void> expireSessions(const Redis& redis, const service::message::Red
 // Earliest session deadline (Redis clock, ms), or nullopt when none is armed.
 template <typename Redis>
 ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
-    const std::vector<std::string> arguments{ "ZRANGE", std::string(kDeadlines), "0", "0", "WITHSCORES" };
-    const auto reply = co_await redis.command(std::vector<std::string_view>(arguments.begin(), arguments.end()));
+    const auto reply = co_await redis.command("ZRANGE", kDeadlines, "0", "0", "WITHSCORES");
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
         service::utils::redis::throwValue("read next edge session deadline", reply);
     }
@@ -152,17 +150,17 @@ ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChanne
 
 template <typename Redis>
 ruvia::task<bool> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
-    co_return co_await mutate(redis, scope, kClaimScript, nodeId, epoch, workerIndex, instance);
+    return mutate(redis, scope, kClaimScript, nodeId, epoch, workerIndex, instance);
 }
 
 template <typename Redis>
 ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
-    co_return co_await mutate(redis, scope, kRefreshScript, nodeId, epoch, workerIndex, instance);
+    return mutate(redis, scope, kRefreshScript, nodeId, epoch, workerIndex, instance);
 }
 
 template <typename Redis>
 ruvia::task<bool> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
-    co_return co_await mutate(redis, scope, kReleaseScript, nodeId, epoch, workerIndex, instance);
+    return mutate(redis, scope, kReleaseScript, nodeId, epoch, workerIndex, instance);
 }
 } // namespace service::edge::session_state
 

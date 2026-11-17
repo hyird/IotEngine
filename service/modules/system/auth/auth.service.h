@@ -76,7 +76,7 @@ class AuthTokenService final {
         options.claims_ = claims;
 
         const auto token = ruvia::jwt_sign(options);
-        return std::string(token.data(), token.size());
+        return token;
     }
 
     template <typename Context>
@@ -148,16 +148,11 @@ class LoginRateLimiter {
 
     template <typename Context>
     ruvia::task<bool> locked(Context& context, std::string_view username) {
-        const std::vector<std::string> replyArguments{ "GET", entities::LoginFailureCounter::key(username) };
-        const auto reply =
-            co_await context.redis().command(std::vector<std::string_view>(replyArguments.begin(), replyArguments.end()));
-        if (reply.kind() == ruvia::redis_value::kind_type::null) {
+        const auto reply = co_await context.redis().get(entities::LoginFailureCounter::key(username));
+        if (!reply) {
             co_return false;
         }
-        if (reply.kind() != ruvia::redis_value::kind_type::string) {
-            throw std::runtime_error("invalid login rate limit state");
-        }
-        co_return entities::LoginFailureCounter::decode(reply.string()).failures >= limit;
+        co_return entities::LoginFailureCounter::decode(*reply).failures >= limit;
     }
 
     template <typename Context>
@@ -167,8 +162,10 @@ local failures = redis.call('INCR', KEYS[1])
 if failures == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
 return failures
 )lua";
-        const std::vector<std::string> replyArguments{ "EVAL", std::string(script), "1", entities::LoginFailureCounter::key(username), std::string(windowMilliseconds) };
-        const auto reply = co_await context.redis().command(std::vector<std::string_view>(replyArguments.begin(), replyArguments.end()));
+        const auto key = entities::LoginFailureCounter::key(username);
+        const std::array<std::string_view, 1> keys{ key };
+        const std::array<std::string_view, 1> args{ windowMilliseconds };
+        const auto reply = co_await context.redis().eval(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             throw std::runtime_error("invalid login rate limit increment");
         }
@@ -177,8 +174,7 @@ return failures
 
     template <typename Context>
     ruvia::task<void> clear(Context& context, std::string_view username) {
-        const std::vector<std::string> delArguments{ "DEL", entities::LoginFailureCounter::key(username) };
-        (void)co_await context.redis().command(std::vector<std::string_view>(delArguments.begin(), delArguments.end()));
+        (void)co_await context.redis().del(entities::LoginFailureCounter::key(username));
     }
 };
 
@@ -292,7 +288,7 @@ class AuthService {
         if (user->template get<"status">() != "enabled") {
             service::common::fail(11002, "用户已被禁用", 403);
         }
-        co_return co_await buildUser(c, userId, std::string(user->template get<"username">()), std::string(user->template is_null<"nickname">() ? std::string_view{} : user->template get<"nickname">()), std::string(user->template get<"status">()));
+        co_return co_await buildUser(c, userId, user->template get<"username">(), user->template is_null<"nickname">() ? std::string_view{} : std::string_view(user->template get<"nickname">()), user->template get<"status">());
     }
 
   private:
@@ -308,7 +304,7 @@ class AuthService {
     }
 
     template <typename Context>
-    ruvia::task<AuthUserInfoDto> buildUser(Context& c, std::string_view userId, const std::string& username, const std::string& nickname, const std::string& status) {
+    ruvia::task<AuthUserInfoDto> buildUser(Context& c, std::string_view userId, std::string_view username, std::string_view nickname, std::string_view status) {
         AuthUserInfoDto user;
         user.set<"id">(userId).set<"username">(username).set<"nickname">(nickname).set<"status">(
             status

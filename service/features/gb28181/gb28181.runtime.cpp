@@ -3,11 +3,9 @@
 #include <algorithm>
 #include <charconv>
 #include <exception>
-#include <memory_resource>
+#include <http_error.h>
 #include <stdexcept>
 #include <utility>
-
-#include <http_error.h>
 
 #include "service/common/http.h"
 #include "service/common/timestamp.h"

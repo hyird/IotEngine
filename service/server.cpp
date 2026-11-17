@@ -421,7 +421,7 @@ ruvia::task<ruvia::http_response> handleError(
     ruvia::http_error_info info
 ) {
     const auto message = info.message().empty() ? std::string_view("请求失败") : info.message();
-    co_return c.json(service::common::error(c, service::middleware::requestErrorCode(c, info), message), { .status_ = info.status() });
+    co_return c.json(service::common::error(service::middleware::requestErrorCode(c, info), message), { .status_ = info.status() });
 }
 
 // Only the supervisor visits the owner collection. Each posted operation owns one

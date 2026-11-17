@@ -1,12 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
-#include <string>
-#include <string_view>
-
 #include <db_entity.h>
 #include <db_query.h>
+#include <string>
+#include <string_view>
 
 namespace service::command::persistence {
 

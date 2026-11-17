@@ -149,32 +149,31 @@ class ProjectorStreams final {
 
     template <typename Redis>
     static ruvia::task<bool> claimLease(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kClaimLeaseScript, key, token, true, "claim edge projector lease");
+        return leaseScript(redis, kClaimLeaseScript, key, token, true, "claim edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> renewLease(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kRenewLeaseScript, key, token, true, "renew edge projector lease");
+        return leaseScript(redis, kRenewLeaseScript, key, token, true, "renew edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> leaseOwned(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kLeaseOwnedScript, key, token, false, "check edge projector lease");
+        return leaseScript(redis, kLeaseOwnedScript, key, token, false, "check edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> releaseLease(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kReleaseLeaseScript, key, token, false, "release edge projector lease");
+        return leaseScript(redis, kReleaseLeaseScript, key, token, false, "release edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<void> registerStream(const Redis& redis, std::string_view streamName) {
-        const std::vector<std::string> arguments{
+        const auto reply = co_await redis.command(
             "SADD",
-            std::string(service::message::edge::projector_stream::kStreamRegistry),
-            std::string(streamName)
-        };
-        const auto reply = co_await redis.command(std::vector<std::string_view>(arguments.begin(), arguments.end()));
+            service::message::edge::projector_stream::kStreamRegistry,
+            streamName
+        );
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("register edge projector stream", reply);
         }
@@ -184,8 +183,7 @@ class ProjectorStreams final {
     template <typename Redis>
     static ruvia::task<void> cleanupRegistry(const Redis& redis) {
         const std::string registry(service::message::edge::projector_stream::kStreamRegistry);
-        const std::vector<std::string> arguments{ "SMEMBERS", registry };
-        const auto reply = co_await redis.command(std::vector<std::string_view>(arguments.begin(), arguments.end()));
+        const auto reply = co_await redis.command("SMEMBERS", registry);
         if (reply.kind() == ruvia::redis_value::kind_type::null) {
             co_return;
         }
@@ -2250,8 +2248,7 @@ class ProjectionService final {
                 { "updated_at_ms", std::to_string(service::message::utcNowMilliseconds()) }
             };
             co_await service::utils::redis::setHash(context.redis(), key, fields);
-            const std::vector<std::string> persistArguments{ "PERSIST", key };
-            (void)co_await context.redis().command(std::vector<std::string_view>(persistArguments.begin(), persistArguments.end()));
+            (void)co_await context.redis().command("PERSIST", key);
             updated.push_back(deviceId);
         }
         if (!updated.empty()) {

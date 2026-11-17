@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
-#include <string>
-
 #include <db_entity.h>
 #include <db_query.h>
+#include <string>
 
 // device 复用 service::configuration::persistence::DeviceEntity，device_latest_value 复用
 // service::telemetry::latest::persistence::DeviceLatestValueEntity；alert_input_state 归 alert.entity.h。

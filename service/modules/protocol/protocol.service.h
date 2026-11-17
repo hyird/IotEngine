@@ -13,7 +13,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <memory_resource>
 #include <model.h>
 #include <optional>
 #include <set>
@@ -93,7 +92,7 @@ class ProtocolService {
         }
         const auto common = parseConfig<ProtocolConfigCommon>(config, { { "storageInterval", kStorageIntervalRetired }, { "storagePolicy", kStoragePolicyInvalid.view() }, { "deviceParameters", "固有属性请在设备管理中配置" } }, "config 必须是对象");
         if (common.is_present<"storageInterval">()) {
-            service::common::fail(16004, std::string(kStorageIntervalRetired), 400);
+            service::common::fail(16004, kStorageIntervalRetired, 400);
         }
         if (complete && !common.get<"storagePolicy">()) {
             service::common::fail(16004, "配置的 storagePolicy 不能为空", 400);
@@ -174,7 +173,7 @@ class ProtocolService {
             if (!objects) {
                 fail(kDerivedPointsLimit);
             }
-            service::common::fail(16004, std::string(structureMessage<DerivedPointsConfig>(config, { { "pointVisibility", "点位显示设置必须是标识到布尔值的映射" } }, "派生点字段无效")), 400);
+            service::common::fail(16004, structureMessage<DerivedPointsConfig>(config, { { "pointVisibility", "点位显示设置必须是标识到布尔值的映射" } }, "派生点字段无效"), 400);
         }
         const auto& points = parsed->get<"derivedPoints">();
         if (points) {
@@ -243,10 +242,10 @@ class ProtocolService {
         } catch (const std::invalid_argument&) {
             // 结构解析失败后，仅为顶层重复字段尝试业务约定的最后值语义。
         }
-        std::map<std::string, std::string, std::less<>> fields;
+        std::map<std::string_view, std::string_view> fields;
         bool duplicate = false;
         (void)config.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-            const auto [field, inserted] = fields.try_emplace(std::string(key), value.view());
+            const auto [field, inserted] = fields.try_emplace(key, value.view());
             if (!inserted) {
                 duplicate = true;
                 field->second = value.view();
@@ -261,7 +260,8 @@ class ProtocolService {
             if (unique.size() > 1) {
                 unique += ',';
             }
-            unique += service::utils::jsonQuoted(key) + ':' + value;
+            unique += service::utils::jsonQuoted(key) + ':';
+            unique += value;
         }
         unique += '}';
         try {
@@ -294,7 +294,7 @@ class ProtocolService {
         if (!parsed.has_value()) {
             const auto& error = parsed.error();
             if (error.code() == ruvia::model_parse_error::code_type::validation_failed && !error.issues().empty()) {
-                service::common::fail(16004, std::string(error.issues().front().message()), 400);
+                service::common::fail(16004, error.issues().front().message(), 400);
             }
             throw std::invalid_argument("invalid protocol configuration");
         }
@@ -307,16 +307,16 @@ class ProtocolService {
         try {
             std::optional<Model> parsed = lastValue ? parseLastValue<Model>(config) : std::optional<Model>{ configurationModel<Model>(config.view()) };
             if (!parsed) {
-                service::common::fail(16004, std::string(structureMessage<Model>(config, fields, fallback)), 400);
+                service::common::fail(16004, structureMessage<Model>(config, fields, fallback), 400);
             }
             return std::move(*parsed);
         } catch (const std::invalid_argument&) {
-            service::common::fail(16004, std::string(structureMessage<Model>(config, fields, fallback)), 400);
+            service::common::fail(16004, structureMessage<Model>(config, fields, fallback), 400);
         }
     }
 
     [[noreturn]] static void fail(std::string_view message) {
-        service::common::fail(16004, std::string(message), 400);
+        service::common::fail(16004, message, 400);
     }
 
     template <typename Message>
@@ -1114,7 +1114,7 @@ class ProtocolService {
   public:
     static ExpressionTestResult testExpression(const ExpressionTestBody& body) {
         try {
-            std::map<std::string, double> inputs;
+            std::map<std::string, double, std::less<>> inputs;
             for (const auto& input : body.get<"inputs">()) {
                 const std::string alias(input.get<"alias">().view());
                 const double value = input.get<"value">().value_;
@@ -1139,7 +1139,7 @@ class ProtocolService {
                 conditions.push_back(compile(rule.get<"condition">().view()));
             }
             const auto resolve = [&](std::string_view alias) {
-                return inputs.at(std::string(alias));
+                return inputs.find(alias)->second;
             };
             const auto value = expression.evaluate(resolve);
             std::string unit(body.get<"unit">().view());
@@ -1197,7 +1197,7 @@ class ProtocolService {
             const auto selected = std::find_if(reports.begin(), reports.end(), [&](const std::string& wire) {
                 const auto report = std::move(ruvia::json_value::parse(std::string_view(wire))).take_value();
                 const auto topic = report.get<ruvia::string>("topic").value();
-                return topic && service::common::mqttReportTopicMatches(std::string(topic->view()), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::string>("identityProperty").value()->view());
+                return topic && service::common::mqttReportTopicMatches(topic->view(), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::string>("identityProperty").value()->view());
             });
             if (selected == reports.end()) {
                 throw std::invalid_argument("示例 Topic 未匹配上报消息");
@@ -1210,7 +1210,7 @@ class ProtocolService {
                 throw std::invalid_argument("示例 Topic 须为不含通配符的具体 Topic");
             }
             const auto option = [](const auto& value, std::string_view fallback) {
-                return value ? std::string(value->view()) : std::string(fallback);
+                return value ? value->view() : fallback;
             };
             const auto layout = service::common::mqttReportLayout(config);
             const auto deviceCode = option(body.get<"deviceCode">(), "");
@@ -1281,7 +1281,7 @@ class ProtocolService {
     }
 
     template <typename Context>
-    ruvia::task<std::string> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string> protocol) {
+    ruvia::task<std::string> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> protocol) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 1000);
         ruvia::db_find_options countOptions;
@@ -1292,7 +1292,6 @@ class ProtocolService {
         }
         const auto total = co_await c.db().template repository<entities::ProtocolConfigEntity>().count(countOptions);
 
-        ruvia::db_query queryExpressions;
         auto query = protocolSelect(c.db());
         if (protocol && !protocol->empty()) {
             query.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"protocol">()), ruvia::db_binary_operator::equal, ruvia::db_expr::value(*protocol))).owned()));
@@ -1319,11 +1318,19 @@ class ProtocolService {
 
     template <typename Context>
     ruvia::task<std::string> detail(Context& c, std::string_view id) {
-        co_return co_await detailData(c, id);
+        auto query = protocolSelect(c.db());
+        query.where(ruvia::db_predicate(ruvia::db_expr(entities::ProtocolConfigEntity::column<"deleted_at">().is_null()).owned()))
+            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"id">()), ruvia::db_binary_operator::equal, ruvia::db_expr(ruvia::db_expr::value(id)).cast(ruvia::db_data_type::uuid))).owned()))
+            .limit(1);
+        const auto rows = co_await query.get_raw_many();
+        if (rows.empty()) {
+            service::common::fail(16001, "协议配置不存在", 404);
+        }
+        co_return itemJson(rows.front());
     }
 
     template <typename Context>
-    ruvia::task<std::string> options(Context& c, const std::string& protocol, std::int64_t page, std::int64_t pageSize) {
+    ruvia::task<std::string> options(Context& c, std::string_view protocol, std::int64_t page, std::int64_t pageSize) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 1000);
         ruvia::db_find_options options;
@@ -1422,7 +1429,7 @@ class ProtocolService {
         }
         if (const auto& name = body.get<"name">()) {
             validateName(name->view());
-            co_await ensureNameAvailable(c, std::string(name->view()), std::string(id));
+            co_await ensureNameAvailable(c, name->view(), id);
         }
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
@@ -1437,14 +1444,14 @@ class ProtocolService {
         if (body.get<"config">()) {
             validateConfig(protocol, *body.get<"config">(), false);
             const auto previous = std::move(ruvia::json_value::parse(locked->template get<"config">())).take_value();
-            std::map<std::string, std::string> fields;
+            std::map<std::string_view, std::string_view> fields;
 
             (void)previous.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-                fields[std::string(key)] = std::string(value.view());
+                fields[key] = value.view();
                 return true;
             });
             (void)body.get<"config">()->for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-                fields[std::string(key)] = std::string(value.view());
+                fields[key] = value.view();
                 return true;
             });
             std::string merged = "{";
@@ -1452,7 +1459,8 @@ class ProtocolService {
                 if (merged.size() > 1) {
                     merged += ',';
                 }
-                merged += service::utils::jsonQuoted(key) + ':' + value;
+                merged += service::utils::jsonQuoted(key) + ':';
+                merged += value;
             }
             merged += '}';
             const auto mergedConfig = std::move(ruvia::json_value::parse(merged)).take_value();
@@ -1545,8 +1553,7 @@ class ProtocolService {
             throw std::runtime_error("invalid stored protocol points");
         }
         const auto pointId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        const auto requestJson = ruvia::to_json(body);
-        const auto request = std::move(ruvia::json_value::parse(requestJson)).take_value();
+        const auto request = ruvia::to_json_value(body);
 
         std::string pointJson = "{\"id\":" + service::utils::jsonQuoted(pointId);
         (void)request.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
@@ -1568,14 +1575,15 @@ class ProtocolService {
             pointArray += ',';
         }
         pointArray += pointJson + ']';
-        std::map<std::string, std::string> fields;
+        std::map<std::string_view, std::string_view> fields;
         (void)previous.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
             fields.emplace(key, value.view());
             return true;
         });
-        fields["points"] = std::move(pointArray);
+        fields["points"] = pointArray;
+        std::string visibility;
         if (!static_cast<bool>(body.get<"visible">().value_or(ruvia::bool_value{ true }))) {
-            std::string visibility = "{";
+            visibility = "{";
             if (const auto existingVisibility = previous.template get<ruvia::json_value>("pointVisibility").value()) {
                 if (!existingVisibility->is_object()) {
                     throw std::runtime_error("invalid stored point visibility");
@@ -1591,14 +1599,16 @@ class ProtocolService {
             if (visibility.size() > 1) {
                 visibility += ',';
             }
-            fields["pointVisibility"] = visibility + service::utils::jsonQuoted(pointId) + ":false}";
+            visibility += service::utils::jsonQuoted(pointId) + ":false}";
+            fields["pointVisibility"] = visibility;
         }
         std::string merged = "{";
         for (const auto& [key, value] : fields) {
             if (merged.size() > 1) {
                 merged += ',';
             }
-            merged += service::utils::jsonQuoted(key) + ':' + value;
+            merged += service::utils::jsonQuoted(key) + ':';
+            merged += value;
         }
         merged += '}';
         const auto parsed = std::move(ruvia::json_value::parse(merged)).take_value();
@@ -1712,23 +1722,8 @@ class ProtocolService {
         }
     }
 
-    template <typename Context>
-    static ruvia::task<std::string> detailData(Context& c, std::string_view id) {
-        ruvia::db_query queryExpressions;
-        auto query = protocolSelect(c.db());
-        query.where(ruvia::db_predicate(ruvia::db_expr(entities::ProtocolConfigEntity::column<"deleted_at">().is_null().expression(queryExpressions)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"id">()), ruvia::db_binary_operator::equal, ruvia::db_expr(ruvia::db_expr::value(id)).cast(ruvia::db_data_type::uuid))).owned()))
-            .limit(1);
-        const auto rows = co_await query.get_raw_many();
-        if (rows.empty()) {
-            service::common::fail(16001, "协议配置不存在", 404);
-        }
-        co_return itemJson(rows.front());
-    }
-
     template <typename Database>
     static auto edgeNodeReferences(Database&& database, std::string_view configId) {
-        ruvia::db_query query;
         const auto edgeNodeId =
             ruvia::db_expr(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")).cast(ruvia::db_data_type::text);
         auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
@@ -1825,10 +1820,9 @@ class ProtocolService {
 
     template <typename Database>
     static auto protocolSelect(Database&& database) {
-        ruvia::db_query query;
         using Config = entities::ProtocolConfigEntity;
         auto queryBuilder = database.template repository<entities::ProtocolConfigEntity>().query_builder();
-        queryBuilder.select({ { "id", ruvia::db_expr(ruvia::db_expr::column(Config::column_name<"id">())).cast(ruvia::db_data_type::text) }, { "protocol", ruvia::db_expr::column(Config::column_name<"protocol">()) }, { "name", ruvia::db_expr::column(Config::column_name<"name">()) }, { "enabled", ruvia::db_expr::column(Config::column_name<"enabled">()) }, { "config", ruvia::db_expr::column(Config::column_name<"config">()) }, { "remark", service::common::database::emptyText(query, Config::column_name<"remark">()) }, { "created_at", ruvia::db_expr(ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"created_at">()) })).cast(ruvia::db_data_type::text) }, { "updated_at", ruvia::db_expr(ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"updated_at">()) })).cast(ruvia::db_data_type::text) } }).where(ruvia::db_predicate(ruvia::db_expr(entities::ProtocolConfigEntity::column<"deleted_at">().is_null().expression(query)).owned()));
+        queryBuilder.select({ { "id", ruvia::db_expr(ruvia::db_expr::column(Config::column_name<"id">())).cast(ruvia::db_data_type::text) }, { "protocol", ruvia::db_expr::column(Config::column_name<"protocol">()) }, { "name", ruvia::db_expr::column(Config::column_name<"name">()) }, { "enabled", ruvia::db_expr::column(Config::column_name<"enabled">()) }, { "config", ruvia::db_expr::column(Config::column_name<"config">()) }, { "remark", service::common::database::emptyText(Config::column_name<"remark">()) }, { "created_at", ruvia::db_expr(ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"created_at">()) })).cast(ruvia::db_data_type::text) }, { "updated_at", ruvia::db_expr(ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"updated_at">()) })).cast(ruvia::db_data_type::text) } }).where(ruvia::db_predicate(ruvia::db_expr(entities::ProtocolConfigEntity::column<"deleted_at">().is_null()).owned()));
         return queryBuilder;
     }
 
@@ -1849,7 +1843,7 @@ class ProtocolService {
     }
 
     template <typename Context>
-    ruvia::task<void> ensureNameAvailable(Context& c, const std::string& name, std::optional<std::string> excludedId) {
+    ruvia::task<void> ensureNameAvailable(Context& c, std::string_view name, std::optional<std::string_view> excludedId) {
         ruvia::db_find_options options;
         options.where_ = entities::ProtocolConfigEntity::column<"deleted_at">().is_null() &&
             entities::ProtocolConfigEntity::column<"name">() == name;

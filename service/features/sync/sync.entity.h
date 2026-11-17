@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
-#include <string>
-
 #include <db_entity.h>
 #include <db_query.h>
+#include <string>
 
 // features 层数据同步表的唯一映射；设备复用 service::configuration::persistence::DeviceEntity。
 namespace service::sync::persistence {

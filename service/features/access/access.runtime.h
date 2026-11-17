@@ -13,7 +13,6 @@
 #include <iostream>
 #include <map>
 #include <memory>
-#include <memory_resource>
 #include <one_shot.h>
 #include <optional>
 #include <set>

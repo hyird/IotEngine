@@ -2,9 +2,9 @@
 
 #include <controller.h>
 #include <http_status.h>
-#include <memory_resource>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "service/modules/system/operations/operations.service.h"
 
@@ -27,15 +27,15 @@ class OperationsController final {
     }
 
     ruvia::task<ruvia::http_response> ready(ruvia::context& context) {
-        const auto result = co_await OperationsService::readiness(context);
-        auto response = context.body(result.json, { .status_ = result.ready ? ruvia::http_status::ok : ruvia::http_status::service_unavailable });
+        auto result = co_await OperationsService::readiness(context);
+        auto response = context.body(std::move(result.json), { .status_ = result.ready ? ruvia::http_status::ok : ruvia::http_status::service_unavailable });
         response.header("Content-Type", "application/json; charset=UTF-8");
         co_return response;
     }
 
     ruvia::task<ruvia::http_response> metrics(ruvia::context& context) {
-        const auto text = co_await OperationsService::metrics(context);
-        auto response = context.body(text);
+        auto text = co_await OperationsService::metrics(context);
+        auto response = context.body(std::move(text));
         response.header("Content-Type", "text/plain; version=0.0.4; charset=UTF-8");
         co_return response;
     }

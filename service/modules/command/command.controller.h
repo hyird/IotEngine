@@ -18,7 +18,7 @@ class CommandController final {
     ruvia::task<ruvia::http_response> create(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& id = c.req().validated<CommandStatusQuery>().get<"id">();
-        co_return c.json(service::common::ok<service::device::DeviceCommandCreateResponse>(request, co_await CommandService::instance().create(request, id.view(), c.req().validated<SubmitCommandBody>())));
+        co_return c.json(service::common::ok<service::device::DeviceCommandCreateResponse>(co_await CommandService::instance().create(request, id.view(), c.req().validated<SubmitCommandBody>())));
     }
 };
 } // namespace service::command

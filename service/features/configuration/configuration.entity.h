@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
-#include <string>
-
 #include <db_entity.h>
 #include <db_query.h>
+#include <string>
 
 namespace service::configuration::persistence {
 

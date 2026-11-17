@@ -8,7 +8,6 @@
 #include <db_query.h>
 #include <db_repository.h>
 #include <memory>
-#include <memory_resource>
 #include <optional>
 #include <set>
 #include <span>

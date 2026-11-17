@@ -130,13 +130,23 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
     if (!decoded || decoded->empty() || decoded->size() > 32 || !points || !points->is_array()) {
         throw std::invalid_argument("MQTT 上报消息须为 1–32 条，并定义设备属性");
     }
-    std::set<std::string> pointIds, reportIds, names, topics;
+    std::set<std::string, std::less<>> pointIds, reportIds, names, topics;
     (void)points->for_each_element([&](const ruvia::json_value& point) {
         if (const auto id = point.get<ruvia::string>("id").value()) {
             pointIds.emplace(id->view());
         }
         return true;
     });
+    std::map<std::string, std::string, std::less<>> baseProjected;
+    (void)config.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
+        if (name != "reports") {
+            baseProjected.emplace(name, value.view());
+        }
+        return true;
+    });
+    for (const auto name : { "topic", "recordsPath", "deviceCodeField", "identitySource", "topicDeviceSegment", "payloadFormat", "delimiter", "recordDelimiter", "recordLength", "timeField", "timeSource", "timeFormat", "reportTemplate", "qos" }) {
+        baseProjected.erase(name);
+    }
     std::vector<std::string> result;
     for (const auto& report : *decoded) {
         for (const auto& topic : topics) {
@@ -149,9 +159,9 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
             !names.emplace(report.get<"name">().view()).second || !topics.emplace(report.get<"topic">().view()).second) {
             throw std::invalid_argument("上报消息标识、名称和 Topic 必须有效且唯一");
         }
-        std::map<std::string, std::string> fields;
+        std::map<std::string, std::string_view, std::less<>> fields;
         for (const auto& field : report.get<"pointFields">()) {
-            const std::string id(field.get<"pointId">().view());
+            const auto id = field.get<"pointId">().view();
             if (!pointIds.contains(id) || field.get<"field">().view().empty() ||
                 !fields.emplace(id, field.get<"field">().view()).second) {
                 throw std::invalid_argument("上报消息引用了未知或重复属性");
@@ -160,23 +170,9 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
         if (fields.empty()) {
             throw std::invalid_argument("每条上报消息至少绑定一个属性");
         }
-        std::map<std::string, std::string> projected;
-        (void)config.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
-            if (name != "reports") {
-                projected.emplace(name, value.view());
-            }
-            return true;
-        });
-        for (const auto name : { "topic", "recordsPath", "deviceCodeField", "identitySource", "topicDeviceSegment", "payloadFormat", "delimiter", "recordDelimiter", "recordLength", "timeField", "timeSource", "timeFormat", "reportTemplate", "qos" }) {
-            projected.erase(name);
-        }
-        // to_json 的内容必须覆盖视图使用期。
-        const auto reportWire = ruvia::to_json(report);
-        const auto parsedReport = ruvia::json_value::parse(std::string_view(reportWire));
-        if (!parsedReport.has_value()) {
-            throw std::invalid_argument("MQTT 上报消息 JSON 无效");
-        }
-        (void)parsedReport.value().for_each_field([&](std::string_view name, const ruvia::json_value& value) {
+        auto projected = baseProjected;
+        const auto parsedReport = ruvia::to_json_value(report);
+        (void)parsedReport.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
             if (name != "id" && name != "name" && name != "pointFields") {
                 projected[std::string(name)] = value.view();
             }
@@ -195,11 +191,13 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
             mapped += '{';
             (void)point.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
                 if (name != "field") {
-                    mapped += utils::jsonQuoted(name) + ':' + std::string(value.view()) + ',';
+                    mapped += utils::jsonQuoted(name) + ':';
+                    mapped.append(value.view());
+                    mapped += ',';
                 }
                 return true;
             });
-            const auto match = fields.find(std::string(id->view()));
+            const auto match = fields.find(id->view());
             mapped += "\"field\":" + utils::jsonQuoted(match == fields.end() ? "" : match->second) + '}';
             return true;
         });

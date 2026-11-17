@@ -22,8 +22,8 @@ class UserController final {
     RUVIA_ROUTES_END
 
   private:
-    static std::string id(ruvia::context& c) {
-        return std::string(c.req().validated<UserIdParams>().get<"id">().view());
+    static std::string_view id(ruvia::context& c) {
+        return c.req().validated<UserIdParams>().get<"id">().view();
     }
 
     ruvia::task<ruvia::http_response> list(ruvia::context& c) {
@@ -31,36 +31,36 @@ class UserController final {
         const auto page = static_cast<std::int64_t>(*query.get<"page">());
         const auto pageSize = static_cast<std::int64_t>(*query.get<"pageSize">());
         const auto keyword = query.get<"keyword">()
-            ? std::optional<std::string>(std::string(query.get<"keyword">()->view()))
+            ? std::optional<std::string_view>(query.get<"keyword">()->view())
             : std::nullopt;
         const auto status = query.get<"status">()
-            ? std::optional<std::string>(std::string(query.get<"status">()->view()))
+            ? std::optional<std::string_view>(query.get<"status">()->view())
             : std::nullopt;
-        co_return c.json(service::common::ok<UserPageResponse>(c, co_await UserService::instance().list(c, page, pageSize, keyword, status)));
+        co_return c.json(service::common::ok<UserPageResponse>(co_await UserService::instance().list(c, page, pageSize, keyword, status)));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c) {
         const auto& query = c.req().validated<UserOptionsQuery>();
         const auto keyword = query.get<"keyword">()
-            ? std::optional<std::string>(std::string(query.get<"keyword">()->view()))
+            ? std::optional<std::string_view>(query.get<"keyword">()->view())
             : std::nullopt;
-        co_return c.json(service::common::ok<UserOptionsResponse>(c, co_await UserService::instance().options(c, keyword)));
+        co_return c.json(service::common::ok<UserOptionsResponse>(co_await UserService::instance().options(c, keyword)));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c) {
         co_await UserService::instance().create(c, c.req().validated<CreateUserBody>());
-        co_return c.json(service::common::operation(c, "创建成功"));
+        co_return c.json(service::common::operation("创建成功"));
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::context& c) {
         co_await UserService::instance().update(c, id(c), c.req().validated<UpdateUserBody>());
-        co_return c.json(service::common::operation(c, "更新成功"));
+        co_return c.json(service::common::operation("更新成功"));
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
         const auto principal = service::middleware::requireAuth(c);
         co_await UserService::instance().remove(c, id(c), principal.userId);
-        co_return c.json(service::common::operation(c, "删除成功"));
+        co_return c.json(service::common::operation("删除成功"));
     }
 };
 

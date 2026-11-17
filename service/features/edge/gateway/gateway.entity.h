@@ -1,12 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
+#include <db_entity.h>
 #include <optional>
 #include <string>
 #include <string_view>
-
-#include <db_entity.h>
 
 // edge_firmware 由 gateway 拥有（固件分块与回收）；edge_task 复用
 // projection.entity.h（主写方为投影），command_attempt/command_operation 复用

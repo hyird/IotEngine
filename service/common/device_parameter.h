@@ -1,10 +1,9 @@
 #pragma once
 
+#include <model.h>
 #include <set>
 #include <stdexcept>
 #include <string>
-
-#include <model.h>
 
 namespace service::common {
 
@@ -15,7 +14,7 @@ inline void validateDeviceParameterDefinitions(const ruvia::array<DeviceParamete
     if (definitions.size() > 256) {
         throw std::invalid_argument("最多定义 256 个固有属性");
     }
-    std::set<std::string> names;
+    std::set<std::string, std::less<>> names;
     for (const auto& definition : definitions) {
         const auto name = definition.get<"name">().view(), type = definition.get<"dataType">().view();
         if (name.empty() || name.size() > 100 || name.front() == ' ' || name.back() == ' ' ||

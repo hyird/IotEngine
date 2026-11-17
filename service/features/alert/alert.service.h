@@ -175,8 +175,7 @@ template <typename Redis>
 ruvia::task<std::optional<std::int64_t>> nextOfflineDeadline(
     const Redis& redis
 ) {
-    const std::vector<std::string> replyArguments{ "ZRANGE", offlineDeadlinesKey(), "0", "0", "WITHSCORES" };
-    const auto reply = co_await redis.command(std::vector<std::string_view>(replyArguments.begin(), replyArguments.end()));
+    const auto reply = co_await redis.command("ZRANGE", offlineDeadlinesKey(), "0", "0", "WITHSCORES");
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
         service::utils::redis::throwValue("read next offline-alert deadline", reply);
     }
@@ -230,9 +229,15 @@ ruvia::task<void> removeOfflineDeadlines(
     if (members.empty()) {
         co_return;
     }
-    std::vector<std::string> command{ "ZREM", offlineDeadlinesKey() };
-    command.insert(command.end(), members.begin(), members.end());
-    (void)co_await redis.command(std::vector<std::string_view>(command.begin(), command.end()));
+    const auto key = offlineDeadlinesKey();
+    std::vector<std::string_view> command;
+    command.reserve(2 + members.size());
+    command.push_back("ZREM");
+    command.push_back(key);
+    for (const auto& member : members) {
+        command.push_back(member);
+    }
+    (void)co_await redis.command(command);
 }
 
 struct Activity final {

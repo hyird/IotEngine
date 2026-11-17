@@ -1,7 +1,6 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
-#include <memory_resource>
 #include <optional>
 #include <stdexcept>
 #include <string>

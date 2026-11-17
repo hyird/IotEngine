@@ -29,13 +29,13 @@ class DeptService {
     }
 
     template <typename Context>
-    ruvia::task<DeptPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string> keyword, std::optional<std::string> status, std::optional<std::string> parentId) {
+    ruvia::task<DeptPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> keyword, std::optional<std::string_view> status, std::optional<std::string_view> parentId) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
         ruvia::db_find_options options;
         options.where_ = entities::DeptEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
-            const auto pattern = "%" + *keyword + "%";
+            const auto pattern = "%" + std::string(*keyword) + "%";
             options.where_ =
                 std::move(options.where_) && (entities::DeptEntity::column<"name">().ilike(pattern) || entities::DeptEntity::column<"code">().ilike(pattern));
         }
@@ -91,16 +91,16 @@ class DeptService {
 
     template <typename Context>
     ruvia::task<void> create(Context& c, const CreateDeptBody& body) {
-        const std::string name(body.get<"name">().view());
-        const std::string code = body.get<"code">() ? std::string(body.get<"code">()->view()) : "";
-        const std::string parentId =
-            body.get<"parentId">() ? std::string(body.get<"parentId">()->view()) : "";
-        const std::string leaderId =
-            body.get<"leaderId">() ? std::string(body.get<"leaderId">()->view()) : "";
+        const auto name = body.get<"name">().view();
+        const auto code = body.get<"code">() ? body.get<"code">()->view() : std::string_view{};
+        const auto parentId =
+            body.get<"parentId">() ? body.get<"parentId">()->view() : std::string_view{};
+        const auto leaderId =
+            body.get<"leaderId">() ? body.get<"leaderId">()->view() : std::string_view{};
         const auto sortOrder =
             body.get<"sortOrder">() ? static_cast<std::int64_t>(*body.get<"sortOrder">()) : 0;
-        const std::string status =
-            body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";
+        const auto status =
+            body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         co_await validateRelations(c, parentId, leaderId, std::nullopt);
         co_await ensureCodeAvailable(c, code, std::nullopt);
@@ -135,15 +135,15 @@ class DeptService {
             service::common::fail(14001, "部门不存在", 404);
         }
 
-        const std::string parentId =
-            body.get<"parentId">() ? std::string(body.get<"parentId">()->view()) : "";
-        const std::string leaderId =
-            body.get<"leaderId">() ? std::string(body.get<"leaderId">()->view()) : "";
+        const auto parentId =
+            body.get<"parentId">() ? body.get<"parentId">()->view() : std::string_view{};
+        const auto leaderId =
+            body.get<"leaderId">() ? body.get<"leaderId">()->view() : std::string_view{};
         if (body.get<"parentId">() || body.get<"leaderId">()) {
-            co_await validateRelations(c, parentId, leaderId, std::string(id));
+            co_await validateRelations(c, parentId, leaderId, id);
         }
         if (body.get<"code">()) {
-            co_await ensureCodeAvailable(c, std::string(body.get<"code">()->view()), std::string(id));
+            co_await ensureCodeAvailable(c, body.get<"code">()->view(), id);
         }
 
         ruvia::db_query query;
@@ -251,7 +251,7 @@ class DeptService {
     }
 
     template <typename Context>
-    ruvia::task<void> validateRelations(Context& c, std::string_view parentId, std::string_view leaderId, std::optional<std::string> currentId) {
+    ruvia::task<void> validateRelations(Context& c, std::string_view parentId, std::string_view leaderId, std::optional<std::string_view> currentId) {
         if (currentId && parentId == *currentId) {
             service::common::fail(14003, "上级部门不能是自身", 400);
         }
@@ -279,7 +279,7 @@ class DeptService {
     }
 
     template <typename Context>
-    ruvia::task<void> ensureCodeAvailable(Context& c, const std::string& code, std::optional<std::string> excludedId) {
+    ruvia::task<void> ensureCodeAvailable(Context& c, std::string_view code, std::optional<std::string_view> excludedId) {
         if (code.empty()) {
             co_return;
         }

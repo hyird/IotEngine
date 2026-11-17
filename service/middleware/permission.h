@@ -1,9 +1,8 @@
 #pragma once
 
-#include <string_view>
-
 #include <controller.h>
 #include <fixed_string.h>
+#include <string_view>
 
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
@@ -12,7 +11,7 @@ namespace service::middleware {
 
 // 已认证请求或 SSE 事件查询按当前用户复核权限码；无权限时 403。
 inline ruvia::task<void> requirePermission(RequestContext& request, std::string_view permission) {
-    co_await authPort(request).requirePermission(request, request.userId, permission);
+    return authPort(request).requirePermission(request, request.userId, permission);
 }
 
 template <ruvia::fixed_string Permission>

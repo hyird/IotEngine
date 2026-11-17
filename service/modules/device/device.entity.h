@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
+#include <db_entity.h>
 #include <string>
 #include <string_view>
-
-#include <db_entity.h>
 
 namespace service::device::entities {
 // 连接租约与永久遥测投影分别存储。跨键有效性读取需要 Redis Lua，

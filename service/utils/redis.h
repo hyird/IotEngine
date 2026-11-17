@@ -19,7 +19,6 @@
 #include <task_scope.h>
 #include <utility>
 #include <vector>
-
 #include <worker_timer.h>
 
 #include "service/common/message.h"
@@ -176,8 +175,7 @@ readStreamsBlocking(const Redis& redis, std::span<const std::string> streams, st
 // Id of the newest entry of a stream, or "0-0" when it is empty or absent.
 template <typename Redis>
 ruvia::task<std::string> lastEntryId(const Redis& redis, std::string_view stream) {
-    const std::vector<std::string> args{ "XREVRANGE", std::string(stream), "+", "-", "COUNT", "1" };
-    const auto reply = co_await redis.command(std::vector<std::string_view>(args.begin(), args.end()));
+    const auto reply = co_await redis.command("XREVRANGE", stream, "+", "-", "COUNT", "1");
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
         throwValue("XREVRANGE", reply);
     }
@@ -240,7 +238,7 @@ readGroupManyImpl(const Redis& redis, std::span<const std::string> streams, std:
 template <typename Redis>
 ruvia::task<std::vector<StreamBatch>>
 readGroupMany(const Redis& redis, std::span<const std::string> streams, std::string_view group, std::string_view consumer, std::string_view id, std::size_t count = 100) {
-    co_return co_await readGroupManyImpl(redis, streams, group, consumer, id, std::nullopt, count);
+    return readGroupManyImpl(redis, streams, group, consumer, id, std::nullopt, count);
 }
 
 template <typename Redis>
@@ -754,8 +752,7 @@ ruvia::task<std::vector<std::string>> keysMatching(const Redis& redis, std::stri
     std::vector<std::string> result;
     std::string cursor = "0";
     do {
-        const std::vector<std::string> pageArguments{ "SCAN", cursor, "MATCH", std::string(pattern), "COUNT", "100" };
-        const auto page = co_await redis.command(std::vector<std::string_view>(pageArguments.begin(), pageArguments.end()));
+        const auto page = co_await redis.command("SCAN", cursor, "MATCH", pattern, "COUNT", "100");
         if (page.kind() != redis_value::kind_type::array || page.array().size() != 2 ||
             page.array()[0].kind() != redis_value::kind_type::string ||
             page.array()[1].kind() != redis_value::kind_type::array) {

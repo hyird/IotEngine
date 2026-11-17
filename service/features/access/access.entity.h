@@ -1,16 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <db_entity.h>
+#include <db_query.h>
 #include <map>
-#include <memory_resource>
+#include <redis_executor.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
-#include <db_entity.h>
-#include <db_query.h>
-#include <redis_executor.h>
 
 #include "service/common/message.h"
 #include "service/utils/json.h"

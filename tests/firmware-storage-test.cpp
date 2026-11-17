@@ -2,11 +2,11 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <event_loop.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <memory_resource>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -14,8 +14,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#include <event_loop.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"

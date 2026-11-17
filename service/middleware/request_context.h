@@ -1,18 +1,16 @@
 #pragma once
 
 #include <any>
+#include <context.h>
 #include <cstdint>
+#include <db_executor.h>
 #include <functional>
+#include <http_client.h>
 #include <map>
-#include <memory_resource>
+#include <redis_executor.h>
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include <context.h>
-#include <db_executor.h>
-#include <http_client.h>
-#include <redis_executor.h>
 
 namespace service::middleware {
 
@@ -48,9 +46,7 @@ class AuthorizationCache final {
     std::uint64_t generation_ = 0;
 };
 
-// Each operation owns temporary model storage on the accepting Worker.
-// HTTP handlers serialize with c.json(model) before this scope ends; SSE
-// snapshots release their model storage after each event.
+// Each operation binds its actor identity and cancellation scope on the accepting Worker.
 class RequestContext {
   public:
     RequestContext(ruvia::context& connection, std::string actorId)
@@ -64,10 +60,6 @@ class RequestContext {
     auto db(std::string_view alias) const { return connection_.db(alias).with_options({ .stop_token_ = stop }); }
 
     auto redis() const { return connection_.redis().with_options({ .stop_token_ = stop }); }
-
-    auto pool() const { return std::pmr::get_default_resource(); }
-
-    auto arena() { return &memory_; }
 
     auto client(std::string_view alias) const { return connection_.client(alias).with_options({ .stop_token_ = stop }); }
 
@@ -89,9 +81,9 @@ class RequestContext {
     template <typename Value, typename Load>
     ruvia::task<Value> authorization(std::string key, Load load) {
         if (authorizations_ == nullptr) {
-            co_return co_await load();
+            return load();
         }
-        co_return co_await authorizations_->get<Value>(std::move(key), std::move(load));
+        return authorizations_->get<Value>(std::move(key), std::move(load));
     }
 
     std::string userId;
@@ -99,7 +91,6 @@ class RequestContext {
 
   private:
     ruvia::context& connection_;
-    std::pmr::monotonic_buffer_resource memory_;
     AuthorizationCache* authorizations_ = nullptr;
 };
 

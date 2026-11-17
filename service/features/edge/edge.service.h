@@ -411,9 +411,7 @@ ruvia::task<void> storeNode(const Redis& redis, std::string_view nodeId, const N
 // Returns std::nullopt when the node hash does not exist.
 template <typename Redis>
 ruvia::task<std::optional<NodeSnapshot>> loadNode(const Redis& redis, std::string_view nodeId) {
-    const std::vector<std::string> replyArguments{ "HGETALL", service::message::edge::metadataKey(nodeId) };
-    const auto reply =
-        co_await redis.command(std::vector<std::string_view>(replyArguments.begin(), replyArguments.end()));
+    const auto reply = co_await redis.command("HGETALL", service::message::edge::metadataKey(nodeId));
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
         service::utils::redis::throwValue("load edge metadata", reply);
     }

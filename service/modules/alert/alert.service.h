@@ -7,7 +7,6 @@
 #include <db_query.h>
 #include <db_repository.h>
 #include <memory>
-#include <memory_resource>
 #include <model.h>
 #include <optional>
 #include <set>
@@ -235,16 +234,11 @@ class AlertService final {
         co_return firstJson(result);
     }
 
-    template <typename Context>
-    ruvia::task<std::string> listRecords(Context& c, const AlertListQuery& parameters) {
-        co_return co_await pageResult(c, parameters, recordFilter(c, parameters), recordListing(c), recordFields(), "triggered_at");
-    }
-
     // Records page plus its rows (membership and content of the live records
     // channel); each row is the record's text exactly as it appears in the page.
     template <typename Context>
     ruvia::task<AlertRecordPage> recordPage(Context& c, const AlertListQuery& parameters) {
-        AlertRecordPage page{ co_await listRecords(c, parameters), {} };
+        AlertRecordPage page{ co_await pageResult(c, parameters, recordFilter(parameters), recordListing(), recordFields(), "triggered_at"), {} };
         const auto parsedPage = ruvia::json_value::parse(page.json);
         if (!parsedPage.has_value()) {
             throw std::runtime_error("invalid alert record page");
@@ -275,7 +269,7 @@ class AlertService final {
         const auto devices = validIds(deviceIds);
         const auto visible = validIds(visibleIds);
         std::vector<AlertRecordRow> result;
-        auto filtered = recordFilter(c, parameters);
+        auto filtered = recordFilter(parameters);
         const auto id = ruvia::db_expr::column(Record::column_name<"id">(), "record").expression(filtered);
         std::optional<ruvia::db_expr> matches;
         if (!records.empty()) {
@@ -299,7 +293,7 @@ class AlertService final {
         filtered.and_where(ruvia::db_predicate(ruvia::db_expr(*matches).owned()));
         ruvia::db_query rows;
         auto rowsBuilder = c.db().template repository<service::alert::entities::OpenAlertRecordEntity>().query_builder("listed");
-        rowsBuilder.with("page_rows", filtered).with("listed", recordListing(c)).select({ { "value0", ruvia::db_expr(ruvia::db_expr::column("id").expression(rows)).cast(Type::text).expression(rows) }, { "value1", ruvia::db_expr(fieldJson(rows, recordFields())).cast(Type::text).expression(rows) } }).from_cte("listed");
+        rowsBuilder.with("page_rows", filtered).with("listed", recordListing()).select({ { "value0", ruvia::db_expr(ruvia::db_expr::column("id").expression(rows)).cast(Type::text).expression(rows) }, { "value1", ruvia::db_expr(fieldJson(rows, recordFields())).cast(Type::text).expression(rows) } }).from_cte("listed");
 
         for (const auto& row : co_await rowsBuilder.get_raw_many()) {
             result.push_back({ std::string(row[0].value().value_or(std::string_view{})), std::string(row[1].value().value_or(std::string_view{})) });
@@ -361,8 +355,7 @@ class AlertService final {
     }
 
   private:
-    template <typename Context>
-    static Query recordFilter(Context& c, const AlertListQuery& parameters) {
+    static Query recordFilter(const AlertListQuery& parameters) {
         using Record = service::alert::entities::OpenAlertRecordEntity;
         Query filtered;
         filtered.select(ruvia::db_selection::star("record")).from(Record::table_name(), "record");
@@ -374,8 +367,7 @@ class AlertService final {
     }
 
     // Rows of the `page_rows` CTE with the rule and device names they display.
-    template <typename Context>
-    static Query recordListing(Context& c) {
+    static Query recordListing() {
         using Record = service::alert::entities::OpenAlertRecordEntity;
         using Rule = service::alert::entities::AlertRuleEntity;
         Query listed;
@@ -423,7 +415,7 @@ class AlertService final {
     template <typename Rows>
     static std::string firstObject(const Rows& rows, std::string_view notFound) {
         if (rows.empty()) {
-            service::common::fail(17003, std::string(notFound), 404);
+            service::common::fail(17003, notFound, 404);
         }
         return std::string(rows.front()[0].value().value_or(std::string_view{}));
     }

@@ -6,7 +6,6 @@
 #include <db_executor.h>
 #include <db_query.h>
 #include <db_repository.h>
-#include <memory_resource>
 #include <optional>
 #include <set>
 #include <stdexcept>

@@ -275,8 +275,9 @@ execute(const Redis& redis, const std::vector<std::vector<std::string>>& command
         co_return std::vector<ruvia::redis_value>{};
     }
     auto pipeline = redis.pipeline();
+    std::vector<std::string_view> views;
     for (const auto& command : commands) {
-        std::vector<std::string_view> views(command.begin(), command.end());
+        views.assign(command.begin(), command.end());
         pipeline.command(views);
     }
     auto replies = co_await std::move(pipeline).exec();
@@ -473,25 +474,30 @@ inline ElementDefinition element(const std::vector<message::StreamField>& fields
 }
 
 template <typename Redis>
-ruvia::task<std::vector<std::string>> members(const Redis& redis, std::string key) {
-    const std::vector<std::string> arguments{ "SMEMBERS", std::move(key) };
+ruvia::task<std::vector<std::string>> members(const Redis& redis, std::string_view key) {
+    const std::array<std::string_view, 2> args{ "SMEMBERS", key };
     co_return sortedStrings(
-        stringArray(co_await redis.command(std::vector<std::string_view>(arguments.begin(), arguments.end())), "SMEMBERS runtime")
+        stringArray(co_await redis.command(args), "SMEMBERS runtime")
     );
 }
 
 template <typename Redis>
 ruvia::task<void> eraseSnapshot(const Redis& redis, std::string_view version) {
     const auto keysSet = prefix(version) + ":keys";
-    const std::vector<std::string> keysArguments{ "SMEMBERS", keysSet };
-    auto keys = stringArray(co_await redis.command(std::vector<std::string_view>(keysArguments.begin(), keysArguments.end())), "SMEMBERS runtime snapshot keys");
+    const std::array<std::string_view, 2> keysArgs{ "SMEMBERS", keysSet };
+    auto keys = stringArray(co_await redis.command(keysArgs), "SMEMBERS runtime snapshot keys");
     keys.push_back(keysSet);
     constexpr std::size_t batchSize = 128;
+    std::vector<std::string_view> args;
     for (std::size_t offset = 0; offset < keys.size(); offset += batchSize) {
-        std::vector<std::string> args{ "UNLINK" };
         const auto end = std::min(keys.size(), offset + batchSize);
-        args.insert(args.end(), keys.begin() + static_cast<std::ptrdiff_t>(offset), keys.begin() + static_cast<std::ptrdiff_t>(end));
-        (void)integerReply(co_await redis.command(std::vector<std::string_view>(args.begin(), args.end())), "UNLINK runtime snapshot keys");
+        args.clear();
+        args.reserve(1 + (end - offset));
+        args.push_back("UNLINK");
+        for (std::size_t index = offset; index < end; ++index) {
+            args.push_back(keys[index]);
+        }
+        (void)integerReply(co_await redis.command(args), "UNLINK runtime snapshot keys");
     }
 }
 
@@ -499,14 +505,15 @@ ruvia::task<void> eraseSnapshot(const Redis& redis, std::string_view version) {
 
 template <typename Redis>
 ruvia::task<void> eraseExpiredSnapshots(const Redis& redis, std::int64_t nowMilliseconds, std::string_view preserveVersion) {
-    const std::vector<std::string> expiredArguments{
+    const auto maxScore = std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds);
+    const std::array<std::string_view, 4> expiredArgs{
         "ZRANGEBYSCORE",
-        std::string(service::message::projection::kRuntimeVersionsKey),
+        service::message::projection::kRuntimeVersionsKey,
         "-inf",
-        std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds)
+        maxScore
     };
     const auto expired = detail::stringArray(
-        co_await redis.command(std::vector<std::string_view>(expiredArguments.begin(), expiredArguments.end())),
+        co_await redis.command(expiredArgs),
         "ZRANGEBYSCORE runtime versions"
     );
     for (const auto& candidate : expired) {
@@ -514,9 +521,9 @@ ruvia::task<void> eraseExpiredSnapshots(const Redis& redis, std::int64_t nowMill
             continue;
         }
         co_await detail::eraseSnapshot(redis, candidate);
-        const std::vector<std::string> removeArguments{ "ZREM", std::string(service::message::projection::kRuntimeVersionsKey), candidate };
+        const std::array<std::string_view, 3> removeArgs{ "ZREM", service::message::projection::kRuntimeVersionsKey, candidate };
         (void)detail::integerReply(
-            co_await redis.command(std::vector<std::string_view>(removeArguments.begin(), removeArguments.end())),
+            co_await redis.command(removeArgs),
             "ZREM runtime version"
         );
     }
@@ -527,14 +534,13 @@ ruvia::task<void> eraseExpiredSnapshots(const Redis& redis, std::int64_t nowMill
 template <typename Redis>
 ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
     const auto snapshotSignature = signature(snapshot);
-    const std::vector<std::string> activeReplyArguments{ "GET", std::string(service::message::projection::kRuntimeActiveVersionKey) };
-    const auto activeReply =
-        co_await redis.command(std::vector<std::string_view>(activeReplyArguments.begin(), activeReplyArguments.end()));
+    const std::array<std::string_view, 2> getActiveArgs{ "GET", service::message::projection::kRuntimeActiveVersionKey };
+    const auto activeReply = co_await redis.command(getActiveArgs);
     if (!activeReply.is_null()) {
         const auto active = detail::stringReply(activeReply, "GET active runtime");
-        const std::vector<std::string> signatureReplyArguments{ "HGET", metadataKey(active), "signature" };
-        const auto signatureReply =
-            co_await redis.command(std::vector<std::string_view>(signatureReplyArguments.begin(), signatureReplyArguments.end()));
+        const auto metaKey = metadataKey(active);
+        const std::array<std::string_view, 3> signatureArgs{ "HGET", metaKey, "signature" };
+        const auto signatureReply = co_await redis.command(signatureArgs);
         if (!signatureReply.is_null() &&
             detail::stringReply(signatureReply, "HGET runtime signature") ==
                 snapshotSignature) {
@@ -544,9 +550,10 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
 
     const auto version = service::utils::nextUuid(uuidState);
     const auto createdAt = message::utcNowMilliseconds();
-    const std::vector<std::string> versionArguments{ "ZADD", std::string(service::message::projection::kRuntimeVersionsKey), std::to_string(createdAt), version };
+    const auto createdAtText = std::to_string(createdAt);
+    const std::array<std::string_view, 4> versionArgs{ "ZADD", service::message::projection::kRuntimeVersionsKey, createdAtText, version };
     (void)detail::integerReply(
-        co_await redis.command(std::vector<std::string_view>(versionArguments.begin(), versionArguments.end())),
+        co_await redis.command(versionArgs),
         "ZADD runtime version"
     );
     const auto snapshotPrefix = prefix(version);
@@ -650,25 +657,23 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
     }
     co_await detail::flush(redis, commands);
 
-    const std::vector<std::string> previousReplyArguments{ "GET", std::string(service::message::projection::kRuntimeActiveVersionKey) };
-    const auto previousReply =
-        co_await redis.command(std::vector<std::string_view>(previousReplyArguments.begin(), previousReplyArguments.end()));
+    const auto previousReply = co_await redis.command(getActiveArgs);
     if (!previousReply.is_null()) {
         const auto previous = detail::stringReply(previousReply, "GET active runtime");
         if (!previous.empty() && previous != version) {
-            const std::vector<std::string> previousVersionArguments{ "ZADD", std::string(service::message::projection::kRuntimeVersionsKey), std::to_string(createdAt), previous };
+            const std::array<std::string_view, 4> previousVersionArgs{ "ZADD", service::message::projection::kRuntimeVersionsKey, createdAtText, previous };
             (void)detail::integerReply(
                 // The score is the time this version stopped being active, not its creation
                 // time. Refresh it on every switch so readers that captured the old pointer
                 // receive the complete grace window even after a long-lived generation.
-                co_await redis.command(std::vector<std::string_view>(previousVersionArguments.begin(), previousVersionArguments.end())),
+                co_await redis.command(previousVersionArgs),
                 "ZADD previous runtime version"
             );
         }
     }
-    const std::vector<std::string> activateArguments{ "SET", std::string(service::message::projection::kRuntimeActiveVersionKey), version };
+    const std::array<std::string_view, 3> activateArgs{ "SET", service::message::projection::kRuntimeActiveVersionKey, version };
     detail::requireOk(
-        co_await redis.command(std::vector<std::string_view>(activateArguments.begin(), activateArguments.end())),
+        co_await redis.command(activateArgs),
         "SET active runtime version"
     );
 
@@ -680,9 +685,8 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
 
 template <typename Redis>
 ruvia::task<std::string> activeVersion(const Redis& redis) {
-    const std::vector<std::string> versionReplyArguments{ "GET", std::string(service::message::projection::kRuntimeActiveVersionKey) };
-    const auto versionReply =
-        co_await redis.command(std::vector<std::string_view>(versionReplyArguments.begin(), versionReplyArguments.end()));
+    const std::array<std::string_view, 2> getActiveArgs{ "GET", service::message::projection::kRuntimeActiveVersionKey };
+    const auto versionReply = co_await redis.command(getActiveArgs);
     if (versionReply.is_null()) {
         throw std::runtime_error("runtime is not ready");
     }
@@ -812,8 +816,9 @@ inline std::string targetKey(std::string_view linkId, std::string_view targetId)
 
 template <typename Redis>
 ruvia::task<bool> isLinkOwner(const Redis& redis, std::string_view linkId, std::string_view expectedOwner) {
-    const std::vector<std::string> ownerArguments{ "GET", key(linkId) };
-    const auto owner = co_await redis.command(std::vector<std::string_view>(ownerArguments.begin(), ownerArguments.end()));
+    const auto ownerKey = key(linkId);
+    const std::array<std::string_view, 2> ownerArgs{ "GET", ownerKey };
+    const auto owner = co_await redis.command(ownerArgs);
     co_return owner.kind() == ruvia::redis_value::kind_type::string&& owner.string() == expectedOwner;
 }
 
@@ -995,8 +1000,8 @@ class CollectorCommandService final {
         }
         // 发送前的幂等认领锁：保留一天，避免同一命令被重复发送。
         const auto key = "iot:v2:command:sent:" + task.messageId;
-        const std::vector<std::string> claimedArguments{ "SET", key, "1", "NX", "EX", "86400" };
-        const auto claimed = co_await redis.command(std::vector<std::string_view>(claimedArguments.begin(), claimedArguments.end()));
+        const std::array<std::string_view, 6> claimedArgs{ "SET", key, "1", "NX", "EX", "86400" };
+        const auto claimed = co_await redis.command(claimedArgs);
         if (claimed.kind() == ruvia::redis_value::kind_type::null) {
             co_return TransmissionReservation::Duplicate;
         }
@@ -1484,14 +1489,15 @@ class CollectorStateService final {
   private:
     template <typename Redis>
     static ruvia::task<void> retainSnapshot(const Redis& redis, const std::string& key, std::string_view workerInstanceId, const std::vector<message::StreamField>& fields) {
-        std::vector<std::string> args{ std::to_string(message::collector::kConnectionTtlMilliseconds),
-                                       std::string(workerInstanceId) };
-        args.reserve(2 + fields.size() * 2);
+        const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
+        std::vector<std::string_view> views;
+        views.reserve(2 + fields.size() * 2);
+        views.push_back(ttl);
+        views.push_back(workerInstanceId);
         for (const auto& field : fields) {
-            args.push_back(field.name);
-            args.push_back(field.value);
+            views.push_back(field.name);
+            views.push_back(field.value);
         }
-        const std::vector<std::string_view> views(args.begin(), args.end());
         const std::string_view keys[]{ key };
         const auto reply = co_await redis.eval(CollectorWorkerRecord::retainScript, keys, views);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
@@ -1511,13 +1517,14 @@ class CollectorStateService final {
 
     template <typename Redis>
     static ruvia::task<void> storeSnapshot(const Redis& redis, const std::string& key, const std::vector<message::StreamField>& fields) {
-        std::vector<std::string> args{ std::to_string(message::collector::kConnectionTtlMilliseconds) };
-        args.reserve(1 + fields.size() * 2);
+        const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
+        std::vector<std::string_view> views;
+        views.reserve(1 + fields.size() * 2);
+        views.push_back(ttl);
         for (const auto& field : fields) {
-            args.push_back(field.name);
-            args.push_back(field.value);
+            views.push_back(field.name);
+            views.push_back(field.value);
         }
-        const std::vector<std::string_view> views(args.begin(), args.end());
         const std::string_view keys[]{ key };
         const auto reply = co_await redis.eval(CollectorWorkerRecord::storeScript, keys, views);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {

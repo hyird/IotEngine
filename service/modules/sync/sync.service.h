@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <db_executor.h>
@@ -15,7 +14,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -352,11 +350,10 @@ class SyncRuleService final {
         if (!requireCommand) {
             co_return;
         }
-        ruvia::db_query q;
         auto builder = c.db().template repository<Device>().query_builder();
-        builder.select({ { "remote_control", service::device::DeviceAccessService::remoteControlEnabled(q, Device::column<"protocol_params">().to_expr()) } })
-            .where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Device::column<"id">().to_expr(), Op::equal, ruvia::db_expr(ruvia::db_expr::value(targetDeviceId).expression(q)).cast(Type::uuid).expression(q)).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().to_expr()).expression(q)).owned()));
+        builder.select({ { "remote_control", service::device::DeviceAccessService::remoteControlEnabled(Device::column<"protocol_params">().to_expr()) } })
+            .where(ruvia::db_predicate(ruvia::db_expr::binary(Device::column<"id">().to_expr(), Op::equal, ruvia::db_expr::value(targetDeviceId).cast(Type::uuid)).owned()))
+            .and_where(ruvia::db_predicate(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().to_expr()).owned()));
         const auto rows = co_await builder.get_raw_many();
         const bool remoteControl = !rows.empty() && rows.front()[0].value().value_or(std::string_view{}) == "t";
         if (!service::device::DeviceAccessService::capabilities(decision.actor, decision.level, remoteControl).canCommand) {
@@ -436,8 +433,7 @@ class SyncRuleService final {
     template <typename Context>
     static ruvia::task<std::map<std::string, CatalogPoint, std::less<>>> pointCatalog(Context& c, std::string_view deviceId) {
         const auto key = service::message::telemetry::latestKey(deviceId);
-        const std::vector<std::string_view> command{ "HGETALL", key };
-        const auto reply = co_await c.redis().command(command);
+        const auto reply = co_await c.redis().command("HGETALL", key);
         std::map<std::string, CatalogPoint, std::less<>> result;
         if (reply.kind() != ruvia::redis_value::kind_type::array) {
             co_return result;
@@ -472,7 +468,8 @@ class SyncRuleService final {
             };
             CatalogPoint point;
             point.id = std::string(field);
-            point.name = text("name").empty() ? point.id : text("name");
+            auto name = text("name");
+            point.name = name.empty() ? point.id : std::move(name);
             point.dataType = text("dataType");
             point.unit = text("unit");
             point.writable = text("access") == "rw";
@@ -553,11 +550,8 @@ class SyncRuleService final {
             co_return names;
         }
         auto pipeline = c.redis().pipeline();
-        std::vector<std::string> keys;
-        keys.reserve(points.size());
         for (const auto& [deviceId, pointId] : points) {
-            keys.push_back(service::message::telemetry::latestKey(deviceId));
-            pipeline.command("HGET", keys.back(), pointId);
+            pipeline.command("HGET", service::message::telemetry::latestKey(deviceId), pointId);
         }
         const auto replies = co_await std::move(pipeline).exec();
         for (std::size_t index = 0; index < points.size(); ++index) {
@@ -576,7 +570,7 @@ class SyncRuleService final {
     // 规则可见范围：未删除，源与目标设备都在当前账号的数据范围内；可按名称关键字筛选。
     static void visibleRules(auto& builder, ruvia::db_query& q, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
         const auto rank = std::string_view(service::device::kAccessRankColumn);
-        service::device::DeviceAccessService::addScopedDevicesCtes(builder, q, actor);
+        service::device::DeviceAccessService::addScopedDevicesCtes(builder, actor);
         builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", ruvia::db_expr::binary(ruvia::db_expr::column(Device::column_name<"id">(), "sd").expression(q), Op::equal, Rule::column<"source_device_id">().with_alias("r").to_expr()).expression(q))
             .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", ruvia::db_expr::binary(ruvia::db_expr::column(Device::column_name<"id">(), "td").expression(q), Op::equal, Rule::column<"target_device_id">().with_alias("r").to_expr()).expression(q))
             .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().with_alias("r").to_expr()).expression(q)).owned()))
@@ -599,9 +593,7 @@ class SyncRuleService final {
     }
 
     static double number(std::string_view text) {
-        double value{};
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-        return error == std::errc{} && end == text.data() + text.size() ? value : 0.0;
+        return service::utils::decimal(text).value_or(0.0);
     }
 
     service::device::DeviceAccessService& accessService_;

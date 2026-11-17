@@ -29,12 +29,12 @@ class RoleService {
     }
 
     template <typename Context>
-    ruvia::task<RolePageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string> keyword, std::optional<std::string> status) {
+    ruvia::task<RolePageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> keyword, std::optional<std::string_view> status) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
         auto where = entities::RoleEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
-            const auto pattern = "%" + *keyword + "%";
+            const auto pattern = "%" + std::string(*keyword) + "%";
             where = std::move(where) && (entities::RoleEntity::column<"name">().ilike(pattern) || entities::RoleEntity::column<"code">().ilike(pattern));
         }
         if (status && (*status == "enabled" || *status == "disabled")) {
@@ -89,13 +89,13 @@ class RoleService {
 
     template <typename Context>
     ruvia::task<void> create(Context& c, const CreateRoleBody& body) {
-        const std::string code(body.get<"code">().view());
+        const auto code = body.get<"code">().view();
         co_await ensureCodeAvailable(c, code, std::nullopt);
-        const std::string name(body.get<"name">().view());
-        const std::string description =
-            body.get<"description">() ? std::string(body.get<"description">()->view()) : "";
-        const std::string status =
-            body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";
+        const auto name = body.get<"name">().view();
+        const auto description =
+            body.get<"description">() ? body.get<"description">()->view() : std::string_view{};
+        const auto status =
+            body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
         const std::string permissions = permissionsJson(body.get<"permissions">());
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         entities::RoleEntity role;
@@ -125,7 +125,7 @@ class RoleService {
             service::common::fail(13003, "内置超级管理员角色不能修改", 400);
         }
         if (body.get<"code">()) {
-            co_await ensureCodeAvailable(c, std::string(body.get<"code">()->view()), std::string(id));
+            co_await ensureCodeAvailable(c, body.get<"code">()->view(), id);
         }
 
         ruvia::db_query query;
@@ -227,7 +227,7 @@ class RoleService {
     }
 
     template <typename Context>
-    ruvia::task<void> ensureCodeAvailable(Context& c, const std::string& code, std::optional<std::string> excludedId) {
+    ruvia::task<void> ensureCodeAvailable(Context& c, std::string_view code, std::optional<std::string_view> excludedId) {
         ruvia::db_find_options options;
         options.where_ = entities::RoleEntity::column<"code">() == code;
         if (excludedId) {

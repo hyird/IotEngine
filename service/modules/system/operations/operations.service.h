@@ -30,8 +30,7 @@ class OperationsService final {
         try {
             const auto queryRows = co_await context.db().query("SELECT 1");
             databaseReady = !queryRows.empty();
-            const std::vector<std::string_view> command{ "PING" };
-            const auto reply = co_await context.redis().command(command);
+            const auto reply = co_await context.redis().command("PING");
             redisReady = reply.kind() == ruvia::redis_value::kind_type::string &&
                 reply.string() == "PONG";
         } catch (...) {

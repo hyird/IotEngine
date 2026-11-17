@@ -137,7 +137,7 @@ class GatewayService final {
 
     static ruvia::task<bool> renewSession(ruvia::context& c, const ConnectionIdentity& identity) {
         const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        co_return co_await session_state::refresh(
+        return session_state::refresh(
             c.redis(),
             worker.channels,
             identity.nodeId,
@@ -764,7 +764,7 @@ class GatewayService final {
 
     template <typename Transaction>
     static ruvia::task<bool> claimFirmwareCleanup(Transaction& transaction) {
-        co_return co_await transaction.try_advisory_lock(
+        return transaction.try_advisory_lock(
             service::message::lock::kFirmwareStorageClass,
             service::message::lock::kFirmwareStorageObject
         );

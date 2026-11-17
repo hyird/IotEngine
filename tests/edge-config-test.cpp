@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <memory_resource>
 #include <stdexcept>
 #include <string>
 #include <string_view>

@@ -46,7 +46,7 @@ inline Page page(const ruvia::context_request& request) {
     return result;
 }
 
-[[noreturn]] inline void fail(std::int64_t code, std::string message, std::uint16_t status) {
+[[noreturn]] inline void fail(std::int64_t code, std::string_view message, std::uint16_t status) {
     const auto codeText = std::to_string(code);
     throw ruvia::http_error(ruvia::http_error_info_options{
         .status_ = ruvia::http_status_code::try_from_value(status).value_or(ruvia::http_status::internal_server_error),
@@ -78,8 +78,14 @@ inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
     return status >= 500 ? kServerErrorCode : kBadRequestErrorCode;
 }
 
-template <typename Response, typename Context, typename Data>
-Response ok(Context&, Data&& data) {
+inline constexpr ruvia::http_header_view kJsonHeaders[]{ { "Content-Type", "application/json" } };
+
+inline ruvia::http_response jsonBody(ruvia::context& context, std::string payload) {
+    return context.body(std::move(payload), { .headers_ = kJsonHeaders });
+}
+
+template <typename Response, typename Data>
+Response ok(Data&& data) {
     Response response;
     response.template set<"code">(0)
         .template set<"message">("ok")
@@ -87,13 +93,13 @@ Response ok(Context&, Data&& data) {
     return response;
 }
 
-inline OperationResponse operation(ruvia::context&, std::string_view message) {
+inline OperationResponse operation(std::string_view message) {
     OperationResponse response;
     response.set<"code">(0).set<"message">(message);
     return response;
 }
 
-inline ErrorResponse error(ruvia::context&, std::int64_t code, std::string_view message) {
+inline ErrorResponse error(std::int64_t code, std::string_view message) {
     ErrorResponse response;
     response.set<"code">(code).set<"message">(message);
     return response;
@@ -101,7 +107,7 @@ inline ErrorResponse error(ruvia::context&, std::int64_t code, std::string_view 
 
 inline void requireUuid(std::int64_t code, std::string_view value, std::string_view message) {
     if (!service::common::isUuid(value)) {
-        service::common::fail(code, std::string(message), 400);
+        service::common::fail(code, message, 400);
     }
 }
 

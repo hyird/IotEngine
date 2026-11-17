@@ -1,13 +1,13 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
 
-#include <model.h>
-
 #include "service/common/http.h"
+#include "service/common/message.h"
 #include "service/utils/text.h"
 
 namespace service::gb28181 {
@@ -38,79 +38,15 @@ RUVIA_MODEL(GbPtzBody, RUVIA_OPTIONAL_FIELD(speed, ruvia::int64, RUVIA_NULLABLE,
 
 RUVIA_MODEL(GbPositionBody, RUVIA_REQUIRED_FIELD(pan, ruvia::double_value, RUVIA_MIN(0, "pan 必须在 0 - 360 之间"), RUVIA_MAX(360, "pan 必须在 0 - 360 之间"), RUVIA_CUSTOM(isGbFiniteNumber, "pan 必须是有限数字")), RUVIA_REQUIRED_FIELD(tilt, ruvia::double_value, RUVIA_MIN(-30, "tilt 必须在 -30 - 90 之间"), RUVIA_MAX(90, "tilt 必须在 -30 - 90 之间"), RUVIA_CUSTOM(isGbFiniteNumber, "tilt 必须是有限数字")), RUVIA_REQUIRED_FIELD(zoom, ruvia::double_value, RUVIA_MIN(1, "zoom 必须在 1 - 1000 之间"), RUVIA_MAX(1000, "zoom 必须在 1 - 1000 之间"), RUVIA_CUSTOM(isGbFiniteNumber, "zoom 必须是有限数字")));
 
-RUVIA_MODEL(GbMediaPortsDto, RUVIA_OPTIONAL_FIELD(http, ruvia::int64), RUVIA_OPTIONAL_FIELD(https, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtsp, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtsps, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtmp, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtmps, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtc, ruvia::int64), RUVIA_OPTIONAL_FIELD(srt, ruvia::int64));
-
-RUVIA_MODEL(
-    GbMediaCapabilitiesDto,
-    RUVIA_OPTIONAL_FIELD(faac, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(ffmpeg, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(hls, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(mp4, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("rtp_proxy", rtpProxy, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(srt, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(sctp, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("web_rtc", webRtc, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(x264, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("video_stack", videoStack, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(tls, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(recording, ruvia::bool_value)
-);
-
-RUVIA_MODEL(GbHealthDto, RUVIA_OPTIONAL_FIELD(status, ruvia::string), RUVIA_OPTIONAL_FIELD(service, ruvia::string), RUVIA_OPTIONAL_FIELD(enabled, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(started, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(error, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("media_ports", mediaPorts, GbMediaPortsDto), RUVIA_OPTIONAL_FIELD_NAME("media_capabilities", mediaCapabilities, GbMediaCapabilitiesDto));
-
-RUVIA_MODEL(
-    GbChannelDto,
-    RUVIA_OPTIONAL_FIELD(id, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(name, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("reported_name", reportedName, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("custom_name", customName, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(manufacturer, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(online, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("ptz_type", ptzType, ruvia::int64),
-    RUVIA_OPTIONAL_FIELD_NAME("ptz_capable", ptzCapable, ruvia::bool_value)
-);
-
-RUVIA_MODEL(
-    GbDeviceDto,
-    RUVIA_OPTIONAL_FIELD(id, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(name, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("reported_name", reportedName, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("custom_name", customName, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(manufacturer, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("remote_address", remoteAddress, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("remote_ip", remoteIp, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("remote_port", remotePort, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("registration_source", registrationSource, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("last_seen_at", lastSeenAt, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(online, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD(channels, ruvia::boxed_array<GbChannelDto>)
-);
-
-RUVIA_MODEL(GbDeviceListDto, RUVIA_OPTIONAL_FIELD(items, ruvia::boxed_array<GbDeviceDto>));
-
-RUVIA_MODEL(GbPlayUrlsDto, RUVIA_OPTIONAL_FIELD_NAME("http_flv", httpFlv, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("ws_flv", wsFlv, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("http_ts", httpTs, ruvia::string), RUVIA_OPTIONAL_FIELD(hls, ruvia::string), RUVIA_OPTIONAL_FIELD(webrtc, ruvia::string), RUVIA_OPTIONAL_FIELD(rtsp, ruvia::string), RUVIA_OPTIONAL_FIELD(rtmp, ruvia::string));
-
-RUVIA_MODEL(
-    GbPreviewStartDto,
-    RUVIA_OPTIONAL_FIELD(sent, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(ssrc, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("rtp_port", rtpPort, ruvia::int64),
-    RUVIA_OPTIONAL_FIELD_NAME("lease_timeout_seconds", leaseTimeoutSeconds, ruvia::int64),
-    RUVIA_OPTIONAL_FIELD_NAME("play_urls", playUrls, GbPlayUrlsDto)
-);
-
-RUVIA_MODEL(
-    GbPreviewStopDto,
-    RUVIA_OPTIONAL_FIELD(stopped, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string),
-    RUVIA_OPTIONAL_FIELD_NAME("bye_sent", byeSent, ruvia::bool_value),
-    RUVIA_OPTIONAL_FIELD_NAME("rtp_server_closed", rtpServerClosed, ruvia::bool_value)
-);
+using GbMediaPortsDto = service::message::gb28181::MediaPorts;
+using GbMediaCapabilitiesDto = service::message::gb28181::MediaCapabilities;
+using GbHealthDto = service::message::gb28181::Health;
+using GbChannelDto = service::message::gb28181::Channel;
+using GbDeviceDto = service::message::gb28181::Device;
+using GbDeviceListDto = service::message::gb28181::DeviceList;
+using GbPlayUrlsDto = service::message::gb28181::PlayUrls;
+using GbPreviewStartDto = service::message::gb28181::PreviewStart;
+using GbPreviewStopDto = service::message::gb28181::PreviewStop;
 
 RUVIA_MODEL(GbActionDto, RUVIA_OPTIONAL_FIELD(registered, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(sent, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(speed, ruvia::int64), RUVIA_OPTIONAL_FIELD(pan, ruvia::double_value), RUVIA_OPTIONAL_FIELD(tilt, ruvia::double_value), RUVIA_OPTIONAL_FIELD(zoom, ruvia::double_value), RUVIA_OPTIONAL_FIELD(recording, ruvia::bool_value));
 

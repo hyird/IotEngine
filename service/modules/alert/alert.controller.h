@@ -35,27 +35,21 @@ class AlertController final {
     RUVIA_ROUTES_END
 
   private:
-    static std::string id(ruvia::context& c) { return std::string(c.req().validated<AlertIdParams>().get<"id">().view()); }
+    static std::string_view id(ruvia::context& c) { return c.req().validated<AlertIdParams>().get<"id">().view(); }
 
     ruvia::task<ruvia::http_response> rules(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto payload = service::middleware::dataJson(co_await AlertService::instance().listRules(request, c.req().validated<AlertListQuery>()));
-        const ruvia::http_header_view responseHeaders44[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders44 });
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listRules(request, c.req().validated<AlertListQuery>())));
     }
 
     ruvia::task<ruvia::http_response> templates(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto payload = service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, c.req().validated<AlertListQuery>()));
-        const ruvia::http_header_view responseHeaders50[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders50 });
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, c.req().validated<AlertListQuery>())));
     }
 
     ruvia::task<ruvia::http_response> templateDetail(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto payload = service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, id(c)));
-        const ruvia::http_header_view responseHeaders56[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders56 });
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, id(c))));
     }
 
     ruvia::task<void> alertEvents(ruvia::context& c) {
@@ -93,13 +87,13 @@ class AlertController final {
                                                                                              : deviceIds;
                 target.insert(target.end(), ids->begin(), ids->end());
             }
-            const auto rows = co_await AlertService::instance().recordRows(request, c.req().validated<AlertListQuery>(), recordIds, ruleIds, deviceIds, records->visible);
+            auto rows = co_await AlertService::instance().recordRows(request, c.req().validated<AlertListQuery>(), recordIds, ruleIds, deviceIds, records->visible);
             service::message::live::ChangeSet::Ids requested(recordIds.begin(), recordIds.end());
             std::vector<service::middleware::LiveCollection::Row> changed;
             changed.reserve(rows.size());
-            for (const auto& row : rows) {
+            for (auto& row : rows) {
                 requested.insert(row.id);
-                changed.push_back({ row.id, row.json });
+                changed.push_back({ std::move(row.id), std::move(row.json) });
             }
             auto answer = records->collection.answer(requested, changed);
             if (answer.outcome == service::middleware::LiveCollection::Outcome::Snapshot) {
@@ -126,62 +120,60 @@ class AlertController final {
     ruvia::task<ruvia::http_response> createRule(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().createRule(request, c.req().validated<RuleInput>());
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> updateRule(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().updateRule(request, id(c), c.req().validated<RuleInput>());
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> removeRule(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().removeRule(request, id(c));
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> batchRemoveRules(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().batchRemoveRules(request, uniqueAlertIds(c.req().validated<AlertBatchBody>().get<"ids">()));
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> applyTemplate(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto payload = service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, c.req().validated<ApplyTemplateInput>()));
-        const ruvia::http_header_view responseHeaders151[]{ { "Content-Type", "application/json" } };
-        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders151 });
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, c.req().validated<ApplyTemplateInput>())));
     }
 
     ruvia::task<ruvia::http_response> createTemplate(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().createTemplate(request, c.req().validated<TemplateInput>());
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> updateTemplate(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().updateTemplate(request, id(c), c.req().validated<TemplateInput>());
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> removeTemplate(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().removeTemplate(request, id(c));
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> acknowledge(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().acknowledge(request, id(c));
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> batchAcknowledge(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await AlertService::instance().batchAcknowledge(request, uniqueAlertIds(c.req().validated<AlertBatchBody>().get<"ids">()));
-        co_return c.json(service::common::operation(c, "操作成功"));
+        co_return c.json(service::common::operation("操作成功"));
     }
 };
 } // namespace service::alert

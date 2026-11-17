@@ -1,12 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <memory_resource>
-#include <string>
-#include <string_view>
-
 #include <db_entity.h>
 #include <model.h>
+#include <string>
+#include <string_view>
 
 #include "service/common/message.h"
 

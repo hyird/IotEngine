@@ -1,17 +1,16 @@
 #pragma once
 
 #include <algorithm>
-#include <charconv>
+#include <model.h>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
-#include <model.h>
-
 #include "service/common/http.h"
 #include "service/common/uuid.h"
 #include "service/utils/json.h"
+#include "service/utils/number.h"
 #include "service/utils/text.h"
 
 namespace service::alert {
@@ -85,9 +84,8 @@ inline std::optional<std::int64_t> integerValue(const ruvia::json_value& object,
     if (!text || text->empty()) {
         return std::nullopt;
     }
-    std::int64_t result{};
-    const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), result);
-    if (error != std::errc{} || end != text->data() + text->size()) {
+    const auto result = service::utils::parseInt64(*text);
+    if (!result) {
         service::common::fail(17002, "告警条件值必须是整数", 400);
     }
     return result;

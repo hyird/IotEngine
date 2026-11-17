@@ -175,20 +175,17 @@ inline std::vector<std::string> jsonFieldSegments(std::string_view path) {
 }
 
 inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root, std::string_view path) {
-    auto selected = root.view();
+    std::optional<ruvia::json_value> step;
+    const ruvia::json_value* current = &root;
     for (const auto& key : jsonFieldSegments(path)) {
-        const auto parsed = ruvia::json_value::parse(selected);
-        if (!parsed.has_value()) {
-            return std::nullopt;
-        }
-        const auto& current = parsed.value();
-        if (current.is_object()) {
-            const auto member = current.get<ruvia::json_value>(key).value();
+        if (current->is_object()) {
+            auto member = current->get<ruvia::json_value>(key).value();
             if (!member) {
                 return std::nullopt;
             }
-            selected = member->view();
-        } else if (current.is_array()) {
+            step.emplace(std::move(*member));
+            current = &*step;
+        } else if (current->is_array()) {
             std::size_t index = 0;
             const auto number = std::from_chars(key.data(), key.data() + key.size(), index);
             if (key.empty() || (key.size() > 1 && key.front() == '0') || number.ec != std::errc{} || number.ptr != key.data() + key.size()) {
@@ -196,7 +193,7 @@ inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root,
             }
             std::optional<std::string_view> element;
             std::size_t position = 0;
-            (void)current.for_each_element([&](const ruvia::json_value& item) {
+            (void)current->for_each_element([&](const ruvia::json_value& item) {
                 if (position++ == index) {
                     element = item.view();
                     return false;
@@ -206,18 +203,27 @@ inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root,
             if (!element) {
                 return std::nullopt;
             }
-            selected = *element;
+            auto parsed = ruvia::json_value::parse(*element);
+            if (!parsed.has_value()) {
+                return std::nullopt;
+            }
+            step.emplace(std::move(parsed).take_value());
+            current = &*step;
         } else {
             return std::nullopt;
         }
     }
     // 当前公开 parse_json 不接受动态 token；移动赋值会复制借用内容并拥有存储。
     // 子 token 必须独立拥有内容，不能借用调用方 root 的存储。
-    auto result = ruvia::json_value::parse(selected);
+    ruvia::json_value owned;
+    if (step) {
+        owned = std::move(*step);
+        return owned;
+    }
+    auto result = ruvia::json_value::parse(root.view());
     if (!result.has_value()) {
         return std::nullopt;
     }
-    ruvia::json_value owned;
     owned = std::move(result).take_value();
     return owned;
 }
