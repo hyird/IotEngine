@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/web/error.h>
+#include <http_error.h>
 
 #include "service/common/http.h"
 #include "service/common/timestamp.h"
@@ -34,7 +34,7 @@ std::string receiptStreamFor(std::string_view ownerToken) {
 
 } // namespace
 
-void GbProjectionRuntime::start(ruvia::web_worker_handle worker) {
+void GbProjectionRuntime::start(ruvia::web_worker_ref worker) {
     if (stopped_.valid()) {
         throw std::logic_error("GB28181 projection runtime is already started");
     }
@@ -136,7 +136,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
     );
 }
 
-ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& context, const ruvia::redis_handle& redis, std::string_view stream, const service::message::StreamMessage& message) {
+ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& context, const ruvia::redis_executor& redis, std::string_view stream, const service::message::StreamMessage& message) {
     const auto group = control_protocol::stream::kProjectionGroup;
     const auto projectionId = message.get("projection_id");
     const auto ownerToken = message.get("owner_token");
@@ -212,10 +212,10 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     co_await GbControlService::markProjectionDoneAndAcknowledge(redis, identity_.channels, stream, group, message.id, projectionId, receiptStream, applied);
 }
 
-CollectorRuntime::CollectorRuntime(ruvia::event_loop loop, ruvia::redis_handle redis, Config config, common::WorkerIdentity identity)
+CollectorRuntime::CollectorRuntime(ruvia::event_loop loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity)
     : identity_(std::move(identity)), config_(std::move(config)),
       loop_(std::move(loop)),
-      worker_(loop_.handle()),
+      worker_(loop_.worker()),
       redis_(std::move(redis)),
       index_(identity_.index),
       scope_(worker_),
@@ -261,7 +261,7 @@ CollectorRuntime::~CollectorRuntime() {
 }
 
 void CollectorRuntime::requireCurrentLoop() const {
-    if (!loop_.valid() || !worker_.valid() || !loop_.is_current()) {
+    if (!loop_.valid() || !worker_.valid() || !worker_.is_current()) {
         throw std::logic_error(
             "GB28181 CollectorRuntime operation must run on its owning loop"
         );
@@ -502,7 +502,7 @@ ruvia::task<bool> CollectorRuntime::waitForProjection(ruvia::stop_token stop, st
         (void)shared->complete(success);
     },
                    after);
-    auto result = co_await receiver.wait_for(std::chrono::seconds(30), stop);
+    auto result = co_await receiver.wait({ .timeout_ = std::chrono::seconds(30), .stop_token_ = stop });
     co_return result.has_value() && std::move(result).take_value();
 }
 
@@ -893,7 +893,7 @@ ruvia::task<void> CollectorRuntime::renewOwnerLease(std::string key, std::string
 }
 
 void CollectorRuntime::armOwnerLeaseTimer(std::string key) {
-    if (!loop_.valid() || !loop_.is_current()) {
+    if (!loop_.valid() || !worker_.is_current()) {
         return;
     }
     const auto found = ownerLeases_.find(key);
@@ -925,7 +925,7 @@ void CollectorRuntime::armOwnerLeaseTimer(std::string key) {
 }
 
 void CollectorRuntime::expireOwnerLease(std::string key, std::string token) {
-    if (!loop_.valid() || !loop_.is_current()) {
+    if (!loop_.valid() || !worker_.is_current()) {
         return;
     }
     const auto found = ownerLeases_.find(key);
@@ -1211,13 +1211,13 @@ CollectorRuntime::execute(std::string operation, std::string payload, ruvia::sto
         throw std::runtime_error("GB28181 SIP actor is unavailable");
     }
 
-    std::pmr::monotonic_buffer_resource resource;
-    auto request = ruvia::from_json<service::message::gb28181::ControlRequest>(
-        payload.empty() ? std::string_view{ "{}" } : payload,
-        { .resource_ = &resource }
+    auto request = ruvia::parse_json<service::message::gb28181::ControlRequest>(
+        payload.empty() ? std::string_view{ "{}" } : payload
     );
-
-    const auto& input = request;
+    if (!request.has_value()) {
+        throw std::invalid_argument("GB28181 RPC request body is invalid");
+    }
+    const auto& input = request.value();
 
     if (operation == control_protocol::kCatalogOperation) {
         const auto id = control_protocol::requiredText(input.get<"deviceId">(), "设备编号不能为空");

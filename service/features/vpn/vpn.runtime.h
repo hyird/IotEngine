@@ -1,20 +1,19 @@
 #pragma once
 
 #include <array>
+#include <channel.h>
 #include <chrono>
 #include <exception>
 #include <future>
 #include <iostream>
 #include <optional>
+#include <redis_executor.h>
+#include <stop_token.h>
 #include <string_view>
-
-#include <ruvia/core/channel.h>
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/redis/redis_handle.h>
-#include <ruvia/web/web_worker.h>
+#include <task.h>
+#include <task_scope.h>
+#include <web_worker.h>
+#include <worker_timer.h>
 
 #include "service/features/vpn/vpn.service.h"
 #include "service/utils/worker_task.h"
@@ -32,7 +31,7 @@ class VpnHubRuntime final {
 
     ~VpnHubRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (stopped_.valid()) {
             return;
         }
@@ -67,7 +66,7 @@ class VpnHubRuntime final {
 
     ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
         ruvia::task_scope reads(context.worker());
-        const ruvia::stop_group readStop(stop, reads.token());
+        const ruvia::stop_group readStop{ stop, reads.token() };
         auto subscription = context.redis().with_options({ .stop_token_ = readStop.token() }).subscription();
         const auto channel = service_.scheduleChannel();
         const std::array<std::string_view, 1> channels{ channel };
@@ -96,10 +95,10 @@ class VpnHubRuntime final {
             while (!stop.stop_requested()) {
                 co_await service_.executeDue(context, stop);
                 const auto deadline = co_await service_.nextDeadline(context);
-                const auto wake = deadline ? co_await receiver.receive_for(*deadline, stop)
-                                           : co_await receiver.receive(stop);
-                if (wake.status() != ruvia::worker_wait_status::value &&
-                    wake.status() != ruvia::worker_wait_status::timed_out) {
+                const auto wake = deadline ? co_await receiver.receive({ .timeout_ = *deadline, .stop_token_ = stop })
+                                           : co_await receiver.receive({ .stop_token_ = stop });
+                if (wake.status() != ruvia::wait_status::value &&
+                    wake.status() != ruvia::wait_status::timed_out) {
                     break;
                 }
             }

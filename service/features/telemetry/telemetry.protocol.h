@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/common/message.h"
 #include "service/utils/json.h"
@@ -32,7 +32,11 @@ inline bool isSl651EmptyReport(const message::ParsedDeviceMessage& input) {
     if (input.protocol != "SL651") {
         return false;
     }
-    const auto root = ruvia::json_value::parse(input.valuesJson);
+    const auto parsedRoot = ruvia::json_value::parse(input.valuesJson);
+    if (!parsedRoot.has_value()) {
+        throw std::runtime_error("Invalid telemetry object");
+    }
+    const auto& root = parsedRoot.value();
     std::optional<bool> empty;
     if (!root.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
             if (name != "values") {
@@ -59,7 +63,11 @@ inline bool isSl651EmptyReport(const message::ParsedDeviceMessage& input) {
 // 将采集结果规范化为统一的历史值结构，保留采集端创建的轮次身份。
 // 整个文档只解析一次：根、values 与每个点都在同一次遍历中借用根文档的切片。
 inline void normalize(message::ParsedDeviceMessage& input) {
-    const auto root = ruvia::json_value::parse(input.valuesJson);
+    const auto parsedRoot = ruvia::json_value::parse(input.valuesJson);
+    if (!parsedRoot.has_value()) {
+        throw std::runtime_error("Telemetry must be a JSON object");
+    }
+    const auto& root = parsedRoot.value();
     if (!root.is_object()) {
         throw std::runtime_error("Telemetry must be a JSON object");
     }

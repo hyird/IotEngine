@@ -9,9 +9,9 @@
 #include <string>
 #include <thread>
 
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/dotenv.h>
-#include <ruvia/web/redis/redis.h>
+#include <db_executor.h>
+#include <env.h>
+#include <redis_executor.h>
 
 namespace service::config {
 
@@ -42,7 +42,7 @@ struct ProcessConfig final {
         config.database.port_ = env.get<std::uint16_t>("DB_PORT").value_or(5432);
         config.database.acquire_timeout_ = std::chrono::seconds(2);
         config.database.connect_timeout_ = std::chrono::seconds(5);
-        config.database.query_timeout_ = std::chrono::seconds(30);
+        config.database.command_timeout_ = std::chrono::seconds(30);
         // 保留逐语句超时，不为大型事务和历史迁移新增整段截止时间。
         config.database.transaction_timeout_ = std::nullopt;
         config.redis.tls_.mode_ = ruvia::client_tls_mode::disabled;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <controller.h>
 #include <functional>
 #include <memory>
 #include <memory_resource>
@@ -11,8 +12,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <ruvia/web/controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -254,8 +253,8 @@ class DeviceController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await historySnapshot(c, request);
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders257[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders257 });
     }
 
     ruvia::task<std::string> historySnapshot(ruvia::context& c, service::middleware::RequestContext& request) {

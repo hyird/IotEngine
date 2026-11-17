@@ -7,22 +7,21 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <db_executor.h>
+#include <db_query.h>
+#include <db_repository.h>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
-
-#include <ruvia/core/task.h>
-#include <ruvia/web/db/db_handle.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/db/db_repository.h>
-#include <ruvia/web/redis/redis_handle.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
@@ -46,9 +45,9 @@ template <typename Context>
 ruvia::task<ruvia::db_transaction> lockAcquisition(Context& context) {
     auto transaction = co_await context.db("acquisition-fence").begin_transaction();
     ruvia::db_query q, singleton;
-    singleton.values({ singleton.value(1) });
+    singleton.values({ ruvia::db_expr::value(1) });
     auto lock = transaction.template repository<persistence::AcquisitionEpochEntity>().query_builder();
-    lock.with("singleton", singleton).from_cte("singleton").select({ { "locked", q.call("pg_advisory_xact_lock_shared", { q.cast(q.value(service::message::lock::kAcquisitionConfiguration), ruvia::db_data_type::big_int) }) } });
+    lock.with("singleton", singleton).from_cte("singleton").select({ { "locked", ruvia::db_expr::call("pg_advisory_xact_lock_shared", { (ruvia::db_expr::value(service::message::lock::kAcquisitionConfiguration)).cast(ruvia::db_data_type::big_int) }) } });
     (void)co_await lock.get_raw_many();
     co_return transaction;
 }
@@ -186,7 +185,7 @@ inline void joinDeviceModels(auto& target, ruvia::db_query& query) {
     using Device = persistence::DeviceEntity;
     using Link = persistence::LinkEntity;
     using Model = persistence::DeviceModelEntity;
-    target.template join<Link>(ruvia::db_join_type::inner, "l", query.binary(Link::column<"id">().expression(query, "l"), Op::equal, Device::column<"link_id">().expression(query, "d"))).template join<Model>(ruvia::db_join_type::inner, "p", query.binary(Model::column<"device_id">().expression(query, "p"), Op::equal, Device::column<"id">().expression(query, "d"))).and_where(query.unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().expression(query, "d")));
+    target.template join<Link>(ruvia::db_join_type::inner, "l", ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"id">("l").to_expr(), Op::equal, Device::column<"link_id">("d").to_expr())).owned())).template join<Model>(ruvia::db_join_type::inner, "p", ruvia::db_predicate((ruvia::db_expr::binary(Model::column<"device_id">("p").to_expr(), Op::equal, Device::column<"id">("d").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">("d").to_expr())).owned()));
 }
 
 } // namespace detail
@@ -201,23 +200,23 @@ auto deviceModelsQuery(Database&& database) {
     using Model = persistence::DeviceModelEntity;
 
     ruvia::db_query deviceQuery;
-    const auto parameters = Device::column<"protocol_params">().expression(deviceQuery, "d");
-    const auto config = Model::column<"config">().expression(deviceQuery, "p");
-    const auto jsonText = [&](ruvia::db_expression object, std::string_view key) {
-        return deviceQuery.binary(object, Op::json_get_text, deviceQuery.value(key));
+    const auto parameters = Device::column<"protocol_params">("d").to_expr();
+    const auto config = Model::column<"config">("p").to_expr();
+    const auto jsonText = [&](ruvia::db_expr object, std::string_view key) {
+        return ruvia::db_expr::binary(object, Op::json_get_text, ruvia::db_expr::value(key));
     };
-    const auto defaultText = [&](ruvia::db_expression object, std::string_view key, std::string_view fallback) {
-        return deviceQuery.coalesce({ jsonText(object, key), deviceQuery.value(fallback) });
+    const auto defaultText = [&](ruvia::db_expr object, std::string_view key, std::string_view fallback) {
+        return ruvia::db_expr::coalesce({ jsonText(object, key), ruvia::db_expr::value(fallback) });
     };
-    const auto heartbeat = deviceQuery.binary(parameters, Op::json_get, deviceQuery.value("heartbeat"));
-    const auto registration = deviceQuery.binary(parameters, Op::json_get, deviceQuery.value("registration"));
-    const auto connection = deviceQuery.binary(config, Op::json_get, deviceQuery.value("connection"));
-    const auto packet = deviceQuery.binary(config, Op::json_get, deviceQuery.value("packet"));
+    const auto heartbeat = ruvia::db_expr::binary(parameters, Op::json_get, ruvia::db_expr::value("heartbeat"));
+    const auto registration = ruvia::db_expr::binary(parameters, Op::json_get, ruvia::db_expr::value("registration"));
+    const auto connection = ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr::value("connection"));
+    const auto packet = ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr::value("packet"));
     auto deviceQueryBuilder = database.template repository<Device>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", deviceQuery.cast(Device::column<"id">().expression(deviceQuery, "d"), Type::text) }, { "value1", jsonText(parameters, "device_code") }, { "name", Device::column<"name">().expression(deviceQuery, "d") }, { "link_id", deviceQuery.cast(Device::column<"link_id">().expression(deviceQuery, "d"), Type::text) }, { "endpoint", jsonText(Link::column<"endpoint">().expression(deviceQuery, "l"), "mode") }, { "value5", defaultText(parameters, "target_id", "") }, { "protocol", Model::column<"protocol">().expression(deviceQuery, "p") }, { "value7", defaultText(parameters, "timezone", service::message::device::kDefaultTimezone) }, { "value8", deviceQuery.coalesce({ deviceQuery.null_if(jsonText(parameters, "online_timeout"), deviceQuery.value("")), deviceQuery.value("300") }) }, { "value9", defaultText(heartbeat, "mode", "OFF") }, { "value10", defaultText(heartbeat, "content", "") }, { "value11", defaultText(registration, "mode", "OFF") }, { "value12", defaultText(registration, "content", "") }, { "value13", defaultText(parameters, "modbus_mode", "TCP") }, { "value14", deviceQuery.coalesce({ deviceQuery.null_if(jsonText(parameters, "slave_id"), deviceQuery.value("")), deviceQuery.value("1") }) }, { "value15", defaultText(connection, "mode", "RACK_SLOT") }, { "value16", defaultText(connection, "connectionType", "PG") }, { "value17", defaultText(connection, "rack", "0") }, { "value18", defaultText(connection, "slot", "1") }, { "value19", defaultText(connection, "localTSAP", "0100") }, { "value20", defaultText(connection, "remoteTSAP", "0101") }, { "value21", defaultText(connection, "handshakeTimeout", "5000") }, { "value22", defaultText(connection, "directProbeTimeout", "5000") }, { "value23", defaultText(connection, "probeMode", "STANDARD") }, { "value24", deviceQuery.coalesce({ deviceQuery.null_if(jsonText(config, "readInterval"), deviceQuery.value("")), deviceQuery.value("300") }) }, { "value25", defaultText(config, "storagePolicy", "report") }, { "value26", defaultText(config, "commandFastReadDuration", "60") }, { "value27", defaultText(config, "commandFastReadInterval", "1") }, { "value28", defaultText(packet, "mergeGap", "100") }, { "value29", defaultText(packet, "maxQuantity", "125") }, { "value30", deviceQuery.cast(Model::column<"id">().expression(deviceQuery, "p"), Type::text) }, { "value31", defaultText(config, "responseMode", "M1") }, { "debug_enabled", Device::column<"debug_enabled">().expression(deviceQuery, "d") }, { "value33", defaultText(connection, "frame", "3E") }, { "value34", defaultText(connection, "version", "2007") }, { "value35", defaultText(connection, "network", "0") }, { "value36", defaultText(connection, "station", "255") }, { "value37", defaultText(connection, "moduleIo", "1023") }, { "value38", defaultText(connection, "multidrop", "0") }, { "value39", defaultText(connection, "monitoringTimer", "16") }, { "value40", defaultText(connection, "destinationNetwork", "0") }, { "value41", defaultText(connection, "destinationNode", "0") }, { "value42", defaultText(connection, "destinationUnit", "0") }, { "value43", defaultText(connection, "sourceNetwork", "0") }, { "value44", defaultText(connection, "sourceNode", "0") }, { "value45", defaultText(connection, "sourceUnit", "0") }, { "value46", defaultText(connection, "wakeupBytes", "4") }, { "value47", defaultText(connection, "writePassword", "") }, { "value48", defaultText(connection, "operatorCode", "") }, { "value49", deviceQuery.cast(config, Type::text) }, { "value50", defaultText(parameters, "parameters", "{}") }, { "value51", deviceQuery.cast(Link::column<"endpoint">().expression(deviceQuery, "l"), Type::text) }, { "value52", Link::column<"name">().expression(deviceQuery, "l") }, { "status", Link::column<"status">().expression(deviceQuery, "l") }, { "value54", Link::column<"debug_enabled">().expression(deviceQuery, "l") }, { "value55", Device::column<"status">().expression(deviceQuery, "d") }, { "enabled", Model::column<"enabled">().expression(deviceQuery, "p") }, { "execution", Link::column<"execution">().expression(deviceQuery, "l") }, { "deleted_at", deviceQuery.binary(deviceQuery.unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">().expression(deviceQuery, "l")), Op::and_value, deviceQuery.unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">().expression(deviceQuery, "p"))) } });
+    deviceQueryBuilder.select({ { "id", (Device::column<"id">("d").to_expr()).cast(Type::text) }, { "value1", jsonText(parameters, "device_code") }, { "name", Device::column<"name">("d").to_expr() }, { "link_id", (Device::column<"link_id">("d").to_expr()).cast(Type::text) }, { "endpoint", jsonText(Link::column<"endpoint">("l").to_expr(), "mode") }, { "value5", defaultText(parameters, "target_id", "") }, { "protocol", Model::column<"protocol">("p").to_expr() }, { "value7", defaultText(parameters, "timezone", service::message::device::kDefaultTimezone) }, { "value8", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(jsonText(parameters, "online_timeout"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value9", defaultText(heartbeat, "mode", "OFF") }, { "value10", defaultText(heartbeat, "content", "") }, { "value11", defaultText(registration, "mode", "OFF") }, { "value12", defaultText(registration, "content", "") }, { "value13", defaultText(parameters, "modbus_mode", "TCP") }, { "value14", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(jsonText(parameters, "slave_id"), ruvia::db_expr::value("")), ruvia::db_expr::value("1") }) }, { "value15", defaultText(connection, "mode", "RACK_SLOT") }, { "value16", defaultText(connection, "connectionType", "PG") }, { "value17", defaultText(connection, "rack", "0") }, { "value18", defaultText(connection, "slot", "1") }, { "value19", defaultText(connection, "localTSAP", "0100") }, { "value20", defaultText(connection, "remoteTSAP", "0101") }, { "value21", defaultText(connection, "handshakeTimeout", "5000") }, { "value22", defaultText(connection, "directProbeTimeout", "5000") }, { "value23", defaultText(connection, "probeMode", "STANDARD") }, { "value24", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(jsonText(config, "readInterval"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value25", defaultText(config, "storagePolicy", "report") }, { "value26", defaultText(config, "commandFastReadDuration", "60") }, { "value27", defaultText(config, "commandFastReadInterval", "1") }, { "value28", defaultText(packet, "mergeGap", "100") }, { "value29", defaultText(packet, "maxQuantity", "125") }, { "value30", (Model::column<"id">("p").to_expr()).cast(Type::text) }, { "value31", defaultText(config, "responseMode", "M1") }, { "debug_enabled", Device::column<"debug_enabled">("d").to_expr() }, { "value33", defaultText(connection, "frame", "3E") }, { "value34", defaultText(connection, "version", "2007") }, { "value35", defaultText(connection, "network", "0") }, { "value36", defaultText(connection, "station", "255") }, { "value37", defaultText(connection, "moduleIo", "1023") }, { "value38", defaultText(connection, "multidrop", "0") }, { "value39", defaultText(connection, "monitoringTimer", "16") }, { "value40", defaultText(connection, "destinationNetwork", "0") }, { "value41", defaultText(connection, "destinationNode", "0") }, { "value42", defaultText(connection, "destinationUnit", "0") }, { "value43", defaultText(connection, "sourceNetwork", "0") }, { "value44", defaultText(connection, "sourceNode", "0") }, { "value45", defaultText(connection, "sourceUnit", "0") }, { "value46", defaultText(connection, "wakeupBytes", "4") }, { "value47", defaultText(connection, "writePassword", "") }, { "value48", defaultText(connection, "operatorCode", "") }, { "value49", (config).cast(Type::text) }, { "value50", defaultText(parameters, "parameters", "{}") }, { "value51", (Link::column<"endpoint">("l").to_expr()).cast(Type::text) }, { "value52", Link::column<"name">("l").to_expr() }, { "status", Link::column<"status">("l").to_expr() }, { "value54", Link::column<"debug_enabled">("l").to_expr() }, { "value55", Device::column<"status">("d").to_expr() }, { "enabled", Model::column<"enabled">("p").to_expr() }, { "execution", Link::column<"execution">("l").to_expr() }, { "deleted_at", ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">("l").to_expr()), Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">("p").to_expr())) } });
     deviceQueryBuilder.add_select({ { "storage_interval", defaultText(config, "storageIntervalSeconds", "0") } });
     detail::joinDeviceModels(deviceQueryBuilder, deviceQuery);
-    deviceQueryBuilder.add_order_by(Device::column<"link_id">().expression(deviceQuery, "d")).add_order_by(Device::column<"id">().expression(deviceQuery, "d"));
+    deviceQueryBuilder.add_order_by(Device::column<"link_id">("d").to_expr()).add_order_by(Device::column<"id">("d").to_expr());
 
     return deviceQueryBuilder;
 }
@@ -277,7 +276,11 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         device.debugEnabled = cellBool(row, 32);
         service::collector::ConnectionConfig::apply(device, { { "mc_frame", cell(row, 33) }, { "dlt645_version", cell(row, 34) }, { "mc_network", cell(row, 35) }, { "mc_station", cell(row, 36) }, { "mc_module_io", cell(row, 37) }, { "mc_multidrop", cell(row, 38) }, { "mc_monitoring_timer", cell(row, 39) }, { "fins_destination_network", cell(row, 40) }, { "fins_destination_node", cell(row, 41) }, { "fins_destination_unit", cell(row, 42) }, { "fins_source_network", cell(row, 43) }, { "fins_source_node", cell(row, 44) }, { "fins_source_unit", cell(row, 45) }, { "dlt645_wakeup_bytes", cell(row, 46) }, { "dlt645_write_password", cell(row, 47) }, { "dlt645_operator_code", cell(row, 48) } });
         const std::string_view endpointJson = row[51].value().value_or(std::string_view{});
-        const auto endpoint = ruvia::from_json<EndpointConfig>(endpointJson);
+        const auto parsedEndpoint = ruvia::parse_json<EndpointConfig>(endpointJson);
+        if (!parsedEndpoint.has_value()) {
+            throw std::invalid_argument("invalid endpoint configuration");
+        }
+        const auto& endpoint = parsedEndpoint.value();
 
         model.endpoint.name = cell(row, 52);
         model.endpoint.enabled = cell(row, 53) == "enabled";
@@ -306,19 +309,19 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
     using Protocol = persistence::ProtocolConfigEntity;
     using Op = ruvia::db_binary_operator;
     ruvia::db_query ioQuery;
-    std::vector<ruvia::db_expression> ids;
+    std::vector<ruvia::db_expr> ids;
     std::map<std::string, DeviceModel*, std::less<>> byId;
     for (auto& model : devices) {
-        ids.push_back(ioQuery.cast(ioQuery.value(model.device.id), ruvia::db_data_type::uuid));
+        ids.push_back((ruvia::db_expr::value(model.device.id)).cast(ruvia::db_data_type::uuid));
         byId.emplace(model.device.id, &model);
     }
     auto ioBuilder = database.template repository<Source>().query_builder("s");
-    ioBuilder.select({ { "device", ioQuery.cast(Source::column<"device_id">().expression(ioQuery, "s"), ruvia::db_data_type::text) }, { "model", ioQuery.cast(Source::column<"protocol_config_id">().expression(ioQuery, "s"), ruvia::db_data_type::text) }, { "derived", Source::column<"derived_config">().expression(ioQuery, "s") }, { "config", Protocol::column<"config">().expression(ioQuery, "p") }, { "point", ioQuery.cast(Binding::column<"point_id">().expression(ioQuery, "b"), ruvia::db_data_type::text) }, { "kind", Binding::column<"kind">().expression(ioQuery, "b") }, { "channel", Binding::column<"channel">().expression(ioQuery, "b") } })
-        .template join<Protocol>(ruvia::db_join_type::inner, "p", ioQuery.binary(Protocol::column<"id">().expression(ioQuery, "p"), Op::equal, Source::column<"protocol_config_id">().expression(ioQuery, "s")))
-        .template join<Binding>(ruvia::db_join_type::inner, "b", ioQuery.binary(Binding::column<"device_id">().expression(ioQuery, "b"), Op::equal, Source::column<"device_id">().expression(ioQuery, "s")))
-        .where(ioQuery.binary(Source::column<"device_id">().expression(ioQuery, "s"), Op::in, ioQuery.list(ids)))
-        .add_order_by(Source::column<"device_id">().expression(ioQuery, "s"))
-        .add_order_by(Binding::column<"point_id">().expression(ioQuery, "b"));
+    ioBuilder.select({ { "device", (Source::column<"device_id">("s").to_expr()).cast(ruvia::db_data_type::text) }, { "model", (Source::column<"protocol_config_id">("s").to_expr()).cast(ruvia::db_data_type::text) }, { "derived", Source::column<"derived_config">("s").to_expr() }, { "config", Protocol::column<"config">("p").to_expr() }, { "point", (Binding::column<"point_id">("b").to_expr()).cast(ruvia::db_data_type::text) }, { "kind", Binding::column<"kind">("b").to_expr() }, { "channel", Binding::column<"channel">("b").to_expr() } })
+        .template join<Protocol>(ruvia::db_join_type::inner, "p", ruvia::db_predicate((ruvia::db_expr::binary(Protocol::column<"id">("p").to_expr(), Op::equal, Source::column<"protocol_config_id">("s").to_expr())).owned()))
+        .template join<Binding>(ruvia::db_join_type::inner, "b", ruvia::db_predicate((ruvia::db_expr::binary(Binding::column<"device_id">("b").to_expr(), Op::equal, Source::column<"device_id">("s").to_expr())).owned()))
+        .where(ruvia::db_predicate((ruvia::db_expr::binary(Source::column<"device_id">("s").to_expr(), Op::in, ruvia::db_expr::list(ids))).owned()))
+        .add_order_by(Source::column<"device_id">("s").to_expr())
+        .add_order_by(Binding::column<"point_id">("b").to_expr());
     for (const auto& row : co_await ioBuilder.get_raw_many()) {
         auto& model = *byId.at(cell(row, 0));
         model.externalIoModelId = cell(row, 1);
@@ -330,7 +333,11 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         if (model.externalIo.empty()) {
             continue;
         }
-        const auto io = ruvia::json_value::parse(model.externalIoConfig);
+        const auto parsedIo = ruvia::json_value::parse(model.externalIoConfig);
+        if (!parsedIo.has_value()) {
+            throw std::invalid_argument("invalid external IO configuration");
+        }
+        const auto& io = parsedIo.value();
         const auto ioPoints = io.get<ruvia::json_value>("points").value();
         if (!ioPoints) {
             throw std::runtime_error("external IO model has no points");
@@ -358,9 +365,17 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             : std::vector<std::string>{ model.device.calculationConfig, model.externalIoConfig };
         std::vector<ruvia::json_value> sources;
         for (const auto& source : model.calculation.sources) {
-            sources.push_back(ruvia::json_value::parse(source));
+            auto parsedSource = ruvia::json_value::parse(source);
+            if (!parsedSource.has_value()) {
+                throw std::invalid_argument("invalid derived source configuration");
+            }
+            sources.push_back(std::move(parsedSource).take_value());
         }
-        const auto combined = service::common::orderDerivedPoints(ruvia::json_value::parse(model.deviceDerivedConfig), sources);
+        const auto parsedDerivedConfig = ruvia::json_value::parse(model.deviceDerivedConfig);
+        if (!parsedDerivedConfig.has_value()) {
+            throw std::invalid_argument("invalid derived configuration");
+        }
+        const auto combined = service::common::orderDerivedPoints(parsedDerivedConfig.value(), sources);
         model.derivedPoints = combined;
         for (const auto& point : combined) {
             if (std::ranges::none_of(model.points, [&](const auto& existing) {
@@ -382,14 +397,14 @@ ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinit
     using Op = ruvia::db_binary_operator;
     ruvia::db_query queryExpressions;
     auto query = deviceModelsQuery(db);
-    query.and_where(queryExpressions.binary(Link::column<"execution">().expression(queryExpressions, "l"), Op::equal, queryExpressions.value("collector")))
-        .and_where(queryExpressions.binary(Device::column<"status">().expression(queryExpressions, "d"), Op::equal, queryExpressions.value("enabled")))
-        .and_where(queryExpressions.binary(Link::column<"status">().expression(queryExpressions, "l"), Op::equal, queryExpressions.value("enabled")))
-        .and_where(Model::column<"enabled">().expression(queryExpressions, "p"))
-        .and_where(queryExpressions.unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">().expression(queryExpressions, "l")))
-        .and_where(queryExpressions.unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">().expression(queryExpressions, "p")));
+    query.and_where(ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"execution">("l").to_expr(), Op::equal, ruvia::db_expr::value("collector"))).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"status">("d").to_expr(), Op::equal, ruvia::db_expr::value("enabled"))).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"status">("l").to_expr(), Op::equal, ruvia::db_expr::value("enabled"))).owned()))
+        .and_where(ruvia::db_predicate((Model::column<"enabled">("p").to_expr()).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">("l").to_expr())).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">("p").to_expr())).owned()));
     if (!deviceId.empty()) {
-        query.and_where(queryExpressions.binary(Device::column<"id">().expression(queryExpressions, "d"), Op::equal, queryExpressions.cast(queryExpressions.value(deviceId), ruvia::db_data_type::uuid)));
+        query.and_where(ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("d").to_expr(), Op::equal, (ruvia::db_expr::value(deviceId)).cast(ruvia::db_data_type::uuid))).owned()));
     }
     auto models = co_await loadDeviceModels(db, query);
     std::vector<service::collector::DeviceDefinition> devices;
@@ -412,10 +427,10 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
     using Type = ruvia::db_data_type;
     ruvia::db_query linkQuery;
     const auto endpointText = [&](std::string_view key) {
-        return linkQuery.binary(linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"endpoint">()), Op::json_get_text, linkQuery.value(key));
+        return ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name()), Op::json_get_text, ruvia::db_expr::value(key));
     };
     auto linkQueryBuilder = db.template repository<service::configuration::persistence::LinkEntity>().query_builder();
-    linkQueryBuilder.select({ { "id", linkQuery.cast(linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"id">()), Type::text) }, { "name", linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"name">()) }, { "value2", endpointText("mode") }, { "protocol", linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"protocol">()) }, { "value4", linkQuery.coalesce({ endpointText("ip"), linkQuery.value("") }) }, { "value5", linkQuery.coalesce({ linkQuery.null_if(endpointText("port"), linkQuery.value("")), linkQuery.value("0") }) }, { "status", linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"status">()) }, { "debug_enabled", linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"debug_enabled">()) } }).and_where(linkQuery.unary(ruvia::db_unary_operator::is_null, linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"deleted_at">()))).and_where(linkQuery.binary(linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"execution">()), Op::equal, linkQuery.value("collector"))).add_order_by(linkQuery.column(service::configuration::persistence::LinkEntity::column_name<"id">()));
+    linkQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name())).cast(Type::text) }, { "name", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"name">().name()) }, { "value2", endpointText("mode") }, { "protocol", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"protocol">().name()) }, { "value4", ruvia::db_expr::coalesce({ endpointText("ip"), ruvia::db_expr::value("") }) }, { "value5", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(endpointText("port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") }) }, { "status", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"status">().name()) }, { "debug_enabled", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"debug_enabled">().name()) } }).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"deleted_at">().name()))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"execution">().name()), Op::equal, ruvia::db_expr::value("collector"))).owned())).add_order_by(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name()));
     const auto links = co_await linkQueryBuilder.get_raw_many();
     for (const auto& row : links) {
         service::collector::LinkDefinition link;
@@ -437,10 +452,10 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
 
     ruvia::db_query targetQuery;
     const auto targetText = [&](std::string_view key) {
-        return targetQuery.binary(targetQuery.column("target"), Op::json_get_text, targetQuery.value(key));
+        return ruvia::db_expr::binary(ruvia::db_expr::column("target"), Op::json_get_text, ruvia::db_expr::value(key));
     };
     auto targetQueryBuilder = db.template repository<service::configuration::persistence::LinkEntity>().query_builder("l");
-    targetQueryBuilder.select({ { "id", targetQuery.cast(targetQuery.column(service::configuration::persistence::LinkEntity::column_name<"id">(), "l"), Type::text) }, { "value1", targetText("id") }, { "value2", targetText("name") }, { "value3", targetText("ip") }, { "value4", targetQuery.coalesce({ targetQuery.null_if(targetText("port"), targetQuery.value("")), targetQuery.value("0") }) }, { "value5", targetQuery.coalesce({ targetText("status"), targetQuery.value("enabled") }) }, { "value6", targetQuery.coalesce({ targetText("mqtt"), targetQuery.value("{}") }) } }).join_function(ruvia::db_join_type::cross, targetQuery.call("jsonb_array_elements", { targetQuery.coalesce({ targetQuery.binary(targetQuery.column(service::configuration::persistence::LinkEntity::column_name<"endpoint">(), "l"), Op::json_get, targetQuery.value("targets")), targetQuery.cast(targetQuery.value("[]"), Type::jsonb) }) }), "target", {}, { .lateral_ = true }).and_where(targetQuery.unary(ruvia::db_unary_operator::is_null, targetQuery.column(service::configuration::persistence::LinkEntity::column_name<"deleted_at">(), "l"))).and_where(targetQuery.binary(targetQuery.column(service::configuration::persistence::LinkEntity::column_name<"execution">(), "l"), Op::equal, targetQuery.value("collector"))).and_where(targetQuery.binary(targetQuery.binary(targetQuery.column(service::configuration::persistence::LinkEntity::column_name<"endpoint">(), "l"), Op::json_get_text, targetQuery.value("mode")), Op::equal, targetQuery.value("TCP Client"))).add_order_by(targetQuery.column(service::configuration::persistence::LinkEntity::column_name<"id">(), "l"));
+    targetQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name(), "l")).cast(Type::text) }, { "value1", targetText("id") }, { "value2", targetText("name") }, { "value3", targetText("ip") }, { "value4", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(targetText("port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") }) }, { "value5", ruvia::db_expr::coalesce({ targetText("status"), ruvia::db_expr::value("enabled") }) }, { "value6", ruvia::db_expr::coalesce({ targetText("mqtt"), ruvia::db_expr::value("{}") }) } }).join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name(), "l"), Op::json_get, ruvia::db_expr::value("targets")), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) }), "target", {}, { .lateral_ = true }).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"deleted_at">().name(), "l"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"execution">().name(), "l"), Op::equal, ruvia::db_expr::value("collector"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name(), "l"), Op::json_get_text, ruvia::db_expr::value("mode")), Op::equal, ruvia::db_expr::value("TCP Client"))).owned())).add_order_by(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name(), "l"));
     const auto targets = co_await targetQueryBuilder.get_raw_many();
     for (const auto& row : targets) {
         const auto linkId = cell(row, 0);

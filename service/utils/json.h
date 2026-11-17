@@ -4,13 +4,12 @@
 #include <array>
 #include <charconv>
 #include <map>
+#include <model.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <ruvia/web/model.h>
 
 namespace service::utils {
 
@@ -176,34 +175,51 @@ inline std::vector<std::string> jsonFieldSegments(std::string_view path) {
 }
 
 inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root, std::string_view path) {
-    std::optional<ruvia::json_value> current{ ruvia::json_value::parse(root.view()) };
+    auto selected = root.view();
     for (const auto& key : jsonFieldSegments(path)) {
-        if (current->is_object()) {
-            current = current->get<ruvia::json_value>(key).value();
-        } else if (current->is_array()) {
+        const auto parsed = ruvia::json_value::parse(selected);
+        if (!parsed.has_value()) {
+            return std::nullopt;
+        }
+        const auto& current = parsed.value();
+        if (current.is_object()) {
+            const auto member = current.get<ruvia::json_value>(key).value();
+            if (!member) {
+                return std::nullopt;
+            }
+            selected = member->view();
+        } else if (current.is_array()) {
             std::size_t index = 0;
             const auto number = std::from_chars(key.data(), key.data() + key.size(), index);
             if (key.empty() || (key.size() > 1 && key.front() == '0') || number.ec != std::errc{} || number.ptr != key.data() + key.size()) {
                 return std::nullopt;
             }
-            std::optional<ruvia::json_value> selected;
+            std::optional<std::string_view> element;
             std::size_t position = 0;
-            (void)current->for_each_element([&](const ruvia::json_value& item) {
+            (void)current.for_each_element([&](const ruvia::json_value& item) {
                 if (position++ == index) {
-                    selected = ruvia::json_value::parse(item.view());
+                    element = item.view();
                     return false;
                 }
                 return true;
             });
-            current = std::move(selected);
+            if (!element) {
+                return std::nullopt;
+            }
+            selected = *element;
         } else {
             return std::nullopt;
         }
-        if (!current) {
-            return std::nullopt;
-        }
     }
-    return current;
+    // 当前公开 parse_json 不接受动态 token；移动赋值会复制借用内容并拥有存储。
+    // 子 token 必须独立拥有内容，不能借用调用方 root 的存储。
+    auto result = ruvia::json_value::parse(selected);
+    if (!result.has_value()) {
+        return std::nullopt;
+    }
+    ruvia::json_value owned;
+    owned = std::move(result).take_value();
+    return owned;
 }
 
 // Compile JSON value placeholders without interpreting their domain-specific meaning.
@@ -217,10 +233,10 @@ class JsonValueTemplate final {
             throw std::invalid_argument("JSON 模板字节长度无效");
         }
         const auto root = ruvia::json_value::parse(input);
-        if (!root.is_object()) {
+        if (!root.has_value() || !root.value().is_object()) {
             throw std::invalid_argument("JSON 模板根节点必须是对象");
         }
-        root_ = parse(root, allowed, sparse, unique, 0, maxDepth, prefixes);
+        root_ = parse(root.value(), allowed, sparse, unique, 0, maxDepth, prefixes);
     }
 
     bool references(std::string_view token) const { return references_.contains(token); }

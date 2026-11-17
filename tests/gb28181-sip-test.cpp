@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
+#include <event_loop.h>
 
 #include "service/common/timestamp.h"
 #include "service/features/gb28181/device/device.protocol.h"
@@ -523,7 +523,7 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
         second->stop();
         first.reset();
         second.reset();
-        dualPool.stop();
+        dualPool.request_stop();
         dualPool.join();
     } catch (...) {
         if (first) {
@@ -534,7 +534,7 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
         }
         first.reset();
         second.reset();
-        dualPool.stop();
+        dualPool.request_stop();
         dualPool.join();
         throw;
     }
@@ -1449,7 +1449,7 @@ int main() {
             service::common::canonicalUtcTimestamp("2026-02-31T08:40:45Z").empty(),
             "invalid calendar date was silently normalized"
         );
-        pool.stop();
+        pool.request_stop();
         pool.join();
         server.reset();
         std::cout << "gb28181 Ruvia SIP worker tests passed\n";
@@ -1465,7 +1465,7 @@ int main() {
             }
             zlm.reset();
             devices.reset();
-            pool.stop();
+            pool.request_stop();
             pool.join();
         } catch (...) {
         }

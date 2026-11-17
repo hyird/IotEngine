@@ -1,17 +1,16 @@
 #pragma once
+#include <app.h>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <db_query.h>
+#include <jwt.h>
 #include <limits>
+#include <redis_executor.h>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <ruvia/web/app.h>
-#include <ruvia/web/auth/jwt.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/redis/redis_handle.h>
 
 #include "service/common/database.h"
 #include "service/common/http.h"
@@ -75,7 +74,7 @@ class AuthTokenService final {
             { .name_ = "token_type", .value_ = type },
         } };
         options.claims_ = claims;
-        options.resource_ = c.pool();
+
         const auto token = ruvia::jwt_sign(options);
         return std::string(token.data(), token.size());
     }
@@ -90,8 +89,15 @@ class AuthTokenService final {
             options.issuer_ = "iot-engine";
             options.audience_ = "iot-engine-web";
             options.leeway_ = std::chrono::seconds(15);
-            options.resource_ = c.pool();
-            const auto decoded = ruvia::jwt_verify(options);
+
+            const auto verified = ruvia::jwt_verify(options);
+            if (!verified.has_value()) {
+                if (verified.error() == ruvia::jwt_error_code::expired) {
+                    throw JwtExpiredError("token expired");
+                }
+                throw JwtInvalidError("invalid token");
+            }
+            const auto& decoded = verified.value();
             const auto id = decoded.claim("user_id");
             const auto username = decoded.claim("username");
             const auto type = decoded.claim("token_type");
@@ -105,14 +111,12 @@ class AuthTokenService final {
                 throw JwtInvalidError("invalid token payload");
             }
             return result;
+        } catch (const JwtExpiredError&) {
+            throw;
         } catch (const JwtInvalidError&) {
             throw;
         } catch (const std::exception& error) {
-            const std::string message(error.what());
-            if (message.find("expired") != std::string::npos) {
-                throw JwtExpiredError(message);
-            }
-            throw JwtInvalidError(message);
+            throw JwtInvalidError(error.what());
         }
     }
 
@@ -147,7 +151,7 @@ class LoginRateLimiter {
         const std::vector<std::string> replyArguments{ "GET", entities::LoginFailureCounter::key(username) };
         const auto reply =
             co_await context.redis().command(std::vector<std::string_view>(replyArguments.begin(), replyArguments.end()));
-        if (reply.null()) {
+        if (reply.kind() == ruvia::redis_value::kind_type::null) {
             co_return false;
         }
         if (reply.kind() != ruvia::redis_value::kind_type::string) {
@@ -191,23 +195,11 @@ class AuthService {
     template <typename Context>
     static ruvia::task<void> requirePermission(Context& c, std::string_view userId, std::string_view permission) {
         auto granted = [&c, userId, permission]() -> ruvia::task<bool> {
-            ruvia::db_query expressions(c.pool());
+            ruvia::db_query expressions;
             auto query = enabledRoles(c, userId);
-            query.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", expressions.binary(service::user::entities::UserEntity::column<"id">().expression(expressions, "u"), ruvia::db_binary_operator::equal, service::user::entities::UserRoleEntity::column<"user_id">().expression(expressions, "ur")))
-                .and_where(expressions.binary(
-                    expressions.binary(service::user::entities::UserEntity::column<"status">().expression(expressions, "u"), ruvia::db_binary_operator::equal, expressions.value("enabled")),
-                    ruvia::db_binary_operator::and_value,
-                    expressions.unary(ruvia::db_unary_operator::is_null, service::user::entities::UserEntity::column<"deleted_at">().expression(expressions, "u"))
-                ))
-                .and_where(expressions.binary(
-                    expressions.binary(service::role::entities::RoleEntity::column<"code">().expression(expressions, "r"), ruvia::db_binary_operator::equal, expressions.value("superadmin")),
-                    ruvia::db_binary_operator::or_value,
-                    expressions.binary(
-                        expressions.binary(service::role::entities::RoleEntity::column<"permissions">().expression(expressions, "r"), ruvia::db_binary_operator::json_has_key, expressions.value("*")),
-                        ruvia::db_binary_operator::or_value,
-                        expressions.binary(service::role::entities::RoleEntity::column<"permissions">().expression(expressions, "r"), ruvia::db_binary_operator::json_has_key, expressions.value(permission))
-                    )
-                ));
+            query.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::user::entities::UserEntity::column<"id">().with_alias("u").to_expr(), ruvia::db_binary_operator::equal, service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr()).expression(expressions)).owned()))
+                .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::binary(service::user::entities::UserEntity::column<"status">().with_alias("u").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled").expression(expressions)).expression(expressions), ruvia::db_binary_operator::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").to_expr()).expression(expressions)).expression(expressions)).owned()))
+                .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"code">().with_alias("r").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("superadmin").expression(expressions)).expression(expressions), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value("*").expression(expressions)).expression(expressions), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value(permission).expression(expressions)).expression(expressions)).expression(expressions)).expression(expressions)).owned()));
             co_return co_await query.get_exists();
         };
         bool allowed = false;
@@ -252,7 +244,7 @@ class AuthService {
         const std::string nickname(user->template is_null<"nickname">() ? std::string_view{} : user->template get<"nickname">());
         const std::string status(user->template get<"status">());
         JwtPayload payload{ userId, username };
-        LoginResultDto result(ruvia::model_options{ .resource_ = c.arena() });
+        LoginResultDto result;
         result.set<"token">(AuthTokenService::signAccessToken(c, payload))
             .template set<"refreshToken">(AuthTokenService::signRefreshToken(c, payload))
             .template set<"user">(co_await buildUser(c, userId, username, nickname, status));
@@ -282,7 +274,7 @@ class AuthService {
         const std::string nickname(user->template is_null<"nickname">() ? std::string_view{} : user->template get<"nickname">());
         const std::string status(user->template get<"status">());
         JwtPayload next{ userId, username };
-        LoginResultDto result(ruvia::model_options{ .resource_ = c.arena() });
+        LoginResultDto result;
         result.set<"token">(AuthTokenService::signAccessToken(c, next))
             .template set<"refreshToken">(AuthTokenService::signRefreshToken(c, next))
             .template set<"user">(co_await buildUser(c, userId, username, nickname, status));
@@ -305,47 +297,47 @@ class AuthService {
 
   private:
     template <typename Context>
-    static ruvia::db_query_builder<service::role::entities::RoleEntity, ruvia::db_handle>
+    static ruvia::db_query_builder<service::role::entities::RoleEntity, ruvia::db_executor>
     enabledRoles(Context& c, std::string_view userId) {
-        ruvia::db_query expressions(c.pool());
+        ruvia::db_query expressions;
         auto query = c.db().template repository<service::role::entities::RoleEntity>().query_builder("r");
-        query.template join<service::user::entities::UserRoleEntity>(ruvia::db_join_type::inner, "ur", expressions.binary(service::user::entities::UserRoleEntity::column<"role_id">().expression(expressions, "ur"), ruvia::db_binary_operator::equal, service::role::entities::RoleEntity::column<"id">().expression(expressions, "r")))
-            .where(expressions.binary(service::user::entities::UserRoleEntity::column<"user_id">().expression(expressions, "ur"), ruvia::db_binary_operator::equal, expressions.value(userId)))
-            .and_where(service::role::entities::RoleEntity::column<"status">() == "enabled" && service::role::entities::RoleEntity::column<"deleted_at">().is_null());
+        query.template join<service::user::entities::UserRoleEntity>(ruvia::db_join_type::inner, "ur", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::user::entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr(), ruvia::db_binary_operator::equal, service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr()).expression(expressions)).owned()))
+            .where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(userId).expression(expressions)).expression(expressions)).owned()))
+            .and_where(ruvia::db_predicate(ruvia::db_expr(service::role::entities::RoleEntity::column<"status">() == "enabled" && service::role::entities::RoleEntity::column<"deleted_at">().is_null()).owned()));
         return query;
     }
 
     template <typename Context>
     ruvia::task<AuthUserInfoDto> buildUser(Context& c, std::string_view userId, const std::string& username, const std::string& nickname, const std::string& status) {
-        AuthUserInfoDto user(ruvia::model_options{ .resource_ = c.arena() });
+        AuthUserInfoDto user;
         user.set<"id">(userId).set<"username">(username).set<"nickname">(nickname).set<"status">(
             status
         );
 
         auto roleQuery = enabledRoles(c, userId);
-        roleQuery.select({ { "id" }, { "name" }, { "code" } }).order_by(service::role::entities::RoleEntity::column_name<"id">());
+        roleQuery.select({ { "id" }, { "name" }, { "code" } }).order_by(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">()));
         const auto roles = co_await roleQuery.get_many();
         auto& roleItems = user.ensure<"roles">();
         for (const auto& row : roles) {
-            auto& role = roleItems.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            auto& role = roleItems.emplace_back();
             role.set<"id">(row.template get<"id">())
                 .template set<"name">(row.template get<"name">())
                 .template set<"code">(row.template get<"code">());
         }
 
-        ruvia::db_query expressions(c.pool());
+        ruvia::db_query expressions;
         constexpr char kPermissionColumn[] = "permission";
         auto permissionQuery = enabledRoles(c, userId);
         const std::array<ruvia::db_source_column, 1> sourceColumns1{ { { .name_ = kPermissionColumn } } };
-        permissionQuery.select({ { kPermissionColumn, expressions.column(kPermissionColumn, "p") } })
+        permissionQuery.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p").expression(expressions) } })
             .distinct()
 
-            .join_function(ruvia::db_join_type::cross, expressions.call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().expression(expressions, "r") }), "p", ruvia::db_expression{}, { .lateral_ = true, .columns_ = sourceColumns1 })
-            .order_by(expressions.column(kPermissionColumn, "p"));
+            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }).expression(expressions), "p", {}, { .lateral_ = true, .columns_ = sourceColumns1 })
+            .order_by(ruvia::db_expr::column(kPermissionColumn, "p").expression(expressions));
         const auto permissions = co_await permissionQuery.template get_many<service::role::entities::RolePermission>();
         auto& permissionItems = user.ensure<"permissions">();
         for (const auto& row : permissions) {
-            permissionItems.emplace_back(row.template get<"permission">(), ruvia::model_options{ .resource_ = c.arena() });
+            permissionItems.emplace_back(row.template get<"permission">());
         }
         co_return user;
     }

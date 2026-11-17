@@ -11,9 +11,9 @@
 #include <string_view>
 #include <vector>
 
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/web_worker.h>
+#include <stop_token.h>
+#include <worker_timer.h>
+#include <web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -32,7 +32,7 @@ class PersistenceRuntime final {
 
     ~PersistenceRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (stop_) {
             return;
         }

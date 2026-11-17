@@ -7,8 +7,8 @@
 #include <string>
 #include <string_view>
 
-#include <ruvia/web/controller.h>
-#include <ruvia/web/testing.h>
+#include <controller.h>
+#include <test_app.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -49,9 +49,9 @@ ruvia::task<std::string> probeUserSnapshot(service::middleware::RequestContext& 
 }
 
 ruvia::task<ruvia::http_response> renderError(ruvia::context& c, ruvia::http_error_info info) {
-    c.draft().status(info.status());
+
     const auto body = std::string(info.code()) + ":" + std::string(info.message());
-    co_return c.text(std::string_view(body));
+    co_return c.text(std::string_view(body), { .status_ = info.status() });
 }
 
 class AuthProbeController final {
@@ -99,6 +99,7 @@ void requireResponse(ruvia::test_app& app, ruvia::test_request request, std::uin
 
 void requireInjectedAuthentication() {
     ruvia::test_app app;
+    app.controllers<AuthProbeController>();
     app.use_worker_state<service::middleware::AuthPort>([] {
         return service::middleware::AuthPort{ &verifyProbeToken, &requireProbePermission, &probeUserSnapshot };
     });
@@ -125,6 +126,7 @@ void requireInjectedAuthentication() {
 
 void requireUnwiredAuthenticationFailsClosed() {
     ruvia::test_app app;
+    app.controllers<AuthProbeController>();
     app.use_worker_state<service::middleware::AuthPort>();
     app.on_error(&renderError);
     requireResponse(app, probe("/probe/me", std::nullopt), 401, "11004:未登录", "missing token must still be rejected");

@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/web_worker.h>
+#include <stop_token.h>
+#include <task.h>
+#include <worker_timer.h>
+#include <web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -35,7 +35,7 @@ class AlertRuntime final {
 
     ~AlertRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (maintenance_.valid() || telemetry_.valid()) {
             return;
         }

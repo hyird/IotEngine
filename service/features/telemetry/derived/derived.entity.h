@@ -109,7 +109,11 @@ struct StateRecord final {
         if (wire.empty()) {
             return state;
         }
-        const auto value = ruvia::json_value::parse(wire);
+        const auto parsedValue = ruvia::json_value::parse(wire);
+        if (!parsedValue.has_value()) {
+            throw std::invalid_argument("invalid derived state");
+        }
+        const auto& value = parsedValue.value();
 
         if (const auto latest = value.get<ruvia::json_value>("latest").value()) {
             (void)latest->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {

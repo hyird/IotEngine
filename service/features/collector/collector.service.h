@@ -11,16 +11,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/task.h>
-#include <ruvia/web/redis/redis_handle.h>
-#include <ruvia/web/redis/redis_types.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -271,10 +269,10 @@ inline std::vector<message::StreamField> hashFields(const ruvia::redis_value& va
 }
 
 template <typename Redis>
-ruvia::task<std::pmr::vector<ruvia::redis_value>>
+ruvia::task<std::vector<ruvia::redis_value>>
 execute(const Redis& redis, const std::vector<std::vector<std::string>>& commands) {
     if (commands.empty()) {
-        co_return std::pmr::vector<ruvia::redis_value>{};
+        co_return std::vector<ruvia::redis_value>{};
     }
     auto pipeline = redis.pipeline();
     for (const auto& command : commands) {
@@ -532,12 +530,12 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
     const std::vector<std::string> activeReplyArguments{ "GET", std::string(service::message::projection::kRuntimeActiveVersionKey) };
     const auto activeReply =
         co_await redis.command(std::vector<std::string_view>(activeReplyArguments.begin(), activeReplyArguments.end()));
-    if (!activeReply.null()) {
+    if (!activeReply.is_null()) {
         const auto active = detail::stringReply(activeReply, "GET active runtime");
         const std::vector<std::string> signatureReplyArguments{ "HGET", metadataKey(active), "signature" };
         const auto signatureReply =
             co_await redis.command(std::vector<std::string_view>(signatureReplyArguments.begin(), signatureReplyArguments.end()));
-        if (!signatureReply.null() &&
+        if (!signatureReply.is_null() &&
             detail::stringReply(signatureReply, "HGET runtime signature") ==
                 snapshotSignature) {
             co_return active;
@@ -655,7 +653,7 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
     const std::vector<std::string> previousReplyArguments{ "GET", std::string(service::message::projection::kRuntimeActiveVersionKey) };
     const auto previousReply =
         co_await redis.command(std::vector<std::string_view>(previousReplyArguments.begin(), previousReplyArguments.end()));
-    if (!previousReply.null()) {
+    if (!previousReply.is_null()) {
         const auto previous = detail::stringReply(previousReply, "GET active runtime");
         if (!previous.empty() && previous != version) {
             const std::vector<std::string> previousVersionArguments{ "ZADD", std::string(service::message::projection::kRuntimeVersionsKey), std::to_string(createdAt), previous };
@@ -685,7 +683,7 @@ ruvia::task<std::string> activeVersion(const Redis& redis) {
     const std::vector<std::string> versionReplyArguments{ "GET", std::string(service::message::projection::kRuntimeActiveVersionKey) };
     const auto versionReply =
         co_await redis.command(std::vector<std::string_view>(versionReplyArguments.begin(), versionReplyArguments.end()));
-    if (versionReply.null()) {
+    if (versionReply.is_null()) {
         throw std::runtime_error("runtime is not ready");
     }
     co_return detail::stringReply(versionReply, "GET active runtime");
@@ -978,7 +976,7 @@ class CollectorCommandService final {
         (void)co_await service::messaging::stream::publishAndAcknowledge(redis, scope, outputStream, fields, kDeadLetterCapacity, inputStream, inputGroup, consumer, message.id, std::nullopt, instanceId);
     }
 
-    CollectorCommandService(ruvia::redis_handle redis, service::common::UuidV7State& uuidState, const service::common::WorkerIdentity& identity, std::string group, std::string consumer, std::string deadLetterStream)
+    CollectorCommandService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const service::common::WorkerIdentity& identity, std::string group, std::string consumer, std::string deadLetterStream)
         : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity),
           group_(std::move(group)), consumer_(std::move(consumer)),
           deadLetterStream_(std::move(deadLetterStream)) {}
@@ -1250,7 +1248,7 @@ class CollectorCommandService final {
         );
     }
 
-    ruvia::redis_handle redis_;
+    ruvia::redis_executor redis_;
     service::common::UuidV7State& uuidState_;
     const service::common::WorkerIdentity& identity_;
     std::string group_;
@@ -1273,7 +1271,7 @@ class CollectorDerivedService final {
         std::uint64_t revision = 0;
     };
 
-    CollectorDerivedService(ruvia::redis_handle redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity)
+    CollectorDerivedService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity)
         : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity) {}
 
     CollectorDerivedService(const CollectorDerivedService&) = delete;
@@ -1354,7 +1352,7 @@ class CollectorDerivedService final {
         std::uint64_t revision = 0;
     };
 
-    ruvia::redis_handle redis_;
+    ruvia::redis_executor redis_;
     service::common::UuidV7State& uuidState_;
     const common::WorkerIdentity& identity_;
     std::map<std::string, Entry, std::less<>> calculations_;

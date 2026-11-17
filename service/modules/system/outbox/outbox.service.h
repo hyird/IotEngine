@@ -1,12 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <db_executor.h>
+#include <db_repository.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/db/db_repository.h>
 
 #include "service/modules/system/outbox/outbox.entity.h"
 

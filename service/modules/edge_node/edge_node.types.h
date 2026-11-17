@@ -11,12 +11,11 @@
 #include <unordered_map>
 #include <utility>
 
-#include <ruvia/core/channel.h>
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/worker_handle.h>
-#include <ruvia/web/model.h>
-#include <ruvia/web/validation.h>
+#include <channel.h>
+#include <stop_token.h>
+#include <task.h>
+#include <worker_ref.h>
+#include <model.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
@@ -208,7 +207,7 @@ struct Request final {
         if (wire.size() > 64U * 1024U) {
             throw EventError(10002, "消息过大");
         }
-        const auto value = ruvia::json_value::parse(wire);
+        const auto value = std::move(ruvia::json_value::parse(wire)).take_value();
         if (!value.is_object()) {
             throw EventError(10002, "消息格式无效");
         }
@@ -280,7 +279,7 @@ struct EventPolicy final {
 
 // One accepted request of a connection until it completes or is cancelled.
 struct Operation final {
-    explicit Operation(const ruvia::worker_handle& worker)
+    explicit Operation(const ruvia::worker_ref& worker)
         : completion(ruvia::make_channel<int>(worker, { .capacity_ = 1 })) {}
 
     Request request;

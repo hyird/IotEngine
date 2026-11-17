@@ -14,7 +14,10 @@ constexpr std::string_view kPoint = "00000000-0000-7000-8000-000000000001";
 
 service::protocol::MqttPreviewResult preview(std::string_view config, std::string_view topic, std::string_view payload, std::string_view code = "") {
     const auto raw = "{\"config\":" + std::string(config) + ",\"topic\":" + service::utils::jsonQuoted(topic) + ",\"payload\":" + service::utils::jsonQuoted(payload) + ",\"deviceCode\":" + service::utils::jsonQuoted(code) + ",\"timezone\":\"+08:00\"}";
-    const auto body = ruvia::from_json<service::protocol::MqttPreviewBody>(raw);
+    const auto token = ruvia::json_value::parse(raw).take_value();
+    auto parsed = ruvia::from_json<service::protocol::MqttPreviewBody>(token);
+    require(parsed.has_value(), "MQTT preview fixture must parse");
+    const auto body = std::move(parsed).take_value();
     return service::protocol::ProtocolService::previewMqtt(body);
 }
 
@@ -114,10 +117,13 @@ void testTemplates() {
 
     const std::string report = " {\"code\":\"$param:serial\",\"temperature\":\"$point:温度\",\"at\":0,\"constant\":42} ";
     const auto metadata = configuration("\"reportTemplate\":" + service::utils::jsonQuoted(report) + ",", "");
-    const auto typed = ruvia::from_json<service::protocol::MqttConfig>(metadata);
+    const auto metadataToken = ruvia::json_value::parse(metadata).take_value();
+    auto parsedMetadata = ruvia::from_json<service::protocol::MqttConfig>(metadataToken);
+    require(parsedMetadata.has_value(), "MQTT metadata fixture must parse");
+    const auto typed = std::move(parsedMetadata).take_value();
     require(typed.get<"reportTemplate">() && typed.get<"reportTemplate">()->view() == report, "report template metadata was dropped or normalized");
     const auto serializedText = ruvia::to_json(typed);
-    const auto serialized = ruvia::json_value::parse(serializedText);
+    const auto serialized = ruvia::json_value::parse(serializedText).take_value();
     const auto storedReport = serialized.get<ruvia::string>("reportTemplate").value();
     require(storedReport && storedReport->view() == report, "preview serialization lost report template");
     const auto metadataResult = preview(metadata, "devices", R"({"temperature":8})", "D001");
@@ -171,7 +177,10 @@ void testMultipleControlMessages() {
     const auto first = command(firstId, "设置温度", "commands/{param:serial}", R"({"set":"$point:温度"})", required);
     const auto second = command(secondId, "温度校准", "calibrate/{param:serial}", R"({"calibrate":"$point:温度"})", "[]");
     const auto valid = configuration("\"commands\":[" + first + "," + second + "],", R"(,"writable":true)");
-    const auto parsed = ruvia::from_json<service::protocol::MqttConfig>(valid);
+    const auto configToken = ruvia::json_value::parse(valid).take_value();
+    auto parsedConfig = ruvia::from_json<service::protocol::MqttConfig>(configToken);
+    require(parsedConfig.has_value(), "MQTT commands fixture must parse");
+    const auto parsed = std::move(parsedConfig).take_value();
     require(parsed.get<"commands">() && parsed.get<"commands">()->size() == 2, "multiple command configuration lost");
     const auto encoded = ruvia::to_json(parsed);
     require(encoded.find("requiredPointIds") != std::string::npos && encoded.find("templateText") == std::string::npos, "command wire field names changed");
@@ -239,7 +248,10 @@ void testCommandResponseConfiguration() {
     };
     const auto valid = make(R"(["/id","/route"])");
     (void)preview(valid, "devices", R"({"temperature":8})", "D001");
-    const auto parsed = ruvia::from_json<service::protocol::MqttConfig>(valid);
+    const auto configToken = ruvia::json_value::parse(valid).take_value();
+    auto parsedConfig = ruvia::from_json<service::protocol::MqttConfig>(configToken);
+    require(parsedConfig.has_value(), "MQTT command response fixture must parse");
+    const auto parsed = std::move(parsedConfig).take_value();
     require(parsed.get<"commands">()->front().get<"response">().has_value(), "generic result configuration lost");
     for (const auto& invalid : { make(R"(["/route"])"), make(R"(["/id","/unknown"])"), make(R"(["/id","/id"])"), make(R"(["/id"])", "devices/+/result"), make(R"(["/id"])", "devices/{param:serial}/result", 0) }) {
         bool rejected = false;

@@ -1,27 +1,26 @@
 #pragma once
 
 #include <algorithm>
+#include <channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <one_shot.h>
 #include <optional>
+#include <redis_executor.h>
 #include <span>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task.h>
+#include <task_scope.h>
 #include <utility>
 #include <vector>
 
-#include <ruvia/core/channel.h>
-#include <ruvia/core/one_shot.h>
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/redis/redis.h>
-#include <ruvia/web/redis/redis_types.h>
+#include <worker_timer.h>
 
 #include "service/common/message.h"
 
@@ -33,7 +32,7 @@ namespace service::utils::redis {
     if (value.kind() == ruvia::redis_value::kind_type::error) {
         message += ": ";
         message.append(value.error());
-        throw ruvia::redis_error(ruvia::redis_error::code_type::command_error, message);
+        throw ruvia::redis_error(ruvia::backend_error_code::command_failed, message);
     }
     throw std::runtime_error(message);
 }
@@ -99,7 +98,7 @@ struct StreamBatch final {
 // Parses an XREAD/XREADGROUP array reply; a null reply is an empty batch list.
 inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, const ruvia::redis_value& reply) {
     std::vector<StreamBatch> batches;
-    if (reply.null()) {
+    if (reply.is_null()) {
         return batches;
     }
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
@@ -193,13 +192,13 @@ ruvia::task<std::string> lastEntryId(const Redis& redis, std::string_view stream
     co_return std::string(entry.array().front().string());
 }
 
-inline std::vector<StreamBatch> streamBatches(const std::optional<ruvia::redis_x_read_group_result>& result) {
+inline std::vector<StreamBatch> streamBatches(const std::optional<std::vector<ruvia::redis_stream_read_result>>& result) {
     std::vector<StreamBatch> batches;
     if (!result) {
         return batches;
     }
-    batches.reserve(result->streams().size());
-    for (const auto& stream : result->streams()) {
+    batches.reserve(result->size());
+    for (const auto& stream : *result) {
         StreamBatch batch;
         batch.stream.assign(stream.stream());
         batch.messages.reserve(stream.entries().size());
@@ -349,7 +348,7 @@ return {batches, nearest, now}
 template <typename Redis>
 ruvia::task<void> forwardConsumerNotifications(
     Redis redis,
-    const ruvia::worker_handle& worker,
+    const ruvia::worker_ref& worker,
     std::vector<std::string> channels,
     ruvia::channel_sender<std::uint8_t> sender,
     ruvia::one_shot_completion<std::exception_ptr> ready,
@@ -431,7 +430,7 @@ template <typename Redis, typename Operation>
 ruvia::task<void> withConsumerNotifications(
     const Redis& redis,
     const service::message::RedisChannelScope& scope,
-    const ruvia::worker_handle& worker,
+    const ruvia::worker_ref& worker,
     std::span<const std::string> streams,
     std::string_view group,
     ruvia::stop_token stop,
@@ -446,11 +445,11 @@ ruvia::task<void> withConsumerNotifications(
     auto [sender, receiver] = ruvia::make_channel<std::uint8_t>(worker, { .capacity_ = 1 });
     auto [ready, initialized] = ruvia::make_one_shot<std::exception_ptr>(worker);
     ruvia::task_scope tasks(worker);
-    const ruvia::stop_group combined(stop, tasks.token());
+    const ruvia::stop_group combined({ stop, tasks.token() });
     tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), std::move(sender), std::move(ready), combined.token()));
     std::exception_ptr failure;
     try {
-        auto result = co_await initialized.wait(combined.token());
+        auto result = co_await initialized.wait({ .stop_token_ = combined.token() });
         if (!result.has_value()) {
             throw std::runtime_error("consumer subscription startup interrupted");
         }
@@ -518,7 +517,7 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
                 co_return batches;
             }
             std::optional<std::chrono::milliseconds> wait;
-            if (!reply.array()[1].null()) {
+            if (!reply.array()[1].is_null()) {
                 if (reply.array()[1].kind() != ruvia::redis_value::kind_type::integer ||
                     reply.array()[2].kind() != ruvia::redis_value::kind_type::integer) {
                     throwValue("consumer pending deadline", reply);
@@ -535,16 +534,18 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
             if (wait && *wait <= std::chrono::milliseconds(0)) {
                 continue;
             }
-            const auto wake = wait
-                ? co_await notifications.receive_for(*wait, stop)
-                : co_await notifications.receive(stop);
+            ruvia::operation_options options{ .stop_token_ = stop };
+            if (wait) {
+                options.timeout_ = *wait;
+            }
+            const auto wake = co_await notifications.receive(std::move(options));
             if (!wake.has_value() && !stop.stop_requested() &&
-                wake.status() != ruvia::worker_wait_status::timed_out) {
+                wake.status() != ruvia::wait_status::timed_out) {
                 throw std::runtime_error("consumer notification reader closed");
             }
         } catch (const ruvia::redis_error& error) {
             recovering = true;
-            if (retried || error.code() != ruvia::redis_error::code_type::command_error || stop.stop_requested()) {
+            if (retried || error.code() != ruvia::backend_error_code::command_failed || stop.stop_requested()) {
                 if (!firstFailure.empty()) {
                     std::cerr << "Redis consumer retry failed after: " << firstFailure << "; retry: " << error.what() << '\n';
                 }

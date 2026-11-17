@@ -46,7 +46,11 @@ void verifyDeviceCapabilities() {
 
 bool packetRejected(std::string_view json) {
     try {
-        auto packet = ruvia::from_json<service::device::DevicePacketBody>(json);
+        auto parsed = ruvia::parse_json<service::device::DevicePacketBody>(json);
+        if (!parsed.has_value()) {
+            return true;
+        }
+        auto packet = std::move(parsed).take_value();
         service::device::validatePacket(std::optional<service::device::DevicePacketBody>(std::move(packet)));
     } catch (...) {
         return true;

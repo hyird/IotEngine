@@ -127,7 +127,11 @@ class RawAcquisition final {
         result.observedAtMs = record.observed_at_ms();
         std::map<std::string, std::string> values;
         const auto merge = [&](std::string_view json) {
-            const auto root = ruvia::json_value::parse(json);
+            const auto parsedRoot = ruvia::json_value::parse(json);
+            if (!parsedRoot.has_value()) {
+                throw std::invalid_argument("invalid decoded acquisition values");
+            }
+            const auto& root = parsedRoot.value();
             const auto points = root.get<ruvia::json_value>("values").value();
             if (!points || !points->is_object()) {
                 throw std::invalid_argument("invalid decoded acquisition values");

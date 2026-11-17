@@ -3,22 +3,21 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <db_query.h>
+#include <db_repository.h>
 #include <memory>
+#include <model.h>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <type_traits>
 #include <vector>
-
-#include <ruvia/core/task.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/db/db_repository.h>
-#include <ruvia/web/model.h>
-#include <ruvia/web/redis/redis_handle.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -49,7 +48,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
     if (onlyIfMissing) {
         const std::vector<std::string> activeArguments{ "GET", std::string(service::message::access::session::kActiveVersionKey) };
         const auto active = co_await context.redis().command(std::vector<std::string_view>(activeArguments.begin(), activeArguments.end()));
-        if (!active.null()) {
+        if (!active.is_null()) {
             if (active.kind() != ruvia::redis_value::kind_type::string) {
                 service::utils::redis::throwValue(
                     "read active access-session projection",
@@ -60,23 +59,20 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
             co_return;
         }
     }
-    ruvia::db_query snapshot(ruvia::process_resource());
-    const auto expiresAtMs = snapshot.cast(
-        snapshot.coalesce({ snapshot.cast(snapshot.binary(snapshot.extract(ruvia::db_date_part::epoch, service::access::persistence::OpenAccessKeyEntity::column<"expires_at">().expression(snapshot, "key")), ruvia::db_binary_operator::multiply, snapshot.value(std::int64_t{ 1000 })), ruvia::db_data_type::big_int), snapshot.value(std::int64_t{ 0 }) }),
-        ruvia::db_data_type::text
-    );
+    ruvia::db_query snapshot;
+    const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::db_expr::binary((service::access::persistence::OpenAccessKeyEntity::column<"expires_at">("key").to_expr()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }))).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
     const std::array bindingOrder{
-        ruvia::db_order_term{ service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">().expression(snapshot, "binding") }
+        ruvia::db_order_term{ service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr() }
     };
-    const auto bindingIds = snapshot.aggregate(
+    const auto bindingIds = ruvia::db_expr::aggregate(
         "jsonb_agg",
-        { snapshot.cast(service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">().expression(snapshot, "binding"), ruvia::db_data_type::text) },
+        { (service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr()).cast(ruvia::db_data_type::text) },
         false,
         bindingOrder
     );
-    const auto bindingIdsOrEmpty = snapshot.coalesce({ snapshot.filter(bindingIds, snapshot.unary(ruvia::db_unary_operator::is_not_null, service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">().expression(snapshot, "binding"))), snapshot.cast(snapshot.value("[]"), ruvia::db_data_type::jsonb) });
+    const auto bindingIdsOrEmpty = ruvia::db_expr::coalesce({ (bindingIds).filter(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr())).owned())), (ruvia::db_expr::value("[]")).cast(ruvia::db_data_type::jsonb) });
     auto snapshotBuilder = transaction.template repository<service::access::persistence::OpenAccessKeyEntity>().query_builder("key");
-    snapshotBuilder.select({ { "access_key_hash", service::access::persistence::OpenAccessKeyEntity::column<"access_key_hash">().expression(snapshot, "key") }, { "id", snapshot.cast(service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(snapshot, "key"), ruvia::db_data_type::text) }, { "name", service::access::persistence::OpenAccessKeyEntity::column<"name">().expression(snapshot, "key") }, { "status", snapshot.cast(service::access::persistence::OpenAccessKeyEntity::column<"status">().expression(snapshot, "key"), ruvia::db_data_type::text) }, { "value4", expiresAtMs }, { "scopes", snapshot.cast(service::access::persistence::OpenAccessKeyEntity::column<"scopes">().expression(snapshot, "key"), ruvia::db_data_type::text) }, { "value6", snapshot.cast(bindingIdsOrEmpty, ruvia::db_data_type::text) } }).template join<service::access::persistence::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", snapshot.binary(service::access::persistence::OpenAccessKeyDeviceEntity::column<"access_key_id">().expression(snapshot, "binding"), ruvia::db_binary_operator::equal, service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(snapshot, "key"))).where(snapshot.unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"deleted_at">().expression(snapshot, "key"))).group_by({ service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(snapshot, "key") }).order_by(service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(snapshot, "key"));
+    snapshotBuilder.select({ { "access_key_hash", service::access::persistence::OpenAccessKeyEntity::column<"access_key_hash">("key").to_expr() }, { "id", (service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "name", service::access::persistence::OpenAccessKeyEntity::column<"name">("key").to_expr() }, { "status", (service::access::persistence::OpenAccessKeyEntity::column<"status">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "value4", expiresAtMs }, { "scopes", (service::access::persistence::OpenAccessKeyEntity::column<"scopes">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "value6", (bindingIdsOrEmpty).cast(ruvia::db_data_type::text) } }).template join<service::access::persistence::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", ruvia::db_predicate((ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding").to_expr(), ruvia::db_binary_operator::equal, service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr())).owned())).where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"deleted_at">("key").to_expr())).owned())).group_by({ service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr() }).order_by(service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr());
     const auto rows = co_await snapshotBuilder.get_raw_many();
 
     const auto version = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
@@ -117,7 +113,7 @@ template <typename Context>
 ruvia::task<void> ensure(Context& context) {
     const std::vector<std::string> activeArguments{ "GET", std::string(service::message::access::session::kActiveVersionKey) };
     const auto active = co_await context.redis().command(std::vector<std::string_view>(activeArguments.begin(), activeArguments.end()));
-    if (!active.null()) {
+    if (!active.is_null()) {
         if (active.kind() != ruvia::redis_value::kind_type::string) {
             service::utils::redis::throwValue(
                 "read active access-session projection",
@@ -151,58 +147,55 @@ namespace service::access::delivery {
 template <typename Entity>
 ruvia::task<void> loadTargets(ruvia::web_worker_context& context, Catalog& result) {
     constexpr bool mqtt = std::is_same_v<Entity, service::access::persistence::OpenMqttEntity>;
-    ruvia::db_query catalog(ruvia::process_resource());
+    ruvia::db_query catalog;
     const auto option = [&]<bool enabled>(std::string_view column) {
         if constexpr (enabled) {
-            return catalog.coalesce({ catalog.column(column, "webhook"), catalog.value("") });
+            return ruvia::db_expr::coalesce({ ruvia::db_expr::column(column, "webhook"), ruvia::db_expr::value("") });
         } else {
-            return catalog.value("");
+            return ruvia::db_expr::value("");
         }
     };
     const auto url = [&] {
         if constexpr (mqtt) {
-            return Entity::template column<"broker_url">().expression(catalog, "webhook");
+            return Entity::template column<"broker_url">("webhook").to_expr();
         } else {
-            return Entity::template column<"url">().expression(catalog, "webhook");
+            return Entity::template column<"url">("webhook").to_expr();
         }
     }();
     const auto skipTls = [&] {
         if constexpr (mqtt) {
-            return catalog.value("0");
+            return ruvia::db_expr::value("0");
         } else {
-            return catalog.case_when({ { Entity::template column<"skip_tls_verify">().expression(catalog, "webhook"), catalog.value("1") } }, catalog.value("0"));
+            return ruvia::db_expr::case_when({ { Entity::template column<"skip_tls_verify">("webhook").to_expr(), ruvia::db_expr::value("1") } }, ruvia::db_expr::value("0"));
         }
     }();
     const auto headers = [&] {
         if constexpr (mqtt) {
-            return catalog.value("{}");
+            return ruvia::db_expr::value("{}");
         } else {
-            return catalog.cast(Entity::template column<"headers">().expression(catalog, "webhook"), ruvia::db_data_type::text);
+            return (Entity::template column<"headers">("webhook").to_expr()).cast(ruvia::db_data_type::text);
         }
     }();
-    const auto expiresAtMs = catalog.cast(
-        catalog.coalesce({ catalog.cast(catalog.binary(catalog.extract(ruvia::db_date_part::epoch, service::access::persistence::OpenAccessKeyEntity::column<"expires_at">().expression(catalog, "key")), ruvia::db_binary_operator::multiply, catalog.value(std::int64_t{ 1000 })), ruvia::db_data_type::big_int), catalog.value(std::int64_t{ 0 }) }),
-        ruvia::db_data_type::text
-    );
-    const auto eventTypes = catalog.call(
+    const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::db_expr::binary((service::access::persistence::OpenAccessKeyEntity::column<"expires_at">("key").to_expr()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }))).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
+    const auto eventTypes = ruvia::db_expr::call(
         "jsonb_array_elements_text",
-        { catalog.case_when(
-            { { catalog.binary(
-                    catalog.call("jsonb_typeof", { Entity::template column<"event_types">().expression(catalog, "webhook") }),
+        { ruvia::db_expr::case_when(
+            { { ruvia::db_expr::binary(
+                    ruvia::db_expr::call("jsonb_typeof", { Entity::template column<"event_types">("webhook").to_expr() }),
                     ruvia::db_binary_operator::equal,
-                    catalog.value("array")
+                    ruvia::db_expr::value("array")
                 ),
-                Entity::template column<"event_types">().expression(catalog, "webhook") } },
-            catalog.cast(catalog.value("[]"), ruvia::db_data_type::jsonb)
+                Entity::template column<"event_types">("webhook").to_expr() } },
+            (ruvia::db_expr::value("[]")).cast(ruvia::db_data_type::jsonb)
         ) }
     );
     auto catalogBuilder = context.db().template repository<Entity>().query_builder("webhook");
 
     const std::array<ruvia::db_source_column, 1> sourceColumns1{ { { .name_ = "value" } } };
-    catalogBuilder.select({ { "device_id", catalog.cast(service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">().expression(catalog, "binding"), ruvia::db_data_type::text) }, { "name", service::configuration::persistence::DeviceEntity::column<"name">().expression(catalog, "device") }, { "protocol_params", catalog.coalesce({ catalog.binary(service::configuration::persistence::DeviceEntity::column<"protocol_params">().expression(catalog, "device"), ruvia::db_binary_operator::json_get_text, catalog.value("device_code")), catalog.value("") }) }, { "id", catalog.cast(Entity::template column<"id">().expression(catalog, "webhook"), ruvia::db_data_type::text) }, { "access_key_id", catalog.cast(Entity::template column<"access_key_id">().expression(catalog, "webhook"), ruvia::db_data_type::text) }, { "value5", url }, { "value6", option.template operator()<!mqtt>("secret") }, { "value7", headers }, { "timeout_seconds", catalog.cast(Entity::template column<"timeout_seconds">().expression(catalog, "webhook"), ruvia::db_data_type::text) }, { "value9", skipTls }, { "value10", expiresAtMs }, { "value", catalog.column("value", "event_type") }, { "value12", option.template operator()<mqtt>("username") }, { "value13", option.template operator()<mqtt>("password") } }).template join<service::access::persistence::OpenAccessKeyEntity>(ruvia::db_join_type::inner, "key", catalog.binary(service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(catalog, "key"), ruvia::db_binary_operator::equal, Entity::template column<"access_key_id">().expression(catalog, "webhook"))).template join<service::access::persistence::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::inner, "binding", catalog.binary(service::access::persistence::OpenAccessKeyDeviceEntity::column<"access_key_id">().expression(catalog, "binding"), ruvia::db_binary_operator::equal, service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(catalog, "key"))).template join<service::configuration::persistence::DeviceEntity>(ruvia::db_join_type::inner, "device", catalog.binary(service::configuration::persistence::DeviceEntity::column<"id">().expression(catalog, "device"), ruvia::db_binary_operator::equal, service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">().expression(catalog, "binding"))).join_function(ruvia::db_join_type::cross, eventTypes, "event_type", {}, { .lateral_ = true, .columns_ = sourceColumns1 }).where(catalog.unary(ruvia::db_unary_operator::is_null, Entity::template column<"deleted_at">().expression(catalog, "webhook"))).and_where(catalog.binary(Entity::template column<"status">().expression(catalog, "webhook"), ruvia::db_binary_operator::equal, catalog.value("enabled"))).and_where(catalog.unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"deleted_at">().expression(catalog, "key"))).and_where(catalog.binary(service::access::persistence::OpenAccessKeyEntity::column<"status">().expression(catalog, "key"), ruvia::db_binary_operator::equal, catalog.value("enabled"))).and_where(catalog.binary(catalog.unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"expires_at">().expression(catalog, "key")), ruvia::db_binary_operator::or_value, catalog.binary(service::access::persistence::OpenAccessKeyEntity::column<"expires_at">().expression(catalog, "key"), ruvia::db_binary_operator::greater, catalog.call("now")))).and_where(catalog.unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::DeviceEntity::column<"deleted_at">().expression(catalog, "device"))).order_by(service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">().expression(catalog, "binding")).add_order_by(catalog.column("value", "event_type")).add_order_by(Entity::template column<"id">().expression(catalog, "webhook"));
+    catalogBuilder.select({ { "device_id", (service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr()).cast(ruvia::db_data_type::text) }, { "name", service::configuration::persistence::DeviceEntity::column<"name">("device").to_expr() }, { "protocol_params", ruvia::db_expr::coalesce({ ruvia::db_expr::binary(service::configuration::persistence::DeviceEntity::column<"protocol_params">("device").to_expr(), ruvia::db_binary_operator::json_get_text, ruvia::db_expr::value("device_code")), ruvia::db_expr::value("") }) }, { "id", (Entity::template column<"id">("webhook").to_expr()).cast(ruvia::db_data_type::text) }, { "access_key_id", (Entity::template column<"access_key_id">("webhook").to_expr()).cast(ruvia::db_data_type::text) }, { "value5", url }, { "value6", option.template operator()<!mqtt>("secret") }, { "value7", headers }, { "timeout_seconds", (Entity::template column<"timeout_seconds">("webhook").to_expr()).cast(ruvia::db_data_type::text) }, { "value9", skipTls }, { "value10", expiresAtMs }, { "value", ruvia::db_expr::column("value", "event_type") }, { "value12", option.template operator()<mqtt>("username") }, { "value13", option.template operator()<mqtt>("password") } }).template join<service::access::persistence::OpenAccessKeyEntity>(ruvia::db_join_type::inner, "key", ruvia::db_predicate((ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr(), ruvia::db_binary_operator::equal, Entity::template column<"access_key_id">("webhook").to_expr())).owned())).template join<service::access::persistence::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::inner, "binding", ruvia::db_predicate((ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding").to_expr(), ruvia::db_binary_operator::equal, service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr())).owned())).template join<service::configuration::persistence::DeviceEntity>(ruvia::db_join_type::inner, "device", ruvia::db_predicate((ruvia::db_expr::binary(service::configuration::persistence::DeviceEntity::column<"id">("device").to_expr(), ruvia::db_binary_operator::equal, service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr())).owned())).join_function(ruvia::db_join_type::cross, eventTypes, "event_type", {}, { .lateral_ = true, .columns_ = sourceColumns1 }).where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Entity::template column<"deleted_at">("webhook").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(Entity::template column<"status">("webhook").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"deleted_at">("key").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyEntity::column<"status">("key").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"expires_at">("key").to_expr()), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyEntity::column<"expires_at">("key").to_expr(), ruvia::db_binary_operator::greater, ruvia::db_expr::call("now")))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::DeviceEntity::column<"deleted_at">("device").to_expr())).owned())).order_by(service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr()).add_order_by(ruvia::db_expr::column("value", "event_type")).add_order_by(Entity::template column<"id">("webhook").to_expr());
     if constexpr (mqtt) {
-        const auto scope = catalog.case_when({ { catalog.binary(catalog.column("value", "event_type"), ruvia::db_binary_operator::in, catalog.list({ catalog.value("device.alert.triggered"), catalog.value("device.alert.resolved") })), catalog.value("alert:read") }, { catalog.binary(catalog.column("value", "event_type"), ruvia::db_binary_operator::in, catalog.list({ catalog.value("device.command.accepted"), catalog.value("device.command.updated") })), catalog.value("device:command") } }, catalog.value("device:realtime"));
-        catalogBuilder.and_where(catalog.call("jsonb_exists", { service::access::persistence::OpenAccessKeyEntity::column<"scopes">().expression(catalog, "key"), scope }));
+        const auto scope = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::column("value", "event_type"), ruvia::db_binary_operator::in, ruvia::db_expr::list({ ruvia::db_expr::value("device.alert.triggered"), ruvia::db_expr::value("device.alert.resolved") })), ruvia::db_expr::value("alert:read") }, { ruvia::db_expr::binary(ruvia::db_expr::column("value", "event_type"), ruvia::db_binary_operator::in, ruvia::db_expr::list({ ruvia::db_expr::value("device.command.accepted"), ruvia::db_expr::value("device.command.updated") })), ruvia::db_expr::value("device:command") } }, ruvia::db_expr::value("device:realtime"));
+        catalogBuilder.and_where(ruvia::db_predicate((ruvia::db_expr::call("jsonb_exists", { service::access::persistence::OpenAccessKeyEntity::column<"scopes">("key").to_expr(), scope })).owned()));
     }
     const auto rows = co_await catalogBuilder.get_raw_many();
     for (const auto& row : rows) {
@@ -253,7 +246,7 @@ ruvia::task<void> persistTargetResults(
     if (messages.empty()) {
         co_return;
     }
-    ruvia::db_query incoming(ruvia::process_resource());
+    ruvia::db_query incoming;
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto httpStatus = service::utils::parseInt64(
             std::optional<std::string_view>(messages[index].get("http_status"))
@@ -261,84 +254,78 @@ ruvia::task<void> persistTargetResults(
         const auto completedAt = service::utils::parseInt64(
             std::optional<std::string_view>(messages[index].get("completed_at_ms"))
         );
-        incoming.values({ incoming.cast(incoming.value(static_cast<std::int64_t>(index)), ruvia::db_data_type::big_int), incoming.cast(incoming.value(messages[index].get("log_id")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get("access_key_id")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get(mqtt ? "mqtt_id" : "webhook_id")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get("event_type")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("status")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("target")), ruvia::db_data_type::text), incoming.cast(incoming.value(httpStatus.value_or(0)), ruvia::db_data_type::big_int), incoming.cast(incoming.value(messages[index].get("device_id")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get("device_code")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("message")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("request_payload")), ruvia::db_data_type::jsonb), incoming.cast(incoming.value(messages[index].get("response_payload")), ruvia::db_data_type::jsonb), incoming.cast(incoming.value(completedAt.value_or(service::message::utcNowMilliseconds())), ruvia::db_data_type::big_int) });
+        incoming.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(index))).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value(messages[index].get("log_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("access_key_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get(mqtt ? "mqtt_id" : "webhook_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("event_type"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("status"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("target"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpStatus.value_or(0))).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value(messages[index].get("device_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("device_code"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("message"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("request_payload"))).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(messages[index].get("response_payload"))).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(completedAt.value_or(service::message::utcNowMilliseconds()))).cast(ruvia::db_data_type::big_int) });
     }
-    ruvia::db_query latest(ruvia::process_resource());
+    ruvia::db_query latest;
     latest
-        .select(latest.star())
-        .distinct_on({ latest.column("target_id", "incoming") })
+        .select(ruvia::db_expr::star())
+        .distinct_on({ ruvia::db_expr::column("target_id", "incoming") })
         .from("incoming", "incoming")
-        .order_by(latest.column("target_id", "incoming"))
-        .add_order_by(latest.column("completed_at_ms", "incoming"), ruvia::db_order_direction::desc)
-        .add_order_by(latest.column("sequence", "incoming"), ruvia::db_order_direction::desc);
+        .order_by(ruvia::db_expr::column("target_id", "incoming"))
+        .add_order_by(ruvia::db_expr::column("completed_at_ms", "incoming"), ruvia::order_direction::desc)
+        .add_order_by(ruvia::db_expr::column("sequence", "incoming"), ruvia::order_direction::desc);
 
-    ruvia::db_query summary(ruvia::process_resource());
-    const auto successfulAt = summary.filter(
-        summary.aggregate("max", { summary.column("completed_at_ms", "incoming") }),
-        summary.binary(summary.column("status", "incoming"), ruvia::db_binary_operator::equal, summary.value("success"))
-    );
-    const auto failedAt = summary.filter(
-        summary.aggregate("max", { summary.column("completed_at_ms", "incoming") }),
-        summary.binary(summary.column("status", "incoming"), ruvia::db_binary_operator::equal, summary.value("failed"))
-    );
+    ruvia::db_query summary;
+    const auto successfulAt = (ruvia::db_expr::aggregate("max", { ruvia::db_expr::column("completed_at_ms", "incoming") })).filter(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column("status", "incoming"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("success"))).owned()));
+    const auto failedAt = (ruvia::db_expr::aggregate("max", { ruvia::db_expr::column("completed_at_ms", "incoming") })).filter(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column("status", "incoming"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("failed"))).owned()));
     summary
-        .select({ summary.column("target_id", "incoming"), summary.alias(successfulAt, "last_success_ms"), summary.alias(failedAt, "last_failure_ms") })
+        .select({ ruvia::db_expr::column("target_id", "incoming"), (successfulAt).as("last_success_ms"), (failedAt).as("last_failure_ms") })
         .from("incoming", "incoming")
-        .group_by({ summary.column("target_id", "incoming") });
+        .group_by({ ruvia::db_expr::column("target_id", "incoming") });
 
-    ruvia::db_query updated(ruvia::process_resource());
-    const auto asTimestamp = [&updated](ruvia::db_expression milliseconds) {
-        return updated.call(
+    ruvia::db_query updated;
+    const auto asTimestamp = [&updated](ruvia::db_expr milliseconds) {
+        return ruvia::db_expr::call(
             "to_timestamp",
-            { updated.binary(
-                updated.cast(milliseconds, ruvia::db_data_type::double_value),
+            { ruvia::db_expr::binary(
+                (milliseconds).cast(ruvia::db_data_type::double_),
                 ruvia::db_binary_operator::divide,
-                updated.value(1000.0)
+                ruvia::db_expr::value(1000.0)
             ) }
         );
     };
-    const auto epoch = updated.call("to_timestamp", { updated.value(0.0) });
+    const auto epoch = ruvia::db_expr::call("to_timestamp", { ruvia::db_expr::value(0.0) });
     const auto latestTimestamp = asTimestamp(
-        updated.column("completed_at_ms", "latest")
+        ruvia::db_expr::column("completed_at_ms", "latest")
     );
     const auto successTimestamp = asTimestamp(
-        updated.column("last_success_ms", "summary")
+        ruvia::db_expr::column("last_success_ms", "summary")
     );
     const auto failureTimestamp = asTimestamp(
-        updated.column("last_failure_ms", "summary")
+        ruvia::db_expr::column("last_failure_ms", "summary")
     );
-    const auto latestIsNewer = updated.binary(
-        updated.unary(ruvia::db_unary_operator::is_null, Entity::template column<"last_triggered_at">().expression(updated, "webhook")),
-        ruvia::db_binary_operator::or_value,
-        updated.binary(Entity::template column<"last_triggered_at">().expression(updated, "webhook"), ruvia::db_binary_operator::less_equal, latestTimestamp)
+    const auto latestIsNewer = ruvia::db_expr::binary(
+        ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Entity::template column<"last_triggered_at">("webhook").to_expr()),
+        ruvia::db_binary_operator::or_,
+        ruvia::db_expr::binary(Entity::template column<"last_triggered_at">("webhook").to_expr(), ruvia::db_binary_operator::less_equal, latestTimestamp)
     );
     updated
         .update(Entity::table_name(), "webhook")
-        .set(Entity::template column_name<"last_triggered_at">(), updated.greatest({ updated.coalesce({ Entity::template column<"last_triggered_at">().expression(updated, "webhook"), epoch }), latestTimestamp }))
-        .set(Entity::template column_name<"last_success_at">(), updated.case_when({ { updated.unary(ruvia::db_unary_operator::is_null, updated.column("last_success_ms", "summary")), Entity::template column<"last_success_at">().expression(updated, "webhook") } }, updated.greatest({ updated.coalesce({ Entity::template column<"last_success_at">().expression(updated, "webhook"), epoch }), successTimestamp })))
-        .set(Entity::template column_name<"last_failure_at">(), updated.case_when({ { updated.unary(ruvia::db_unary_operator::is_null, updated.column("last_failure_ms", "summary")), Entity::template column<"last_failure_at">().expression(updated, "webhook") } }, updated.greatest({ updated.coalesce({ Entity::template column<"last_failure_at">().expression(updated, "webhook"), epoch }), failureTimestamp })))
-        .set(Entity::template column_name<"last_error">(), updated.case_when({ { latestIsNewer, updated.null_if(updated.column("message", "latest"), updated.value("")) } }, Entity::template column<"last_error">().expression(updated, "webhook")))
-        .set(Entity::template column_name<"updated_at">(), updated.call("now"))
+        .set({ Entity::template column<"last_triggered_at">().name(), ruvia::db_expr::greatest({ ruvia::db_expr::coalesce({ Entity::template column<"last_triggered_at">("webhook").to_expr(), epoch }), latestTimestamp }) })
+        .set({ Entity::template column<"last_success_at">().name(), ruvia::db_expr::case_when({ { ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column("last_success_ms", "summary")), Entity::template column<"last_success_at">("webhook").to_expr() } }, ruvia::db_expr::greatest({ ruvia::db_expr::coalesce({ Entity::template column<"last_success_at">("webhook").to_expr(), epoch }), successTimestamp })) })
+        .set({ Entity::template column<"last_failure_at">().name(), ruvia::db_expr::case_when({ { ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column("last_failure_ms", "summary")), Entity::template column<"last_failure_at">("webhook").to_expr() } }, ruvia::db_expr::greatest({ ruvia::db_expr::coalesce({ Entity::template column<"last_failure_at">("webhook").to_expr(), epoch }), failureTimestamp })) })
+        .set({ Entity::template column<"last_error">().name(), ruvia::db_expr::case_when({ { latestIsNewer, ruvia::db_expr::null_if(ruvia::db_expr::column("message", "latest"), ruvia::db_expr::value("")) } }, Entity::template column<"last_error">("webhook").to_expr()) })
+        .set({ Entity::template column<"updated_at">().name(), ruvia::db_expr::call("now") })
         .update_from("summary", "summary")
-        .join(ruvia::db_join_type::inner, "latest", updated.binary(updated.column("target_id", "latest"), ruvia::db_binary_operator::equal, updated.column("target_id", "summary")), "latest")
-        .where(updated.binary(Entity::template column<"id">().expression(updated, "webhook"), ruvia::db_binary_operator::equal, updated.column("target_id", "summary")))
-        .and_where(updated.unary(ruvia::db_unary_operator::is_null, Entity::template column<"deleted_at">().expression(updated, "webhook")))
-        .returning({ Entity::template column<"id">().expression(updated, "webhook") });
+        .join(ruvia::db_join_type::inner, "latest", ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column("target_id", "latest"), ruvia::db_binary_operator::equal, ruvia::db_expr::column("target_id", "summary"))).owned()), "latest")
+        .where(ruvia::db_predicate((ruvia::db_expr::binary(Entity::template column<"id">("webhook").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::column("target_id", "summary"))).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Entity::template column<"deleted_at">("webhook").to_expr())).owned()))
+        .returning({ Entity::template column<"id">("webhook").to_expr() });
     if constexpr (!mqtt) {
-        updated.set(Entity::template column_name<"last_http_status">(), updated.case_when({ { latestIsNewer, updated.null_if(updated.column("http_status", "latest"), updated.value(std::int64_t{ 0 })) } }, Entity::template column<"last_http_status">().expression(updated, "webhook")));
+        updated.set({ Entity::template column<"last_http_status">().name(), ruvia::db_expr::case_when({ { latestIsNewer, ruvia::db_expr::null_if(ruvia::db_expr::column("http_status", "latest"), ruvia::db_expr::value(std::int64_t{ 0 })) } }, Entity::template column<"last_http_status">("webhook").to_expr()) });
     }
 
-    ruvia::db_query logRows(ruvia::process_resource());
+    ruvia::db_query logRows;
     logRows
-        .select({ logRows.column("log_id", "incoming"), logRows.column("access_key_id", "incoming"), mqtt ? logRows.null_value() : logRows.column("target_id", "incoming"), mqtt ? logRows.column("target_id", "incoming") : logRows.null_value(), logRows.value("push"), logRows.value(mqtt ? "mqtt" : "webhook"), logRows.column("event_type", "incoming"), logRows.column("status", "incoming"), logRows.value(mqtt ? "PUBLISH" : "POST"), logRows.column("target", "incoming"), logRows.null_if(logRows.column("http_status", "incoming"), logRows.value(std::int64_t{ 0 })), logRows.column("device_id", "incoming"), logRows.null_if(logRows.column("device_code", "incoming"), logRows.value("")), logRows.null_if(logRows.column("message", "incoming"), logRows.value("")), logRows.column("request_payload", "incoming"), logRows.column("response_payload", "incoming") })
+        .select({ ruvia::db_expr::column("log_id", "incoming"), ruvia::db_expr::column("access_key_id", "incoming"), mqtt ? ruvia::db_expr::null() : ruvia::db_expr::column("target_id", "incoming"), mqtt ? ruvia::db_expr::column("target_id", "incoming") : ruvia::db_expr::null(), ruvia::db_expr::value("push"), ruvia::db_expr::value(mqtt ? "mqtt" : "webhook"), ruvia::db_expr::column("event_type", "incoming"), ruvia::db_expr::column("status", "incoming"), ruvia::db_expr::value(mqtt ? "PUBLISH" : "POST"), ruvia::db_expr::column("target", "incoming"), ruvia::db_expr::null_if(ruvia::db_expr::column("http_status", "incoming"), ruvia::db_expr::value(std::int64_t{ 0 })), ruvia::db_expr::column("device_id", "incoming"), ruvia::db_expr::null_if(ruvia::db_expr::column("device_code", "incoming"), ruvia::db_expr::value("")), ruvia::db_expr::null_if(ruvia::db_expr::column("message", "incoming"), ruvia::db_expr::value("")), ruvia::db_expr::column("request_payload", "incoming"), ruvia::db_expr::column("response_payload", "incoming") })
         .from("incoming", "incoming");
 
-    const std::array<std::string_view, 16> writeColumns{ Log::column_name<"id">(), Log::column_name<"access_key_id">(), Log::column_name<"webhook_id">(), Log::column_name<"mqtt_id">(), Log::column_name<"direction">(), Log::column_name<"action">(), Log::column_name<"event_type">(), Log::column_name<"status">(), Log::column_name<"http_method">(), Log::column_name<"target">(), Log::column_name<"http_status">(), Log::column_name<"device_id">(), Log::column_name<"device_code">(), Log::column_name<"message">(), Log::column_name<"request_payload">(), Log::column_name<"response_payload">() };
+    const std::array<std::string_view, 16> writeColumns{ Log::column<"id">().name(), Log::column<"access_key_id">().name(), Log::column<"webhook_id">().name(), Log::column<"mqtt_id">().name(), Log::column<"direction">().name(), Log::column<"action">().name(), Log::column<"event_type">().name(), Log::column<"status">().name(), Log::column<"http_method">().name(), Log::column<"target">().name(), Log::column<"http_status">().name(), Log::column<"device_id">().name(), Log::column<"device_code">().name(), Log::column<"message">().name(), Log::column<"request_payload">().name(), Log::column<"response_payload">().name() };
     auto writeBuilder = context.db().template repository<service::access::persistence::OpenAccessLogEntity>().insert_builder();
 
     const std::array<ruvia::borrowed_text, 14> sourceColumns2{ { "sequence", "log_id", "access_key_id", "target_id", "event_type", "status", "target", "http_status", "device_id", "device_code", "message", "request_payload", "response_payload", "completed_at_ms" } };
-    const std::array<ruvia::borrowed_text, 1> conflictColumns3{ { Log::column_name<"id">() } };
-    writeBuilder.with("incoming", incoming, { .columns_ = sourceColumns2 }).with("latest", latest).with("summary", summary).with("updated", updated).insert_from(writeColumns, logRows).on_conflict({ .conflict_paths_ = conflictColumns3, .do_nothing_ = true });
+    const std::array<ruvia::borrowed_text, 1> conflictColumns3{ { Log::column<"id">().name() } };
+    writeBuilder.with("incoming", incoming, { .columns_ = sourceColumns2 }).with("latest", latest).with("summary", summary).with("updated", updated).insert_from(writeColumns, logRows).on_conflict({ .conflict_target_ = conflictColumns3, .do_nothing_ = true });
     (void)co_await writeBuilder.execute();
 }
 
@@ -363,7 +350,7 @@ inline ruvia::task<void> persistAudits(
     if (messages.empty()) {
         co_return;
     }
-    ruvia::db_query incoming(ruvia::process_resource());
+    ruvia::db_query incoming;
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto httpStatus = service::utils::parseInt64(
             std::optional<std::string_view>(messages[index].get("http_status"))
@@ -371,60 +358,53 @@ inline ruvia::task<void> persistAudits(
         const auto usedAt = service::utils::parseInt64(
             std::optional<std::string_view>(messages[index].get("used_at_ms"))
         );
-        incoming.values({ incoming.cast(incoming.value(static_cast<std::int64_t>(index)), ruvia::db_data_type::big_int), incoming.cast(incoming.value(messages[index].get("log_id")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get("access_key_id")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get("action")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("http_method")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("target")), ruvia::db_data_type::text), incoming.cast(incoming.value(messages[index].get("request_ip")), ruvia::db_data_type::text), incoming.cast(incoming.value(httpStatus.value_or(0)), ruvia::db_data_type::integer), incoming.cast(incoming.null_if(incoming.value(messages[index].get("device_id")), incoming.value("")), ruvia::db_data_type::uuid), incoming.cast(incoming.value(messages[index].get("request_payload")), ruvia::db_data_type::jsonb), incoming.cast(incoming.value(messages[index].get("response_payload")), ruvia::db_data_type::jsonb), incoming.cast(incoming.value(usedAt.value_or(service::message::utcNowMilliseconds())), ruvia::db_data_type::big_int) });
+        incoming.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(index))).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value(messages[index].get("log_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("access_key_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("action"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("http_method"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("target"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("request_ip"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpStatus.value_or(0))).cast(ruvia::db_data_type::integer), (ruvia::db_expr::null_if(ruvia::db_expr::value(messages[index].get("device_id")), ruvia::db_expr::value(""))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("request_payload"))).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(messages[index].get("response_payload"))).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(usedAt.value_or(service::message::utcNowMilliseconds()))).cast(ruvia::db_data_type::big_int) });
     }
-    ruvia::db_query latestUsage(ruvia::process_resource());
+    ruvia::db_query latestUsage;
     latestUsage
-        .select({ latestUsage.column("access_key_id", "incoming"), latestUsage.column("request_ip", "incoming"), latestUsage.column("used_at_ms", "incoming") })
-        .distinct_on({ latestUsage.column("access_key_id", "incoming") })
+        .select({ ruvia::db_expr::column("access_key_id", "incoming"), ruvia::db_expr::column("request_ip", "incoming"), ruvia::db_expr::column("used_at_ms", "incoming") })
+        .distinct_on({ ruvia::db_expr::column("access_key_id", "incoming") })
         .from("incoming", "incoming")
-        .order_by(latestUsage.column("access_key_id", "incoming"))
-        .add_order_by(latestUsage.column("used_at_ms", "incoming"), ruvia::db_order_direction::desc)
-        .add_order_by(latestUsage.column("sequence", "incoming"), ruvia::db_order_direction::desc);
+        .order_by(ruvia::db_expr::column("access_key_id", "incoming"))
+        .add_order_by(ruvia::db_expr::column("used_at_ms", "incoming"), ruvia::order_direction::desc)
+        .add_order_by(ruvia::db_expr::column("sequence", "incoming"), ruvia::order_direction::desc);
 
-    ruvia::db_query usageUpdated(ruvia::process_resource());
-    const auto latestTimestamp = usageUpdated.call(
+    ruvia::db_query usageUpdated;
+    const auto latestTimestamp = ruvia::db_expr::call(
         "to_timestamp",
-        { usageUpdated.binary(
-            usageUpdated.cast(usageUpdated.column("used_at_ms", "latest"), ruvia::db_data_type::double_value),
+        { ruvia::db_expr::binary(
+            (ruvia::db_expr::column("used_at_ms", "latest")).cast(ruvia::db_data_type::double_),
             ruvia::db_binary_operator::divide,
-            usageUpdated.value(1000.0)
+            ruvia::db_expr::value(1000.0)
         ) }
     );
     usageUpdated
         .update(service::access::persistence::OpenAccessKeyEntity::table_name(), "key")
-        .set(service::access::persistence::OpenAccessKeyEntity::column_name<"last_used_at">(), latestTimestamp)
-        .set(service::access::persistence::OpenAccessKeyEntity::column_name<"last_used_ip">(), usageUpdated.null_if(usageUpdated.column("request_ip", "latest"), usageUpdated.value("")))
+        .set({ service::access::persistence::OpenAccessKeyEntity::column<"last_used_at">().name(), latestTimestamp })
+        .set({ service::access::persistence::OpenAccessKeyEntity::column<"last_used_ip">().name(), ruvia::db_expr::null_if(ruvia::db_expr::column("request_ip", "latest"), ruvia::db_expr::value("")) })
         .update_from("latest_usage", "latest")
-        .where(usageUpdated.binary(service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(usageUpdated, "key"), ruvia::db_binary_operator::equal, usageUpdated.column("access_key_id", "latest")))
-        .and_where(usageUpdated.binary(
-            usageUpdated.unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"last_used_at">().expression(usageUpdated, "key")),
-            ruvia::db_binary_operator::or_value,
-            usageUpdated.binary(service::access::persistence::OpenAccessKeyEntity::column<"last_used_at">().expression(usageUpdated, "key"), ruvia::db_binary_operator::less_equal, latestTimestamp)
-        ))
-        .returning({ service::access::persistence::OpenAccessKeyEntity::column<"id">().expression(usageUpdated, "key") });
+        .where(ruvia::db_predicate((ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::column("access_key_id", "latest"))).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::access::persistence::OpenAccessKeyEntity::column<"last_used_at">("key").to_expr()), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(service::access::persistence::OpenAccessKeyEntity::column<"last_used_at">("key").to_expr(), ruvia::db_binary_operator::less_equal, latestTimestamp))).owned()))
+        .returning({ service::access::persistence::OpenAccessKeyEntity::column<"id">("key").to_expr() });
 
-    ruvia::db_query updateBarrier(ruvia::process_resource());
+    ruvia::db_query updateBarrier;
     updateBarrier
-        .select(updateBarrier.alias(
-            updateBarrier.aggregate("count", { updateBarrier.star() }),
-            "updated_count"
-        ))
+        .select((ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() })).as("updated_count"))
         .from("usage_updated");
 
-    ruvia::db_query logRows(ruvia::process_resource());
+    ruvia::db_query logRows;
     logRows
-        .select({ logRows.column("log_id", "incoming"), logRows.column("access_key_id", "incoming"), logRows.value("pull"), logRows.column("action", "incoming"), logRows.value("success"), logRows.null_if(logRows.column("http_method", "incoming"), logRows.value("")), logRows.null_if(logRows.column("target", "incoming"), logRows.value("")), logRows.null_if(logRows.column("request_ip", "incoming"), logRows.value("")), logRows.null_if(logRows.column("http_status", "incoming"), logRows.value(std::int64_t{ 0 })), logRows.column("device_id", "incoming"), logRows.column("request_payload", "incoming"), logRows.column("response_payload", "incoming") })
+        .select({ ruvia::db_expr::column("log_id", "incoming"), ruvia::db_expr::column("access_key_id", "incoming"), ruvia::db_expr::value("pull"), ruvia::db_expr::column("action", "incoming"), ruvia::db_expr::value("success"), ruvia::db_expr::null_if(ruvia::db_expr::column("http_method", "incoming"), ruvia::db_expr::value("")), ruvia::db_expr::null_if(ruvia::db_expr::column("target", "incoming"), ruvia::db_expr::value("")), ruvia::db_expr::null_if(ruvia::db_expr::column("request_ip", "incoming"), ruvia::db_expr::value("")), ruvia::db_expr::null_if(ruvia::db_expr::column("http_status", "incoming"), ruvia::db_expr::value(std::int64_t{ 0 })), ruvia::db_expr::column("device_id", "incoming"), ruvia::db_expr::column("request_payload", "incoming"), ruvia::db_expr::column("response_payload", "incoming") })
         .from("incoming", "incoming")
         .join(ruvia::db_join_type::cross, updateBarrier, {}, "update_barrier")
-        .where(logRows.binary(logRows.column("updated_count", "update_barrier"), ruvia::db_binary_operator::greater_equal, logRows.value(std::int64_t{ 0 })));
+        .where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column("updated_count", "update_barrier"), ruvia::db_binary_operator::greater_equal, ruvia::db_expr::value(std::int64_t{ 0 }))).owned()));
 
-    const std::array<std::string_view, 12> writeColumns{ Log::column_name<"id">(), Log::column_name<"access_key_id">(), Log::column_name<"direction">(), Log::column_name<"action">(), Log::column_name<"status">(), Log::column_name<"http_method">(), Log::column_name<"target">(), Log::column_name<"request_ip">(), Log::column_name<"http_status">(), Log::column_name<"device_id">(), Log::column_name<"request_payload">(), Log::column_name<"response_payload">() };
+    const std::array<std::string_view, 12> writeColumns{ Log::column<"id">().name(), Log::column<"access_key_id">().name(), Log::column<"direction">().name(), Log::column<"action">().name(), Log::column<"status">().name(), Log::column<"http_method">().name(), Log::column<"target">().name(), Log::column<"request_ip">().name(), Log::column<"http_status">().name(), Log::column<"device_id">().name(), Log::column<"request_payload">().name(), Log::column<"response_payload">().name() };
     auto writeBuilder = context.db().template repository<service::access::persistence::OpenAccessLogEntity>().insert_builder();
 
     const std::array<ruvia::borrowed_text, 12> sourceColumns4{ { "sequence", "log_id", "access_key_id", "action", "http_method", "target", "request_ip", "http_status", "device_id", "request_payload", "response_payload", "used_at_ms" } };
-    const std::array<ruvia::borrowed_text, 1> conflictColumns5{ { Log::column_name<"id">() } };
-    writeBuilder.with("incoming", incoming, { .columns_ = sourceColumns4 }).with("latest_usage", latestUsage, { .materialization_ = ruvia::db_materialization::materialized }).with("usage_updated", usageUpdated).insert_from(writeColumns, logRows).on_conflict({ .conflict_paths_ = conflictColumns5, .do_nothing_ = true });
+    const std::array<ruvia::borrowed_text, 1> conflictColumns5{ { Log::column<"id">().name() } };
+    writeBuilder.with("incoming", incoming, { .columns_ = sourceColumns4 }).with("latest_usage", latestUsage, { .materialization_ = ruvia::db_materialization::materialized }).with("usage_updated", usageUpdated).insert_from(writeColumns, logRows).on_conflict({ .conflict_target_ = conflictColumns5, .do_nothing_ = true });
     (void)co_await writeBuilder.execute();
 }
 
@@ -442,14 +422,10 @@ class DeliveryService final {
 
     static std::string mergeEventData(std::string_view deviceJson, std::string_view rawData) {
         std::string result = "{\"device\":" + std::string(deviceJson);
-        std::optional<ruvia::json_value> parsed;
-        try {
-            parsed = ruvia::json_value::parse(rawData);
-        } catch (const std::invalid_argument&) {
-            // 历史事件正文损坏时仍保留可信设备身份。
-        }
-        if (parsed && parsed->is_object()) {
-            (void)parsed->for_each_field(
+        // 历史事件正文损坏时仍保留可信设备身份。
+        const auto parsed = ruvia::json_value::parse(rawData);
+        if (parsed.has_value() && parsed.value().is_object()) {
+            (void)parsed.value().for_each_field(
                 [&](std::string_view name, const ruvia::json_value& value) {
                     if (name != "device") {
                         result += "," + service::utils::jsonQuoted(name) + ":" + std::string(value.view());
@@ -463,16 +439,14 @@ class DeliveryService final {
     }
 
     static std::string imageEventData(std::string_view deviceJson, std::string_view rawData, std::string_view occurredAt) {
-        std::optional<ruvia::json_value> parsed;
-        try {
-            parsed = ruvia::json_value::parse(rawData);
-        } catch (const std::invalid_argument&) {
+        const auto parsed = ruvia::json_value::parse(rawData);
+        if (!parsed.has_value()) {
             return mergeEventData(deviceJson, "{}");
         }
-        if (!parsed->is_object()) {
+        if (!parsed.value().is_object()) {
             return mergeEventData(deviceJson, "{}");
         }
-        const auto values = parsed->get<ruvia::json_value>("values").value();
+        const auto values = parsed.value().get<ruvia::json_value>("values").value();
         if (!values || !values->is_object()) {
             return mergeEventData(deviceJson, rawData);
         }
@@ -572,7 +546,11 @@ class DeliveryService final {
         } else if (delivery.eventType == "device.image.reported") {
             data = imageEventData(device, rawData, delivery.occurredAt);
         } else if (delivery.eventType == "device.command.accepted" || delivery.eventType == "device.command.updated") {
-            const auto payload = ruvia::json_value::parse(rawData);
+            const auto parsedPayload = ruvia::json_value::parse(rawData);
+            if (!parsedPayload.has_value()) {
+                throw std::invalid_argument("invalid command event payload");
+            }
+            const auto& payload = parsedPayload.value();
             data = payload.is_object()
                 ? commandEventData(device, payload)
                 : mergeEventData(device, rawData);
@@ -650,7 +628,7 @@ class DeliveryService final {
         const std::vector<std::string_view> keys(keyStore.begin(), keyStore.end());
         const std::vector<std::string_view> arguments(argumentStore.begin(), argumentStore.end());
         const auto reply = co_await context.redis().eval(service::access::persistence::kDeliveryResultScript, keys, arguments);
-        if (!reply.null() && reply.kind() != ruvia::redis_value::kind_type::string) {
+        if (!reply.is_null() && reply.kind() != ruvia::redis_value::kind_type::string) {
             utils::redis::throwValue("enqueue webhook result", reply);
         }
     }
@@ -750,7 +728,11 @@ class AccessOperationService final {
             co_return "{}";
         }
         if (operation == "audit") {
-            const auto request = ruvia::from_json<service::message::access::AuditRequest>(payload, { .resource_ = ruvia::process_resource() });
+            const auto parsedRequest = ruvia::parse_json<service::message::access::AuditRequest>(payload);
+            if (!parsedRequest.has_value()) {
+                throw std::invalid_argument("invalid access audit request");
+            }
+            const auto& request = parsedRequest.value();
 
             const auto text = [](const std::optional<ruvia::string>& value) {
                 return value ? std::string(value->view()) : std::string{};

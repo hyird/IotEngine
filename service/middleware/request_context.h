@@ -9,10 +9,10 @@
 #include <string_view>
 #include <utility>
 
-#include <ruvia/web/context.h>
-#include <ruvia/web/db/db_handle.h>
-#include <ruvia/web/http_client.h>
-#include <ruvia/web/redis/redis_handle.h>
+#include <context.h>
+#include <db_executor.h>
+#include <http_client.h>
+#include <redis_executor.h>
 
 namespace service::middleware {
 
@@ -57,7 +57,7 @@ class RequestContext {
         : RequestContext(connection, std::move(actorId), connection.stop_token()) {}
 
     RequestContext(ruvia::context& connection, std::string actorId, ruvia::stop_token cancellation)
-        : userId(std::move(actorId)), stop(std::move(cancellation)), connection_(connection), memory_(connection.pool()) {}
+        : userId(std::move(actorId)), stop(std::move(cancellation)), connection_(connection) {}
 
     auto db() const { return connection_.db().with_options({ .stop_token_ = stop }); }
 
@@ -65,16 +65,16 @@ class RequestContext {
 
     auto redis() const { return connection_.redis().with_options({ .stop_token_ = stop }); }
 
-    auto pool() const { return connection_.pool(); }
+    auto pool() const { return std::pmr::get_default_resource(); }
 
     auto arena() { return &memory_; }
 
     auto client(std::string_view alias) const { return connection_.client(alias).with_options({ .stop_token_ = stop }); }
 
     // Borrow the connection's stable capability through this operation's awaits.
-    const ruvia::worker_handle& worker() const& noexcept { return connection_.worker(); }
+    const ruvia::worker_ref& worker() const& noexcept { return connection_.worker(); }
 
-    const ruvia::worker_handle& worker() const&& = delete;
+    const ruvia::worker_ref& worker() const&& = delete;
 
     template <typename State>
     State& worker_state() const { return connection_.worker_state<State>(); }

@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
+#include <event_loop.h>
 
 #include "service/modules/link/link.service.h"
 
@@ -79,7 +79,7 @@ class Runner {
     Runner() { pool_.start(); }
 
     ~Runner() {
-        pool_.stop();
+        pool_.request_stop();
         pool_.join();
     }
 

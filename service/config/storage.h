@@ -11,8 +11,8 @@
 #include <string_view>
 #include <utility>
 
-#include <ruvia/web/db/db_schema.h>
-#include <ruvia/web/dotenv.h>
+#include <db_schema.h>
+#include <env.h>
 
 namespace service::config {
 
@@ -115,26 +115,25 @@ deviceDataStoragePolicyMigration(const DeviceDataStoragePolicy& policy) {
 
     ruvia::db_schema schema({ .driver_ = ruvia::db_driver::postgresql });
     ruvia::db_query cleanup;
-    const auto migrationPrefix = cleanup.value(
+    const auto migrationPrefix = ruvia::db_expr::value(
         "runtime_device_data_storage_policy_"
     );
     cleanup.delete_from("sys_schema_migrations")
-        .where(cleanup.call("starts_with", { cleanup.column("migration_id"), migrationPrefix }));
+        .where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::column("migration_id"), migrationPrefix }));
     schema.execute(cleanup);
 
-    ruvia::db_query expressions;
     const std::array chunkIntervalArguments{ ruvia::db_named_argument{
         "hours",
-        expressions.value(policy.chunkIntervalHours) } };
-    const auto chunkInterval = expressions.call("make_interval", std::span<const ruvia::db_expression>{}, chunkIntervalArguments);
+        ruvia::db_expr::value(policy.chunkIntervalHours) } };
+    const auto chunkInterval = ruvia::db_expr::call("make_interval", std::span<const ruvia::db_expr>{}, chunkIntervalArguments);
     schema.remove_compression_policy("device_data", true);
     schema.set_chunk_time_interval("device_data", chunkInterval);
 
     if (policy.compressionEnabled) {
         const std::array compressionAfterArguments{ ruvia::db_named_argument{
             "hours",
-            expressions.value(policy.compressionAfterHours) } };
-        const auto compressionAfter = expressions.call("make_interval", std::span<const ruvia::db_expression>{}, compressionAfterArguments);
+            ruvia::db_expr::value(policy.compressionAfterHours) } };
+        const auto compressionAfter = ruvia::db_expr::call("make_interval", std::span<const ruvia::db_expr>{}, compressionAfterArguments);
         schema.add_compression_policy("device_data", compressionAfter, true);
     }
 

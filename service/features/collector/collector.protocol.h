@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/common/message.h"
 #include "service/features/collector/collector.config.h"
@@ -71,7 +71,11 @@ class AcquisitionCycle final {
         combined.rawPayloads.insert(combined.rawPayloads.end(), response.parsed.rawPayloads.begin(), response.parsed.rawPayloads.end());
         combined.rawPacketIds.insert(combined.rawPacketIds.end(), response.parsed.rawPacketIds.begin(), response.parsed.rawPacketIds.end());
         const auto readFields = [](std::string_view json, auto visit) {
-            const auto object = ruvia::json_value::parse(json);
+            const auto parsedObject = ruvia::json_value::parse(json);
+            if (!parsedObject.has_value()) {
+                throw std::invalid_argument("invalid acquisition values");
+            }
+            const auto& object = parsedObject.value();
             if (!object.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
                     return visit(name, value.view());
                 })) {
@@ -546,7 +550,11 @@ inline ResolvedCommand resolve(const DeviceDefinition& device, std::span<const C
         }
     }
     if (device.protocol == "MQTT") {
-        const auto config = ruvia::from_json<mqtt::Config>(device.calculationConfig);
+        const auto parsedConfig = ruvia::parse_json<mqtt::Config>(device.calculationConfig);
+        if (!parsedConfig.has_value()) {
+            throw std::invalid_argument("invalid MQTT configuration");
+        }
+        const auto& config = parsedConfig.value();
 
         const auto& commands = config.get<"commands">();
         if (commands) {

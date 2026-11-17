@@ -9,7 +9,7 @@
 #include <string_view>
 #include <unordered_map>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/features/collector/mqtt/mqtt.types.h"
 #include "service/features/configuration/configuration.types.h"
@@ -146,7 +146,11 @@ inline bool configWritable(const std::optional<ruvia::json_value>& value) {
 // 配置数组顺序就是协议要素顺序；尤其 SL651 的无标识/定长字段不能按 id 或地址重排。
 inline void decodeModelElements(DeviceModel& model) {
     auto& device = model.device;
-    const auto config = ruvia::json_value::parse(device.calculationConfig);
+    const auto parsedConfig = ruvia::json_value::parse(device.calculationConfig);
+    if (!parsedConfig.has_value()) {
+        throw std::invalid_argument("invalid device calculation configuration");
+    }
+    const auto& config = parsedConfig.value();
 
     const auto append = [&](const ElementConfig& source, std::string_view functionCode = {}, std::string_view direction = {}, bool response = false) {
         service::collector::ElementDefinition element;
@@ -197,7 +201,11 @@ inline void decodeModelElements(DeviceModel& model) {
         device.elements.push_back(std::move(element));
     };
     if (device.protocol == "MQTT") {
-        const auto mqtt = ruvia::from_json<service::collector::mqtt::Config>(device.calculationConfig);
+        const auto parsedMqtt = ruvia::parse_json<service::collector::mqtt::Config>(device.calculationConfig);
+        if (!parsedMqtt.has_value()) {
+            throw std::invalid_argument("invalid MQTT configuration");
+        }
+        const auto& mqtt = parsedMqtt.value();
 
         for (const auto& point : mqtt.get<"points">()) {
             service::collector::ElementDefinition element;

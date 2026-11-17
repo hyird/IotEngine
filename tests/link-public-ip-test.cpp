@@ -8,10 +8,10 @@
 #include <string>
 #include <thread>
 
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/app.h>
-#include <ruvia/web/controller.h>
-#include <ruvia/web/http_client.h>
+#include <event_loop.h>
+#include <app.h>
+#include <controller.h>
+#include <http_client.h>
 
 #include "service/middleware/request_context.h"
 #include "service/modules/link/link.service.h"
@@ -183,7 +183,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 2 }).client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }).on_start([&] {
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }).on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -202,10 +202,10 @@ int main() {
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
         pool.loop(0).start(verifyPublicIp(pool.loop(0), port, origin)).get();
-        pool.stop();
+        pool.request_stop();
         pool.join();
         require(!origin.failed.load(), "local HTTP origin failed");
-        app.stop();
+        app.request_stop();
         serving.join();
         if (serverError) {
             std::rethrow_exception(serverError);
@@ -213,7 +213,7 @@ int main() {
         std::cout << "public IP HTTP validation, cache and Worker tests passed\n";
         return 0;
     } catch (const std::exception& error) {
-        app.stop();
+        app.request_stop();
         if (serving.joinable()) {
             serving.join();
         }

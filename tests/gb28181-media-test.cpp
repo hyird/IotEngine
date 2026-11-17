@@ -14,7 +14,7 @@
 #include <type_traits>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
+#include <event_loop.h>
 
 #include "service/common/uuid.h"
 #include "service/features/gb28181/media/media.transport.h"
@@ -98,7 +98,7 @@ void verifySdkCallbackOwners(const MediaConfig& config) {
             const auto loop = pool.loop(index);
             SdkSupervisor::CollectorCallbacks callbacks;
             callbacks.onStreamChanged = [&, index, loop](std::string, std::string stream, std::string, bool online, int) {
-                if (!loop.is_current() || stream != expected[index]) {
+                if (!loop.worker().is_current() || stream != expected[index]) {
                     ++crossed;
                 }
                 if (online) {
@@ -130,14 +130,14 @@ void verifySdkCallbackOwners(const MediaConfig& config) {
         sdkSupervisor().stop();
         require(!handles[0]->started(), "SDK handle still reports started after supervisor stop");
         require(!handles[0]->openRtpServer("after-stop", "channel", "2000000001", "session").has_value(), "stopped SDK handle still opened an RTP server");
-        pool.stop();
+        pool.request_stop();
         pool.join();
     } catch (...) {
         for (std::size_t index = 0; index < 2; ++index) {
             sdkSupervisor().unregisterCollector(index);
         }
         sdkSupervisor().stop();
-        pool.stop();
+        pool.request_stop();
         pool.join();
         throw;
     }

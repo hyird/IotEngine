@@ -23,7 +23,7 @@
 
 #include <vector>
 
-#include <ruvia/core/task.h>
+#include <task.h>
 
 
 namespace service::access {

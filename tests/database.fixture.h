@@ -11,9 +11,9 @@
 #include <unordered_map>
 #include <utility>
 
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/db/db_handle.h>
-#include <ruvia/web/db/db_repository.h>
+#include <event_loop.h>
+#include <db_executor.h>
+#include <db_repository.h>
 
 namespace test {
 
@@ -146,10 +146,10 @@ ruvia::task<CompiledDatabaseStatement> compileOnLoop(ruvia::event_loop loop, std
     std::exception_ptr failure;
     try {
         co_await database.connect();
-        auto handle = database.handle();
+        auto handle = database.db();
         const auto query = makeQuery(handle);
         const auto statement = parameterMode == ruvia::db_parameter_mode::literal
-            ? query.query().compile(ruvia::db_driver::postgresql, nullptr, parameterMode)
+            ? query.query().compile(ruvia::db_driver::postgresql, parameterMode)
             : query.get_query_and_parameters();
         result.sql = statement.sql();
         result.parameterCount = statement.params().size();
@@ -170,11 +170,11 @@ CompiledDatabaseStatement compileDatabaseStatement(QueryFactory makeQuery, ruvia
     loops.start();
     try {
         auto result = loops.loop(0).start(compileOnLoop(loops.loop(0), peer.port(), std::move(makeQuery), parameterMode)).get();
-        loops.stop();
+        loops.request_stop();
         loops.join();
         return result;
     } catch (...) {
-        loops.stop();
+        loops.request_stop();
         loops.join();
         throw;
     }

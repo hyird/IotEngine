@@ -218,7 +218,11 @@ return changed and 1 or 0
         // Preserve decimal and 64-bit numeric text while merging per-response values in Redis.
         std::vector<std::string> parsedFields;
         if (!parsedJson.empty()) {
-            const auto decoded = ruvia::json_value::parse(parsedJson);
+            const auto parsedDecoded = ruvia::json_value::parse(parsedJson);
+            if (!parsedDecoded.has_value()) {
+                throw std::invalid_argument("invalid packet JSON");
+            }
+            const auto& decoded = parsedDecoded.value();
 
             const auto values = decoded.get<ruvia::json_value>("values").value();
             if (!values || !values->is_object()) {

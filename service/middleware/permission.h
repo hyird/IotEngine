@@ -2,8 +2,8 @@
 
 #include <string_view>
 
-#include <ruvia/web/controller.h>
-#include <ruvia/web/fixed_string.h>
+#include <controller.h>
+#include <fixed_string.h>
 
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
@@ -18,7 +18,7 @@ inline ruvia::task<void> requirePermission(RequestContext& request, std::string_
 template <ruvia::fixed_string Permission>
 class PermissionMiddleware final {
   public:
-    ruvia::task<void> handle(ruvia::context& c, ruvia::next& next) {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         {
             RequestContext request(c, requireAuth(c).userId);
             co_await requirePermission(request, Permission.view());

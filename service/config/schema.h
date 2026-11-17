@@ -1,10 +1,9 @@
 #pragma once
 
-#include <memory_resource>
 #include <string>
 #include <vector>
 
-#include <ruvia/web/db/db_schema.h>
+#include <db_schema.h>
 
 #include "service/common/message.h"
 
@@ -15,7 +14,7 @@ namespace service::config {
 inline const std::vector<ruvia::db_migration> kSchemaMigrations{
     ruvia::db_migration({
         .id_ = "0001_initial",
-        .sql_ = std::pmr::string(R"sql(DO $initial$
+        .sql_ = std::string(R"sql(DO $initial$
 BEGIN
 CREATE EXTENSION IF NOT EXISTS timescaledb WITH SCHEMA public;
 EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'UTC');
@@ -2309,7 +2308,7 @@ $initial$;)sql"),
     }),
     ruvia::db_migration({
         .id_ = "0002_edge_node_sort_order",
-        .sql_ = std::pmr::string(R"sql(DO $node_order$
+        .sql_ = std::string(R"sql(DO $node_order$
 BEGIN
 ALTER TABLE public.edge_node
     ADD COLUMN sort_order integer DEFAULT 0 NOT NULL,

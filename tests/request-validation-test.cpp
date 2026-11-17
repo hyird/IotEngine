@@ -3,8 +3,8 @@
 #include <string>
 #include <type_traits>
 
-#include <ruvia/web/controller.h>
-#include <ruvia/web/testing.h>
+#include <controller.h>
+#include <test_app.h>
 
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.types.h"
@@ -36,17 +36,13 @@ class ValidationRoutes final {
   private:
     ruvia::task<ruvia::http_response> typedResponse(ruvia::context& c) {
         service::middleware::RequestContext request(c, "test-user");
-        if (request.arena() == c.arena()) {
-            throw std::runtime_error("业务操作未隔离临时内存");
-        }
         service::middleware::RequestContext snapshot(c, "test-user");
-        if (snapshot.arena() == c.arena()) {
+        if (snapshot.arena() == request.arena() || request.arena() == request.pool() || snapshot.arena() == snapshot.pool()) {
             throw std::runtime_error("事件快照未隔离临时内存");
         }
-        CreatedResponse response(ruvia::model_options{ .resource_ = request.arena() });
+        CreatedResponse response;
         response.set<"created">(true).set<"name">(std::string(8192, 'x') + "设备\"一");
-        c.draft().status(ruvia::http_status::created);
-        co_return c.json(response);
+        co_return c.json(response, { .status_ = ruvia::http_status::created });
     }
 
     ruvia::task<ruvia::http_response> createDevice(ruvia::context& c) {
@@ -107,6 +103,7 @@ void expect(ruvia::test_app& app, const ruvia::test_request& request, int status
 int main() {
     try {
         ruvia::test_app app;
+        app.controllers<ValidationRoutes>();
         const auto typed = app.request(ruvia::test_request::post("/validation/typed-response"));
         if (typed.status().value() != 201 ||
             !typed.header("Content-Type").value_or("").starts_with("application/json") ||

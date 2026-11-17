@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <string_view>
 
-#include <ruvia/web/error.h>
-#include <ruvia/web/fixed_string.h>
-#include <ruvia/web/middleware.h>
+#include <http_error.h>
+#include <fixed_string.h>
+#include <middleware.h>
 
 #include "service/common/http.h"
 
@@ -20,13 +20,16 @@ struct RequestValidationErrorCodes final {
 
 inline std::int64_t requestErrorCode(const ruvia::context& context, const ruvia::http_error_info& error) {
     if (error.code() == "validation_failed") {
-        const auto& codes = context.request_state<RequestValidationErrorCodes>();
-        const auto issues = error.validation_issues();
-        if (!codes.field.empty() && !issues.empty() && issues.front().field() == codes.field &&
-            (codes.issueCode.empty() || issues.front().code() == codes.issueCode)) {
-            return codes.fieldCode;
+        const auto* codes = context.try_request_state<RequestValidationErrorCodes>();
+        if (codes == nullptr) {
+            return service::common::kValidationErrorCode;
         }
-        return codes.code;
+        const auto issues = error.validation_issues();
+        if (!codes->field.empty() && !issues.empty() && issues.front().field() == codes->field &&
+            (codes->issueCode.empty() || issues.front().code() == codes->issueCode)) {
+            return codes->fieldCode;
+        }
+        return codes->code;
     }
     return service::common::errorCode(error.code(), error.status().value());
 }
@@ -37,7 +40,7 @@ inline std::int64_t requestErrorCode(const ruvia::context& context, const ruvia:
 template <std::int64_t Code, ruvia::fixed_string Field = "", std::int64_t FieldCode = Code, ruvia::fixed_string IssueCode = "">
 class ValidationErrorCodeMiddleware final {
   public:
-    ruvia::task<void> handle(ruvia::context& context, ruvia::next& next) {
+    ruvia::task<void> invoke(ruvia::context& context, ruvia::next& next) {
         const RequestValidationErrorCodes codes{ Code, Field.view(), FieldCode, IssueCode.view() };
         const auto binding = context.bind_request_state(codes);
         co_await next();

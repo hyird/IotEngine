@@ -2,14 +2,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <controller.h>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <ruvia/web/controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/live.h"
@@ -23,7 +22,7 @@
 namespace service::open_access {
 
 inline ruvia::http_response jsonData(ruvia::context& c, std::string_view data, std::string_view message = "ok") {
-    std::pmr::string body(c.allocator<char>());
+    std::string body;
     body.append("{\"code\":0,\"message\":");
     body.append(service::utils::jsonQuoted(message));
     body.append(",\"data\":");
@@ -62,8 +61,8 @@ class AccessAdminController final {
     ruvia::task<ruvia::http_response> devices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await devicesSnapshot(c, request);
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders65[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders65 });
     }
 
     ruvia::task<std::string> devicesSnapshot(ruvia::context& c, service::middleware::RequestContext& request) {
@@ -73,8 +72,8 @@ class AccessAdminController final {
     ruvia::task<ruvia::http_response> keys(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await keysSnapshot(c, request);
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders75[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders75 });
     }
 
     ruvia::task<std::string> keysSnapshot(ruvia::context& c, service::middleware::RequestContext& request) {
@@ -85,8 +84,8 @@ class AccessAdminController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await webhooksSnapshot(c, request);
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders86[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders86 });
     }
 
     ruvia::task<std::string> webhooksSnapshot(ruvia::context& c, service::middleware::RequestContext& request) {
@@ -97,8 +96,8 @@ class AccessAdminController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await logsSnapshot(c, request);
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders97[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders97 });
     }
 
     ruvia::task<std::string> logsSnapshot(ruvia::context& c, service::middleware::RequestContext& request) {
@@ -213,9 +212,8 @@ class AccessController final {
         if (stream) {
             co_return true;
         }
-        context.draft().header("X-Accel-Buffering", "no");
-        context.draft().header("Cache-Control", "no-store");
-        stream.emplace(context.stream_sse());
+        const ruvia::http_header_view responseHeaders212[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" } };
+        stream.emplace(context.stream_sse({ .headers_ = responseHeaders212 }));
         co_return co_await stream->commit() == ruvia::stream_commit_result::body;
     }
 
@@ -228,12 +226,9 @@ class AccessController final {
         if (context.req().header("Accept").value_or("").find("application/json") != std::string_view::npos) {
             co_await authorize();
             const auto snapshot = co_await query();
-            context.draft().header("Content-Type", "application/json");
-            context.draft().header("Cache-Control", "no-store");
-            context.draft().header("Vary", "Accept");
-            context.draft().header("X-Snapshot-Topic", service::message::live::topic::kAccess);
-            context.draft().header("X-Snapshot-Coalesce-Ms", std::to_string(coalesceDelay.count()));
-            context.respond(context.body(std::string_view(snapshot)));
+            const auto coalesceMs = std::to_string(coalesceDelay.count());
+            const ruvia::http_header_view responseHeaders226[]{ { "Content-Type", "application/json" }, { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", service::message::live::topic::kAccess }, { "X-Snapshot-Coalesce-Ms", coalesceMs } };
+            context.respond(context.body(std::string_view(snapshot), { .headers_ = responseHeaders226 }));
             co_return;
         }
         if (context.req().header("Accept").value_or("").find("text/event-stream") ==

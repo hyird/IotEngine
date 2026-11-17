@@ -5,8 +5,7 @@
 #include <string>
 #include <string_view>
 
-#include <ruvia/web/model.h>
-#include <ruvia/web/validation.h>
+#include <model.h>
 
 #include "service/common/http.h"
 #include "service/utils/text.h"

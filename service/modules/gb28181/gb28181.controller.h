@@ -1,7 +1,7 @@
 #pragma once
 
-#include <ruvia/web/controller.h>
-#include <ruvia/web/model.h>
+#include <controller.h>
+#include <model.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -53,7 +53,7 @@ class Gb28181Controller final {
 
     ruvia::task<ruvia::http_response> recording(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"recording">(co_await gb28181Service().recording(request, std::string(c.req().validated<GbStreamParams>().get<"streamId">().view())));
         co_return c.json(service::common::ok<GbActionResponse>(request, std::move(result)));
     }
@@ -62,7 +62,7 @@ class Gb28181Controller final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& params = c.req().validated<GbDeviceParams>();
         co_await gb28181Service().queryCatalog(request, std::string(params.get<"deviceId">().view()));
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"sent">(true);
         result.set<"deviceId">(params.get<"deviceId">().view());
         co_return c.json(service::common::ok<GbActionResponse>(request, std::move(result)));
@@ -97,7 +97,7 @@ class Gb28181Controller final {
     ruvia::task<ruvia::http_response> heartbeatPreview(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await gb28181Service().renewPreview(request, std::string(c.req().validated<GbSessionParams>().get<"sessionId">().view()));
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"sent">(true);
         result.set<"action">("heartbeat");
         co_return c.json(service::common::ok<GbActionResponse>(request, std::move(result)));
@@ -108,7 +108,7 @@ class Gb28181Controller final {
         const auto& params = c.req().validated<GbChannelParams>();
         const auto& body = c.req().validated<GbPositionBody>();
         co_await gb28181Service().ptzPosition(request, std::string(params.get<"deviceId">().view()), std::string(params.get<"channelId">().view()), body.get<"pan">().value_, body.get<"tilt">().value_, body.get<"zoom">().value_);
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"pan">(body.get<"pan">());
         result.set<"tilt">(body.get<"tilt">());
         result.set<"zoom">(body.get<"zoom">());
@@ -121,7 +121,7 @@ class Gb28181Controller final {
         const auto& params = c.req().validated<GbPtzParams>();
         const auto speed = static_cast<std::uint8_t>(c.req().validated<GbPtzBody>().get<"speed">().value_or(ruvia::int64{ 80 }).value_);
         co_await gb28181Service().ptz(request, std::string(params.get<"deviceId">().view()), std::string(params.get<"channelId">().view()), std::string(params.get<"action">().view()), speed);
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"deviceId">(params.get<"deviceId">().view());
         result.set<"channelId">(params.get<"channelId">().view());
         result.set<"action">(params.get<"action">().view());
@@ -133,7 +133,7 @@ class Gb28181Controller final {
     ruvia::task<ruvia::http_response> startRecording(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await gb28181Service().startRecording(request, std::string(c.req().validated<GbStreamParams>().get<"streamId">().view()));
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"recording">(true);
         co_return c.json(service::common::ok<GbActionResponse>(request, std::move(result)));
     }
@@ -141,7 +141,7 @@ class Gb28181Controller final {
     ruvia::task<ruvia::http_response> stopRecording(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await gb28181Service().stopRecording(request, std::string(c.req().validated<GbStreamParams>().get<"streamId">().view()));
-        GbActionDto result(ruvia::model_options{ .resource_ = request.arena() });
+        GbActionDto result;
         result.set<"recording">(false);
         co_return c.json(service::common::ok<GbActionResponse>(request, std::move(result)));
     }

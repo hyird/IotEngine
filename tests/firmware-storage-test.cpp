@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
+#include <event_loop.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
@@ -40,19 +40,19 @@ Result runTask(ruvia::task<Result> task) {
     pool.start();
     auto completion = pool.loop(0).start(std::move(task));
     if constexpr (std::is_void_v<Result>) {
-        completion.get();
-        pool.stop();
+        std::move(completion).get();
+        pool.request_stop();
         pool.join();
     } else {
-        auto result = completion.get();
-        pool.stop();
+        auto result = std::move(completion).get();
+        pool.request_stop();
         pool.join();
         return result;
     }
 }
 
 std::string compileSql(const ruvia::db_query& query) {
-    const auto statement = query.compile(ruvia::db_driver::postgresql, std::pmr::new_delete_resource(), ruvia::db_parameter_mode::literal);
+    const auto statement = query.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal);
     return std::string(statement.sql());
 }
 

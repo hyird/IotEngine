@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <context.h>
 #include <cstddef>
+#include <db_executor.h>
 #include <optional>
+#include <redis_orm.h>
 #include <set>
 #include <span>
 #include <sstream>
@@ -10,10 +13,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <ruvia/web/context.h>
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/redis/redis_repository.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -111,9 +110,9 @@ class OperationsService final {
         auto snapshots = context.redis().repository<entities::WorkerSnapshotEntity>();
         std::vector<WorkerDiagnosticSnapshot> result(count);
         for (std::size_t index = 0; index < count; ++index) {
+            const auto snapshotId = service::message::worker_metrics::snapshotId(index, identity.instanceId);
             const ruvia::redis_find_options options{
-                .where_ = entities::WorkerSnapshotEntity::column<"id">() ==
-                    service::message::worker_metrics::snapshotId(index, identity.instanceId)
+                .where_ = entities::WorkerSnapshotEntity::column<"id">() == snapshotId
             };
             const auto snapshot = co_await snapshots.find_one(options);
             if (!snapshot) {

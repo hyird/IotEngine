@@ -6,23 +6,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <event_loop.h>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <one_shot.h>
 #include <optional>
+#include <redis_executor.h>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task.h>
+#include <task_scope.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/core/one_shot.h>
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/web/redis/redis.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
@@ -40,7 +39,7 @@
 namespace service::gb28181 {
 
 // A GB28181 protocol actor is owned by exactly one Collector Worker.  The
-// actor borrows that worker's already-driven event_loop and redis_handle; it does
+// actor borrows that worker's already-driven event_loop and redis_executor; it does
 // not create a private thread pool or route SIP packets through another
 // worker.  `index` is an ownership label for diagnostics and SDK callback
 // routing only, never a device/stream partition key.
@@ -48,7 +47,7 @@ class CollectorRuntime final {
   public:
     using OwnerIndex = std::size_t;
 
-    CollectorRuntime(ruvia::event_loop loop, ruvia::redis_handle redis, Config config, common::WorkerIdentity identity);
+    CollectorRuntime(ruvia::event_loop loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity);
     CollectorRuntime(const CollectorRuntime&) = delete;
     CollectorRuntime& operator=(const CollectorRuntime&) = delete;
     ~CollectorRuntime();
@@ -78,8 +77,8 @@ class CollectorRuntime final {
     const common::WorkerIdentity identity_;
     Config config_;
     ruvia::event_loop loop_;
-    ruvia::worker_handle worker_;
-    ruvia::redis_handle redis_;
+    ruvia::worker_ref worker_;
+    ruvia::redis_executor redis_;
     OwnerIndex index_{ 0 };
     ruvia::task_scope scope_;
     ruvia::task_scope projectionScope_;
@@ -154,14 +153,14 @@ class GbProjectionRuntime final : public GbProjectionService {
 
     ~GbProjectionRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker);
+    void start(ruvia::web_worker_ref worker);
     void stop() noexcept;
 
   private:
     static constexpr std::size_t kBatchSize = 64;
     [[nodiscard]] ruvia::task<void>
     consume(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop);
-    [[nodiscard]] ruvia::task<void> project(ruvia::web_worker_context& context, const ruvia::redis_handle& redis, std::string_view stream, const service::message::StreamMessage& message);
+    [[nodiscard]] ruvia::task<void> project(ruvia::web_worker_context& context, const ruvia::redis_executor& redis, std::string_view stream, const service::message::StreamMessage& message);
 
     const common::WorkerIdentity identity_;
     std::optional<ruvia::stop_source> stop_;

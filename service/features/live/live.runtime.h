@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-#include <ruvia/core/timer.h>
-#include <ruvia/web/web_worker.h>
+#include <worker_timer.h>
+#include <web_worker.h>
 
 #include "service/common/message.h"
 #include "service/features/live/live.service.h"
@@ -30,7 +30,7 @@ class LiveChangeRuntime final {
         }
     }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         stop_ = std::make_unique<ruvia::stop_source>();
         try {
             service::utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {

@@ -10,8 +10,8 @@
 #include <thread>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/core/stop_token.h>
+#include <event_loop.h>
+#include <stop_token.h>
 
 #include "service/modules/edge_node/edge_node.service.h"
 
@@ -41,11 +41,11 @@ class Loop final {
   public:
     Loop() : pool_({ .loop_count_ = 1 }) {
         pool_.start();
-        worker_ = pool_.loop(0).handle();
+        worker_ = pool_.loop(0).worker();
     }
 
     ~Loop() {
-        pool_.stop();
+        pool_.request_stop();
         pool_.join();
     }
 
@@ -54,11 +54,11 @@ class Loop final {
         return pool_.loop(0).start(std::move(task)).get();
     }
 
-    const ruvia::worker_handle& worker() const { return worker_; }
+    const ruvia::worker_ref& worker() const { return worker_; }
 
   private:
     ruvia::event_loop_pool pool_;
-    ruvia::worker_handle worker_;
+    ruvia::worker_ref worker_;
 };
 
 // Redis claim double: records SET NX options and DEL calls of the recovery claim.
@@ -99,7 +99,7 @@ struct ClaimContext {
 
     ClaimRedis redis() { return ClaimRedis{ &state }; }
 
-    const ruvia::worker_handle& worker() const { return loop_.worker(); }
+    const ruvia::worker_ref& worker() const { return loop_.worker(); }
 
     ruvia::stop_token stop_token() const { return {}; }
 

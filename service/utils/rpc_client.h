@@ -5,14 +5,13 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <redis_executor.h>
 #include <spdlog/spdlog.h>
 #include <string>
 #include <string_view>
+#include <task_scope.h>
 #include <vector>
-
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/redis/redis.h>
+#include <worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -49,14 +48,14 @@ inline std::string decodeReply(std::string_view reply) {
             reply.remove_prefix(statusEnd + 1);
             const auto codeEnd = reply.find('\n');
             if (status && *status >= 400 && *status <= 599 && codeEnd != std::string_view::npos) {
-                throw ruvia::http_error(ruvia::http_error_info_options{ .status_ = ruvia::http_status_code::from_value(*status), .code_ = reply.substr(0, codeEnd), .message_ = reply.substr(codeEnd + 1) });
+                throw ruvia::http_error(ruvia::http_error_info_options{ .status_ = ruvia::http_status_code::try_from_value(*status).value(), .code_ = reply.substr(0, codeEnd), .message_ = reply.substr(codeEnd + 1) });
             }
         }
     }
     service::common::fail(10004, "Invalid background operation response", 502);
 }
 
-inline ruvia::task<void> expireAtDeadline(const ruvia::worker_handle& worker, std::int64_t deadline, ruvia::stop_source& expired, ruvia::stop_token stop) {
+inline ruvia::task<void> expireAtDeadline(const ruvia::worker_ref& worker, std::int64_t deadline, ruvia::stop_source& expired, ruvia::stop_token stop) {
     const auto delay = std::chrono::milliseconds(std::max<std::int64_t>(0, deadline - service::message::rpc::Contract::now()));
     (void)co_await ruvia::sleep_for(worker, delay, stop);
     if (!stop.stop_requested()) {
@@ -65,7 +64,7 @@ inline ruvia::task<void> expireAtDeadline(const ruvia::worker_handle& worker, st
 }
 
 template <typename Context>
-ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruvia::worker_handle& worker, const std::string& requestStream, const std::string& id, const std::string& replyKey, std::string_view component, std::string_view operation, std::string payload, std::int64_t deadline, ruvia::stop_token stop) {
+ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruvia::worker_ref& worker, const std::string& requestStream, const std::string& id, const std::string& replyKey, std::string_view component, std::string_view operation, std::string payload, std::int64_t deadline, ruvia::stop_token stop) {
     const auto redis = context.redis().with_options({ .stop_token_ = stop });
     bool enqueued = false;
     while (!stop.stop_requested()) {
@@ -85,7 +84,7 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
                 if (stop.stop_requested()) {
                     break;
                 }
-                throw ruvia::redis_error(ruvia::redis_error::code_type::io_error, "RPC reply subscription closed before confirmation");
+                throw ruvia::redis_error(ruvia::backend_error_code::io_error, "RPC reply subscription closed before confirmation");
             }
             if (!enqueued) {
                 const auto requestArguments = service::message::rpc::Contract::requestArguments(requestStream, id, component, operation, std::move(payload), deadline);
@@ -121,9 +120,9 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
                 break;
             }
             if (sendingRequest ||
-                (error.code() != ruvia::redis_error::code_type::io_error &&
-                 error.code() != ruvia::redis_error::code_type::connect_failed &&
-                 error.code() != ruvia::redis_error::code_type::timeout)) {
+                (error.code() != ruvia::backend_error_code::io_error &&
+                 error.code() != ruvia::backend_error_code::connect_failed &&
+                 error.code() != ruvia::backend_error_code::timeout)) {
                 throw;
             }
             spdlog::warn("RPC {}.{} subscription reconnecting: {}", component, operation, error.what());
@@ -154,8 +153,8 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     const auto& worker = context.worker();
     ruvia::stop_source expired;
     ruvia::task_scope timer(worker);
-    const ruvia::stop_group stop(context.stop_token(), expired.token());
-    const ruvia::stop_group timerStop(context.stop_token(), timer.token());
+    const ruvia::stop_group stop({ context.stop_token(), expired.token() });
+    const ruvia::stop_group timerStop({ context.stop_token(), timer.token() });
     timer.spawn(rpc_detail::expireAtDeadline(worker, deadline, expired, timerStop.token()));
     std::optional<std::string> response;
     std::exception_ptr failure;

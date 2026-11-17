@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/web/redis/redis_handle.h>
+#include <redis_executor.h>
 
 #include "service/common/message.h"
 #include "service/features/messaging/messaging.transport.h"
@@ -79,10 +79,8 @@ class DerivedService final {
   public:
     // 原文不是 JSON 或没有派生点时返回空；派生点定义错误抛出 std::invalid_argument。
     [[nodiscard]] static std::optional<DeviceCalculation> prepare(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources = {}, std::string_view snapshotDigest = {}) {
-        std::optional<ruvia::json_value> parsed;
-        try {
-            parsed = ruvia::json_value::parse(configuration);
-        } catch (const std::invalid_argument&) {
+        const auto parsed = ruvia::json_value::parse(configuration);
+        if (!parsed.has_value()) {
             return std::nullopt;
         }
 
@@ -90,12 +88,12 @@ class DerivedService final {
         sourceValues.reserve(sources.size());
         for (const auto source : sources) {
             auto value = ruvia::json_value::parse(source);
-            if (!value.is_object()) {
+            if (!value.has_value() || !value.value().is_object()) {
                 throw std::invalid_argument("derived source configuration must be an object");
             }
-            sourceValues.push_back(std::move(value));
+            sourceValues.push_back(std::move(value).take_value());
         }
-        auto definitions = common::orderDerivedPoints(*parsed, sourceValues);
+        auto definitions = common::orderDerivedPoints(parsed.value(), sourceValues);
         if (definitions.empty()) {
             return std::nullopt;
         }
@@ -122,8 +120,11 @@ class DerivedService final {
         const auto& calculation = device.calculation;
         const auto& definitions = calculation.definitions();
         std::map<std::string, Sample> incoming;
-        const auto root = ruvia::json_value::parse(message.valuesJson);
-
+        const auto parsedRoot = ruvia::json_value::parse(message.valuesJson);
+        if (!parsedRoot.has_value()) {
+            throw std::runtime_error("invalid telemetry values");
+        }
+        const auto& root = parsedRoot.value();
         const auto values = root.get<ruvia::json_value>("values").value();
         if (!values) {
             throw std::runtime_error("sample has no values");
@@ -220,7 +221,11 @@ class DerivedService final {
     }
 
     static std::map<std::string, Sample> inputSamples(const DeviceCalculation& device, const message::ParsedDeviceMessage& message, bool expiration = false) {
-        const auto root = ruvia::json_value::parse(message.valuesJson);
+        const auto parsedRoot = ruvia::json_value::parse(message.valuesJson);
+        if (!parsedRoot.has_value()) {
+            throw std::runtime_error("invalid telemetry values");
+        }
+        const auto& root = parsedRoot.value();
         const auto values = root.get<ruvia::json_value>("values").value();
         if (!values || !values->is_object()) {
             throw std::runtime_error("sample has no values");

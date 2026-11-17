@@ -103,12 +103,12 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [`c9537f42dc20ac30dc8caa4b3fbac962d3455d0c`](https://github.com/hyird/Ruvia/commit/c9537f42dc20ac30dc8caa4b3fbac962d3455d0c)，直接使用经 SHA-256 校验的上游提交归档（`40684559d5c8422d4fdfc07e6d555d4db47e05e6be546feb12ea9af1fbe174a1`），不应用本地 Ruvia 补丁。原 `v1.0.0` 标签下载返回 404，不再作为构建来源。
-该版本起多源取消只由地址稳定的 `ruvia::stop_group` 组合，其寿命覆盖使用其 token 的等待与 join；句柄 `with_options` 提供的 token 替换而非累加上下文取消，需要保留请求或连接取消时显式组入同一 group。
-响应元数据经 `c.draft()` 写入下一次构造的响应；流式与 SSE 处理器在提交前设置首部，先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，提交前失败仍转为原 HTTP/JSON 错误。
+当前固定 Ruvia [`ef73cb5a749afcf713d5c9a16384dabcb2886f26`](https://github.com/hyird/Ruvia/commit/ef73cb5a749afcf713d5c9a16384dabcb2886f26)，直接使用经 SHA-256 校验的上游提交归档（`4b6a95cc3a63c8b1c0fc09b4e31a658f05b159312ed5b038bb21c4aba02951c0`），不应用本地 Ruvia 补丁。原 `v1.0.0` 标签下载返回 404，不再作为构建来源。
+额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
+响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`，不使用跨替换的 `policy()` 模拟已删除的 `draft()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，提交前失败仍转为原 HTTP/JSON 错误。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 `ports/vcpkg/asio` 固定官方稳定版 `1.38.2` 及归档 SHA-512，Linux 和 Windows 共用。
-该版本包含 HTTP/1 消息边界、请求与响应生命周期、取消注册、Redis 重连、SQL 表限定符作用域及公开 Redis Pub/Sub API 的修复和支持。每条实时连接和在途 RPC 独占订阅连接，不占普通命令池；订阅确认后才读取快照或发出请求，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。
+每条实时连接和在途 RPC 独占订阅连接，不占普通命令池；订阅确认后才读取快照或发出请求，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
 `iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。遥测、命令、配置及设备接入的持久消费流与业务截止时间 wake 流保留；每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。持久键、Stream、结果与专属 UUID 频道不变。
@@ -116,24 +116,23 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 
 RPC 请求流只属于接入请求的 Service Worker。启动时先通过共享 `kEnsureGroupScript` 原子创建消费组并设置 24 小时 TTL，再开放监视任务与消费者就绪；缺组恢复沿同一入口携带 TTL，不留下 `MKSTREAM` 后未设置过期的窗口。每分钟只续基础设施租约，续租失败在一秒后重试，不执行周期性业务查询。`rpc-startup-lease-integration` 使用独立 MANAGED fixture，在首次就绪时立即检查各 Worker 请求流 TTL，验证缺组重建后的真实 RPC 回执，并在首分钟内 `SIGKILL` 后检查残留租约；测试仅缩短已有的有界 TTL 来验证无人清理时的过期，不修改产品租约配置。
 连接预算须包含普通池、后台持久消费者，以及每条 SSE/WebSocket 和每个在途 RPC 的独立订阅连接，并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
 运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。回执保留清理按最早到期时间认领。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
-查询参数按需建立多值索引，PostgreSQL 参数复用已拥有的文本存储，Redis 类型化结果接管返回值存储；这些内部调整无需改动现有业务调用。
-上游已移除 `db_expressions`；系统管理、协议与链路模块统一使用公开 `db_query` 持有表达式，
-保持参数绑定、事务及表达式存储生命周期，不增加兼容包装。
-业务读写使用实体 `repository().query_builder()` 与写 Builder，查询表达式由公开 `db_query` 持有。
+查询表达式使用公开且拥有存储的 `db_expr`，通过 `db_expr::column()`、`value()`、`call()` 等构建；不调用已收为私有的 `db_query` 节点构建方法，不增加兼容包装。`db_query` 只组装语句并通过 `compile(driver, mode)` 编译，保持参数绑定与事务边界。
+业务读写使用实体 `repository().query_builder()` 与写 Builder。
 `db_find_options`、CTE、窗口与 upsert 的 span 参数使用具名容器，覆盖 Builder 导入前的借用期；
-upsert 显式限制冲突更新列，保持原有状态和操作员自定义字段。
+实体 Builder 的冲突更新通过 `db_conflict_options::update_columns_` 显式限定默认更新列，并由 `update_set_` 覆盖自定义赋值，保持原有状态和操作员自定义字段；只提供 `update_set_` 而不限定 `update_columns_` 仍会默认更新其余已插入列。直接调用 `db_query::on_conflict()` 时，两组赋值列不得重复。
 读写 Builder 的 `query()` 视图用于组合事务 CTE，调用方先保存具名 Builder；导入时克隆 AST 与参数，覆盖源 Builder 的借用期。
 复杂查询使用公开的无实体 LATERAL JOIN 与 `db_selection::star()`，保持关联条件、星号展开和原子提交边界。
 Ruvia 的 mimalloc 依赖由根 `vcpkg.json` 统一提供；仅在非 Windows 平台启用 `override`，并由 Ruvia 整体链接静态库以替换进程的 `malloc` / `new`。Windows 保持原有分配器集成。
-请求内存使用公开 `request_memory`；`context.pool()` 返回进程寿命的可逐项回收资源，实际分配由调用线程的 mimalloc heap 承担，不再另建 Worker 内存池。后台 `web_worker_context` 已无 `pool()`，查询、消息及任务作用域显式使用公开 `ruvia::process_resource()`。业务运行状态、连接及异步操作仍归所属 Worker；`RequestContext` 的短期 arena 在操作结束时释放，序列化结果不借用该 arena。迁移描述符使用 `std::pmr::string` 持有 SQL，既有迁移 ID 和 SQL 原文保持不变。
+Ruvia 已移除 `request_memory`、`process_resource()` 及上下文的 `arena()` / `pool()`；Model、查询、结果与任务使用各自拥有的存储。应用仅为自身临时容器保留操作级标准 PMR arena，普通 PMR 容器使用标准默认资源，序列化响应不借用 arena。业务运行状态、连接及异步操作仍归所属 Worker；迁移描述符使用 `std::string` 持有 SQL，既有迁移 ID 和 SQL 原文保持不变。
+`json_value::parse()` / `json_object::parse()` 返回 `model_parse_result`，显式检查结果后才读取或提取；动态 token 只可移动，默认借用输入。`parse_json<Model>()` 拥有模型中的字符串与动态字段，但不接受裸动态 token；裸 token 需要跨越输入寿命时，通过默认构造 token 的移动赋值取得自有存储。`from_json<Model>()` 只接收已有 token，并返回需检查或提取的解析结果，不能把临时字符串转换成悬空视图。固定结构的解析与校验失败必须在所属请求或协议边界保留既有错误契约。
 
 SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 读取，Redis 实体列名通过 `column_index<...>()`、`columns_type` 和列描述的 `name.view()` 读取；事务级 advisory lock 统一使用公开 `db_transaction::advisory_lock` 与 `try_advisory_lock` API。
 直接使用 `column_name<...>()` 可保持实体编译期字段归属校验，同时避免在协程表达式中构造临时字段引用对象触发 MSVC 内部编译错误。
-`file_response_options::path_` 借用文件路径，调用 `c.file()` 时须传入仍然存活的具名路径；
+`c.file()` / `c.static_file()` 在调用时取得路径选项的所有权，返回的异步任务必须 `co_await`；
 `firmware-download` 回归测试覆盖路径生命周期、中文文件名、完整下载、HEAD 和 Range。
 
 管理端、后台媒体代理及测试 Controller 使用无框架基类的 `final` 类，并通过
-`RUVIA_ROUTES_BEGIN(Type)` 声明路由；Middleware 直接满足公开概念，不再继承框架类型。
+`RUVIA_ROUTES_BEGIN(Type)` 声明路由；Middleware 使用 `invoke(context&, next&)` 满足公开概念，不继承框架类型。未绑定的请求状态通过 `try_request_state<T>()` 显式判断；`request_state<T>()` 只用于确定已绑定的状态。
 既有路由、权限及字段校验顺序保持一致，入口通过公开 `ruvia::exception_text` 记录 UTF-8 失败原因。
 
 `document_root` 默认驻留不超过 64 KiB 的文件，
@@ -145,8 +144,10 @@ SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
 数据库连接池默认每个 Worker、每个数据库别名一条连接，迁移使用独立连接。保留 30 秒逐语句查询超时，显式禁用新增的整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。PostgreSQL 通知连接通过公开 `timeout_duration::value()` 读取超时，并使用饱和截止时间计算。
-独立 PostgreSQL、Redis 客户端通过公开 `handle()` 获取操作句柄，HTTP 客户端使用 `client()`；应用通过 `app.client(http_client_config)` 注册，每个 Worker 持有独立客户端。HTTP 请求使用 builder，缓冲正文通过 `text()` / `bytes()` 读取，媒体流通过 `stream().pipe_to()` 转发。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
+独立 PostgreSQL、Redis 客户端分别通过 `db()`、`redis()` 获取操作能力，HTTP 客户端使用 `client()`；应用通过 `app.db()`、`app.redis()`、`app.client()` 注册，每个 Worker 持有独立客户端。HTTP 请求使用 Builder，缓冲正文通过 `text()` / `bytes()` 读取，媒体流通过 `stream().pipe_to()` 转发。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
+`event_loop` 通过 `worker()` 暴露稳定的 `worker_ref`，投递、身份与定时器使用该能力；`root_task` 结果通过 `std::move(task).get()` 消费。停止使用 `request_stop()` 后仍须 join，应用通过 `workers()` 配置 Worker 数量并显式安装进程信号处理，保持正常停机路径。
+JWT 验证通过 `jwt_result::has_value()` 判定令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。HTTP 上传通过 `context::request_body()` 流式读取，客户端缓冲响应通过 `bytes()` 取得拥有正文的结果，再调用结果的 `text()`，不改变固件分块与代理背压行为。
 
 ### Worker 装配与启动认领
 
@@ -176,7 +177,7 @@ runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属
 通知读取与截止等待分开，健康连接不会因截止到来而重连，也不占用命令池的阻塞连接。
 领取者崩溃且没有新输入时，其他消费者仍按已登记期限恢复认领。
 
-固定版本的 `redis_error::code()` 只区分 `command_error`，不精确区分服务端 `NOGROUP`。
+固定版本的 `redis_error::code()` 只将命令拒绝归为 `backend_error_code::command_failed`，不精确区分服务端 `NOGROUP`。
 共享消费者仅对该类型做一次幂等建组及原操作重试；建组 Lua 按官方 `BUSYGROUP` 前缀处理，
 其他错误保留。首次原错误留存，建组或再次操作失败时记录并传播实际错误，
 不把 ACL 拒绝或 `WRONGTYPE` 当作成功，也不匹配 C++ 异常的 `what()` 文本。

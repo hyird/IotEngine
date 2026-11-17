@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/common/derived_point.h"
 #include "service/features/collector/collector.types.h"

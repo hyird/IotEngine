@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <model.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -11,8 +12,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <ruvia/web/model.h>
 
 #include "service/common/uuid.h"
 #include "service/utils/json.h"
@@ -174,8 +173,10 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
         // to_json 的内容必须覆盖视图使用期。
         const auto reportWire = ruvia::to_json(report);
         const auto parsedReport = ruvia::json_value::parse(std::string_view(reportWire));
-
-        (void)parsedReport.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
+        if (!parsedReport.has_value()) {
+            throw std::invalid_argument("MQTT 上报消息 JSON 无效");
+        }
+        (void)parsedReport.value().for_each_field([&](std::string_view name, const ruvia::json_value& value) {
             if (name != "id" && name != "name" && name != "pointFields") {
                 projected[std::string(name)] = value.view();
             }
@@ -296,7 +297,11 @@ std::string mqttReportTimeField(const Config& config) {
     const auto field = configured ? configured->view() : std::string_view{};
     std::string marker;
     if (const auto& text = config.template get<"reportTemplate">(); text) {
-        findMqttTimeField(ruvia::json_value::parse(text->view()), "", marker);
+        const auto parsed = ruvia::json_value::parse(text->view());
+        if (!parsed.has_value()) {
+            throw std::invalid_argument("上报模板 JSON 无效");
+        }
+        findMqttTimeField(parsed.value(), "", marker);
     }
     if (source && mode != "payload" && mode != "received") {
         throw std::invalid_argument("数据时间无效");

@@ -1,11 +1,10 @@
+#include <controller.h>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
-#include <ruvia/web/controller.h>
-#include <ruvia/web/testing.h>
+#include <test_app.h>
 
 #include "service/modules/gb28181/gb28181.types.h"
 
@@ -27,17 +26,22 @@ class GbRequestRoutes final {
         const auto name = service::utils::trim(c.req().validated<GbNameBody>().get<"name">().view());
         co_return c.text(std::string_view(name));
     }
+
     ruvia::task<ruvia::http_response> channelName(ruvia::context& c) {
         const auto name = service::utils::trim(c.req().validated<GbNameBody>().get<"name">().view());
         co_return c.text(std::string_view(name));
     }
+
     ruvia::task<ruvia::http_response> ptz(ruvia::context& c) {
-        const auto speed = std::to_string(c.req().validated<GbPtzBody>().get<"speed">().value_or(ruvia::int64{80}).value_);
+        const auto speed = std::to_string(c.req().validated<GbPtzBody>().get<"speed">().value_or(ruvia::int64{ 80 }).value_);
         co_return c.text(std::string_view(speed));
     }
+
     ruvia::task<ruvia::http_response> position(ruvia::context& c) {
         const auto& input = c.req().validated<GbPositionBody>();
-        if (input.get<"pan">().value_ < 0 || input.get<"tilt">().value_ < -30 || input.get<"zoom">().value_ < 1) throw std::runtime_error("invalid position reached handler");
+        if (input.get<"pan">().value_ < 0 || input.get<"tilt">().value_ < -30 || input.get<"zoom">().value_ < 1) {
+            throw std::runtime_error("invalid position reached handler");
+        }
         co_return c.text("accepted");
     }
 };
@@ -52,18 +56,18 @@ void expect(ruvia::test_app& app, const ruvia::test_request& request, int status
 void testPtzValidation(ruvia::test_app& app) {
     const auto path = "/gb-request/device/device/channel/channel/ptz/left";
     expect(app, ruvia::test_request::post(path).json("{}"), 200, "80");
-    for (const auto value : {"0", "255", "80"}) {
+    for (const auto value : { "0", "255", "80" }) {
         expect(app, ruvia::test_request::post(path).json(std::string("{\"speed\":") + value + "}"), 200, value);
     }
     expect(app, ruvia::test_request::post(path).json(R"({"speed":null})"), 200, "80");
-    for (const auto value : {"-1", "256", "12.5", "\"80\"", "true", "{}", "[]"}) {
+    for (const auto value : { "-1", "256", "12.5", "\"80\"", "true", "{}", "[]" }) {
         expect(app, ruvia::test_request::post(path).json(std::string("{\"speed\":") + value + "}"), 400);
     }
     expect(app, ruvia::test_request::post(path).json(R"({"speed":1,"speed":2})"), 400);
     expect(app, ruvia::test_request::post("/gb-request/device/device/channel/channel/ptz/arbitrary").json("{}"), 400);
     expect(app, ruvia::test_request::post("/gb-request/position").json(R"({"pan":360,"tilt":-30,"zoom":1000})"), 200);
     expect(app, ruvia::test_request::post("/gb-request/position").json(R"({"pan":null,"tilt":0,"zoom":1})"), 400);
-    for (const auto body : {R"({"pan":361,"tilt":0,"zoom":1})", R"({"pan":0,"tilt":91,"zoom":1})", R"({"pan":0,"tilt":0,"zoom":0})", R"({"pan":"1","tilt":0,"zoom":1})", R"({"pan":1e999,"tilt":0,"zoom":1})", R"({"pan":0,"tilt":0})"}) {
+    for (const auto body : { R"({"pan":361,"tilt":0,"zoom":1})", R"({"pan":0,"tilt":91,"zoom":1})", R"({"pan":0,"tilt":0,"zoom":0})", R"({"pan":"1","tilt":0,"zoom":1})", R"({"pan":1e999,"tilt":0,"zoom":1})", R"({"pan":0,"tilt":0})" }) {
         expect(app, ruvia::test_request::post("/gb-request/position").json(body), 400);
     }
 }
@@ -71,7 +75,7 @@ void testPtzValidation(ruvia::test_app& app) {
 void testIdentityValidation(ruvia::test_app& app) {
     expect(app, ruvia::test_request::post("/gb-request/name").json(R"({"name":"  camera  "})"), 200, "camera");
     expect(app, ruvia::test_request::post("/gb-request/channel-name").json(R"({"name":"  channel  "})"), 200, "channel");
-    for (const auto body : {"{}", R"({"name":" \t "})", R"({"name":null})", R"({"name":12})", "[]", "{"}) {
+    for (const auto body : { "{}", R"({"name":" \t "})", R"({"name":null})", R"({"name":12})", "[]", "{" }) {
         expect(app, ruvia::test_request::post("/gb-request/name").json(body), 400);
     }
     expect(app, ruvia::test_request::post("/gb-request/name").json("{\"name\":\"" + std::string(256, 'x') + "\"}"), 400);
@@ -83,6 +87,7 @@ void testIdentityValidation(ruvia::test_app& app) {
 int main() {
     try {
         ruvia::test_app app;
+        app.controllers<GbRequestRoutes>();
         testPtzValidation(app);
         testIdentityValidation(app);
     } catch (const std::exception& error) {

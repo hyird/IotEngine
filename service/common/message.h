@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory_resource>
+#include <model.h>
 #include <optional>
 #include <set>
 #include <span>
@@ -16,8 +17,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <ruvia/web/model.h>
 
 #include "service/common/uuid.h"
 #include "service/utils/json.h"
@@ -587,12 +586,10 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     const auto packetIds = message.get("raw_packet_ids");
     if (!packetIds.empty()) {
         const auto array = ruvia::json_value::parse(packetIds);
-        if (!array.is_array()) {
+        if (!array.has_value() || !array.value().is_array()) {
             throw std::runtime_error("Invalid raw packet IDs");
         }
-        const std::string document = "{\"ids\":" + std::string(packetIds) + "}";
-        const auto object = ruvia::json_value::parse(document);
-        const auto ids = object.get<ruvia::array<ruvia::string>>("ids").value();
+        const auto ids = array.value().get<ruvia::array<ruvia::string>>();
         if (!ids) {
             throw std::runtime_error("Invalid raw packet IDs");
         }
@@ -935,9 +932,8 @@ struct Contract final {
 
 // Serializes an RPC request or reply model. Every JSON RPC payload is a model below.
 template <typename Model>
-std::string encode(const Model& model, std::pmr::memory_resource* resource) {
-    const auto encoded = ruvia::to_json(model, { .resource_ = resource });
-    return { encoded.data(), encoded.size() };
+std::string encode(const Model& model) {
+    return ruvia::to_json(model);
 }
 
 // Text payload "<first>\n<second>"; the first part never contains a newline.
@@ -1143,12 +1139,10 @@ struct Entry final {
 inline std::vector<std::string> parseStringArray(std::string_view json) {
     std::vector<std::string> result;
     const auto array = ruvia::json_value::parse(json);
-    if (!array.is_array()) {
+    if (!array.has_value() || !array.value().is_array()) {
         throw std::runtime_error("invalid projected access-session array");
     }
-    const std::string document = "{\"values\":" + std::string(json) + "}";
-    const auto object = ruvia::json_value::parse(document);
-    const auto parsed = object.get<ruvia::array<ruvia::string>>("values").value();
+    const auto parsed = array.value().get<ruvia::array<ruvia::string>>();
     if (!parsed) {
         throw std::runtime_error("invalid projected access-session array");
     }

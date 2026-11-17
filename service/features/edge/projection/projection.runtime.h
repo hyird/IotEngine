@@ -14,15 +14,14 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task_scope.h>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
+#include <worker_timer.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -44,7 +43,7 @@ class ProjectionRuntime final {
 
     ~ProjectionRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (running_.exchange(true)) {
             return;
         }
@@ -465,7 +464,7 @@ class ProjectionRuntime final {
 
     ruvia::task<void> maintainLeases(ruvia::web_worker_context& context, ProjectorStreamOwner current, ruvia::stop_token scopeStop) {
         const auto redis = context.redis();
-        const ruvia::stop_group leaseStop(stop_, scopeStop);
+        const ruvia::stop_group leaseStop{ stop_, scopeStop };
         const auto stop = leaseStop.token();
         while (running_.load() && !stop.stop_requested()) {
             (void)co_await ruvia::sleep_for(context.worker(), kLeaseRenewInterval, stop);

@@ -3,21 +3,20 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <db_query.h>
+#include <db_repository.h>
+#include <http_error.h>
 #include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/db/db_repository.h>
-#include <ruvia/web/error.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -59,14 +58,14 @@ ruvia::task<void> refresh(Context& context) {
     co_await transaction.advisory_lock(service::message::lock::kDataSyncProjection);
     ruvia::db_query query;
     auto builder = transaction.template repository<Rule>().query_builder("r");
-    builder.select({ { "source_device_id", query.cast(Rule::column<"source_device_id">().expression(query, "r"), Type::text) } })
+    builder.select({ { "source_device_id", (Rule::column<"source_device_id">("r").to_expr()).cast(Type::text) } })
         .distinct()
-        .template join<Device>(ruvia::db_join_type::inner, "s", query.binary(Device::column<"id">().expression(query, "s"), Op::equal, Rule::column<"source_device_id">().expression(query, "r")))
-        .template join<Device>(ruvia::db_join_type::inner, "t", query.binary(Device::column<"id">().expression(query, "t"), Op::equal, Rule::column<"target_device_id">().expression(query, "r")))
-        .and_where(query.unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().expression(query, "r")))
-        .and_where(query.binary(query.cast(Rule::column<"status">().expression(query, "r"), Type::text), Op::equal, query.value("enabled")))
-        .and_where(query.unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().expression(query, "s")))
-        .and_where(query.unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().expression(query, "t")));
+        .template join<Device>(ruvia::db_join_type::inner, "s", ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("s").to_expr(), Op::equal, Rule::column<"source_device_id">("r").to_expr())).owned()))
+        .template join<Device>(ruvia::db_join_type::inner, "t", ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("t").to_expr(), Op::equal, Rule::column<"target_device_id">("r").to_expr())).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">("r").to_expr())).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::binary((Rule::column<"status">("r").to_expr()).cast(Type::text), Op::equal, ruvia::db_expr::value("enabled"))).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">("s").to_expr())).owned()))
+        .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">("t").to_expr())).owned()));
     std::vector<std::string> devices;
     for (const auto& row : co_await builder.get_raw_many()) {
         devices.emplace_back(row[0].value().value_or(std::string_view{}));
@@ -186,21 +185,21 @@ class SynchronizationService final {
     static ruvia::task<std::map<std::string, std::vector<Rule>, std::less<>>> enabledRules(Context& context, const std::set<std::string, std::less<>>& sourceIds) {
         using Device = service::configuration::persistence::DeviceEntity;
         ruvia::db_query query;
-        std::vector<ruvia::db_expression> ids;
+        std::vector<ruvia::db_expr> ids;
         for (const auto& id : sourceIds) {
-            ids.push_back(query.cast(query.value(id), Type::uuid));
+            ids.push_back((ruvia::db_expr::value(id)).cast(Type::uuid));
         }
         auto builder = context.db("data-sync").template repository<RuleEntity>().query_builder("r");
-        builder.select({ { "id", query.cast(RuleEntity::column<"id">().expression(query, "r"), Type::text) }, { "source_device_id", query.cast(RuleEntity::column<"source_device_id">().expression(query, "r"), Type::text) }, { "source_point_id", RuleEntity::column<"source_point_id">().expression(query, "r") }, { "target_device_id", query.cast(RuleEntity::column<"target_device_id">().expression(query, "r"), Type::text) }, { "target_point_id", RuleEntity::column<"target_point_id">().expression(query, "r") } })
-            .template join<Device>(ruvia::db_join_type::inner, "s", query.binary(Device::column<"id">().expression(query, "s"), Op::equal, RuleEntity::column<"source_device_id">().expression(query, "r")))
-            .template join<Device>(ruvia::db_join_type::inner, "t", query.binary(Device::column<"id">().expression(query, "t"), Op::equal, RuleEntity::column<"target_device_id">().expression(query, "r")))
-            .and_where(query.binary(RuleEntity::column<"source_device_id">().expression(query, "r"), Op::in, query.list(ids)))
-            .and_where(query.unary(ruvia::db_unary_operator::is_null, RuleEntity::column<"deleted_at">().expression(query, "r")))
-            .and_where(query.binary(query.cast(RuleEntity::column<"status">().expression(query, "r"), Type::text), Op::equal, query.value("enabled")))
-            .and_where(query.unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().expression(query, "s")))
-            .and_where(query.unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().expression(query, "t")))
-            .order_by(RuleEntity::column<"created_at">().expression(query, "r"))
-            .add_order_by(RuleEntity::column<"id">().expression(query, "r"));
+        builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, { "source_point_id", RuleEntity::column<"source_point_id">("r").to_expr() }, { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, { "target_point_id", RuleEntity::column<"target_point_id">("r").to_expr() } })
+            .template join<Device>(ruvia::db_join_type::inner, "s", ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("s").to_expr(), Op::equal, RuleEntity::column<"source_device_id">("r").to_expr())).owned()))
+            .template join<Device>(ruvia::db_join_type::inner, "t", ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("t").to_expr(), Op::equal, RuleEntity::column<"target_device_id">("r").to_expr())).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(RuleEntity::column<"source_device_id">("r").to_expr(), Op::in, ruvia::db_expr::list(ids))).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, RuleEntity::column<"deleted_at">("r").to_expr())).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary((RuleEntity::column<"status">("r").to_expr()).cast(Type::text), Op::equal, ruvia::db_expr::value("enabled"))).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">("s").to_expr())).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">("t").to_expr())).owned()))
+            .order_by(RuleEntity::column<"created_at">("r").to_expr())
+            .add_order_by(RuleEntity::column<"id">("r").to_expr());
         std::map<std::string, std::vector<Rule>, std::less<>> result;
         for (const auto& row : co_await builder.get_raw_many()) {
             const auto cell = [&row](std::size_t index) {
@@ -215,15 +214,15 @@ class SynchronizationService final {
     // 规则行共享锁使规则修改与本次处理串行；规则已停用或删除时不写入。
     static ruvia::task<LockedRule> lockRule(ruvia::db_transaction& transaction, std::string_view ruleId) {
         ruvia::db_query query;
-        const auto active = query.binary(
-            query.unary(ruvia::db_unary_operator::is_null, RuleEntity::column<"deleted_at">().expression(query)),
-            Op::and_value,
-            query.binary(query.cast(RuleEntity::column<"status">().expression(query), Type::text), Op::equal, query.value("enabled"))
+        const auto active = ruvia::db_expr::binary(
+            ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, RuleEntity::column<"deleted_at">().to_expr()),
+            Op::and_,
+            ruvia::db_expr::binary((RuleEntity::column<"status">().to_expr()).cast(Type::text), Op::equal, ruvia::db_expr::value("enabled"))
         );
-        const auto revision = query.cast(query.cast(query.binary(query.extract(ruvia::db_date_part::epoch, RuleEntity::column<"updated_at">().expression(query)), Op::multiply, query.value(1000000)), Type::big_int), Type::text);
+        const auto revision = ((ruvia::db_expr::binary((RuleEntity::column<"updated_at">().to_expr()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000000))).cast(Type::big_int)).cast(Type::text);
         auto builder = transaction.template repository<RuleEntity>().query_builder();
-        builder.select({ { "expression", RuleEntity::column<"expression">().expression(query) }, { "deadband", query.cast(RuleEntity::column<"deadband">().expression(query), Type::text) }, { "revision", revision }, { "active", active }, { "lower_limit", query.cast(RuleEntity::column<"lower_limit">().expression(query), Type::text) }, { "upper_limit", query.cast(RuleEntity::column<"upper_limit">().expression(query), Type::text) } })
-            .where(query.binary(RuleEntity::column<"id">().expression(query), Op::equal, query.cast(query.value(ruleId), Type::uuid)))
+        builder.select({ { "expression", RuleEntity::column<"expression">().to_expr() }, { "deadband", (RuleEntity::column<"deadband">().to_expr()).cast(Type::text) }, { "revision", revision }, { "active", active }, { "lower_limit", (RuleEntity::column<"lower_limit">().to_expr()).cast(Type::text) }, { "upper_limit", (RuleEntity::column<"upper_limit">().to_expr()).cast(Type::text) } })
+            .where(ruvia::db_predicate((ruvia::db_expr::binary(RuleEntity::column<"id">().to_expr(), Op::equal, (ruvia::db_expr::value(ruleId)).cast(Type::uuid))).owned()))
             .set_lock({ .mode_ = ruvia::db_row_lock::share });
         const auto rows = co_await builder.get_raw_many();
         LockedRule result;
@@ -251,18 +250,18 @@ class SynchronizationService final {
 
     static ruvia::task<LockedState> lockState(ruvia::db_transaction& transaction, std::string_view ruleId) {
         ruvia::db_query insert;
-        const std::array<std::string_view, 1> columns{ StateEntity::column_name<"rule_id">() };
+        const std::array<std::string_view, 1> columns{ StateEntity::column<"rule_id">().name() };
         ruvia::db_values_builder values(columns);
-        values.row({ insert.cast(insert.value(ruleId), Type::uuid) });
-        const std::array<ruvia::borrowed_text, 1> conflict{ { StateEntity::column_name<"rule_id">() } };
+        values.row({ (ruvia::db_expr::value(ruleId)).cast(Type::uuid) });
+        const std::array<ruvia::borrowed_text, 1> conflict{ { StateEntity::column<"rule_id">().name() } };
         auto insertBuilder = transaction.template repository<StateEntity>().insert_builder();
-        insertBuilder.insert_from(columns, values.query()).on_conflict({ .conflict_paths_ = conflict, .do_nothing_ = true });
+        insertBuilder.insert_from(columns, values.query()).on_conflict({ .conflict_target_ = conflict, .do_nothing_ = true });
         (void)co_await insertBuilder.execute();
 
         ruvia::db_query query;
         auto builder = transaction.template repository<StateEntity>().query_builder();
-        builder.select({ { "observed_at_ms", query.cast(StateEntity::column<"observed_at_ms">().expression(query), Type::text) }, { "message_id", query.coalesce({ query.cast(StateEntity::column<"message_id">().expression(query), Type::text), query.value("") }) }, { "source_value", StateEntity::column<"source_value">().expression(query) } })
-            .where(query.binary(StateEntity::column<"rule_id">().expression(query), Op::equal, query.cast(query.value(ruleId), Type::uuid)))
+        builder.select({ { "observed_at_ms", (StateEntity::column<"observed_at_ms">().to_expr()).cast(Type::text) }, { "message_id", ruvia::db_expr::coalesce({ (StateEntity::column<"message_id">().to_expr()).cast(Type::text), ruvia::db_expr::value("") }) }, { "source_value", StateEntity::column<"source_value">().to_expr() } })
+            .where(ruvia::db_predicate((ruvia::db_expr::binary(StateEntity::column<"rule_id">().to_expr(), Op::equal, (ruvia::db_expr::value(ruleId)).cast(Type::uuid))).owned()))
             .set_lock({ .mode_ = ruvia::db_row_lock::update });
         const auto rows = co_await builder.get_raw_many();
         if (rows.empty()) {
@@ -288,27 +287,27 @@ class SynchronizationService final {
     static ruvia::task<void> recordProcessed(ruvia::db_transaction& transaction, std::string_view ruleId, const service::message::ParsedDeviceMessage& message) {
         ruvia::db_query query;
         auto builder = transaction.template repository<StateEntity>().update_builder();
-        builder.set(StateEntity::column_name<"observed_at_ms">(), query.cast(query.value(message.observedAtMs), Type::big_int))
-            .set(StateEntity::column_name<"message_id">(), query.cast(query.value(message.messageId), Type::uuid))
-            .set(StateEntity::column_name<"updated_at">(), query.call("now"))
-            .and_where(query.binary(StateEntity::column<"rule_id">().expression(query), Op::equal, query.cast(query.value(ruleId), Type::uuid)));
+        builder.set({ StateEntity::column<"observed_at_ms">().name(), (ruvia::db_expr::value(message.observedAtMs)).cast(Type::big_int) })
+            .set({ StateEntity::column<"message_id">().name(), (ruvia::db_expr::value(message.messageId)).cast(Type::uuid) })
+            .set({ StateEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") })
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(StateEntity::column<"rule_id">().to_expr(), Op::equal, (ruvia::db_expr::value(ruleId)).cast(Type::uuid))).owned()));
         (void)co_await builder.execute();
     }
 
     static ruvia::task<void> recordSynced(ruvia::db_transaction& transaction, std::string_view ruleId, const service::message::ParsedDeviceMessage& message, const SourceValue& source, const Outcome& outcome) {
         ruvia::db_query query;
         auto builder = transaction.template repository<StateEntity>().update_builder();
-        builder.set(StateEntity::column_name<"observed_at_ms">(), query.cast(query.value(message.observedAtMs), Type::big_int))
-            .set(StateEntity::column_name<"message_id">(), query.cast(query.value(message.messageId), Type::uuid))
-            .set(StateEntity::column_name<"source_value">(), query.value(source.text))
-            .set(StateEntity::column_name<"target_value">(), outcome.targetValue.empty() ? query.cast(query.null_value(), Type::text) : query.value(outcome.targetValue))
-            .set(StateEntity::column_name<"command_id">(), outcome.commandId.empty() ? query.cast(query.null_value(), Type::uuid) : query.cast(query.value(outcome.commandId), Type::uuid))
-            .set(StateEntity::column_name<"status">(), query.value(outcome.status))
-            .set(StateEntity::column_name<"error">(), query.value(outcome.error))
-            .set(StateEntity::column_name<"clamped">(), query.value(outcome.clamped))
-            .set(StateEntity::column_name<"synced_at">(), query.call("now"))
-            .set(StateEntity::column_name<"updated_at">(), query.call("now"))
-            .and_where(query.binary(StateEntity::column<"rule_id">().expression(query), Op::equal, query.cast(query.value(ruleId), Type::uuid)));
+        builder.set({ StateEntity::column<"observed_at_ms">().name(), (ruvia::db_expr::value(message.observedAtMs)).cast(Type::big_int) })
+            .set({ StateEntity::column<"message_id">().name(), (ruvia::db_expr::value(message.messageId)).cast(Type::uuid) })
+            .set({ StateEntity::column<"source_value">().name(), ruvia::db_expr::value(source.text) })
+            .set({ StateEntity::column<"target_value">().name(), outcome.targetValue.empty() ? (ruvia::db_expr::null()).cast(Type::text) : ruvia::db_expr::value(outcome.targetValue) })
+            .set({ StateEntity::column<"command_id">().name(), outcome.commandId.empty() ? (ruvia::db_expr::null()).cast(Type::uuid) : (ruvia::db_expr::value(outcome.commandId)).cast(Type::uuid) })
+            .set({ StateEntity::column<"status">().name(), ruvia::db_expr::value(outcome.status) })
+            .set({ StateEntity::column<"error">().name(), ruvia::db_expr::value(outcome.error) })
+            .set({ StateEntity::column<"clamped">().name(), ruvia::db_expr::value(outcome.clamped) })
+            .set({ StateEntity::column<"synced_at">().name(), ruvia::db_expr::call("now") })
+            .set({ StateEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") })
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(StateEntity::column<"rule_id">().to_expr(), Op::equal, (ruvia::db_expr::value(ruleId)).cast(Type::uuid))).owned()));
         (void)co_await builder.execute();
     }
 
@@ -317,7 +316,7 @@ class SynchronizationService final {
         using Device = service::configuration::persistence::DeviceEntity;
         ruvia::db_query query;
         auto builder = service::configuration::deviceModelsQuery(transaction);
-        builder.and_where(query.binary(Device::column<"id">().expression(query, "d"), Op::equal, query.cast(query.value(rule.targetDeviceId), Type::uuid)));
+        builder.and_where(ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("d").to_expr(), Op::equal, (ruvia::db_expr::value(rule.targetDeviceId)).cast(Type::uuid))).owned()));
         const auto models = co_await service::configuration::loadDeviceModels(transaction, builder);
         if (models.empty()) {
             throw std::invalid_argument("目标设备协议配置不可用");

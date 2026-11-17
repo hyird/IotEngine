@@ -1,22 +1,21 @@
+#include <app.h>
 #include <array>
+#include <controller.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <db_executor.h>
+#include <db_query.h>
+#include <event_loop.h>
 #include <future>
+#include <http_client.h>
 #include <memory_resource>
+#include <model_value.h>
+#include <redis_executor.h>
 #include <span>
 #include <string>
 #include <thread>
-
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/core/memory/request_memory.h>
-#include <ruvia/web/app.h>
-#include <ruvia/web/controller.h>
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/http_client.h>
-#include <ruvia/web/redis/redis.h>
 
 #include "service/middleware/request_context.h"
 
@@ -65,14 +64,14 @@ bool adjacent(const void* first, const void* second) {
 
 ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::uint16_t databasePort, std::uint16_t redisPort) {
     std::array<std::byte, 64 * 1024> buffer{};
-    ruvia::request_memory request(buffer.size(), buffer);
+    std::pmr::monotonic_buffer_resource request(buffer.data(), buffer.size());
 
     ruvia::db_config databaseConfig;
     databaseConfig.driver_ = ruvia::db_driver::postgresql;
     databaseConfig.tls_.mode_ = ruvia::client_tls_mode::disabled;
     databaseConfig.port_ = databasePort;
     databaseConfig.connect_timeout_ = std::chrono::seconds(2);
-    databaseConfig.query_timeout_ = std::chrono::seconds(2);
+    databaseConfig.command_timeout_ = std::chrono::seconds(2);
     ruvia::db_client database(loop, databaseConfig);
     ruvia::redis_config redisConfig;
     redisConfig.tls_.mode_ = ruvia::client_tls_mode::disabled;
@@ -82,10 +81,10 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
     co_await database.connect();
     co_await redis.connect();
     {
-        const auto databaseHandle = database.handle();
-        const auto redisHandle = redis.handle();
+        const auto databaseHandle = database.db();
+        const auto redisHandle = redis.redis();
         for (int index = 0; index != 2000; ++index) {
-            const auto* before = request.resource()->allocate(1, 1);
+            const auto* before = request.allocate(1, 1);
             {
                 auto operation = databaseHandle.query("SELECT ?", std::string(2048, char('a' + index % 26)));
                 (void)operation;
@@ -94,12 +93,12 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
                 auto operation = redisHandle.command("SET", "key", std::string(2048, char('a' + index % 26)));
                 (void)operation;
             }
-            const auto* after = request.resource()->allocate(1, 1);
+            const auto* after = request.allocate(1, 1);
             check(adjacent(before, after), "long lived operation advanced request arena");
         }
-        const auto* before = request.resource()->allocate(1, 1);
-        (void)request.resource()->allocate(2048, 1);
-        const auto* after = request.resource()->allocate(1, 1);
+        const auto* before = request.allocate(1, 1);
+        (void)request.allocate(2048, 1);
+        const auto* after = request.allocate(1, 1);
         check(!adjacent(before, after), "arena probe missed an injected request allocation");
         const auto retained = co_await databaseHandle.query("SELECT $1", std::string(2048, 'r'));
         check(retained.front()["value"].value() == std::string(2048, 'r'), "retained DB result changed");
@@ -117,7 +116,7 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
                     (void)co_await databaseHandle.execute("SELECT fixture_failure");
                 }
             } catch (const ruvia::db_error& error) {
-                rejected = error.code() == ruvia::db_error::code_type::statement_failed;
+                rejected = error.code() == ruvia::backend_error_code::command_failed;
             }
             check(rejected, "PostgreSQL statement failure lost its original error");
             const auto recovered = co_await databaseHandle.query("SELECT $1", std::string(2048, 'r'));
@@ -128,51 +127,30 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
     co_await database.shutdown();
 }
 
-ruvia::db_statement ownedStatement(std::pmr::memory_resource* resource, char fill) {
-    ruvia::db_query query(resource);
-    query.select(query.value(std::string(2048, fill)));
-    return query.compile(ruvia::db_driver::postgresql, resource, ruvia::db_parameter_mode::literal);
+ruvia::db_statement ownedStatement(char fill) {
+    ruvia::db_query query;
+    query.select(ruvia::db_expr::value(std::string(2048, fill)));
+    return query.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal);
 }
 
-void resultStorageIsReclaimed() {
-    {
-        CountingResource resource;
-        {
-            const auto retained = ownedStatement(&resource, 'r');
-            const auto expected = std::string(retained.sql());
-            const auto baseline = resource.live();
-            check(expected.find(std::string(2048, 'r')) != std::string::npos, "compiled DB result lost owned input");
-            for (int index = 0; index != 100; ++index) {
-                {
-                    const auto transient = ownedStatement(&resource, char('a' + index % 26));
-                    check(resource.live() > baseline, "DB statement did not allocate");
-                    check(!transient.sql().empty(), "DB statement result is empty");
-                }
-                check(resource.live() == baseline, "DB statement storage accumulated");
-                check(retained.sql() == expected, "retained DB result changed");
-            }
-        }
-        check(resource.live() == 0, "DB statement storage was not released");
+void resultsRetainOwnedInputs() {
+    const auto retainedStatement = ownedStatement('r');
+    const auto expected = std::string(retainedStatement.sql());
+    check(expected.find(std::string(2048, 'r')) != std::string::npos, "compiled DB result lost owned input");
+    for (int index = 0; index != 100; ++index) {
+        const auto transient = ownedStatement(char('a' + index % 26));
+        check(!transient.sql().empty(), "DB statement result is empty");
+        check(retainedStatement.sql() == expected, "retained DB result changed");
     }
-    {
-        CountingResource resource;
-        {
-            const auto retained = test::redisString("retained", &resource);
-            const auto baseline = resource.live();
-            for (int index = 0; index != 100; ++index) {
-                {
-                    const auto transient = test::redisString(
-                        std::string(2048, char('a' + index % 26)),
-                        &resource
-                    );
-                    check(transient.string().size() == 2048, "Redis result value mismatch");
-                }
-                check(resource.live() == baseline, "Redis result storage accumulated");
-            }
-            check(retained.string() == "retained", "retained Redis result changed");
-        }
-        check(resource.live() == 0, "Redis result storage was not released");
+    const auto retainedReply = test::redisString("retained");
+    for (int index = 0; index != 100; ++index) {
+        const auto transient = test::redisString(std::string(2048, char('a' + index % 26)));
+        check(transient.string().size() == 2048, "Redis result value mismatch");
+        check(retainedReply.string() == "retained", "retained Redis result changed");
     }
+    auto copiedReply = retainedReply;
+    copiedReply = test::redisString("replacement");
+    check(copiedReply.string() == "replacement" && retainedReply.string() == "retained", "Redis result copy did not retain independent storage");
 }
 
 class OperationMemoryController final {
@@ -184,8 +162,11 @@ class OperationMemoryController final {
 
   private:
     ruvia::task<ruvia::http_response> probe(ruvia::context& connection) {
+        std::array<std::byte, 64 * 1024> buffer{};
+        std::pmr::monotonic_buffer_resource arena(buffer.data(), buffer.size());
+        CountingResource operationStorage;
         for (int index = 0; index != 2000; ++index) {
-            const auto* before = connection.arena()->allocate(1, 1);
+            const auto* before = arena.allocate(1, 1);
             {
                 auto operation = connection.db().query("SELECT ?", std::string(2048, 'd'));
                 (void)operation;
@@ -196,18 +177,23 @@ class OperationMemoryController final {
             }
             {
                 service::middleware::RequestContext request(connection, "memory-test");
-                check(request.pool() == connection.pool(), "operation storage does not use the connection allocator");
-                (void)request.arena()->allocate(2048, 1);
+                check(request.pool() == std::pmr::get_default_resource(), "operation storage does not use the public default allocator");
+                check(request.arena() != &arena, "operation storage reused the enclosing arena");
+                std::pmr::string temporary(std::string(2048, 't'), &operationStorage);
+                check(operationStorage.live() != 0, "operation storage probe did not allocate");
+                std::pmr::string scoped(temporary, request.arena());
+                check(scoped.size() == 2048, "operation arena lost its temporary value");
             }
-            const auto* after = connection.arena()->allocate(1, 1);
+            check(operationStorage.live() == 0, "HTTP operation storage was not reclaimed");
+            const auto* after = arena.allocate(1, 1);
             check(adjacent(before, after), "operation storage advanced the HTTP request arena");
         }
-        const auto* before = connection.arena()->allocate(1, 1);
-        (void)connection.arena()->allocate(2048, 1);
-        const auto* after = connection.arena()->allocate(1, 1);
+        const auto* before = arena.allocate(1, 1);
+        (void)arena.allocate(2048, 1);
+        const auto* after = arena.allocate(1, 1);
         check(!adjacent(before, after), "HTTP arena probe missed an injected request allocation");
         service::middleware::RequestContext request(connection, "memory-test");
-        OperationMemoryResult result(ruvia::model_options{ .resource_ = request.arena() });
+        OperationMemoryResult result;
         result.set<"value">("operation storage released");
         co_return connection.json(result);
     }
@@ -243,7 +229,7 @@ void requestStorageSurvives() {
     auto& app = ruvia::app();
     std::promise<void> ready;
     auto started = ready.get_future();
-    app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 1 }).database({ .config_ = databaseConfig }).redis({ .config_ = redisConfig }).on_start([&] {
+    app.listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).db({ .config_ = databaseConfig }).redis({ .config_ = redisConfig }).on_start([&] {
         ready.set_value();
     });
     std::exception_ptr serverError;
@@ -266,14 +252,14 @@ void requestStorageSurvives() {
         ruvia::event_loop_pool clients({ .loop_count_ = 1 });
         clients.start();
         clients.loop(0).start(verifyHttpRequest(clients.loop(0), port)).get();
-        clients.stop();
+        clients.request_stop();
         clients.join();
     } catch (...) {
-        app.stop();
+        app.request_stop();
         serving.join();
         throw;
     }
-    app.stop();
+    app.request_stop();
     serving.join();
     if (serverError) {
         std::rethrow_exception(serverError);
@@ -289,9 +275,9 @@ int main() {
         test::RedisReplyServer redis("+PONG\r\n");
         pool.start();
         pool.loop(0).start(coldOperationsUseClientStorage(pool.loop(0), database.port(), redis.port())).get();
-        pool.stop();
+        pool.request_stop();
         pool.join();
-        resultStorageIsReclaimed();
+        resultsRetainOwnedInputs();
         requestStorageSurvives();
         return 0;
     } catch (const std::exception& error) {

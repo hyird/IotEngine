@@ -15,7 +15,7 @@
 #include <variant>
 #include <vector>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/common/uuid.h"
 #include "service/utils/expression.h"

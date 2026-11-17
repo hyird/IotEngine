@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
+#include <event_loop.h>
 
 #include "service/common/uuid.h"
 #include "service/features/gb28181/device/device.protocol.h"

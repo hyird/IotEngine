@@ -1,7 +1,7 @@
 #include "service/features/gb28181/media/media.transport.h"
 
 #include <algorithm>
-#include <asio/post.hpp>
+
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -16,8 +16,8 @@
 #include <variant>
 #include <vector>
 
-#include <ruvia/core/worker_handle.h>
-#include <ruvia/web/model.h>
+#include <worker_ref.h>
+#include <model.h>
 
 #include "service/utils/log.h"
 
@@ -174,7 +174,7 @@ thread_local ZlmSdk::OwnerIndex ZlmSdk::actorOwner_ = ZlmSdk::kUnassignedOwner;
 struct SdkSupervisor::Route final
     : std::enable_shared_from_this<SdkSupervisor::Route> {
     Route(ruvia::event_loop value, CollectorCallbacks valueCallbacks)
-        : loop(std::move(value)), callbacks(std::move(valueCallbacks)) {}
+        : worker(value.worker()), callbacks(std::move(valueCallbacks)) {}
 
     void streamChanged(std::string app, std::string stream, std::string schema, bool online, int readerCount) {
         auto key = "change\n" + StreamStatus::identity(app, stream, schema);
@@ -191,23 +191,21 @@ struct SdkSupervisor::Route final
         active.store(false);
         pending.clear();
         pendingIndex.clear();
-        if (!loop.accepting()) {
-            scheduled = false;
-        }
-        if (!scheduled) {
+        if (!delivering) {
             completed.notify_all();
         }
     }
 
     void waitForPending() noexcept {
         std::unique_lock lock(mutex);
-        if (loop.is_current() || !loop.accepting()) {
-            // A delivery still queued on this loop observes the inactive route
-            // and returns without invoking the Collector.
+        if (worker.is_current()) {
             return;
         }
+        // A queued delivery owns this inactive Route, not the Collector. Only
+        // an executing callback can still borrow Collector state; closing
+        // admission does not prove that callback has returned.
         completed.wait(lock, [this] {
-            return !scheduled;
+            return !delivering;
         });
     }
 
@@ -248,22 +246,23 @@ struct SdkSupervisor::Route final
         auto delivery = [self = shared_from_this()] {
             self->deliver();
         };
-        const auto posted = loop.post(delivery);
+        const auto posted = worker.post(delivery);
         if (posted.accepted()) {
             scheduled = true;
             return;
         }
-        if (posted.status() == ruvia::post_status::queue_full && loop.accepting()) {
+        if (posted.status() == ruvia::post_status::queue_full && worker.accepting()) {
             // Backpressure: the owner's mailbox is full.  The coalesced set is
             // bounded by the streams this Collector owns, so its single
-            // delivery is scheduled on the same owner executor instead of
-            // dropping a stream state change.
+            // delivery completes the registered SDK operation on the owner's
+            // completion lane, without retaining a bare Asio executor.
             LOG_WARN << "[GB28181][ZLM SDK] Collector mailbox full; coalesced "
                      << pending.size() << " SDK event(s) for one delivery";
             try {
-                asio::post(loop.executor(), std::move(delivery));
-                scheduled = true;
-                return;
+                if (worker.defer_completion(std::move(delivery))) {
+                    scheduled = true;
+                    return;
+                }
             } catch (const std::exception& error) {
                 LOG_ERROR << "[GB28181][ZLM SDK] SDK events could not be queued on their owner loop: "
                           << error.what();
@@ -281,6 +280,12 @@ struct SdkSupervisor::Route final
         std::vector<Event> events;
         {
             std::lock_guard lock(mutex);
+            if (!active.load()) {
+                scheduled = false;
+                completed.notify_all();
+                return;
+            }
+            delivering = true;
             events.swap(pending);
             pendingIndex.clear();
         }
@@ -298,9 +303,12 @@ struct SdkSupervisor::Route final
                 }
             } catch (const std::exception& error) {
                 LOG_ERROR << "[GB28181][ZLM SDK] Collector callback failed: " << error.what();
+            } catch (...) {
+                LOG_ERROR << "[GB28181][ZLM SDK] Collector callback failed: unknown exception";
             }
         }
         std::lock_guard lock(mutex);
+        delivering = false;
         scheduled = false;
         if (active.load() && !pending.empty()) {
             scheduleLocked();
@@ -310,13 +318,14 @@ struct SdkSupervisor::Route final
         }
     }
 
-    ruvia::event_loop loop;
+    ruvia::worker_ref worker;
     CollectorCallbacks callbacks;
     std::mutex mutex;
     std::condition_variable completed;
     std::vector<Event> pending;
     std::unordered_map<std::string, std::size_t> pendingIndex;
     bool scheduled{ false };
+    bool delivering{ false };
     std::atomic_bool active{ true };
 };
 
@@ -413,7 +422,7 @@ bool SdkSupervisor::started() const noexcept {
 
 std::shared_ptr<ZlmSdk>
 SdkSupervisor::registerCollector(OwnerIndex owner, ruvia::event_loop loop, CollectorCallbacks callbacks) {
-    if (!loop.valid() || !loop.handle().valid()) {
+    if (!loop.valid() || !loop.worker().valid()) {
         throw std::invalid_argument(
             "ZLMediaKit SDK collector route requires a valid EventLoop"
         );

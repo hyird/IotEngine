@@ -1,23 +1,22 @@
 #include <algorithm>
+#include <app.h>
+#include <blocking_pool.h>
 #include <cstdint>
+#include <db_executor.h>
+#include <db_schema.h>
+#include <event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <future>
+#include <http_error.h>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <redis_executor.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <ruvia/core/blocking_pool.h>
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/app.h>
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/db/db_schema.h>
-#include <ruvia/web/error.h>
-#include <ruvia/web/redis/redis.h>
 
 #include "service/common/http.h"
 #include "service/common/worker.h"
@@ -100,7 +99,7 @@ ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
     migrations.emplace_back(service::config::deviceDataStoragePolicyMigration(storagePolicy));
     ruvia::db_migrator_options migrationOptions;
     migrationOptions.table_ = "sys_schema_migrations";
-    const auto report = ruvia::db_migrator::migrate(db, migrations, std::move(migrationOptions));
+    const auto report = ruvia::db_migrator::run(db, migrations, migrationOptions);
     std::cout << "database migrations: applied=" << report.applied().size()
               << ", skipped=" << report.skipped().size() << '\n';
     std::cout << "device_data storage policy: chunk="
@@ -167,7 +166,7 @@ class CollectorWorkers final {
             std::exception_ptr failure;
             for (std::size_t index = 0; index < count; ++index) {
                 try {
-                    owners_[index] = initializing[index].get();
+                    owners_[index] = std::move(initializing[index]).get();
                 } catch (...) {
                     if (!failure) {
                         failure = std::current_exception();
@@ -195,12 +194,12 @@ class CollectorWorkers final {
         }
         for (auto& task : stopping) {
             try {
-                task.get();
+                std::move(task).get();
             } catch (...) {
                 service::collector::logShutdownFailure("worker");
             }
         }
-        pool_->stop();
+        pool_->request_stop();
         try {
             pool_->join();
         } catch (...) {
@@ -267,7 +266,7 @@ class CollectorWorkers final {
             if (gbConfig.enabled) {
                 owner->gb28181 = std::make_unique<service::gb28181::CollectorRuntime>(
                     loop,
-                    owner->collector->redisHandle(),
+                    owner->collector->redisExecutor(),
                     std::move(gbConfig),
                     identity
                 );
@@ -421,9 +420,8 @@ ruvia::task<ruvia::http_response> handleError(
     ruvia::context& c,
     ruvia::http_error_info info
 ) {
-    c.draft().status(info.status());
     const auto message = info.message().empty() ? std::string_view("请求失败") : info.message();
-    co_return c.json(service::common::error(c, service::middleware::requestErrorCode(c, info), message));
+    co_return c.json(service::common::error(c, service::middleware::requestErrorCode(c, info), message), { .status_ = info.status() });
 }
 
 // Only the supervisor visits the owner collection. Each posted operation owns one
@@ -443,7 +441,7 @@ ruvia::task<void> initializeServiceWorkerTask(
 }
 
 template <typename Operation>
-std::future<void> postServiceWorkerInitialization(ruvia::web_worker_handle worker, Operation operation) {
+std::future<void> postServiceWorkerInitialization(ruvia::web_worker_ref worker, Operation operation) {
     auto ready = std::make_shared<std::promise<void>>();
     auto completion = ready->get_future();
     if (!worker.post([operation = std::move(operation), ready](ruvia::web_worker_context& context) mutable {
@@ -455,7 +453,7 @@ std::future<void> postServiceWorkerInitialization(ruvia::web_worker_handle worke
     return completion;
 }
 
-void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::web_worker_handle worker) {
+void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::web_worker_ref worker) {
     auto& lifecycle = *components.componentLifecycle;
     lifecycle.addRuntime("live-queries", components.liveChanges, worker);
     lifecycle.addRuntime("outbox", components.outboxRuntime, worker);
@@ -497,7 +495,7 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                              workers.size(),
                                              service::message::RedisChannelScope{ components.serviceRedis.database_ } },
                                          directory = components.edge.firmwareDirectory](ruvia::web_worker_context& context) -> ruvia::task<void> {
-                                            context.worker_state<ruvia::web_worker_handle>() = worker;
+                                            context.worker_state<ruvia::web_worker_ref>() = worker;
                                             context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
                                             (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
                                             co_await service::configuration::ConfigurationService::initialize(context);
@@ -581,34 +579,34 @@ void configureServer(
     auto applicationStart = makeApplicationStart(app, components, budget.collector);
     const auto applicationLifecycle = components.applicationLifecycle;
     const auto observability = components.observability;
-    app.database(ruvia::db_registration_config{
+    app.db(ruvia::db_registration_config{
         .alias_ = "telemetry-history",
         .config_ = components.database,
     });
-    app.database(ruvia::db_registration_config{
+    app.db(ruvia::db_registration_config{
         .alias_ = "control",
         .config_ = components.database,
     });
-    app.database(ruvia::db_registration_config{
+    app.db(ruvia::db_registration_config{
         .alias_ = "vpn-coordination",
         .config_ = components.database,
     });
-    app.database(ruvia::db_registration_config{
+    app.db(ruvia::db_registration_config{
         .alias_ = "vpn-edge-config",
         .config_ = components.database,
     });
-    app.database(ruvia::db_registration_config{
+    app.db(ruvia::db_registration_config{
         .alias_ = "startup",
         .config_ = components.database,
     });
     for (const auto alias : { "acquisition-fence", "data-sync", "edge-configuration-read", "edge-history", "telemetry-alert", "vpn-address-allocation" }) {
-        app.database(ruvia::db_registration_config{
+        app.db(ruvia::db_registration_config{
             .alias_ = alias,
             .config_ = components.database,
         });
     }
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
-        .use_worker_state<ruvia::web_worker_handle>()
+        .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<service::common::UuidV7State>()
         .use_worker_state<service::edge::config::PlatformIdentity>(
@@ -635,7 +633,7 @@ void configureServer(
             };
         })
         .use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
-        .database(ruvia::db_registration_config{
+        .db(ruvia::db_registration_config{
             .config_ = std::move(components.database),
         })
         .redis(ruvia::redis_registration_config{
@@ -653,8 +651,11 @@ void configureServer(
             .address_ = components.host,
             .http_ = components.port,
         })
-        .server(ruvia::server_config{
+        .workers(ruvia::application_worker_config{
             .worker_count_ = budget.service,
+            .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
+        })
+        .server(ruvia::server_config{
             .max_stream_body_bytes_ = 129U * 1024U * 1024U,
             // Ruvia applies this limit to both incoming and outgoing frames.
             .max_websocket_message_bytes_ = 16U * 1024U * 1024U,
@@ -689,7 +690,7 @@ int main(int argc, char* argv[]) {
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
             const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
-            app.client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_count_ = 64, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
+            app.client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,

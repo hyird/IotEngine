@@ -2,15 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <channel.h>
 #include <chrono>
 #include <exception>
 #include <future>
 #include <memory>
 #include <optional>
-
-#include <ruvia/core/channel.h>
-#include <ruvia/core/stop_token.h>
-#include <ruvia/web/web_worker.h>
+#include <stop_token.h>
+#include <web_worker.h>
 
 #include "service/features/messaging/messaging.service.h"
 #include "service/features/messaging/postgres_notifier/postgres_notifier.transport.h"
@@ -35,7 +34,7 @@ class OutboxRuntime final : private OutboxService {
 
     ~OutboxRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (running_.exchange(true)) {
             return;
         }
@@ -151,7 +150,7 @@ class OutboxRuntime final : private OutboxService {
                 deadline = std::min(deadline, *age);
             }
             const auto delay = std::max(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
-            const auto notification = co_await wakeChannel_->receiver.receive_for(delay, stop);
+            const auto notification = co_await wakeChannel_->receiver.receive({ .timeout_ = delay, .stop_token_ = stop });
             if (notification.has_value()) {
                 nextDispatch = Clock::now();
             }
@@ -166,7 +165,7 @@ class OutboxRuntime final : private OutboxService {
     PostgresNotifier notifier_;
     std::unique_ptr<ruvia::stop_source> stopSource_;
     std::unique_ptr<WakeChannel> wakeChannel_;
-    ruvia::web_worker_handle worker_;
+    ruvia::web_worker_ref worker_;
     std::future<void> stopped_;
     std::atomic_bool running_{ false };
 };

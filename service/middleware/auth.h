@@ -4,8 +4,8 @@
 #include <string_view>
 #include <utility>
 
-#include <ruvia/web/auth/jwt.h>
-#include <ruvia/web/controller.h>
+#include <jwt.h>
+#include <controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/request_context.h"
@@ -64,7 +64,7 @@ inline AuthenticatedUser requireAuth(ruvia::context& c) {
 
 class AuthMiddleware final {
   public:
-    ruvia::task<void> handle(ruvia::context& c, ruvia::next& next) {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         (void)requireAuth(c);
         const AuthenticatedUserSnapshot snapshot{
             c.req().header("X-SSE-User").value_or("") == "1" ? authPort(c).currentUserSnapshot : nullptr

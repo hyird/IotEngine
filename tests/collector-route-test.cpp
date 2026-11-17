@@ -11,10 +11,10 @@
 #include <tuple>
 #include <utility>
 
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/redis/redis.h>
+#include <event_loop.h>
+#include <task_scope.h>
+#include <worker_timer.h>
+#include <redis_executor.h>
 
 #include "service/features/collector/collector.service.h"
 #include "service/features/live/live.service.h"
@@ -28,7 +28,7 @@ using service::collector::CollectorStateService;
 inline constexpr std::string_view kInstanceId = "collector-route-test";
 inline const service::message::RedisChannelScope kChannels{ 0 };
 
-ruvia::task<ruvia::redis_value> command(const ruvia::redis_handle& redis, std::initializer_list<std::string_view> arguments) {
+ruvia::task<ruvia::redis_value> command(const ruvia::redis_executor& redis, std::initializer_list<std::string_view> arguments) {
     co_return co_await redis.command(std::span(arguments.begin(), arguments.size()));
 }
 
@@ -43,7 +43,7 @@ std::int64_t integer(const ruvia::redis_value& reply) {
     return reply.integer();
 }
 
-ruvia::task<std::string> field(const ruvia::redis_handle& redis, std::string_view key, std::string_view name) {
+ruvia::task<std::string> field(const ruvia::redis_executor& redis, std::string_view key, std::string_view name) {
     const auto reply = co_await command(redis, { "HGET", key, name });
     if (reply.kind() == ruvia::redis_value::kind_type::null) {
         co_return std::string{};
@@ -67,14 +67,14 @@ ruvia::task<void> expectMessage(ruvia::redis_subscription& subscription, std::st
 }
 
 // Redis orders the marker after all preceding transitions on the same channel.
-ruvia::task<void> expectQuiet(const ruvia::redis_handle& redis, ruvia::redis_subscription& subscription, std::string_view channel) {
+ruvia::task<void> expectQuiet(const ruvia::redis_executor& redis, ruvia::redis_subscription& subscription, std::string_view channel) {
     constexpr std::string_view marker = "test:transition-complete";
     require(co_await redis.publish(channel, marker) == 1, "dedicated state subscriber is missing");
     co_await expectMessage(subscription, channel, marker);
 }
 
 ruvia::task<std::pair<std::string, std::string>> readConnection(
-    const ruvia::redis_handle& redis,
+    const ruvia::redis_executor& redis,
     std::string_view device
 ) {
     const auto runtime = service::message::telemetry::runtimeKey(device);
@@ -87,7 +87,7 @@ ruvia::task<std::pair<std::string, std::string>> readConnection(
     co_return std::pair{ std::string(reply.array()[0].string()), std::string(reply.array()[1].string()) };
 }
 
-ruvia::task<void> seedRoute(const ruvia::redis_handle& redis, std::string_view device, std::string_view connection, std::string_view instance = "healthy-remote") {
+ruvia::task<void> seedRoute(const ruvia::redis_executor& redis, std::string_view device, std::string_view connection, std::string_view instance = "healthy-remote") {
     const auto route = service::message::collector::connectionKey(device);
     const auto owner = std::string(service::message::collector::kLinkOwnerPrefix) + "read-link";
     (void)co_await command(redis, { "HSET", route, "connection_id", connection, "instance_id", instance, "worker_id", "3", "worker_instance_id", "remote-worker-incarnation", "session_epoch", "11", "link_id", "read-link" });
@@ -95,7 +95,7 @@ ruvia::task<void> seedRoute(const ruvia::redis_handle& redis, std::string_view d
     (void)co_await command(redis, { "SET", owner, instance, "PX", "5000" });
 }
 
-ruvia::task<void> verifyReadLease(const ruvia::redis_handle& redis, const ruvia::worker_handle& worker) {
+ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
     constexpr std::string_view device = "read-lease-device";
     const auto runtime = service::message::telemetry::runtimeKey(device);
     const auto route = service::message::collector::connectionKey(device);
@@ -145,7 +145,7 @@ ruvia::task<void> verifyReadLease(const ruvia::redis_handle& redis, const ruvia:
     require(integer(co_await command(redis, { "PTTL", runtime })) == -1, "connection expiry expired the permanent telemetry runtime");
 }
 
-ruvia::task<void> verifyRouteIdentity(const ruvia::redis_handle& redis) {
+ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     constexpr std::string_view device = "route-identity-device";
     constexpr std::string_view link = "route-identity-link";
     const auto route = service::message::collector::connectionKey(device);
@@ -228,7 +228,7 @@ ruvia::task<void> expireOnWorker(ruvia::event_loop loop, std::uint16_t port) {
     ruvia::redis_client client(loop, configuration);
     co_await client.connect();
     {
-        const auto redis = client.handle();
+        const auto redis = client.redis();
         co_await service::telemetry::latest::expireConnections(redis, kChannels);
     }
     co_await client.shutdown();
@@ -239,13 +239,13 @@ void expireFromTwoWorkers(std::uint16_t port) {
     workers.start();
     auto first = workers.loop(0).start(expireOnWorker(workers.loop(0), port));
     auto second = workers.loop(1).start(expireOnWorker(workers.loop(1), port));
-    first.get();
-    second.get();
-    workers.stop();
+    std::move(first).get();
+    std::move(second).get();
+    workers.request_stop();
     workers.join();
 }
 
-ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_handle& redis, const ruvia::worker_handle& worker, std::uint16_t port) {
+ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker, std::uint16_t port) {
     constexpr std::string_view device = "natural-expiry-device";
     constexpr std::string_view link = "natural-expiry-link";
     constexpr std::size_t index = 9;
@@ -322,7 +322,7 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_handle& redis, con
     co_await expectQuiet(redis, subscription, channel);
 }
 
-ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_handle& redis, const ruvia::worker_handle& worker) {
+ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
     using namespace service::utils::redis;
     const std::vector<std::string> streams{ "consumer-recovery-test" };
     constexpr std::string_view group = "consumer-test-group";
@@ -363,7 +363,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_handle& redis, const
             recovering = true;
             (void)co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
         } catch (const ruvia::redis_error& error) {
-            aclRejected = error.code() == ruvia::redis_error::code_type::command_error;
+            aclRejected = error.code() == ruvia::backend_error_code::command_failed;
         } catch (...) {
             aclFailure = std::current_exception();
         }
@@ -380,7 +380,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_handle& redis, const
         try {
             (void)co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
         } catch (const ruvia::redis_error& error) {
-            rejected = error.code() == ruvia::redis_error::code_type::command_error;
+            rejected = error.code() == ruvia::backend_error_code::command_failed;
         }
         require(rejected, "consumer recovery swallowed a wrong-type command failure");
         (void)co_await redis.del(streams.front());
@@ -481,14 +481,14 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_handle& redis, const
             const auto cancelled = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token());
             require(cancelled.empty(), "cancelled empty read returned unexpected work");
         } catch (const ruvia::redis_error& error) {
-            require(error.code() == ruvia::redis_error::code_type::cancelled, "cancellation was reported as an unrelated Redis failure");
+            require(error.code() == ruvia::backend_error_code::cancelled, "cancellation was reported as an unrelated Redis failure");
         }
         co_await cancellation.join();
         require(stop.token().stop_requested() && std::chrono::steady_clock::now() - started < std::chrono::seconds(2), "consumer cancellation waited for the pending recovery timer");
     });
 }
 
-ruvia::task<void> verifyOwnershipDeadlines(const ruvia::redis_handle& redis, const ruvia::worker_handle& worker) {
+ruvia::task<void> verifyOwnershipDeadlines(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
     using namespace service::collector;
     RuntimeSnapshot desired;
     desired.links.push_back({ .id = "ownership-owned", .protocol = "Modbus" });
@@ -546,7 +546,7 @@ ruvia::task<void> subscribeSharedChannels(ruvia::redis_subscription& subscriptio
     }
 }
 
-ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvia::redis_config& configuration, const ruvia::redis_handle& redis) {
+ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvia::redis_config& configuration, const ruvia::redis_executor& redis) {
     auto otherConfiguration = configuration;
     otherConfiguration.database_ = 1;
     ruvia::redis_client sameDatabase(loop, configuration);
@@ -555,8 +555,8 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
     try {
         co_await sameDatabase.connect();
         co_await otherDatabase.connect();
-        const auto same = sameDatabase.handle();
-        const auto other = otherDatabase.handle();
+        const auto same = sameDatabase.redis();
+        const auto other = otherDatabase.redis();
         const service::message::RedisChannelScope localScope{ configuration.database_ };
         const service::message::RedisChannelScope otherScope{ otherConfiguration.database_ };
         const std::array<std::string, 1> streams{ "database-scope-input" };
@@ -595,7 +595,7 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
         require(integer(co_await other.command("XLEN", stream)) == 0, "a foreign database acquired another database's durable input");
         co_await service::utils::redis::ensureGroup(redis, stream, group);
         ruvia::stop_source stop;
-        co_await service::utils::redis::withConsumerNotifications(redis, localScope, loop.handle(), streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await service::utils::redis::withConsumerNotifications(redis, localScope, loop.worker(), streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
             bool recovering = true;
             const auto batches = co_await service::utils::redis::consumeGroup(redis, localScope, streams, group, "scope-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0));
             require(batches.size() == 1 && batches.front().messages.size() == 1 && batches.front().messages.front().id == id && batches.front().messages.front().get("value") == "owned-value", "scoped consumer lost its owned durable input");
@@ -641,8 +641,8 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop loop, std::uint16_t port) {
     co_await client.connect();
     std::exception_ptr error;
     {
-        const auto redis = client.handle();
-        const auto worker = loop.handle();
+        const auto redis = client.redis();
+        const auto worker = loop.worker();
         try {
             co_await verifyConsumerRecovery(redis, worker);
             co_await verifyDatabaseNotifications(loop, configuration, redis);
@@ -671,7 +671,7 @@ int main() {
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
         pool.loop(0).start(verifyRoutes(pool.loop(0), redis.port())).get();
-        pool.stop();
+        pool.request_stop();
         pool.join();
         std::cout << "collector connection lease Redis integration passed\n";
         return 0;

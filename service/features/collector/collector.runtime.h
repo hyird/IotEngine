@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <event_loop.h>
 #include <exception>
 #include <functional>
 #include <iterator>
@@ -12,18 +13,16 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <task.h>
+#include <task_scope.h>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/event_loop.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/web/redis/redis.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -57,12 +56,12 @@ inline void logShutdownFailure(std::string_view step) noexcept {
 class CollectorWorker final {
   public:
     CollectorWorker(ruvia::event_loop loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity)
-        : identity_(std::move(identity)), loop_(std::move(loop)), workerHandle_(loop_.handle()), resource_(),
-          scope_(workerHandle_, ruvia::task_scope_options{ .resource_ = &resource_ }),
+        : identity_(std::move(identity)), loop_(std::move(loop)), workerHandle_(loop_.worker()),
+          scope_(workerHandle_),
           scheduler_(loop_.io_context()),
           redisClient_(std::move(redisClient)),
-          redisBlocking_(redisClient_->handle()),
-          redis_(redisClient_->handle().with_options({ .timeout_ = std::chrono::seconds(30) })),
+          redisBlocking_(redisClient_->redis()),
+          redis_(redisClient_->redis().with_options({ .timeout_ = std::chrono::seconds(30) })),
           engine_(protocols()),
           tcp_(
               uuidState_,
@@ -192,7 +191,7 @@ class CollectorWorker final {
 
     [[nodiscard]] ruvia::event_loop eventLoop() const { return loop_; }
 
-    [[nodiscard]] ruvia::redis_handle redisHandle() const { return redisClient_->handle().with_options({}); }
+    [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisBlocking_; }
 
     [[nodiscard]] ruvia::task<void> shutdownRedis() {
         co_await redisClient_->shutdown();
@@ -1565,13 +1564,12 @@ class CollectorWorker final {
     const common::WorkerIdentity identity_;
     service::common::UuidV7State uuidState_;
     ruvia::event_loop loop_;
-    ruvia::worker_handle workerHandle_;
-    std::pmr::unsynchronized_pool_resource resource_;
+    ruvia::worker_ref workerHandle_;
     ruvia::task_scope scope_;
     DeadlineScheduler scheduler_;
     std::unique_ptr<ruvia::redis_client> redisClient_;
-    ruvia::redis_handle redisBlocking_;
-    ruvia::redis_handle redis_;
+    ruvia::redis_executor redisBlocking_;
+    ruvia::redis_executor redis_;
     ProtocolEngine engine_;
     TcpTransport tcp_;
     std::string workerInstanceId_ = service::utils::nextUuid(uuidState_);

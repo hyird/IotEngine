@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <db_executor.h>
 #include <exception>
 #include <functional>
 #include <future>
@@ -13,20 +14,18 @@
 #include <map>
 #include <memory>
 #include <memory_resource>
+#include <one_shot.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <task.h>
+#include <task_scope.h>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/one_shot.h>
-#include <ruvia/core/task.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
+#include <worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -51,7 +50,7 @@ class DeliveryRuntime final {
 
     ~DeliveryRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (stopped_.valid()) {
             return;
         }
@@ -287,15 +286,28 @@ class DeliveryRuntime final {
             }
 
             std::vector<DeliveryAttempt> attempts(selected.size());
-            ruvia::task_scope scope(
-                context.worker(),
-                ruvia::task_scope_options{ .resource_ = ruvia::process_resource() }
-            );
-            for (std::size_t index = 0; index < selected.size(); ++index) {
-                const auto messageIndex = selected[index]->indexes[selected[index]->next];
-                scope.spawn(deliverCaptured(context, messages[messageIndex], catalog, http, attempts[index], stop));
+            ruvia::task_scope scope(context.worker());
+            const ruvia::stop_group batchStop{ stop, scope.token() };
+            std::exception_ptr failure;
+            try {
+                for (std::size_t index = 0; index < selected.size(); ++index) {
+                    const auto messageIndex = selected[index]->indexes[selected[index]->next];
+                    scope.spawn(deliverCaptured(context, messages[messageIndex], catalog, http, attempts[index], batchStop.token()));
+                }
+            } catch (...) {
+                failure = std::current_exception();
+                scope.request_stop();
             }
-            co_await scope.join();
+            try {
+                co_await scope.join();
+            } catch (...) {
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+            }
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
             for (std::size_t index = 0; index < selected.size(); ++index) {
                 auto& queue = *selected[index];
                 const auto messageIndex = queue.indexes[queue.next];
@@ -359,14 +371,27 @@ class DeliveryRuntime final {
         }
         for (std::size_t offset = 0; offset < targets.size() && !stop.stop_requested(); offset += kTargetConcurrency) {
             const auto end = std::min(targets.size(), offset + kTargetConcurrency);
-            ruvia::task_scope scope(
-                context.worker(),
-                ruvia::task_scope_options{ .resource_ = ruvia::process_resource() }
-            );
-            for (auto index = offset; index < end; ++index) {
-                scope.spawn(deliverTarget(context, http, *targets[index], delivery, stop));
+            ruvia::task_scope scope(context.worker());
+            const ruvia::stop_group batchStop{ stop, scope.token() };
+            std::exception_ptr failure;
+            try {
+                for (auto index = offset; index < end; ++index) {
+                    scope.spawn(deliverTarget(context, http, *targets[index], delivery, batchStop.token()));
+                }
+            } catch (...) {
+                failure = std::current_exception();
+                scope.request_stop();
             }
-            co_await scope.join();
+            try {
+                co_await scope.join();
+            } catch (...) {
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+            }
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
         }
     }
 
@@ -379,7 +404,7 @@ class DeliveryRuntime final {
                 http.publishMqtt(service::utils::mqtt::parseBroker(target.url), "iot-" + service::utils::sha256(target.id + delivery.id).substr(0, 19), target.mqtt->username, target.mqtt->password, service::message::openMqttTopic(delivery.deviceId), delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
                     (void)shared->complete(std::move(result));
                 });
-                auto outcome = co_await receiver.wait(stop);
+                auto outcome = co_await receiver.wait({ .stop_token_ = stop });
                 if (outcome.has_value()) {
                     response = std::move(outcome).take_value();
                 } else {
@@ -417,7 +442,7 @@ class DeliveryRuntime final {
             http.post(url, DeliveryClient::request(url, delivery.body, headers), std::chrono::seconds(target.timeout), target.skipTlsVerify, [shared](DeliveryResponse result) mutable {
                 (void)shared->complete(std::move(result));
             });
-            auto outcome = co_await receiver.wait(stop);
+            auto outcome = co_await receiver.wait({ .stop_token_ = stop });
             if (outcome.has_value()) {
                 response = std::move(outcome).take_value();
             } else {
@@ -440,7 +465,11 @@ class DeliveryRuntime final {
 
     static std::vector<std::pair<std::string, std::string>> parseHeaders(std::string_view json) {
         std::vector<std::pair<std::string, std::string>> result;
-        const auto object = ruvia::json_value::parse(json);
+        const auto parsedObject = ruvia::json_value::parse(json);
+        if (!parsedObject.has_value()) {
+            throw std::invalid_argument("invalid webhook headers");
+        }
+        const auto& object = parsedObject.value();
         if (!object.is_object()) {
             return result;
         }

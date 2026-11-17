@@ -2,7 +2,7 @@
 
 #include <string_view>
 
-#include <ruvia/web/validation.h>
+#include <model.h>
 
 #include "service/common/uuid.h"
 #include "service/modules/system/role/role.types.h"

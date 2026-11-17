@@ -2,10 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <edge.pb.h>
+#include <model.h>
 #include <optional>
 #include <string>
-
-#include <ruvia/web/model.h>
 
 #include "service/common/message.h"
 
@@ -66,18 +65,11 @@ inline std::optional<wire::SerialDebugRequest> decodeRequest(
     if (json.size() > 4096) {
         return std::nullopt;
     }
-    std::optional<ruvia::json_value> value;
-    std::optional<service::message::serial_debug::Command> parsed;
-    try {
-        value.emplace(ruvia::json_value::parse(json));
-        parsed = value->get<service::message::serial_debug::Command>();
-    } catch (const std::invalid_argument&) {
+    const auto parsed = ruvia::parse_json<service::message::serial_debug::Command>(json);
+    if (!parsed.has_value()) {
         return std::nullopt;
     }
-    if (!parsed) {
-        return std::nullopt;
-    }
-    const auto& input = *parsed;
+    const auto& input = parsed.value();
     if (!input.get<"action">() || !input.get<"requestId">()) {
         return std::nullopt;
     }
@@ -141,6 +133,6 @@ inline std::string eventJson(const wire::SerialDebugEvent& event) {
         .set<"droppedBytes">(static_cast<std::int64_t>(event.dropped_bytes()))
         .set<"message">(event.message())
         .set<"settings">(std::move(settings));
-    return service::message::rpc::encode(result, nullptr);
+    return service::message::rpc::encode(result);
 }
 } // namespace service::edge::serial_debug

@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <memory_resource>
+#include <model.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -14,8 +14,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <ruvia/web/model.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -510,8 +508,8 @@ inline std::pair<std::string, std::string> splitRemoteAddress(std::string_view a
 
 namespace service::gb28181::control_protocol {
 
-inline service::message::gb28181::MediaPorts mediaPortsJson(std::pmr::memory_resource* resource, const media::MediaServerPorts& ports) {
-    service::message::gb28181::MediaPorts result(ruvia::model_options{ .resource_ = resource });
+inline service::message::gb28181::MediaPorts mediaPortsJson(const media::MediaServerPorts& ports) {
+    service::message::gb28181::MediaPorts result;
     result.set<"http">(ports.http)
         .set<"https">(ports.https)
         .set<"rtsp">(ports.rtsp)
@@ -524,10 +522,9 @@ inline service::message::gb28181::MediaPorts mediaPortsJson(std::pmr::memory_res
 }
 
 inline service::message::gb28181::MediaCapabilities mediaCapabilitiesJson(
-    std::pmr::memory_resource* resource,
     const media::MediaCapabilities& capabilities
 ) {
-    service::message::gb28181::MediaCapabilities result(ruvia::model_options{ .resource_ = resource });
+    service::message::gb28181::MediaCapabilities result;
     result.set<"faac">(capabilities.faac)
         .set<"ffmpeg">(capabilities.ffmpeg)
         .set<"hls">(capabilities.hls)
@@ -543,8 +540,8 @@ inline service::message::gb28181::MediaCapabilities mediaCapabilitiesJson(
     return result;
 }
 
-inline service::message::gb28181::Channel channelJson(std::pmr::memory_resource* resource, const device::Channel& channel) {
-    service::message::gb28181::Channel result(ruvia::model_options{ .resource_ = resource });
+inline service::message::gb28181::Channel channelJson(const device::Channel& channel) {
+    service::message::gb28181::Channel result;
     result.set<"id">(channel.id)
         .set<"name">(channel.displayName())
         .set<"reportedName">(channel.name)
@@ -556,16 +553,14 @@ inline service::message::gb28181::Channel channelJson(std::pmr::memory_resource*
     return result;
 }
 
-inline service::message::gb28181::Device deviceJson(std::pmr::memory_resource* resource, const device::Device& device) {
+inline service::message::gb28181::Device deviceJson(const device::Device& device) {
     const auto [remoteIp, remotePort] = control_protocol::splitRemoteAddress(device.remoteAddress);
-    ruvia::boxed_array<service::message::gb28181::Channel> channels(
-        ruvia::model_options{ .resource_ = resource }
-    );
+    ruvia::boxed_array<service::message::gb28181::Channel> channels;
     for (const auto& channel : device.channels) {
-        channels.emplace_back(channelJson(resource, channel));
+        channels.emplace_back(channelJson(channel));
     }
 
-    service::message::gb28181::Device result(ruvia::model_options{ .resource_ = resource });
+    service::message::gb28181::Device result;
     result.set<"id">(device.id)
         .set<"name">(device.displayName())
         .set<"reportedName">(device.name)
@@ -582,16 +577,16 @@ inline service::message::gb28181::Device deviceJson(std::pmr::memory_resource* r
 }
 
 template <typename Response, typename Data>
-std::string successJson(Data data, std::pmr::memory_resource* resource) {
-    Response response(ruvia::model_options{ .resource_ = resource });
+std::string successJson(Data data) {
+    Response response;
     response.template set<"code">(0).template set<"message">("ok").template set<"data">(std::move(data));
-    return service::message::rpc::encode(response, resource);
+    return service::message::rpc::encode(response);
 }
 
 inline std::string operationJson(std::int64_t code, std::string_view message) {
     service::message::gb28181::OperationResponse response;
     response.set<"code">(code).set<"message">(message);
-    return service::message::rpc::encode(response, nullptr);
+    return service::message::rpc::encode(response);
 }
 
 inline std::string jsonAction(bool sent, std::string_view deviceId = {}, std::string_view channelId = {}) {
@@ -603,13 +598,13 @@ inline std::string jsonAction(bool sent, std::string_view deviceId = {}, std::st
     if (!channelId.empty()) {
         action.set<"channelId">(channelId);
     }
-    return successJson<service::message::gb28181::ActionResponse>(std::move(action), nullptr);
+    return successJson<service::message::gb28181::ActionResponse>(std::move(action));
 }
 
 inline std::string jsonRecording(bool recording) {
     service::message::gb28181::Action action;
     action.set<"recording">(recording);
-    return successJson<service::message::gb28181::ActionResponse>(std::move(action), nullptr);
+    return successJson<service::message::gb28181::ActionResponse>(std::move(action));
 }
 
 inline std::string jsonPreviewStart(const sip::SipPreviewStartResult& value) {
@@ -631,7 +626,7 @@ inline std::string jsonPreviewStart(const sip::SipPreviewStartResult& value) {
         .set<"rtpPort">(value.rtpPort)
         .set<"leaseTimeoutSeconds">(value.leaseTimeoutSeconds)
         .set<"playUrls">(std::move(urls));
-    return successJson<service::message::gb28181::PreviewStartResponse>(std::move(preview), nullptr);
+    return successJson<service::message::gb28181::PreviewStartResponse>(std::move(preview));
 }
 
 inline std::string jsonPreviewStop(const sip::SipPreviewStopResult& value) {
@@ -641,7 +636,7 @@ inline std::string jsonPreviewStop(const sip::SipPreviewStopResult& value) {
         .set<"streamId">(value.streamId)
         .set<"byeSent">(value.byeSent)
         .set<"rtpServerClosed">(value.rtpServerClosed);
-    return successJson<service::message::gb28181::PreviewStopResponse>(std::move(preview), nullptr);
+    return successJson<service::message::gb28181::PreviewStopResponse>(std::move(preview));
 }
 
 } // namespace service::gb28181::control_protocol

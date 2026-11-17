@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 namespace service::common {
 

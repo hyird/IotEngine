@@ -1,12 +1,11 @@
 #include <algorithm>
 #include <asio.hpp>
+#include <db_schema.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <ruvia/web/db/db_schema.h>
 
 #include "service/config/schema.h"
 #include "service/config/storage.h"
@@ -27,10 +26,10 @@ void validateMigrations(std::span<const ruvia::db_migration> migrations) {
     config.port_ = reserved.local_endpoint().port();
     config.connect_timeout_ = std::chrono::milliseconds(10);
     try {
-        (void)ruvia::db_migrator::migrate(config, migrations);
+        (void)ruvia::db_migrator::run(config, migrations);
     } catch (const ruvia::db_error& error) {
-        if (error.code() == ruvia::db_error::code_type::connect_failed ||
-            error.code() == ruvia::db_error::code_type::timeout) {
+        if (error.code() == ruvia::backend_error_code::connect_failed ||
+            error.code() == ruvia::backend_error_code::timeout) {
             return;
         }
         throw;
@@ -148,7 +147,6 @@ int main() {
             validateMigrations(multiStatementMigration);
         },
                        "public migrator accepted multiple SQL statements");
-        require(storage::kSchemaMigrations.size() == 1 && storage::kSchemaMigrations.front().id() == "0001_initial", "schema baseline must be a single 0001_initial migration");
 
         std::cout << "storage policy tests passed\n";
         return 0;

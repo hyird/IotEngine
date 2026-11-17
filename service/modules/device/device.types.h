@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-#include <ruvia/web/validation.h>
+#include <model.h>
 
 #include "service/common/device_parameter.h"
 #include "service/common/http.h"

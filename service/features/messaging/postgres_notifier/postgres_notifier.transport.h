@@ -5,7 +5,7 @@
 #include <mutex>
 #include <thread>
 
-#include <ruvia/web/db/db_types.h>
+#include <db_executor.h>
 
 namespace service::messaging::outbox {
 

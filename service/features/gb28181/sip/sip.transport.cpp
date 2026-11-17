@@ -391,13 +391,13 @@ void runOnLoopAndWait(const ruvia::event_loop& loop, std::function<void()> work)
     if (!loop.valid()) {
         throw std::runtime_error("GB28181 SIP IO loop is not configured");
     }
-    if (loop.is_current()) {
+    if (loop.worker().is_current()) {
         work();
         return;
     }
     auto completion = std::make_shared<std::promise<void>>();
     auto future = completion->get_future();
-    const auto posted = loop.post([completion, work = std::move(work)]() mutable {
+    const auto posted = loop.worker().post([completion, work = std::move(work)]() mutable {
         try {
             work();
             completion->set_value();
@@ -440,7 +440,7 @@ SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfi
 void SipServer::setAcknowledgementHandler(
     std::function<void(std::function<void(bool)>)> handler
 ) {
-    if (running_.load() && ioLoop_.valid() && !ioLoop_.is_current()) {
+    if (running_.load() && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
             acknowledgementHandler_ = std::move(handler);
         });
@@ -452,7 +452,7 @@ void SipServer::setAcknowledgementHandler(
 void SipServer::setPreviewClosedHandler(
     std::function<void(const std::string& sessionId)> handler
 ) {
-    if (running_.load() && ioLoop_.valid() && !ioLoop_.is_current()) {
+    if (running_.load() && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
             previewClosedHandler_ = std::move(handler);
         });
@@ -464,7 +464,7 @@ void SipServer::setPreviewClosedHandler(
 void SipServer::setStreamClosedHandler(
     std::function<void(const std::string& streamId)> handler
 ) {
-    if (running_.load() && ioLoop_.valid() && !ioLoop_.is_current()) {
+    if (running_.load() && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
             streamClosedHandler_ = std::move(handler);
         });
@@ -489,11 +489,11 @@ void SipServer::invalidateDevice(const std::string& deviceId, std::string reason
         }
         self->invalidateDeviceInLoop(deviceId, std::move(reason), true);
     };
-    if (ioLoop_.is_current()) {
+    if (ioLoop_.worker().is_current()) {
         operation();
         return;
     }
-    const auto posted = ioLoop_.post(std::move(operation));
+    const auto posted = ioLoop_.worker().post(std::move(operation));
     if (!posted.accepted()) {
         LOG_WARN << "[GB28181][SIP] Device invalidation rejected by Ruvia worker, device="
                  << deviceId;
@@ -504,7 +504,7 @@ SipServer::~SipServer() {
     if (!running_.load()) {
         return;
     }
-    if (ioLoop_.valid() && ioLoop_.is_current()) {
+    if (ioLoop_.valid() && ioLoop_.worker().is_current()) {
         running_.store(false);
         stopInLoop();
     } else {
@@ -584,7 +584,7 @@ void SipServer::stop() {
 }
 
 void SipServer::startInLoop() {
-    if (!ioLoop_.valid() || !ioLoop_.is_current()) {
+    if (!ioLoop_.valid() || !ioLoop_.worker().is_current()) {
         throw std::runtime_error("GB28181 SIP IO loop is not available");
     }
 
@@ -616,7 +616,7 @@ void SipServer::startInLoop() {
         }
         receiveUdp();
         LOG_DEBUG << "[GB28181][SIP] UDP listening on " << sipConfig_.host << ":"
-                  << sipConfig_.port << " via Ruvia core worker " << ioLoop_.id();
+                  << sipConfig_.port << " via Ruvia core worker " << ioLoop_.worker().id();
     }
 
     if (transport == "tcp" || transport == "both") {
@@ -645,7 +645,7 @@ void SipServer::startInLoop() {
         }
         acceptTcp();
         LOG_DEBUG << "[GB28181][SIP] TCP listening on " << sipConfig_.host << ":"
-                  << sipConfig_.port << " via Ruvia core worker " << ioLoop_.id();
+                  << sipConfig_.port << " via Ruvia core worker " << ioLoop_.worker().id();
     }
     deadlineTimer_ =
         std::make_unique<asio::steady_timer>(ioLoop_.io_context());
@@ -2073,7 +2073,7 @@ void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
             return;
         }
 
-        if (self->ioLoop_.is_current()) {
+        if (self->ioLoop_.worker().is_current()) {
             if (persisted) {
                 self->sendResponse(request, remote, 200, "OK");
             } else {
@@ -2082,7 +2082,7 @@ void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
             return;
         }
 
-        const auto posted = self->ioLoop_.post(
+        const auto posted = self->ioLoop_.worker().post(
             [weak, request, remote, persisted]() mutable {
                 const auto self = weak.lock();
                 if (!self || !self->running_.load()) {
@@ -2135,7 +2135,7 @@ void SipServer::sendRequest(const std::string& request, const SipPeer& remote) {
             return;
         }
         const auto connection = remote.tcp;
-        const auto posted = ioLoop_.post(
+        const auto posted = ioLoop_.worker().post(
             [weak, connection, data] {
                 if (const auto self = weak.lock()) {
                     self->writeTcp(connection, data);
@@ -2155,7 +2155,7 @@ void SipServer::sendRequest(const std::string& request, const SipPeer& remote) {
         return;
     }
 
-    const auto posted = ioLoop_.post([weak, data, remoteAddress = remote.udp]() {
+    const auto posted = ioLoop_.worker().post([weak, data, remoteAddress = remote.udp]() {
         const auto self = weak.lock();
         if (!self || !self->running_.load() || !self->udpSocket_ ||
             !self->udpSocket_->is_open()) {
@@ -2264,7 +2264,7 @@ std::optional<SipServer::SipPeer> SipServer::peerFromAddress(const std::string& 
 }
 
 void SipServer::scheduleCatalogQuery(const std::string& deviceId) {
-    if (!ioLoop_.valid() || !ioLoop_.is_current()) {
+    if (!ioLoop_.valid() || !ioLoop_.worker().is_current()) {
         LOG_WARN << "[GB28181][Catalog] Schedule skipped, device=" << deviceId
                  << ", reason=io_loop_unavailable";
         return;
@@ -2279,7 +2279,7 @@ std::string SipServer::deadlineKey(DeadlineKind kind, const std::string& key) {
 }
 
 void SipServer::scheduleDeadline(DeadlineKind kind, std::string key, std::chrono::milliseconds delay) {
-    if (!deadlineTimer_ || !ioLoop_.is_current()) {
+    if (!deadlineTimer_ || !ioLoop_.worker().is_current()) {
         return;
     }
     const auto composite = deadlineKey(kind, key);
@@ -2420,7 +2420,7 @@ void SipServer::closeDeviceTransport(const std::string& deviceId, const std::str
 }
 
 void SipServer::invalidateDeviceInLoop(const std::string& deviceId, std::string reason, bool closeTransport) {
-    if (!ioLoop_.is_current()) {
+    if (!ioLoop_.worker().is_current()) {
         LOG_WARN << "[GB28181][SIP] Device invalidation ignored outside owning loop, device="
                  << deviceId;
         return;

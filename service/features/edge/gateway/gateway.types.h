@@ -38,9 +38,9 @@ struct EgressQueues final {
 };
 
 struct QueuedEnvelope final {
-    explicit QueuedEnvelope(std::pmr::string bytes) : wire(std::move(bytes)) {}
+    explicit QueuedEnvelope(std::string bytes) : wire(std::move(bytes)) {}
 
-    std::pmr::string wire;
+    std::string wire;
     ::iot::edge::v1::Envelope envelope;
     bool deliver{};
 };

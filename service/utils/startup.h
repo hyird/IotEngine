@@ -5,7 +5,7 @@
 #include <string>
 #include <utility>
 
-#include <ruvia/core/task.h>
+#include <task.h>
 
 namespace service::utils {
 

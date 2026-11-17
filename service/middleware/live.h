@@ -1,28 +1,27 @@
 #pragma once
 
 #include <algorithm>
+#include <channel.h>
 #include <chrono>
+#include <controller.h>
 #include <cstddef>
+#include <db_executor.h>
 #include <exception>
 #include <functional>
 #include <map>
+#include <model.h>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <stdexcept>
+#include <streaming.h>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <task_scope.h>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/channel.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/controller.h>
-#include <ruvia/web/db/db_types.h>
-#include <ruvia/web/model.h>
-#include <ruvia/web/redis/redis_types.h>
-#include <ruvia/web/streaming.h>
+#include <worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -191,14 +190,14 @@ class LiveSubscription final {
         if (ready_ && !pending_.empty()) {
             co_return LiveWait::Changed;
         }
-        const auto result = co_await wake_.second.receive_for(timeout, stop_);
+        const auto result = co_await wake_.second.receive({ .timeout_ = timeout, .stop_token_ = stop_ });
         if (failure_) {
             std::rethrow_exception(failure_);
         }
         if (result.has_value()) {
             co_return LiveWait::Changed;
         }
-        co_return result.status() == ruvia::worker_wait_status::timed_out ? LiveWait::TimedOut : LiveWait::Stopped;
+        co_return result.status() == ruvia::wait_status::timed_out ? LiveWait::TimedOut : LiveWait::Stopped;
     }
 
     [[nodiscard]] service::message::live::ChangeSet take() { return std::exchange(pending_, {}); }
@@ -313,8 +312,8 @@ template <typename Serve>
 ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve) {
     LiveSubscription subscription(context, std::move(topics), std::move(cancellation));
     const auto stop = subscription.stop_token();
-    ruvia::task_scope reader(context.worker(), { .resource_ = context.pool() });
-    const ruvia::stop_group readerStop(reader.token(), stop);
+    ruvia::task_scope reader(context.worker());
+    const ruvia::stop_group readerStop({ reader.token(), stop });
     reader.spawn(subscription.read(readerStop.token()));
     std::exception_ptr failure;
     try {
@@ -340,10 +339,10 @@ namespace live_detail {
 
 inline bool cancelled(const std::exception& failure) {
     if (const auto* database = dynamic_cast<const ruvia::db_error*>(&failure)) {
-        return database->code() == ruvia::db_error::code_type::cancelled;
+        return database->code() == ruvia::backend_error_code::cancelled;
     }
     if (const auto* redis = dynamic_cast<const ruvia::redis_error*>(&failure)) {
-        return redis->code() == ruvia::redis_error::code_type::cancelled;
+        return redis->code() == ruvia::backend_error_code::cancelled;
     }
     const auto* system = dynamic_cast<const std::system_error*>(&failure);
     return system != nullptr && system->code() == std::errc::operation_canceled;
@@ -380,7 +379,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
     if (context.req().header("Accept").value_or("").find("text/event-stream") == std::string_view::npos) {
         service::common::fail(10002, "此接口需要 text/event-stream", 406);
     }
-    if (const auto* user = &context.request_state<AuthenticatedUserSnapshot>(); user->query != nullptr) {
+    if (const auto* user = context.try_request_state<AuthenticatedUserSnapshot>(); user != nullptr && user->query != nullptr) {
         channels.push_back({ "user", {}, user->query, {} });
     }
     std::vector<std::string> topics{ std::string(service::message::live::topic::kAuth) };
@@ -429,9 +428,8 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
             }
         };
         checkToken();
-        context.draft().header("X-Accel-Buffering", "no");
-        context.draft().header("Cache-Control", "no-store");
-        auto stream = context.stream_sse();
+        const ruvia::http_header_view responseHeaders432[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" } };
+        auto stream = context.stream_sse({ .headers_ = responseHeaders432 });
         if (co_await stream.commit() == ruvia::stream_commit_result::completed) {
             co_return;
         }

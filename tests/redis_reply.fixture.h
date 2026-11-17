@@ -3,8 +3,9 @@
 #include <asio.hpp>
 #include <chrono>
 #include <cstdint>
+#include <event_loop.h>
 #include <istream>
-#include <memory_resource>
+#include <redis_executor.h>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -13,13 +14,10 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/redis/redis_handle.h>
-
 namespace test {
 
 // Decode controlled RESP replies through the public client; the returned
-// value owns a copy in the caller's PMR instead of framework-private storage.
+// value owns its storage independently of the client and event loop.
 class RedisReplyServer final {
   public:
     explicit RedisReplyServer(std::string reply)
@@ -92,8 +90,7 @@ class RedisReplyServer final {
 
 inline ruvia::task<ruvia::redis_value> readRedisReply(
     ruvia::event_loop loop,
-    std::uint16_t port,
-    std::pmr::memory_resource* resource
+    std::uint16_t port
 ) {
     ruvia::redis_config config;
     config.port_ = port;
@@ -103,19 +100,18 @@ inline ruvia::task<ruvia::redis_value> readRedisReply(
     config.command_timeout_ = std::chrono::seconds(2);
     ruvia::redis_client client(loop, config);
     co_await client.connect();
-    const auto redis = client.handle();
+    const auto redis = client.redis();
     auto value = co_await redis.command("FIXTURE");
-    ruvia::redis_value owned(value, ruvia::redis_value::allocator_type(resource));
     co_await client.shutdown();
-    co_return owned;
+    co_return value;
 }
 
-inline ruvia::redis_value redisReply(std::string encoded, std::pmr::memory_resource* resource) {
+inline ruvia::redis_value redisReply(std::string encoded) {
     RedisReplyServer server(std::move(encoded));
     ruvia::event_loop_pool pool({ .loop_count_ = 1 });
     pool.start();
-    auto result = pool.loop(0).start(readRedisReply(pool.loop(0), server.port(), resource)).get();
-    pool.stop();
+    auto result = pool.loop(0).start(readRedisReply(pool.loop(0), server.port())).get();
+    pool.request_stop();
     pool.join();
     return result;
 }
@@ -141,28 +137,28 @@ inline std::string encodeRedisReply(const ruvia::redis_value& value) {
     throw std::logic_error("unknown Redis reply kind");
 }
 
-inline ruvia::redis_value redisNull(std::pmr::memory_resource* resource) {
-    return redisReply("$-1\r\n", resource);
+inline ruvia::redis_value redisNull() {
+    return redisReply("$-1\r\n");
 }
 
-inline ruvia::redis_value redisString(std::string_view value, std::pmr::memory_resource* resource) {
-    return redisReply("$" + std::to_string(value.size()) + "\r\n" + std::string(value) + "\r\n", resource);
+inline ruvia::redis_value redisString(std::string_view value) {
+    return redisReply("$" + std::to_string(value.size()) + "\r\n" + std::string(value) + "\r\n");
 }
 
-inline ruvia::redis_value redisError(std::string_view value, std::pmr::memory_resource* resource) {
-    return redisReply("-" + std::string(value) + "\r\n", resource);
+inline ruvia::redis_value redisError(std::string_view value) {
+    return redisReply("-" + std::string(value) + "\r\n");
 }
 
-inline ruvia::redis_value redisInteger(std::int64_t value, std::pmr::memory_resource* resource) {
-    return redisReply(":" + std::to_string(value) + "\r\n", resource);
+inline ruvia::redis_value redisInteger(std::int64_t value) {
+    return redisReply(":" + std::to_string(value) + "\r\n");
 }
 
-inline ruvia::redis_value redisArray(std::pmr::vector<ruvia::redis_value> values, std::pmr::memory_resource* resource) {
+inline ruvia::redis_value redisArray(std::vector<ruvia::redis_value> values) {
     std::string encoded = "*" + std::to_string(values.size()) + "\r\n";
     for (const auto& value : values) {
         encoded += encodeRedisReply(value);
     }
-    return redisReply(std::move(encoded), resource);
+    return redisReply(std::move(encoded));
 }
 
 } // namespace test

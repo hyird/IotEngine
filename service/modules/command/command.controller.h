@@ -1,5 +1,5 @@
 #pragma once
-#include <ruvia/web/controller.h>
+#include <controller.h>
 
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"

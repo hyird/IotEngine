@@ -9,14 +9,13 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task_scope.h>
 #include <utility>
-
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task_scope.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
+#include <worker_timer.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
@@ -47,8 +46,8 @@ class GatewayRuntime final {
         std::shared_ptr<ruvia::stop_source> commandProbeStop;
     };
 
-    static constexpr auto kProtocolError = ruvia::websocket_close_code::from_value(1002);
-    static constexpr auto kPolicyViolation = ruvia::websocket_close_code::from_value(1008);
+    static constexpr auto kProtocolError = ruvia::websocket_close_code(1002);
+    static constexpr auto kPolicyViolation = ruvia::websocket_close_code(1008);
 
   public:
     static ruvia::task<void> runConnection(ruvia::context& c, transport::Connection& socket) {
@@ -164,10 +163,7 @@ class GatewayRuntime final {
         std::exception_ptr sessionFailure;
         // Egress must not wait for the node to speak first. This worker's own
         // dispatcher wakes only sessions accepted by this worker.
-        ruvia::task_scope egressScope(
-            c.worker(),
-            ruvia::task_scope_options{ .resource_ = ruvia::process_resource() }
-        );
+        ruvia::task_scope egressScope(c.worker());
         auto live = std::make_shared<LiveSession>(LiveSession{
             .context = &c,
             .socket = &socket,
@@ -351,7 +347,7 @@ class GatewayRuntime final {
         std::uint64_t nonce,
         std::shared_ptr<ruvia::stop_source> stop
     ) {
-        const ruvia::stop_group probeStop(live->scope->token(), stop->token());
+        const ruvia::stop_group probeStop{ live->scope->token(), stop->token() };
         const auto result = co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(8), probeStop.token());
         if (result == ruvia::timer_sleep_result::elapsed && live->active &&
             live->commandProbeNonce == nonce) {
@@ -554,7 +550,7 @@ class FirmwareCleanupRuntime final {
 
     ~FirmwareCleanupRuntime() { stop(); }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         if (stop_) {
             return;
         }
@@ -621,7 +617,7 @@ class FirmwareCleanupRuntime final {
                 wake_ = std::make_unique<ruvia::stop_source>();
                 const auto wait = due ? std::max(*due - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero())
                                       : std::chrono::steady_clock::duration::max();
-                const ruvia::stop_group wakeStop(stop, wake_->token());
+                const ruvia::stop_group wakeStop{ stop, wake_->token() };
                 (void)co_await ruvia::sleep_for(context.worker(), wait, wakeStop.token());
                 wake_.reset();
                 if (stop.stop_requested()) {

@@ -1,17 +1,16 @@
 #include <chrono>
 #include <cstdint>
+#include <event_loop.h>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <redis_executor.h>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/redis/redis.h>
 
 #include "service/features/telemetry/latest/latest.service.h"
 
@@ -23,7 +22,7 @@
 namespace {
 inline const service::message::RedisChannelScope kChannels{ 0 };
 
-ruvia::task<ruvia::redis_value> command(const ruvia::redis_handle& redis, std::initializer_list<std::string_view> arguments) {
+ruvia::task<ruvia::redis_value> command(const ruvia::redis_executor& redis, std::initializer_list<std::string_view> arguments) {
     co_return co_await redis.command(std::span(arguments.begin(), arguments.size()));
 }
 
@@ -42,13 +41,13 @@ ruvia::task<void> expectMessage(ruvia::redis_subscription& subscription, std::st
 
 // A same-channel marker is ordered after all preceding transitions by Redis.
 // Seeing it next proves that a no-op did not emit an extra business message.
-ruvia::task<void> expectQuiet(const ruvia::redis_handle& redis, ruvia::redis_subscription& subscription, std::string_view channel) {
+ruvia::task<void> expectQuiet(const ruvia::redis_executor& redis, ruvia::redis_subscription& subscription, std::string_view channel) {
     constexpr std::string_view marker = "test:transition-complete";
     require(co_await redis.publish(channel, marker) == 1, "dedicated subscriber is missing");
     co_await expectMessage(subscription, channel, marker);
 }
 
-ruvia::task<std::string> field(const ruvia::redis_handle& redis, std::string_view key, std::string_view name) {
+ruvia::task<std::string> field(const ruvia::redis_executor& redis, std::string_view key, std::string_view name) {
     const auto reply = co_await command(redis, { "HGET", key, name });
     co_return reply.kind() == ruvia::redis_value::kind_type::string ? std::string(reply.string()) : std::string{};
 }
@@ -64,7 +63,7 @@ service::message::ParsedDeviceMessage report(std::string deviceId, std::int64_t 
     return message;
 }
 
-ruvia::task<void> verifyLatest(const ruvia::redis_handle& redis) {
+ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     namespace latest = service::telemetry::latest;
     const auto channel = service::message::live::channel(kChannels, service::message::live::topic::kDeviceRealtime);
     auto subscription = redis.subscription();
@@ -118,10 +117,10 @@ ruvia::task<void> verifyLatest(const ruvia::redis_handle& redis) {
     co_await latest::update(redis, kChannels, { typed }, "collector-test-instance");
     co_await expectMessage(subscription, channel, "device-a");
     const auto wideText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "wide");
-    const auto wide = ruvia::json_value::parse(wideText);
+    const auto wide = ruvia::json_value::parse(wideText).take_value();
     require(wide.get<ruvia::string>("value").value()->view() == "18446744073709549568" && wide.get<ruvia::string>("dataType").value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
     const auto floatText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "float");
-    const auto floatValue = ruvia::json_value::parse(floatText);
+    const auto floatValue = ruvia::json_value::parse(floatText).take_value();
     require(floatValue.get<ruvia::string>("value").value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
     co_await expectQuiet(redis, subscription, channel);
 
@@ -157,7 +156,7 @@ ruvia::task<void> run(ruvia::event_loop loop, std::uint16_t port) {
     co_await client.connect();
     std::exception_ptr error;
     try {
-        co_await verifyLatest(client.handle());
+        co_await verifyLatest(client.redis());
     } catch (...) {
         error = std::current_exception();
     }
@@ -179,7 +178,7 @@ int main() {
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
         pool.loop(0).start(run(pool.loop(0), redis.port())).get();
-        pool.stop();
+        pool.request_stop();
         pool.join();
         std::cout << "telemetry latest tests passed\n";
         return 0;

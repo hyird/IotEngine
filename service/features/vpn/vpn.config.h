@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include <ruvia/web/dotenv.h>
+#include <env.h>
 
 #include "service/features/vpn/wireguard/wireguard.config.h"
 

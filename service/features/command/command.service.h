@@ -5,21 +5,20 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <db_query.h>
+#include <db_repository.h>
 #include <memory>
 #include <memory_resource>
 #include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <vector>
-
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/db/db_repository.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -134,10 +133,10 @@ ruvia::task<void> appendUpdatedEvent(Database& db, std::string_view commandId, s
     using Operation = persistence::CommandOperationEntity;
     using Outbox = service::messaging::persistence::OutboxEventEntity;
     ruvia::db_query operation;
-    operation.select({ operation.cast(operation.value(eventId), ruvia::db_data_type::uuid), operation.value("device.command.updated"), operation.value("command"), operation.cast(operation.column(Operation::column_name<"device_id">()), ruvia::db_data_type::text), operation.value("updated"), operation.value(2), operation.call("jsonb_build_object", { operation.cast(operation.value("device_code"), ruvia::db_data_type::text), operation.column(Operation::column_name<"device_code">()), operation.cast(operation.value("data"), ruvia::db_data_type::text), operation.call("jsonb_build_object", { operation.cast(operation.value("commandId"), ruvia::db_data_type::text), operation.cast(operation.column(Operation::column_name<"id">()), ruvia::db_data_type::text), operation.cast(operation.value("status"), ruvia::db_data_type::text), operation.column(Operation::column_name<"status">()), operation.cast(operation.value("reason"), ruvia::db_data_type::text), operation.column(Operation::column_name<"reason">()), operation.cast(operation.value("elements"), ruvia::db_data_type::text), operation.column(Operation::column_name<"elements">()), operation.cast(operation.value("actualValues"), ruvia::db_data_type::text), operation.column(Operation::column_name<"actual_values">()) }) }) })
+    operation.select({ (ruvia::db_expr::value(eventId)).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value("device.command.updated"), ruvia::db_expr::value("command"), (ruvia::db_expr::column(Operation::column<"device_id">().name())).cast(ruvia::db_data_type::text), ruvia::db_expr::value("updated"), ruvia::db_expr::value(2), ruvia::db_expr::call("jsonb_build_object", { (ruvia::db_expr::value("device_code")).cast(ruvia::db_data_type::text), ruvia::db_expr::column(Operation::column<"device_code">().name()), (ruvia::db_expr::value("data")).cast(ruvia::db_data_type::text), ruvia::db_expr::call("jsonb_build_object", { (ruvia::db_expr::value("commandId")).cast(ruvia::db_data_type::text), (ruvia::db_expr::column(Operation::column<"id">().name())).cast(ruvia::db_data_type::text), (ruvia::db_expr::value("status")).cast(ruvia::db_data_type::text), ruvia::db_expr::column(Operation::column<"status">().name()), (ruvia::db_expr::value("reason")).cast(ruvia::db_data_type::text), ruvia::db_expr::column(Operation::column<"reason">().name()), (ruvia::db_expr::value("elements")).cast(ruvia::db_data_type::text), ruvia::db_expr::column(Operation::column<"elements">().name()), (ruvia::db_expr::value("actualValues")).cast(ruvia::db_data_type::text), ruvia::db_expr::column(Operation::column<"actual_values">().name()) }) }) })
         .from(Operation::table_name())
-        .and_where(operation.binary(operation.column(Operation::column_name<"id">()), ruvia::db_binary_operator::equal, operation.cast(operation.value(commandId), ruvia::db_data_type::uuid)));
-    const std::array<std::string_view, 7> outboxColumns{ Outbox::column_name<"id">(), Outbox::column_name<"event_type">(), Outbox::column_name<"aggregate_type">(), Outbox::column_name<"aggregate_id">(), Outbox::column_name<"action">(), Outbox::column_name<"schema_version">(), Outbox::column_name<"payload">() };
+        .and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(Operation::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(commandId)).cast(ruvia::db_data_type::uuid))).owned()));
+    const std::array<std::string_view, 7> outboxColumns{ Outbox::column<"id">().name(), Outbox::column<"event_type">().name(), Outbox::column<"aggregate_type">().name(), Outbox::column<"aggregate_id">().name(), Outbox::column<"action">().name(), Outbox::column<"schema_version">().name(), Outbox::column<"payload">().name() };
     auto outboxBuilder = db.template repository<Outbox>().insert_builder();
     outboxBuilder.insert_from(outboxColumns, operation);
     (void)co_await outboxBuilder.execute();
@@ -157,17 +156,17 @@ class CommandDispatchService final {
         auto pendingBuilder = tx.template repository<service::command::persistence::CommandAttemptEntity>().query_builder("a");
 
         const std::array<ruvia::borrowed_text, 2> lockedTables1{ { "a", "o" } };
-        pendingBuilder.select({ { "operation_id", pending.cast(service::command::persistence::CommandAttemptEntity::column<"operation_id">().expression(pending, "a"), Type::text) }, { "queue_key", service::command::persistence::CommandAttemptEntity::column<"queue_key">().expression(pending, "a") }, { "queue_kind", service::command::persistence::CommandAttemptEntity::column<"queue_kind">().expression(pending, "a") }, { "node_id", service::command::persistence::CommandAttemptEntity::column<"node_id">().expression(pending, "a") }, { "max_length", pending.cast(service::command::persistence::CommandAttemptEntity::column<"max_length">().expression(pending, "a"), Type::text) }, { "device_id", pending.cast(service::command::persistence::CommandOperationEntity::column<"device_id">().expression(pending, "o"), Type::text) }, { "device_code", service::command::persistence::CommandOperationEntity::column<"device_code">().expression(pending, "o") }, { "protocol", service::command::persistence::CommandOperationEntity::column<"protocol">().expression(pending, "o") }, { "created_at", pending.cast(pending.cast(pending.binary(pending.extract(ruvia::db_date_part::epoch, service::command::persistence::CommandOperationEntity::column<"created_at">().expression(pending, "o")), Op::multiply, pending.value(1000)), Type::big_int), Type::text) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", pending.binary(service::command::persistence::CommandOperationEntity::column<"id">().expression(pending, "o"), Op::equal, service::command::persistence::CommandAttemptEntity::column<"operation_id">().expression(pending, "a"))).and_where(pending.unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">().expression(pending, "a"))).and_where(pending.binary(service::command::persistence::CommandAttemptEntity::column<"deadline">().expression(pending, "a"), Op::greater, pending.call("now"))).and_where(pending.binary(service::command::persistence::CommandOperationEntity::column<"status">().expression(pending, "o"), Op::equal, pending.value("ACCEPTED"))).add_order_by(service::command::persistence::CommandOperationEntity::column<"created_at">().expression(pending, "o")).set_lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true, .tables_ = lockedTables1 }).limit(16);
+        pendingBuilder.select({ { "operation_id", (service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).cast(Type::text) }, { "queue_key", service::command::persistence::CommandAttemptEntity::column<"queue_key">("a").to_expr() }, { "queue_kind", service::command::persistence::CommandAttemptEntity::column<"queue_kind">("a").to_expr() }, { "node_id", service::command::persistence::CommandAttemptEntity::column<"node_id">("a").to_expr() }, { "max_length", (service::command::persistence::CommandAttemptEntity::column<"max_length">("a").to_expr()).cast(Type::text) }, { "device_id", (service::command::persistence::CommandOperationEntity::column<"device_id">("o").to_expr()).cast(Type::text) }, { "device_code", service::command::persistence::CommandOperationEntity::column<"device_code">("o").to_expr() }, { "protocol", service::command::persistence::CommandOperationEntity::column<"protocol">("o").to_expr() }, { "created_at", ((ruvia::db_expr::binary((service::command::persistence::CommandOperationEntity::column<"created_at">("o").to_expr()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int)).cast(Type::text) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr(), Op::equal, service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr(), Op::greater, ruvia::db_expr::call("now"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr(), Op::equal, ruvia::db_expr::value("ACCEPTED"))).owned())).add_order_by(service::command::persistence::CommandOperationEntity::column<"created_at">("o").to_expr()).set_lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true, .tables_ = lockedTables1 }).limit(16);
         const auto rows = co_await pendingBuilder.get_raw_many();
         for (const auto& row : rows) {
             const auto id = row[0].value().value_or(std::string_view{});
             ruvia::db_query claim;
             auto claimBuilder = tx.template repository<service::command::persistence::CommandAttemptEntity>().update_builder();
-            claimBuilder.set(service::command::persistence::CommandAttemptEntity::column_name<"claimed_at">(), claim.call("now")).and_where(claim.binary(claim.column(service::command::persistence::CommandAttemptEntity::column_name<"operation_id">()), Op::equal, claim.cast(claim.value(id), Type::uuid)));
+            claimBuilder.set({ service::command::persistence::CommandAttemptEntity::column<"claimed_at">().name(), ruvia::db_expr::call("now") }).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandAttemptEntity::column<"operation_id">().name()), Op::equal, (ruvia::db_expr::value(id)).cast(Type::uuid))).owned()));
             (void)co_await claimBuilder.execute();
             ruvia::db_query operation;
             auto operationBuilder = tx.template repository<service::command::persistence::CommandOperationEntity>().update_builder();
-            operationBuilder.set(service::command::persistence::CommandOperationEntity::column_name<"status">(), operation.value("DISPATCHING")).and_where(operation.binary(operation.column(service::command::persistence::CommandOperationEntity::column_name<"id">()), Op::equal, operation.cast(operation.value(id), Type::uuid)));
+            operationBuilder.set({ service::command::persistence::CommandOperationEntity::column<"status">().name(), ruvia::db_expr::value("DISPATCHING") }).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"id">().name()), Op::equal, (ruvia::db_expr::value(id)).cast(Type::uuid))).owned()));
             (void)co_await operationBuilder.execute();
         }
         co_await tx.commit();
@@ -182,7 +181,7 @@ class CommandDispatchService final {
                 auto payloadBuilder = context.db().template repository<service::command::persistence::CommandAttemptEntity>().query_builder();
 
                 const std::array<ruvia::db_source_column, 2> sourceColumns2{ { { .name_ = "value" }, { .name_ = "idx" } } };
-                payloadBuilder.select({ { "value", payload.column("value") } }).join_function(ruvia::db_join_type::cross, payload.call("jsonb_array_elements_text", { payload.column(service::command::persistence::CommandAttemptEntity::column_name<"payload">()) }), "p", {}, { .with_ordinality_ = true, .columns_ = sourceColumns2 }).and_where(payload.binary(payload.column(service::command::persistence::CommandAttemptEntity::column_name<"operation_id">()), Op::equal, payload.cast(payload.value(cell(0)), Type::uuid))).add_order_by(payload.column("idx"));
+                payloadBuilder.select({ { "value", ruvia::db_expr::column("value") } }).join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { ruvia::db_expr::column(service::command::persistence::CommandAttemptEntity::column<"payload">().name()) }), "p", {}, { .with_ordinality_ = true, .columns_ = sourceColumns2 }).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandAttemptEntity::column<"operation_id">().name()), Op::equal, (ruvia::db_expr::value(cell(0))).cast(Type::uuid))).owned())).add_order_by(ruvia::db_expr::column("idx"));
                 const auto values = co_await payloadBuilder.get_raw_many();
                 PendingDispatch item;
                 item.task.messageId = cell(0);
@@ -214,12 +213,12 @@ class CommandDispatchService final {
             auto update = co_await context.db().begin_transaction();
             ruvia::db_query outcome;
             auto outcomeBuilder = update.template repository<service::command::persistence::CommandOperationEntity>().update_builder();
-            outcomeBuilder.set(service::command::persistence::CommandOperationEntity::column_name<"status">(), outcome.value(next)).set(service::command::persistence::CommandOperationEntity::column_name<"reason">(), outcome.value(failure)).set(service::command::persistence::CommandOperationEntity::column_name<"completed_at">(), outcome.case_when({ { outcome.binary(outcome.value(next), Op::equal, outcome.value("AWAITING_RESULT")), outcome.null_value() } }, outcome.call("now"))).and_where(outcome.binary(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"id">()), Op::equal, outcome.cast(outcome.value(cell(0)), Type::uuid))).and_where(outcome.binary(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"status">()), Op::equal, outcome.value("DISPATCHING")));
+            outcomeBuilder.set({ service::command::persistence::CommandOperationEntity::column<"status">().name(), ruvia::db_expr::value(next) }).set({ service::command::persistence::CommandOperationEntity::column<"reason">().name(), ruvia::db_expr::value(failure) }).set({ service::command::persistence::CommandOperationEntity::column<"completed_at">().name(), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::value(next), Op::equal, ruvia::db_expr::value("AWAITING_RESULT")), ruvia::db_expr::null() } }, ruvia::db_expr::call("now")) }).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"id">().name()), Op::equal, (ruvia::db_expr::value(cell(0))).cast(Type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"status">().name()), Op::equal, ruvia::db_expr::value("DISPATCHING"))).owned()));
             (void)co_await outcomeBuilder.execute();
             if (published) {
                 ruvia::db_query dispatched;
                 auto dispatchedBuilder = update.template repository<service::command::persistence::CommandAttemptEntity>().update_builder();
-                dispatchedBuilder.set(service::command::persistence::CommandAttemptEntity::column_name<"dispatched_at">(), dispatched.call("now")).and_where(dispatched.binary(dispatched.column(service::command::persistence::CommandAttemptEntity::column_name<"operation_id">()), Op::equal, dispatched.cast(dispatched.value(cell(0)), Type::uuid)));
+                dispatchedBuilder.set({ service::command::persistence::CommandAttemptEntity::column<"dispatched_at">().name(), ruvia::db_expr::call("now") }).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandAttemptEntity::column<"operation_id">().name()), Op::equal, (ruvia::db_expr::value(cell(0))).cast(Type::uuid))).owned()));
                 (void)co_await dispatchedBuilder.execute();
             } else {
                 co_await appendUpdatedEvent(update, cell(0), service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
@@ -231,9 +230,9 @@ class CommandDispatchService final {
         }
         auto expiry = co_await context.db().begin_transaction();
         ruvia::db_query overdue;
-        const auto unclaimed = overdue.unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">().expression(overdue, "a"));
+        const auto unclaimed = ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").to_expr());
         auto overdueBuilder = expiry.template repository<service::command::persistence::CommandOperationEntity>().update_builder("o");
-        overdueBuilder.set(service::command::persistence::CommandOperationEntity::column_name<"status">(), overdue.case_when({ { unclaimed, overdue.value(service::message::command::expiredDispatchState(false)) } }, overdue.value(service::message::command::expiredDispatchState(true)))).set(service::command::persistence::CommandOperationEntity::column_name<"reason">(), overdue.case_when({ { unclaimed, overdue.value("dispatch_deadline_expired") } }, overdue.value("result_not_confirmed"))).set(service::command::persistence::CommandOperationEntity::column_name<"completed_at">(), overdue.call("now")).template update_from<service::command::persistence::CommandAttemptEntity>("a").and_where(overdue.binary(service::command::persistence::CommandOperationEntity::column<"id">().expression(overdue, "o"), Op::equal, service::command::persistence::CommandAttemptEntity::column<"operation_id">().expression(overdue, "a"))).and_where(overdue.binary(service::command::persistence::CommandAttemptEntity::column<"deadline">().expression(overdue, "a"), Op::less_equal, overdue.call("now"))).and_where(overdue.binary(service::command::persistence::CommandOperationEntity::column<"status">().expression(overdue, "o"), Op::in, overdue.list({ overdue.value("ACCEPTED"), overdue.value("DISPATCHING"), overdue.value("AWAITING_RESULT") }))).returning({ { "id", overdue.cast(service::command::persistence::CommandOperationEntity::column<"id">().expression(overdue, "o"), Type::text) } });
+        overdueBuilder.set({ service::command::persistence::CommandOperationEntity::column<"status">().name(), ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(service::message::command::expiredDispatchState(false)) } }, ruvia::db_expr::value(service::message::command::expiredDispatchState(true))) }).set({ service::command::persistence::CommandOperationEntity::column<"reason">().name(), ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed")) }).set({ service::command::persistence::CommandOperationEntity::column<"completed_at">().name(), ruvia::db_expr::call("now") }).template update_from<service::command::persistence::CommandAttemptEntity>("a").and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr(), Op::equal, service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr(), Op::less_equal, ruvia::db_expr::call("now"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr(), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("ACCEPTED"), ruvia::db_expr::value("DISPATCHING"), ruvia::db_expr::value("AWAITING_RESULT") }))).owned())).returning({ { "id", (service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr()).cast(Type::text) } });
         const auto expired = co_await overdueBuilder.get_raw_many();
         for (const auto& row : expired) {
             co_await appendUpdatedEvent(expiry, row[0].value().value_or(std::string_view{}), service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
@@ -247,10 +246,10 @@ class CommandDispatchService final {
     nextDispatchDelay(Context& context) {
         using Op = ruvia::db_binary_operator;
         ruvia::db_query delayQuery;
-        const auto claimable = delayQuery.binary(delayQuery.binary(delayQuery.binary(service::command::persistence::CommandOperationEntity::column<"status">().expression(delayQuery, "o"), Op::equal, delayQuery.value("ACCEPTED")), Op::and_value, delayQuery.unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">().expression(delayQuery, "a"))), Op::and_value, delayQuery.binary(service::command::persistence::CommandAttemptEntity::column<"deadline">().expression(delayQuery, "a"), Op::greater, delayQuery.call("now")));
-        const auto deadlineMs = delayQuery.cast(delayQuery.call("ceil", { delayQuery.binary(delayQuery.extract(ruvia::db_date_part::epoch, delayQuery.binary(delayQuery.aggregate("min", { service::command::persistence::CommandAttemptEntity::column<"deadline">().expression(delayQuery, "a") }), Op::subtract, delayQuery.call("now"))), Op::multiply, delayQuery.value(1000)) }), ruvia::db_data_type::big_int);
+        const auto claimable = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr(), Op::equal, ruvia::db_expr::value("ACCEPTED")), Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").to_expr())), Op::and_, ruvia::db_expr::binary(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr(), Op::greater, ruvia::db_expr::call("now")));
+        const auto deadlineMs = (ruvia::db_expr::call("ceil", { ruvia::db_expr::binary((ruvia::db_expr::binary(ruvia::db_expr::aggregate("min", { service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() }), Op::subtract, ruvia::db_expr::call("now"))).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000)) })).cast(ruvia::db_data_type::big_int);
         auto delayQueryBuilder = context.db().template repository<service::command::persistence::CommandAttemptEntity>().query_builder("a");
-        delayQueryBuilder.select({ { "value0", delayQuery.cast(delayQuery.case_when({ { delayQuery.binary(delayQuery.aggregate("count", { delayQuery.star() }), Op::equal, delayQuery.value(0)), delayQuery.null_value() }, { delayQuery.aggregate("bool_or", { claimable }), delayQuery.value(25) } }, delayQuery.greatest({ delayQuery.value(25), deadlineMs })), ruvia::db_data_type::text) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", delayQuery.binary(service::command::persistence::CommandOperationEntity::column<"id">().expression(delayQuery, "o"), Op::equal, service::command::persistence::CommandAttemptEntity::column<"operation_id">().expression(delayQuery, "a"))).and_where(delayQuery.binary(service::command::persistence::CommandOperationEntity::column<"status">().expression(delayQuery, "o"), Op::in, delayQuery.list({ delayQuery.value("ACCEPTED"), delayQuery.value("DISPATCHING"), delayQuery.value("AWAITING_RESULT") }))).and_where(delayQuery.unary(ruvia::db_unary_operator::is_not_null, service::command::persistence::CommandAttemptEntity::column<"deadline">().expression(delayQuery, "a")));
+        delayQueryBuilder.select({ { "value0", (ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }), Op::equal, ruvia::db_expr::value(0)), ruvia::db_expr::null() }, { ruvia::db_expr::aggregate("bool_or", { claimable }), ruvia::db_expr::value(25) } }, ruvia::db_expr::greatest({ ruvia::db_expr::value(25), deadlineMs }))).cast(ruvia::db_data_type::text) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr(), Op::equal, service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr(), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("ACCEPTED"), ruvia::db_expr::value("DISPATCHING"), ruvia::db_expr::value("AWAITING_RESULT") }))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr())).owned()));
         const auto rows = co_await delayQueryBuilder.get_raw_many();
         if (rows.empty()) {
             co_return std::nullopt;
@@ -295,7 +294,7 @@ class CommandResultService final {
             using Op = ruvia::db_binary_operator;
             ruvia::db_query outcome;
             auto outcomeBuilder = transaction.template repository<service::command::persistence::CommandOperationEntity>().update_builder();
-            outcomeBuilder.set(service::command::persistence::CommandOperationEntity::column_name<"status">(), outcome.value(state)).set(service::command::persistence::CommandOperationEntity::column_name<"reason">(), outcome.value(message.get("reason"))).set(service::command::persistence::CommandOperationEntity::column_name<"actual_values">(), outcome.cast(outcome.value(actual), ruvia::db_data_type::jsonb)).set(service::command::persistence::CommandOperationEntity::column_name<"completed_at">(), outcome.call("now")).and_where(outcome.binary(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"id">()), Op::equal, outcome.cast(outcome.value(id), ruvia::db_data_type::uuid))).and_where(outcome.binary(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"device_id">()), Op::equal, outcome.cast(outcome.value(deviceId), ruvia::db_data_type::uuid))).and_where(outcome.binary(outcome.binary(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"status">()), Op::in, outcome.list({ outcome.value(service::message::command::kResultAcceptingStatuses[0]), outcome.value(service::message::command::kResultAcceptingStatuses[1]) })), Op::or_value, outcome.binary(outcome.binary(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"status">()), Op::equal, outcome.value("UNKNOWN")), Op::and_value, outcome.value(mayResolveUnknown)))).returning({ { "id", outcome.cast(outcome.column(service::command::persistence::CommandOperationEntity::column_name<"id">()), ruvia::db_data_type::text) } });
+            outcomeBuilder.set({ service::command::persistence::CommandOperationEntity::column<"status">().name(), ruvia::db_expr::value(state) }).set({ service::command::persistence::CommandOperationEntity::column<"reason">().name(), ruvia::db_expr::value(message.get("reason")) }).set({ service::command::persistence::CommandOperationEntity::column<"actual_values">().name(), (ruvia::db_expr::value(actual)).cast(ruvia::db_data_type::jsonb) }).set({ service::command::persistence::CommandOperationEntity::column<"completed_at">().name(), ruvia::db_expr::call("now") }).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"id">().name()), Op::equal, (ruvia::db_expr::value(id)).cast(ruvia::db_data_type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"device_id">().name()), Op::equal, (ruvia::db_expr::value(deviceId)).cast(ruvia::db_data_type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"status">().name()), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value(service::message::command::kResultAcceptingStatuses[0]), ruvia::db_expr::value(service::message::command::kResultAcceptingStatuses[1]) })), Op::or_, ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"status">().name()), Op::equal, ruvia::db_expr::value("UNKNOWN")), Op::and_, ruvia::db_expr::value(mayResolveUnknown)))).owned())).returning({ { "id", (ruvia::db_expr::column(service::command::persistence::CommandOperationEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } });
             const auto updated = co_await outcomeBuilder.get_raw_many();
             if (!updated.empty()) {
                 co_await appendUpdatedEvent(transaction, id, service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
@@ -356,7 +355,11 @@ class SubmissionService final {
         if (operation != "submit") {
             common::fail(18010, "Unknown command operation", 400);
         }
-        const auto request = ruvia::from_json<service::message::command::SubmitRequest>(payload, { .resource_ = ruvia::process_resource() });
+        const auto parsedRequest = ruvia::parse_json<service::message::command::SubmitRequest>(payload);
+        if (!parsedRequest.has_value()) {
+            common::fail(18010, "Invalid command submission parameters", 400);
+        }
+        const auto& request = parsedRequest.value();
         CommandSubmission submission{
             .actor = std::string(request.get<"actor">().view()),
             .idempotencyKey = std::string(request.get<"idempotencyKey">().view()),
@@ -371,14 +374,13 @@ class SubmissionService final {
             submission.elements.emplace_back(std::string(pair[0].view()), std::string(pair[1].view()));
         }
         const auto commandIds = co_await submit(context, submission, stop);
-        const ruvia::model_options options{ .resource_ = ruvia::process_resource() };
-        ruvia::array<ruvia::string> ids(options);
+        ruvia::array<ruvia::string> ids;
         for (const auto& id : commandIds) {
             ids.emplace_back(id);
         }
-        service::message::command::SubmitResult result(options);
+        service::message::command::SubmitResult result;
         result.set<"commandIds">(std::move(ids));
-        co_return service::message::rpc::encode(result, ruvia::process_resource());
+        co_return service::message::rpc::encode(result);
     }
 
     // 同一 actor 与幂等键重复提交时返回已接受的命令 ID；设备或负载不同则拒绝（18014）。
@@ -402,15 +404,15 @@ class SubmissionService final {
         co_await transaction.advisory_lock(submission.actor + ":" + submission.idempotencyKey, service::message::lock::kCommandIdempotencySeed);
 
         ruvia::db_query prior;
-        const auto sameRequest = prior.binary(
-            prior.binary(Request::column<"device_id">().expression(prior), Op::equal, prior.cast(prior.value(submission.deviceId), Type::uuid)),
-            Op::and_value,
-            prior.binary(Request::column<"payload">().expression(prior), Op::equal, prior.cast(prior.value(requestPayload), Type::jsonb))
+        const auto sameRequest = ruvia::db_expr::binary(
+            ruvia::db_expr::binary(Request::column<"device_id">().to_expr(), Op::equal, (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid)),
+            Op::and_,
+            ruvia::db_expr::binary(Request::column<"payload">().to_expr(), Op::equal, (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb))
         );
         auto priorBuilder = transaction.template repository<Request>().query_builder();
-        priorBuilder.select({ { "id", prior.cast(Request::column<"id">().expression(prior), Type::text) }, { "same", sameRequest } })
-            .where(prior.binary(Request::column<"actor">().expression(prior), Op::equal, prior.value(submission.actor)))
-            .and_where(prior.binary(Request::column<"idempotency_key">().expression(prior), Op::equal, prior.cast(prior.value(submission.idempotencyKey), Type::uuid)));
+        priorBuilder.select({ { "id", (Request::column<"id">().to_expr()).cast(Type::text) }, { "same", sameRequest } })
+            .where(ruvia::db_predicate((ruvia::db_expr::binary(Request::column<"actor">().to_expr(), Op::equal, ruvia::db_expr::value(submission.actor))).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(Request::column<"idempotency_key">().to_expr(), Op::equal, (ruvia::db_expr::value(submission.idempotencyKey)).cast(Type::uuid))).owned()));
         const auto priorRows = co_await priorBuilder.get_raw_many();
         if (!priorRows.empty()) {
             if (priorRows.front()[1].value().value_or(std::string_view{}) != "t") {
@@ -418,9 +420,9 @@ class SubmissionService final {
             }
             ruvia::db_query accepted;
             auto acceptedBuilder = transaction.template repository<Operation>().query_builder();
-            acceptedBuilder.select({ { "id", accepted.cast(Operation::column<"id">().expression(accepted), Type::text) } })
-                .where(accepted.binary(Operation::column<"request_id">().expression(accepted), Op::equal, accepted.cast(accepted.value(priorRows.front()[0].value().value_or(std::string_view{})), Type::uuid)))
-                .order_by(Operation::column<"ordinal">().expression(accepted));
+            acceptedBuilder.select({ { "id", (Operation::column<"id">().to_expr()).cast(Type::text) } })
+                .where(ruvia::db_predicate((ruvia::db_expr::binary(Operation::column<"request_id">().to_expr(), Op::equal, (ruvia::db_expr::value(priorRows.front()[0].value().value_or(std::string_view{}))).cast(Type::uuid))).owned()))
+                .order_by(Operation::column<"ordinal">().to_expr());
             std::vector<std::string> commandIds;
             for (const auto& row : co_await acceptedBuilder.get_raw_many()) {
                 commandIds.emplace_back(row[0].value().value_or(std::string_view{}));
@@ -431,9 +433,9 @@ class SubmissionService final {
 
         const auto requestId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
         ruvia::db_query requestRow;
-        const std::array<std::string_view, 5> requestColumns{ Request::column_name<"id">(), Request::column_name<"actor">(), Request::column_name<"idempotency_key">(), Request::column_name<"device_id">(), Request::column_name<"payload">() };
+        const std::array<std::string_view, 5> requestColumns{ Request::column<"id">().name(), Request::column<"actor">().name(), Request::column<"idempotency_key">().name(), Request::column<"device_id">().name(), Request::column<"payload">().name() };
         ruvia::db_values_builder requestValues(requestColumns);
-        requestValues.row({ requestRow.cast(requestRow.value(requestId), Type::uuid), requestRow.value(submission.actor), requestRow.cast(requestRow.value(submission.idempotencyKey), Type::uuid), requestRow.cast(requestRow.value(submission.deviceId), Type::uuid), requestRow.cast(requestRow.value(requestPayload), Type::jsonb) });
+        requestValues.row({ (ruvia::db_expr::value(requestId)).cast(Type::uuid), ruvia::db_expr::value(submission.actor), (ruvia::db_expr::value(submission.idempotencyKey)).cast(Type::uuid), (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid), (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb) });
         auto requestBuilder = transaction.template repository<Request>().insert_builder();
         requestBuilder.insert_from(requestColumns, requestValues.query());
         (void)co_await requestBuilder.execute();
@@ -441,8 +443,8 @@ class SubmissionService final {
         // 设备共享锁与编译读取同属本事务：配置写入方的排他锁会等待命令提交完成。
         ruvia::db_query deviceLock;
         auto deviceLockBuilder = transaction.template repository<Device>().query_builder();
-        deviceLockBuilder.select({ { "id", Device::column<"id">().expression(deviceLock) } })
-            .where(deviceLock.binary(Device::column<"id">().expression(deviceLock), Op::equal, deviceLock.cast(deviceLock.value(submission.deviceId), Type::uuid)))
+        deviceLockBuilder.select({ { "id", Device::column<"id">().to_expr() } })
+            .where(ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">().to_expr(), Op::equal, (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid))).owned()))
             .set_lock({ .mode_ = ruvia::db_row_lock::share });
         (void)co_await deviceLockBuilder.get_raw_many();
 
@@ -523,26 +525,26 @@ class SubmissionService final {
             payload += ']';
 
             ruvia::db_query ioModel;
-            ioModel.select({ IoSource::column<"protocol_config_id">().expression(ioModel) })
+            ioModel.select({ IoSource::column<"protocol_config_id">().to_expr() })
                 .from(IoSource::table_name())
-                .where((IoSource::column<"device_id">() == submission.deviceId).expression(ioModel));
+                .where((IoSource::column<"device_id">() == submission.deviceId));
             ruvia::db_query operationSource;
             const auto modelId = task.protocol == "ExternalIO"
-                ? operationSource.subquery(ioModel)
-                : Device::column<"protocol_config_id">().expression(operationSource);
+                ? ruvia::db_expr::subquery(ioModel)
+                : Device::column<"protocol_config_id">().to_expr();
             operationSource
-                .select({ operationSource.cast(operationSource.value(task.messageId), Type::uuid), operationSource.cast(operationSource.value(requestId), Type::uuid), operationSource.value(ordinal++), operationSource.cast(operationSource.value(submission.deviceId), Type::uuid), operationSource.value(task.deviceCode), operationSource.value(task.protocol), operationSource.value("ACCEPTED"), operationSource.cast(operationSource.value(elements), Type::jsonb), modelId })
+                .select({ (ruvia::db_expr::value(task.messageId)).cast(Type::uuid), (ruvia::db_expr::value(requestId)).cast(Type::uuid), ruvia::db_expr::value(ordinal++), (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid), ruvia::db_expr::value(task.deviceCode), ruvia::db_expr::value(task.protocol), ruvia::db_expr::value("ACCEPTED"), (ruvia::db_expr::value(elements)).cast(Type::jsonb), modelId })
                 .from(Device::table_name())
-                .where(operationSource.binary(Device::column<"id">().expression(operationSource), Op::equal, operationSource.cast(operationSource.value(submission.deviceId), Type::uuid)));
-            const std::array<std::string_view, 9> operationColumns{ Operation::column_name<"id">(), Operation::column_name<"request_id">(), Operation::column_name<"ordinal">(), Operation::column_name<"device_id">(), Operation::column_name<"device_code">(), Operation::column_name<"protocol">(), Operation::column_name<"status">(), Operation::column_name<"elements">(), Operation::column_name<"model_id">() };
+                .where(ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">().to_expr(), Op::equal, (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid))).owned()));
+            const std::array<std::string_view, 9> operationColumns{ Operation::column<"id">().name(), Operation::column<"request_id">().name(), Operation::column<"ordinal">().name(), Operation::column<"device_id">().name(), Operation::column<"device_code">().name(), Operation::column<"protocol">().name(), Operation::column<"status">().name(), Operation::column<"elements">().name(), Operation::column<"model_id">().name() };
             auto operationBuilder = transaction.template repository<Operation>().insert_builder();
             operationBuilder.insert_from(operationColumns, operationSource);
             (void)co_await operationBuilder.execute();
 
             ruvia::db_query attempt;
-            const std::array<std::string_view, 7> attemptColumns{ Attempt::column_name<"operation_id">(), Attempt::column_name<"queue_key">(), Attempt::column_name<"queue_kind">(), Attempt::column_name<"payload">(), Attempt::column_name<"submitted_by">(), Attempt::column_name<"node_id">(), Attempt::column_name<"max_length">() };
+            const std::array<std::string_view, 7> attemptColumns{ Attempt::column<"operation_id">().name(), Attempt::column<"queue_key">().name(), Attempt::column<"queue_kind">().name(), Attempt::column<"payload">().name(), Attempt::column<"submitted_by">().name(), Attempt::column<"node_id">().name(), Attempt::column<"max_length">().name() };
             ruvia::db_values_builder attemptValues(attemptColumns);
-            attemptValues.row({ attempt.cast(attempt.value(task.messageId), Type::uuid), attempt.value(prepared.queue), attempt.value(kind), attempt.cast(attempt.value(payload), Type::jsonb), attempt.value(submission.actor), attempt.value(prepared.nodeId), attempt.value(static_cast<std::int32_t>(prepared.maximum)) });
+            attemptValues.row({ (ruvia::db_expr::value(task.messageId)).cast(Type::uuid), ruvia::db_expr::value(prepared.queue), ruvia::db_expr::value(kind), (ruvia::db_expr::value(payload)).cast(Type::jsonb), ruvia::db_expr::value(submission.actor), ruvia::db_expr::value(prepared.nodeId), ruvia::db_expr::value(static_cast<std::int32_t>(prepared.maximum)) });
             auto attemptBuilder = transaction.template repository<Attempt>().insert_builder();
             attemptBuilder.insert_from(attemptColumns, attemptValues.query());
             (void)co_await attemptBuilder.execute();
@@ -550,12 +552,12 @@ class SubmissionService final {
             const auto eventId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
             ruvia::db_query event;
             const auto key = [&event](std::string_view name) {
-                return event.cast(event.value(name), Type::text);
+                return (ruvia::db_expr::value(name)).cast(Type::text);
             };
-            event.select({ event.cast(event.value(eventId), Type::uuid), event.value("device.command.accepted"), event.value("command"), event.cast(Operation::column<"device_id">().expression(event), Type::text), event.value("updated"), event.value(std::int32_t{ 2 }), event.call("jsonb_build_object", { key("device_code"), Operation::column<"device_code">().expression(event), key("data"), event.call("jsonb_build_object", { key("commandId"), event.cast(Operation::column<"id">().expression(event), Type::text), key("status"), Operation::column<"status">().expression(event), key("reason"), Operation::column<"reason">().expression(event), key("elements"), Operation::column<"elements">().expression(event), key("actualValues"), Operation::column<"actual_values">().expression(event) }) }) })
+            event.select({ (ruvia::db_expr::value(eventId)).cast(Type::uuid), ruvia::db_expr::value("device.command.accepted"), ruvia::db_expr::value("command"), (Operation::column<"device_id">().to_expr()).cast(Type::text), ruvia::db_expr::value("updated"), ruvia::db_expr::value(std::int32_t{ 2 }), ruvia::db_expr::call("jsonb_build_object", { key("device_code"), Operation::column<"device_code">().to_expr(), key("data"), ruvia::db_expr::call("jsonb_build_object", { key("commandId"), (Operation::column<"id">().to_expr()).cast(Type::text), key("status"), Operation::column<"status">().to_expr(), key("reason"), Operation::column<"reason">().to_expr(), key("elements"), Operation::column<"elements">().to_expr(), key("actualValues"), Operation::column<"actual_values">().to_expr() }) }) })
                 .from(Operation::table_name())
-                .where(event.binary(Operation::column<"id">().expression(event), Op::equal, event.cast(event.value(task.messageId), Type::uuid)));
-            const std::array<std::string_view, 7> eventColumns{ Outbox::column_name<"id">(), Outbox::column_name<"event_type">(), Outbox::column_name<"aggregate_type">(), Outbox::column_name<"aggregate_id">(), Outbox::column_name<"action">(), Outbox::column_name<"schema_version">(), Outbox::column_name<"payload">() };
+                .where(ruvia::db_predicate((ruvia::db_expr::binary(Operation::column<"id">().to_expr(), Op::equal, (ruvia::db_expr::value(task.messageId)).cast(Type::uuid))).owned()));
+            const std::array<std::string_view, 7> eventColumns{ Outbox::column<"id">().name(), Outbox::column<"event_type">().name(), Outbox::column<"aggregate_type">().name(), Outbox::column<"aggregate_id">().name(), Outbox::column<"action">().name(), Outbox::column<"schema_version">().name(), Outbox::column<"payload">().name() };
             auto eventBuilder = transaction.template repository<Outbox>().insert_builder();
             eventBuilder.insert_from(eventColumns, event);
             (void)co_await eventBuilder.execute();
@@ -570,25 +572,25 @@ class SubmissionService final {
         using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
         ruvia::db_query routeQuery;
-        const auto parameters = service::configuration::persistence::DeviceEntity::column<"protocol_params">().expression(routeQuery, "d");
-        const auto text = [&](ruvia::db_expression object, std::string_view key) {
-            return routeQuery.binary(object, Op::json_get_text, routeQuery.value(key));
+        const auto parameters = service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr();
+        const auto text = [&](ruvia::db_expr object, std::string_view key) {
+            return ruvia::db_expr::binary(object, Op::json_get_text, ruvia::db_expr::value(key));
         };
-        const auto boolean = [&](ruvia::db_expression value) {
-            return routeQuery.binary(routeQuery.call("lower", { routeQuery.coalesce({ value, routeQuery.value("") }) }), Op::in, routeQuery.list({ routeQuery.value("true"), routeQuery.value("t"), routeQuery.value("1"), routeQuery.value("yes"), routeQuery.value("y"), routeQuery.value("on") }));
+        const auto boolean = [&](ruvia::db_expr value) {
+            return ruvia::db_expr::binary(ruvia::db_expr::call("lower", { ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") }) }), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("true"), ruvia::db_expr::value("t"), ruvia::db_expr::value("1"), ruvia::db_expr::value("yes"), ruvia::db_expr::value("y"), ruvia::db_expr::value("on") }));
         };
-        const auto nodeConfig = routeQuery.binary(service::edge::persistence::EdgeNodeEntity::column<"status">().expression(routeQuery, "n"), Op::json_get, routeQuery.value("config"));
+        const auto nodeConfig = ruvia::db_expr::binary(service::edge::persistence::EdgeNodeEntity::column<"status">("n").to_expr(), Op::json_get, ruvia::db_expr::value("config"));
         const auto version = [&](std::string_view key) {
             const auto value = text(nodeConfig, key);
-            return routeQuery.coalesce({ routeQuery.case_when({ { routeQuery.binary(routeQuery.coalesce({ value, routeQuery.value("") }), Op::regex, routeQuery.value("^-?[0-9]{1,18}$")), routeQuery.cast(value, Type::big_int) } }), routeQuery.value(0) });
+            return ruvia::db_expr::coalesce({ ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") }), Op::regex, ruvia::db_expr::value("^-?[0-9]{1,18}$")), (value).cast(Type::big_int) } }), ruvia::db_expr::value(0) });
         };
-        auto applied = routeQuery.binary(service::configuration::persistence::LinkEntity::column<"status">().expression(routeQuery, "l"), Op::equal, routeQuery.value("enabled"));
-        applied = routeQuery.binary(applied, Op::and_value, routeQuery.binary(service::edge::persistence::EdgeNodeEntity::column<"enrollment_status">().expression(routeQuery, "n"), Op::equal, routeQuery.value("approved")));
-        applied = routeQuery.binary(applied, Op::and_value, boolean(text(service::edge::persistence::EdgeNodeEntity::column<"capability">().expression(routeQuery, "n"), "deviceConfig")));
-        applied = routeQuery.binary(applied, Op::and_value, routeQuery.binary(routeQuery.coalesce({ text(nodeConfig, "state"), routeQuery.value("idle") }), Op::equal, routeQuery.value("applied")));
-        applied = routeQuery.binary(applied, Op::and_value, routeQuery.binary(version("activeVersion"), Op::equal, version("desiredVersion")));
+        auto applied = ruvia::db_expr::binary(service::configuration::persistence::LinkEntity::column<"status">("l").to_expr(), Op::equal, ruvia::db_expr::value("enabled"));
+        applied = ruvia::db_expr::binary(applied, Op::and_, ruvia::db_expr::binary(service::edge::persistence::EdgeNodeEntity::column<"enrollment_status">("n").to_expr(), Op::equal, ruvia::db_expr::value("approved")));
+        applied = ruvia::db_expr::binary(applied, Op::and_, boolean(text(service::edge::persistence::EdgeNodeEntity::column<"capability">("n").to_expr(), "deviceConfig")));
+        applied = ruvia::db_expr::binary(applied, Op::and_, ruvia::db_expr::binary(ruvia::db_expr::coalesce({ text(nodeConfig, "state"), ruvia::db_expr::value("idle") }), Op::equal, ruvia::db_expr::value("applied")));
+        applied = ruvia::db_expr::binary(applied, Op::and_, ruvia::db_expr::binary(version("activeVersion"), Op::equal, version("desiredVersion")));
         auto routeQueryBuilder = transaction.template repository<service::configuration::persistence::DeviceEntity>().query_builder("d");
-        routeQueryBuilder.select({ { "edge_node_id", routeQuery.coalesce({ routeQuery.cast(service::configuration::persistence::LinkEntity::column<"edge_node_id">().expression(routeQuery, "l"), Type::text), routeQuery.value("") }) }, { "value1", routeQuery.case_when({ { routeQuery.binary(parameters, Op::json_has_key, routeQuery.value("remote_control")), boolean(text(parameters, "remote_control")) } }, routeQuery.value(true)) }, { "value2", routeQuery.coalesce({ applied, routeQuery.value(false) }) } }).template join<service::configuration::persistence::LinkEntity>(ruvia::db_join_type::inner, "l", routeQuery.binary(service::configuration::persistence::LinkEntity::column<"id">().expression(routeQuery, "l"), Op::equal, service::configuration::persistence::DeviceEntity::column<"link_id">().expression(routeQuery, "d"))).template join<service::configuration::persistence::DeviceModelEntity>(ruvia::db_join_type::inner, "p", routeQuery.binary(service::configuration::persistence::DeviceModelEntity::column<"device_id">().expression(routeQuery, "p"), Op::equal, service::configuration::persistence::DeviceEntity::column<"id">().expression(routeQuery, "d"))).template join<service::edge::persistence::EdgeNodeEntity>(ruvia::db_join_type::left, "n", routeQuery.binary(service::edge::persistence::EdgeNodeEntity::column<"id">().expression(routeQuery, "n"), Op::equal, service::configuration::persistence::LinkEntity::column<"edge_node_id">().expression(routeQuery, "l"))).and_where(routeQuery.binary(service::configuration::persistence::DeviceEntity::column<"id">().expression(routeQuery, "d"), Op::equal, routeQuery.cast(routeQuery.value(deviceId), Type::uuid))).and_where(routeQuery.unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::DeviceEntity::column<"deleted_at">().expression(routeQuery, "d"))).and_where(routeQuery.binary(service::configuration::persistence::DeviceEntity::column<"status">().expression(routeQuery, "d"), Op::equal, routeQuery.value("enabled"))).and_where(routeQuery.unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::LinkEntity::column<"deleted_at">().expression(routeQuery, "l"))).and_where(routeQuery.unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::DeviceModelEntity::column<"deleted_at">().expression(routeQuery, "p"))).and_where(service::configuration::persistence::DeviceModelEntity::column<"enabled">().expression(routeQuery, "p")).limit(1);
+        routeQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ (service::configuration::persistence::LinkEntity::column<"edge_node_id">("l").to_expr()).cast(Type::text), ruvia::db_expr::value("") }) }, { "value1", ruvia::db_expr::case_when({ { ruvia::db_expr::binary(parameters, Op::json_has_key, ruvia::db_expr::value("remote_control")), boolean(text(parameters, "remote_control")) } }, ruvia::db_expr::value(true)) }, { "value2", ruvia::db_expr::coalesce({ applied, ruvia::db_expr::value(false) }) } }).template join<service::configuration::persistence::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_predicate((ruvia::db_expr::binary(service::configuration::persistence::LinkEntity::column<"id">("l").to_expr(), Op::equal, service::configuration::persistence::DeviceEntity::column<"link_id">("d").to_expr())).owned())).template join<service::configuration::persistence::DeviceModelEntity>(ruvia::db_join_type::inner, "p", ruvia::db_predicate((ruvia::db_expr::binary(service::configuration::persistence::DeviceModelEntity::column<"device_id">("p").to_expr(), Op::equal, service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr())).owned())).template join<service::edge::persistence::EdgeNodeEntity>(ruvia::db_join_type::left, "n", ruvia::db_predicate((ruvia::db_expr::binary(service::edge::persistence::EdgeNodeEntity::column<"id">("n").to_expr(), Op::equal, service::configuration::persistence::LinkEntity::column<"edge_node_id">("l").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr(), Op::equal, (ruvia::db_expr::value(deviceId)).cast(Type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::DeviceEntity::column<"deleted_at">("d").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(service::configuration::persistence::DeviceEntity::column<"status">("d").to_expr(), Op::equal, ruvia::db_expr::value("enabled"))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::LinkEntity::column<"deleted_at">("l").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::configuration::persistence::DeviceModelEntity::column<"deleted_at">("p").to_expr())).owned())).and_where(ruvia::db_predicate((service::configuration::persistence::DeviceModelEntity::column<"enabled">("p").to_expr()).owned())).limit(1);
         const auto edge = co_await routeQueryBuilder.get_raw_many();
         if (!edge.empty() && !edge.front()[0].value().value_or(std::string_view{}).empty()) {
             if (!mqttMessageId.empty()) {
@@ -666,10 +668,10 @@ class SubmissionService final {
         using Link = service::configuration::persistence::LinkEntity;
         ruvia::db_query queryExpressions;
         auto query = service::configuration::deviceModelsQuery(transaction);
-        query.and_where(queryExpressions.binary(Device::column<"id">().expression(queryExpressions, "d"), ruvia::db_binary_operator::equal, queryExpressions.cast(queryExpressions.value(deviceId), ruvia::db_data_type::uuid)))
-            .and_where(queryExpressions.binary(Link::column<"execution">().expression(queryExpressions, "l"), ruvia::db_binary_operator::equal, queryExpressions.value("edge")))
-            .and_where(queryExpressions.binary(Link::column<"edge_node_id">().expression(queryExpressions, "l"), ruvia::db_binary_operator::equal, queryExpressions.cast(queryExpressions.value(nodeId), ruvia::db_data_type::uuid)))
-            .and_where(queryExpressions.unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">().expression(queryExpressions, "l")));
+        query.and_where(ruvia::db_predicate((ruvia::db_expr::binary(Device::column<"id">("d").to_expr(), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(deviceId)).cast(ruvia::db_data_type::uuid))).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"execution">("l").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("edge"))).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"edge_node_id">("l").to_expr(), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned()))
+            .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">("l").to_expr())).owned()));
         auto models = co_await service::configuration::loadDeviceModels(transaction, query);
         if (models.empty()) {
             service::common::fail(18010, "边缘设备协议配置不可用", 400);
@@ -698,13 +700,17 @@ class SubmissionService final {
             using Node = service::edge::persistence::EdgeNodeEntity;
             ruvia::db_query capability;
             auto capabilityBuilder = transaction.template repository<Node>().query_builder();
-            capabilityBuilder.select({ { "capability", Node::column<"capability">().expression(capability) } })
-                .where((Node::column<"id">() == nodeId).expression(capability));
+            capabilityBuilder.select({ { "capability", Node::column<"capability">().to_expr() } })
+                .where((Node::column<"id">() == nodeId));
             const auto rows = co_await capabilityBuilder.get_raw_many();
             if (rows.empty()) {
                 service::common::fail(18010, "边缘节点不存在", 400);
             }
-            const auto root = ruvia::json_value::parse(rows.front()[0].value().value_or("{}"));
+            const auto parsedRoot = ruvia::json_value::parse(rows.front()[0].value().value_or("{}"));
+            if (!parsedRoot.has_value()) {
+                throw std::runtime_error("invalid external IO capability");
+            }
+            const auto& root = parsedRoot.value();
             const auto io = root.get<ruvia::json_value>("externalIo").value();
             bool allowed = false;
             if (io && io->get<ruvia::bool_value>("supported").value().value_or(ruvia::bool_value{ false }).value_) {

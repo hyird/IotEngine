@@ -1,20 +1,19 @@
 #include <algorithm>
+#include <app.h>
 #include <array>
 #include <asio/ip/tcp.hpp>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <controller.h>
+#include <event_loop.h>
 #include <future>
+#include <http_client.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
-
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/app.h>
-#include <ruvia/web/controller.h>
-#include <ruvia/web/http_client.h>
 
 #include "service/modules/gb28181/gb28181.service.h"
 
@@ -245,7 +244,7 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
         }
         {
             auto response = co_await http.get("/media/rtp/cancel.live.flv").send();
-            require((co_await response.read()).has_value(), "cancellable media stream did not start");
+            require((co_await response.stream().read()).has_value(), "cancellable media stream did not start");
         }
     }
     co_await client.shutdown();
@@ -266,7 +265,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).server({ .worker_count_ = 2 }).client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_count_ = 2, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).on_start([&] {
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -285,14 +284,14 @@ int main() {
         ruvia::event_loop_pool clientPool({ .loop_count_ = 1 });
         clientPool.start();
         clientPool.loop(0).start(verifyProxy(clientPool.loop(0), port, origin)).get();
-        clientPool.stop();
+        clientPool.request_stop();
         clientPool.join();
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (!origin.cancelled.load() && !origin.failed.load() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(5ms);
         }
         require(origin.cancelled.load() && !origin.failed.load(), "client disconnect did not close the media upstream");
-        app.stop();
+        app.request_stop();
         serving.join();
         if (serverError) {
             std::rethrow_exception(serverError);
@@ -300,7 +299,7 @@ int main() {
         std::cout << "media proxy HLS, POST, Range, redirect, long stream, Worker and cancellation tests passed\n";
         return 0;
     } catch (const std::exception& error) {
-        app.stop();
+        app.request_stop();
         if (serving.joinable()) {
             serving.join();
         }

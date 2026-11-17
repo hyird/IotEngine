@@ -1,12 +1,11 @@
 #pragma once
 
 #include <chrono>
+#include <controller.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
-
-#include <ruvia/web/controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -159,7 +158,7 @@ class LinkController final {
 
     ruvia::task<ruvia::http_response> publicIp(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        PublicIpDto result(ruvia::model_options{ .resource_ = request.arena() });
+        PublicIpDto result{};
         result.set<"ip">(co_await LinkService::instance().publicIp(request));
         co_return c.json(service::common::ok<PublicIpResponse>(request, std::move(result)));
     }

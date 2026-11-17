@@ -1,5 +1,4 @@
 #include <iostream>
-#include <memory_resource>
 #include <stdexcept>
 #include <string>
 
@@ -19,7 +18,6 @@ void requirePublicHistoryQueryShape() {
     const auto statement = test::compileDatabaseStatement([](auto& database) {
         return service::open_access::AccessService::publicHistoryQuery(
             database,
-            std::pmr::new_delete_resource(),
             "00000000-0000-0000-0000-000000000001",
             "2026-01-01T00:00:00Z",
             "2026-01-02T00:00:00Z",

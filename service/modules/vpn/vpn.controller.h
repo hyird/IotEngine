@@ -1,10 +1,9 @@
 #pragma once
+#include <controller.h>
 #include <memory>
 #include <set>
 #include <string>
-
-#include <ruvia/core/task_scope.h>
-#include <ruvia/web/controller.h>
+#include <task_scope.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -40,8 +39,8 @@ class VpnController final {
         const auto keyword = body.get<"keyword">() ? std::optional<std::string>(body.get<"keyword">()->view()) : std::nullopt;
         const auto status = body.get<"status">() ? std::optional<std::string>(body.get<"status">()->view()) : std::nullopt;
         const auto payload = service::middleware::dataJson(co_await VpnService::instance().networks(request, *body.get<"page">(), *body.get<"pageSize">(), keyword, status));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders43[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders43 });
     }
 
     ruvia::task<ruvia::http_response> updateRoute(ruvia::context& c) {
@@ -49,8 +48,8 @@ class VpnController final {
         const auto& body = c.req().validated<VpnRoutePatchBody>();
         co_await VpnService::instance().updateRoute(request, c.req().validated<VpnIdParams>().get<"id">().view(), body);
         const auto payload = service::middleware::dataJson("null");
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders51[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders51 });
     }
 
     ruvia::task<ruvia::http_response> createPeer(ruvia::context& c) {
@@ -58,54 +57,54 @@ class VpnController final {
         const auto& body = c.req().validated<VpnPeerBody>();
         const auto id = co_await VpnService::instance().createPeer(request, body);
         const auto payload = service::middleware::dataJson("{\"id\":" + service::utils::jsonQuoted(id) + "}");
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders59[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders59 });
     }
 
     ruvia::task<ruvia::http_response> revokePeer(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await VpnService::instance().revokePeer(request, c.req().validated<VpnIdParams>().get<"id">().view());
         const auto payload = service::middleware::dataJson("null");
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders66[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders66 });
     }
 
     ruvia::task<ruvia::http_response> syncPeer(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await VpnService::instance().syncPeer(request, c.req().validated<VpnIdParams>().get<"id">().view());
         const auto payload = service::middleware::dataJson("null");
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders73[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders73 });
     }
 
     ruvia::task<ruvia::http_response> desktopDevices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = service::middleware::dataJson(co_await VpnService::instance().desktopDevices(request));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders79[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders79 });
     }
 
     ruvia::task<ruvia::http_response> desktopCreatePeer(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& body = c.req().validated<VpnDesktopPeerBody>();
         const auto payload = service::middleware::dataJson(co_await VpnService::instance().desktopCreatePeer(request, body));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders86[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders86 });
     }
 
     ruvia::task<ruvia::http_response> desktopUpdatePeer(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& body = c.req().validated<VpnDesktopSelectionBody>();
         const auto payload = service::middleware::dataJson(co_await VpnService::instance().desktopUpdatePeer(request, c.req().validated<VpnIdParams>().get<"id">().view(), body));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders93[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders93 });
     }
 
     ruvia::task<ruvia::http_response> desktopPeerConfig(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = service::middleware::dataJson(co_await VpnService::instance().desktopPeerConfig(request, c.req().validated<VpnIdParams>().get<"id">().view()));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders99[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders99 });
     }
 
     ruvia::task<void> desktopPeerConfigEvents(ruvia::context& c) {
@@ -118,9 +117,9 @@ class VpnController final {
         co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
         co_await service::middleware::requirePermission(request, "iot:edge:query");
         const auto connectionId = co_await VpnService::instance().openDesktopSession(request, peerId);
-        ruvia::task_scope leases(c.worker(), ruvia::task_scope_options{ .resource_ = c.pool() });
+        ruvia::task_scope leases(c.worker());
         // Handle options replace tokens, so renewal keeps the request's cancellation.
-        const ruvia::stop_group renewalStop(c.stop_token(), leases.token());
+        const ruvia::stop_group renewalStop({ c.stop_token(), leases.token() });
         std::exception_ptr failure;
         std::exception_ptr leaseFailure;
         auto renewLease = [&]() -> ruvia::task<void> {
@@ -155,7 +154,7 @@ class VpnController final {
             auto config = co_await VpnService::instance().desktopPeerConfig(request, peerId);
             scope->networkId = co_await VpnService::instance().desktopPeerNetworkId(request, peerId);
             scope->edgeNodeIds.clear();
-            const auto parsed = ruvia::json_value::parse(config);
+            const auto parsed = ruvia::json_value::parse(config).take_value();
             if (const auto ids = parsed.get<ruvia::array<ruvia::string>>("edgeNodeIds").value()) {
                 for (const auto& id : *ids) {
                     scope->edgeNodeIds.emplace(id.view());
@@ -224,8 +223,8 @@ class VpnController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await VpnService::instance().desktopDeletePeer(request, c.req().validated<VpnIdParams>().get<"id">().view());
         const auto payload = service::middleware::dataJson("null");
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders218[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders218 });
     }
 };
 } // namespace service::vpn

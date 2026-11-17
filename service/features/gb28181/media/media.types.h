@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 namespace service::gb28181::media {
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/modules/device/device.types.h"
 

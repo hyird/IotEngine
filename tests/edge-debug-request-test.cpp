@@ -1,7 +1,6 @@
+#include <controller.h>
 #include <iostream>
-
-#include <ruvia/web/controller.h>
-#include <ruvia/web/testing.h>
+#include <test_app.h>
 
 #include "service/modules/edge_node/edge_node.controller.h"
 #include "service/utils/uuid.h"
@@ -29,7 +28,7 @@ class EventProbe final {
   private:
     ruvia::task<service::edge_node::debug::EventResult> echo(service::edge_node::debug::EventContext& c, const EchoBody& body) {
         require(c.connection.worker().is_current(), "event migrated to another worker");
-        require(c.arena() != c.connection.pool(), "debug invocation reused the connection allocation arena");
+        require(c.arena() != c.pool(), "debug invocation reused the shared allocation resource");
         require(c.request.event == "echo.read", "event identity changed");
         auto& workerUuidState = c.connection.worker_state<service::common::UuidV7State>();
         require(&c.worker_state<service::common::UuidV7State>() == &workerUuidState, "debug event did not borrow its accepting worker's UUID state");
@@ -67,8 +66,12 @@ class EventProbe final {
             sealed = true;
         }
         require(sealed, "registration changed after sealing");
-        const auto result = co_await registry.invoke(context);
-        co_return c.text(std::string_view(result.data));
+        try {
+            const auto result = co_await registry.invoke(context);
+            co_return c.text(std::string_view(result.data));
+        } catch (const service::edge_node::debug::EventError& error) {
+            co_return c.text(error.what(), { .status_ = ruvia::http_status::bad_request });
+        }
     }
 };
 } // namespace
@@ -92,7 +95,7 @@ int main() {
             }
             require(rejected, "duplicate or unknown envelope field accepted");
         }
-        const auto duplicates = ruvia::json_value::parse(R"({"x":1,"x":{"nested":["comma,brace}",2]}})");
+        const auto duplicates = ruvia::json_value::parse(R"({"x":1,"x":{"nested":["comma,brace}",2]}})").take_value();
         const auto duplicate = duplicates.get<ruvia::json_value>("x");
         require(duplicate.status() == ruvia::unique_lookup_status::repeated && !duplicate.value(), "duplicate field must not resolve to a value");
         for (const auto bad : { "{}", "[]", "{\"id\":\"1\",\"event\":\"echo.read\",\"data\":{}}" }) {
@@ -105,6 +108,7 @@ int main() {
             require(rejected, "invalid request accepted");
         }
         ruvia::test_app app;
+        app.controllers<EventProbe>();
         app.use_worker_state<service::common::UuidV7State>(
             [] {
                 return service::common::UuidV7State{};

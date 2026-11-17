@@ -36,11 +36,9 @@ std::optional<std::string> outcome(const std::function<void()>& action) {
     return std::nullopt;
 }
 
-// 返回的 json_value 借用 text，调用方须保证原文存活；临时字符串直接拒绝。
-ruvia::json_value json(std::string&&) = delete;
-
 ruvia::json_value json(const std::string& text) {
-    auto value = ruvia::json_value::parse(std::string_view(text));
+    ruvia::json_value value;
+    value = ruvia::json_value::parse(text).take_value();
     return value;
 }
 
@@ -506,7 +504,7 @@ void testDerivedPoints() {
         inputs += std::string(index ? "," : "") + R"({"alias":"v)" + std::to_string(index) + R"(","pointId":")" + std::string(kPhysical) + R"("})";
     }
     {
-        // json_value::parse 借用输入，原文须覆盖整个使用期。
+        // 独立解析拥有输入，后续校验不依赖原文分配器。
         const auto acceptedText = derivedConfig(point);
         const auto accepted = json(acceptedText);
         require(ProtocolService::validateDerivedPoints(accepted), "configured derived points must be reported");
@@ -614,15 +612,11 @@ void testExternalIo() {
 // ---- 请求模型 ----
 void testUpdateBodyTypes() {
     for (const auto text : { R"({"name":5})", R"({"protocol":1})" }) {
-        bool rejected = false;
-        try {
-            (void)ruvia::from_json<service::protocol::UpdateProtocolBody>(text);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        require(rejected, "non-string update fields must not parse");
+        const auto parsed = ruvia::parse_json<service::protocol::UpdateProtocolBody>(text);
+        require(!parsed.has_value(), "non-string update fields must not parse");
+        require(parsed.error().code() == ruvia::model_parse_error::code_type::invalid_format, "non-string update fields lost their parse error");
     }
-    const auto cleared = ruvia::from_json<service::protocol::UpdateProtocolBody>(R"({"remark":null,"config":{"readInterval":5}})");
+    const auto cleared = ruvia::parse_json<service::protocol::UpdateProtocolBody>(R"({"remark":null,"config":{"readInterval":5}})").take_value();
     require(cleared.is_null<"remark">() && cleared.get<"config">(), "update remark must be nullable and config kept as raw JSON");
 }
 

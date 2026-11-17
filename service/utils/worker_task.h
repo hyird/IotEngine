@@ -5,11 +5,10 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <stop_token.h>
+#include <task.h>
 #include <utility>
-
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/task.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
 
 namespace service::utils {
 
@@ -35,7 +34,7 @@ class WorkerReady final {
 template <typename Run>
 ruvia::task<void> runWorkerTask(ruvia::web_worker_context& context, std::shared_ptr<std::promise<void>> ready, std::shared_ptr<std::promise<void>> done, ruvia::stop_token stop, Run run) {
     WorkerReady signal(*ready);
-    const ruvia::stop_group combined(context.stop_token(), stop);
+    const ruvia::stop_group combined({ context.stop_token(), stop });
     try {
         co_await run(context, signal, combined.token());
         if (!signal.signalled()) {
@@ -60,7 +59,7 @@ ruvia::task<void> runWorkerTask(ruvia::web_worker_context& context, std::shared_
 // All persistent cancellation/completion state is owned explicitly by runtime.
 // Startup and shutdown are called off the target Worker's event loop.
 template <typename Run>
-void startWorkerTask(ruvia::web_worker_handle worker, ruvia::stop_token stop, std::future<void>& completion, Run run) {
+void startWorkerTask(ruvia::web_worker_ref worker, ruvia::stop_token stop, std::future<void>& completion, Run run) {
     if (completion.valid()) {
         throw std::logic_error("Worker task is already started");
     }

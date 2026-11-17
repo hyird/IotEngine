@@ -2,17 +2,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <context.h>
 #include <cstdint>
+#include <http_client.h>
+#include <model.h>
 #include <optional>
 #include <stdexcept>
+#include <streaming.h>
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include <ruvia/web/context.h>
-#include <ruvia/web/http_client.h>
-#include <ruvia/web/model.h>
-#include <ruvia/web/streaming.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -25,28 +24,21 @@ namespace service::gb28181 {
 namespace detail {
 
 template <typename Response, typename Context>
-Response parseResponse(Context& c, std::string_view body) {
-    std::optional<Response> parsed;
-    try {
-        parsed = ruvia::from_json<Response>(body, { .resource_ = c.arena() });
-    } catch (const std::invalid_argument&) {
-        service::common::fail(10004, "GB28181 RPC 响应无效", 502);
-    } catch (const ruvia::http_error& error) {
-        if (error.info().code() != "validation_failed") {
-            throw;
-        }
+Response parseResponse(Context&, std::string_view body) {
+    auto parsed = ruvia::parse_json<Response>(body);
+    if (!parsed.has_value()) {
         service::common::fail(10004, "GB28181 RPC 响应无效", 502);
     }
-    if (!parsed->template get<"data">()) {
+    if (!parsed.value().template get<"data">()) {
         service::common::fail(10004, "GB28181 RPC 响应无效", 502);
     }
-    return std::move(*parsed);
+    return std::move(parsed).take_value();
 }
 
 template <typename Context>
 
 GbMediaPortsDto mediaPorts(Context& c, const service::message::gb28181::MediaPorts& value) {
-    GbMediaPortsDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbMediaPortsDto result;
     if (const auto& field = value.template get<"http">()) {
         result.set<"http">(*field);
     }
@@ -80,7 +72,7 @@ GbMediaCapabilitiesDto mediaCapabilities(
     Context& c,
     const service::message::gb28181::MediaCapabilities& value
 ) {
-    GbMediaCapabilitiesDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbMediaCapabilitiesDto result;
     if (const auto& field = value.template get<"faac">()) {
         result.set<"faac">(*field);
     }
@@ -123,7 +115,7 @@ GbMediaCapabilitiesDto mediaCapabilities(
 template <typename Context>
 
 GbHealthDto health(Context& c, const service::message::gb28181::Health& value) {
-    GbHealthDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbHealthDto result;
     if (const auto& field = value.template get<"status">()) {
         result.set<"status">(field->view());
     }
@@ -151,7 +143,7 @@ GbHealthDto health(Context& c, const service::message::gb28181::Health& value) {
 template <typename Context>
 
 GbChannelDto channel(Context& c, const service::message::gb28181::Channel& value) {
-    GbChannelDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbChannelDto result;
     if (const auto& field = value.template get<"id">()) {
         result.set<"id">(field->view());
     }
@@ -182,7 +174,7 @@ GbChannelDto channel(Context& c, const service::message::gb28181::Channel& value
 template <typename Context>
 
 GbDeviceDto device(Context& c, const service::message::gb28181::Device& value) {
-    GbDeviceDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbDeviceDto result;
     if (const auto& field = value.template get<"id">()) {
         result.set<"id">(field->view());
     }
@@ -218,9 +210,7 @@ GbDeviceDto device(Context& c, const service::message::gb28181::Device& value) {
     }
 
     if (const auto& source = value.template get<"channels">()) {
-        ruvia::boxed_array<GbChannelDto> channels(
-            ruvia::model_options{ .resource_ = c.arena() }
-        );
+        ruvia::boxed_array<GbChannelDto> channels;
         for (const auto& item : *source) {
             channels.emplace_back(channel(c, item));
         }
@@ -232,7 +222,7 @@ GbDeviceDto device(Context& c, const service::message::gb28181::Device& value) {
 template <typename Context>
 
 GbPlayUrlsDto playUrls(Context& c, const service::message::gb28181::PlayUrls& value) {
-    GbPlayUrlsDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbPlayUrlsDto result;
     if (const auto& field = value.template get<"httpFlv">()) {
         result.set<"httpFlv">(field->view());
     }
@@ -260,7 +250,7 @@ GbPlayUrlsDto playUrls(Context& c, const service::message::gb28181::PlayUrls& va
 template <typename Context>
 
 GbPreviewStartDto previewStart(Context& c, const service::message::gb28181::PreviewStart& value) {
-    GbPreviewStartDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbPreviewStartDto result;
     if (const auto& field = value.template get<"sent">()) {
         result.set<"sent">(*field);
     }
@@ -294,7 +284,7 @@ GbPreviewStartDto previewStart(Context& c, const service::message::gb28181::Prev
 template <typename Context>
 
 GbPreviewStopDto previewStop(Context& c, const service::message::gb28181::PreviewStop& value) {
-    GbPreviewStopDto result(ruvia::model_options{ .resource_ = c.arena() });
+    GbPreviewStopDto result;
     if (const auto& field = value.template get<"stopped">()) {
         result.set<"stopped">(*field);
     }
@@ -331,15 +321,13 @@ class Gb28181Service final {
         const auto raw = co_await call(c, "devices", "{}");
         auto response = detail::parseResponse<service::message::gb28181::DeviceListResponse>(c, raw);
         const auto& source = *response.template get<"data">();
-        ruvia::boxed_array<GbDeviceDto> items(
-            ruvia::model_options{ .resource_ = c.arena() }
-        );
+        ruvia::boxed_array<GbDeviceDto> items;
         if (const auto& values = source.template get<"items">()) {
             for (const auto& item : *values) {
                 items.emplace_back(detail::device(c, item));
             }
         }
-        GbDeviceListDto result(ruvia::model_options{ .resource_ = c.arena() });
+        GbDeviceListDto result;
         result.set<"items">(std::move(items));
         co_return result;
     }
@@ -347,55 +335,55 @@ class Gb28181Service final {
     template <typename Context>
 
     ruvia::task<void> queryCatalog(Context& c, std::string deviceId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"deviceId">(deviceId);
-        (void)co_await call(c, "catalog", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "catalog", service::message::rpc::encode(payload));
         co_return;
     }
 
     template <typename Context>
 
     ruvia::task<void> renameDevice(Context& c, std::string deviceId, std::string name) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"deviceId">(deviceId);
         payload.template set<"name">(name);
-        (void)co_await call(c, "rename_device", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "rename_device", service::message::rpc::encode(payload));
         co_return;
     }
 
     template <typename Context>
 
     ruvia::task<void> renameChannel(Context& c, std::string deviceId, std::string channelId, std::string name) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
         payload.template set<"name">(name);
-        (void)co_await call(c, "rename_channel", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "rename_channel", service::message::rpc::encode(payload));
         co_return;
     }
 
     template <typename Context>
 
     ruvia::task<void> ptz(Context& c, std::string deviceId, std::string channelId, std::string action, std::uint8_t speed) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
         payload.template set<"action">(action);
         payload.template set<"speed">(speed);
-        (void)co_await call(c, "ptz", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "ptz", service::message::rpc::encode(payload));
         co_return;
     }
 
     template <typename Context>
 
     ruvia::task<void> ptzPosition(Context& c, std::string deviceId, std::string channelId, double pan, double tilt, double zoom) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
         payload.template set<"pan">(pan);
         payload.template set<"tilt">(tilt);
         payload.template set<"zoom">(zoom);
-        (void)co_await call(c, "ptz.position", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "ptz.position", service::message::rpc::encode(payload));
         co_return;
     }
 
@@ -403,11 +391,11 @@ class Gb28181Service final {
 
     ruvia::task<GbPreviewStartDto>
     startPreview(Context& c, std::string deviceId, std::string channelId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
         const auto raw =
-            co_await call(c, "preview.start", service::message::rpc::encode(payload, c.arena()));
+            co_await call(c, "preview.start", service::message::rpc::encode(payload));
         auto response =
             detail::parseResponse<service::message::gb28181::PreviewStartResponse>(c, raw);
         co_return detail::previewStart(c, *response.template get<"data">());
@@ -417,10 +405,10 @@ class Gb28181Service final {
 
     ruvia::task<GbPreviewStopDto>
     stopPreview(Context& c, std::string sessionId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"sessionId">(sessionId);
         const auto raw =
-            co_await call(c, "preview.stop", service::message::rpc::encode(payload, c.arena()));
+            co_await call(c, "preview.stop", service::message::rpc::encode(payload));
         auto response =
             detail::parseResponse<service::message::gb28181::PreviewStopResponse>(c, raw);
         co_return detail::previewStop(c, *response.template get<"data">());
@@ -429,19 +417,19 @@ class Gb28181Service final {
     template <typename Context>
 
     ruvia::task<void> renewPreview(Context& c, std::string sessionId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"sessionId">(sessionId);
-        (void)co_await call(c, "preview.heartbeat", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "preview.heartbeat", service::message::rpc::encode(payload));
         co_return;
     }
 
     template <typename Context>
 
     ruvia::task<bool> recording(Context& c, std::string streamId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"streamId">(streamId);
         const auto raw =
-            co_await call(c, "recording", service::message::rpc::encode(payload, c.arena()));
+            co_await call(c, "recording", service::message::rpc::encode(payload));
         auto response = detail::parseResponse<service::message::gb28181::ActionResponse>(c, raw);
         const auto& value = response.template get<"data">()->template get<"recording">();
         co_return value&& static_cast<bool>(*value);
@@ -450,18 +438,18 @@ class Gb28181Service final {
     template <typename Context>
 
     ruvia::task<void> startRecording(Context& c, std::string streamId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"streamId">(streamId);
-        (void)co_await call(c, "recording.start", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "recording.start", service::message::rpc::encode(payload));
         co_return;
     }
 
     template <typename Context>
 
     ruvia::task<void> stopRecording(Context& c, std::string streamId) const {
-        auto payload = service::message::gb28181::ControlRequest({ .resource_ = c.arena() });
+        auto payload = service::message::gb28181::ControlRequest();
         payload.template set<"streamId">(streamId);
-        (void)co_await call(c, "recording.stop", service::message::rpc::encode(payload, c.arena()));
+        (void)co_await call(c, "recording.stop", service::message::rpc::encode(payload));
         co_return;
     }
 
@@ -564,21 +552,21 @@ class MediaProxyService final {
         }
         // The registered client, upstream socket, and response body all belong to
         // the accepting Service Worker. Ruvia supplies cancellation and backpressure.
-        auto upstream = co_await upstreamRequest.send();
+        auto upstream = co_await std::move(upstreamRequest).send();
         if (upstream.status().value() < 200 || upstream.status().value() > 599) {
             service::common::fail(10002, "媒体服务返回了无效状态", 502);
         }
-        context.draft().status(upstream.status());
+        std::vector<ruvia::http_header_view> headers;
         for (const auto& header : upstream.headers()) {
             if (forwardedResponseHeader(lower(std::string(header.name())))) {
-                context.draft().header(header.name(), header.value());
+                headers.emplace_back(header.name(), header.value());
             }
         }
 
         // Upstream failures before the head commits still become error responses.
-        auto& writer = context.stream();
+        auto& writer = context.stream({ .status_ = upstream.status(), .headers_ = headers });
         if (upstream.ok() && upstreamPath.ends_with(".m3u8")) {
-            const auto playlist = co_await upstream.text(2U * 1024U * 1024U);
+            const auto playlist = co_await upstream.bytes(2U * 1024U * 1024U);
             const auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;

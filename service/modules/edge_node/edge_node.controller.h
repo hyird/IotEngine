@@ -1,18 +1,17 @@
 #pragma once
 
 #include <chrono>
+#include <controller.h>
+#include <db_executor.h>
 #include <filesystem>
 #include <memory>
+#include <model.h>
 #include <optional>
+#include <redis_executor.h>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <ruvia/web/controller.h>
-#include <ruvia/web/db/db_handle.h>
-#include <ruvia/web/redis/redis_handle.h>
-#include <ruvia/web/validation.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -425,8 +424,8 @@ class EdgeManagementController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto result = service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, c.req().validated<EdgeIdParams>().get<"id">().view()));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(result));
+        const ruvia::http_header_view responseHeaders428[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(result), { .headers_ = responseHeaders428 });
     }
 
     ruvia::task<ruvia::http_response> saveDtuChannel(ruvia::context& c) {
@@ -459,7 +458,7 @@ class EdgeManagementController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto id = c.req().validated<EdgeIdParams>().get<"id">().view();
         const auto& body = c.req().validated<FirmwareReuseBody>();
-        FirmwareReuseResult result(ruvia::model_options{ .resource_ = c.arena() });
+        FirmwareReuseResult result{};
         result.set<"reused">(co_await EdgeService::instance().reuseFirmware(request, id, body));
         co_return c.json(result);
     }
@@ -475,7 +474,7 @@ class EdgeManagementController final {
         try {
             const auto directory = co_await EdgeService::instance().prepareFirmwareUpload(request, id);
             service::edge_node::FirmwareUpload file(service::utils::nextUuid(request.template worker_state<service::common::UuidV7State>()), directory, static_cast<std::uint64_t>(configuration.get<"sizeBytes">().value_));
-            auto& reader = c.req().body_reader();
+            auto& reader = c.request_body();
             while (auto chunk = co_await reader.read()) {
                 auto remaining = *chunk;
                 while (!remaining.empty()) {

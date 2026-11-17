@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ruvia/web/controller.h>
+#include <controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"

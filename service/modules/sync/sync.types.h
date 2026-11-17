@@ -7,8 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/web/model.h>
-#include <ruvia/web/validation.h>
+#include <model.h>
 
 #include "service/common/derived_point.h"
 #include "service/common/http.h"

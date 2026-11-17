@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/features/configuration/configuration.types.h"
 

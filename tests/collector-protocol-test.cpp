@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -25,9 +27,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/event_loop_pool.h>
-#include <ruvia/web/redis/redis.h>
 
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
@@ -68,12 +67,12 @@ Result runTask(ruvia::task<Result> task) {
     pool.start();
     auto completion = pool.loop(0).start(std::move(task));
     if constexpr (std::is_void_v<Result>) {
-        completion.get();
-        pool.stop();
+        std::move(completion).get();
+        pool.request_stop();
         pool.join();
     } else {
-        auto result = completion.get();
-        pool.stop();
+        auto result = std::move(completion).get();
+        pool.request_stop();
         pool.join();
         return result;
     }
@@ -81,7 +80,7 @@ Result runTask(ruvia::task<Result> task) {
 
 struct RecordingRedis {
     explicit RecordingRedis(std::int64_t result)
-        : reply(test::redisInteger(result, std::pmr::get_default_resource())) {}
+        : reply(test::redisInteger(result)) {}
 
     ruvia::task<ruvia::redis_value>
     eval(std::string_view, std::span<const std::string_view> inputKeys, std::span<const std::string_view> inputArguments) const {
@@ -96,9 +95,9 @@ struct RecordingRedis {
 };
 
 struct FailingLatestPipeline {
-    ruvia::task<std::pmr::vector<ruvia::redis_value>> exec() && {
-        std::pmr::vector<ruvia::redis_value> replies;
-        replies.push_back(test::redisError("injected latest projection failure", std::pmr::get_default_resource()));
+    ruvia::task<std::vector<ruvia::redis_value>> exec() && {
+        std::vector<ruvia::redis_value> replies;
+        replies.push_back(test::redisError("injected latest projection failure"));
         co_return replies;
     }
 };
@@ -115,12 +114,12 @@ struct FailingConfigRedis {
             commands.emplace_back(arguments.begin(), arguments.end());
         }
 
-        ruvia::task<std::pmr::vector<ruvia::redis_value>> exec() && {
+        ruvia::task<std::vector<ruvia::redis_value>> exec() && {
             owner->pipelineCommands.insert(owner->pipelineCommands.end(), commands.begin(), commands.end());
-            std::pmr::vector<ruvia::redis_value> replies;
+            std::vector<ruvia::redis_value> replies;
             replies.reserve(commands.size());
             for (std::size_t index = 0; index < commands.size(); ++index) {
-                replies.push_back(test::redisInteger(1, std::pmr::get_default_resource()));
+                replies.push_back(test::redisInteger(1));
             }
             co_return replies;
         }
@@ -131,52 +130,28 @@ struct FailingConfigRedis {
     ruvia::task<ruvia::redis_value>
     command(std::span<const std::string_view> arguments) const {
         if (arguments.empty()) {
-            co_return test::redisError(
-                "empty command",
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisError("empty command");
         }
         commands.emplace_back(arguments.begin(), arguments.end());
         if (arguments.front() == "GET" && !hasActiveVersion) {
-            co_return test::redisNull(
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisNull();
         }
         if (arguments.front() == "GET") {
-            co_return test::redisString(
-                "previous-version",
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisString("previous-version");
         }
         if (arguments.front() == "HGET") {
-            co_return test::redisString(
-                "different-signature",
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisString("different-signature");
         }
         if (arguments.front() == "SET" && failActiveSet) {
-            co_return test::redisError(
-                "injected active pointer failure",
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisError("injected active pointer failure");
         }
         if (arguments.front() == "SET") {
-            co_return test::redisString(
-                "OK",
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisString("OK");
         }
         if (arguments.front() == "ZRANGEBYSCORE") {
-            std::pmr::vector<ruvia::redis_value> values;
-            co_return test::redisArray(
-                std::move(values),
-                std::pmr::get_default_resource()
-            );
+            co_return test::redisArray({});
         }
-        co_return test::redisInteger(
-            1,
-            std::pmr::get_default_resource()
-        );
+        co_return test::redisInteger(1);
     }
 
     mutable std::vector<std::vector<std::string>> commands;
@@ -192,7 +167,7 @@ void require(bool condition, std::string_view message) {
 }
 
 ruvia::task<ruvia::redis_value> redisCommand(
-    const ruvia::redis_handle& redis,
+    const ruvia::redis_executor& redis,
     std::initializer_list<std::string_view> arguments
 ) {
     co_return co_await redis.command(std::span(arguments.begin(), arguments.size()));
@@ -233,7 +208,7 @@ ruvia::task<void> runRedisTask(ruvia::event_loop loop, std::uint16_t port, Test 
     co_await client.connect();
     std::exception_ptr error;
     try {
-        co_await test(client.handle());
+        co_await test(client.redis());
     } catch (...) {
         error = std::current_exception();
     }
@@ -250,13 +225,13 @@ void runRedisTest(Test test) {
     pool.start();
     auto completion = pool.loop(0).start(runRedisTask(pool.loop(0), redis.port(), std::move(test)));
     try {
-        completion.get();
+        std::move(completion).get();
     } catch (...) {
-        pool.stop();
+        pool.request_stop();
         pool.join();
         throw;
     }
-    pool.stop();
+    pool.request_stop();
     pool.join();
 }
 
@@ -2155,7 +2130,7 @@ void testProtocolJsonEscaping() {
     const std::array<std::uint8_t, 12> request{ 0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1 };
     const std::array<std::uint8_t, 11> response{ 0, 1, 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34 };
     const auto json = collector::modbus::Session::decodeRead(device, request, response);
-    require(ruvia::json_value::parse(json).is_object(), "Modbus values JSON is invalid");
+    require(ruvia::json_value::parse(json).take_value().is_object(), "Modbus values JSON is invalid");
     require(json.find("\"name\":\"A\\u0001\\tB\\u00c0\\\"\"") != std::string::npos && json.find("\"unit\":\"\\u001f\"") != std::string::npos, "Modbus element text did not keep control characters and invalid UTF-8 as JSON escapes");
 }
 
@@ -2268,7 +2243,7 @@ void testRuntimeWritableContract() {
 }
 
 void testAtomicStreamFinalizationContract() {
-    runRedisTest([](const ruvia::redis_handle& redis) -> ruvia::task<void> {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         const std::vector<service::message::StreamField> deadLetterFields{ { "source_entry_id", "10-0" } };
         const std::vector<service::message::StreamField> resultFields{ { "command_id", "command-1" } };
         // These are durable consumer inputs, not live notification streams.
@@ -2490,7 +2465,7 @@ void testLatestProjectionRejectsRedisErrors() {
 }
 
 void testEventPublicationNotifiesConsumers() {
-    runRedisTest([](const ruvia::redis_handle& redis) -> ruvia::task<void> {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         const std::array<std::string, 1> streams{ service::message::access::stream::event() };
         const auto& stream = streams.front();
         const auto wake = service::message::workerWakeStream(std::nullopt, "event-process");
@@ -2531,7 +2506,7 @@ void testEventPublicationNotifiesConsumers() {
 }
 
 void testAlertScheduleSkipsInvalidStoredDuration() {
-    runRedisTest([](const ruvia::redis_handle& redis) -> ruvia::task<void> {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         (void)co_await redisCommand(redis, { "HSET", service::alert::metadata::offlineDurationKey("device-1"), "invalid-rule", "not-a-duration", "valid-rule", "1000" });
         service::message::ParsedDeviceMessage message;
         message.deviceId = "device-1";
@@ -3739,7 +3714,7 @@ void testAtomicPendingCommandDispatch() {
     dispatches.push_back({ .task = first, .streamFields = { { "message_id", first.messageId }, { "device_id", first.deviceId } } });
     dispatches.push_back({ .task = second, .streamFields = { { "message_id", second.messageId }, { "device_id", second.deviceId } } });
 
-    runRedisTest([&dispatches](const ruvia::redis_handle& redis) -> ruvia::task<void> {
+    runRedisTest([&dispatches](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         constexpr std::string_view queue = "test:pending-command-queue";
         (void)co_await redisCommand(redis, { "XADD", queue, "1-0", "message_id", "previously-accepted" });
         require(!(co_await service::command::dispatchPendingBatch(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 2)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 1, "capacity rejection partially enqueued a command batch");

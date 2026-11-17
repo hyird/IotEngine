@@ -7,8 +7,7 @@
 #include <string>
 #include <vector>
 
-#include <ruvia/web/model.h>
-#include <ruvia/web/validation.h>
+#include <model.h>
 
 #include "service/common/http.h"
 #include "service/common/uuid.h"
@@ -95,14 +94,12 @@ inline std::optional<std::int64_t> integerValue(const ruvia::json_value& object,
 }
 
 inline void validateConditions(std::string_view raw) {
-    std::optional<ruvia::json_value> parsed;
-    try {
-        parsed = ruvia::json_value::parse(raw);
-    } catch (const std::invalid_argument&) {
+    const auto parsed = ruvia::json_value::parse(raw);
+    if (!parsed.has_value()) {
         service::common::fail(17002, "至少配置一个告警条件", 400);
     }
     std::size_t count = 0;
-    const bool valid = parsed->for_each_element([&](const ruvia::json_value& value) {
+    const bool valid = parsed.value().for_each_element([&](const ruvia::json_value& value) {
         const auto condition = value.get<AlertCondition>();
         if (!condition) {
             service::common::fail(17002, "告警条件字段类型无效", 400);

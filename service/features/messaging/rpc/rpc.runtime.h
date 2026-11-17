@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,14 +12,12 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <ruvia/core/channel.h>
-#include <ruvia/core/stop_token.h>
-#include <ruvia/core/timer.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
+#include <worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -44,7 +43,7 @@ class RpcConsumerRuntime final {
         }
     }
 
-    void start(ruvia::web_worker_handle worker) {
+    void start(ruvia::web_worker_ref worker) {
         worker_ = worker;
         stop_ = std::make_unique<ruvia::stop_source>();
         try {
@@ -107,7 +106,7 @@ class RpcConsumerRuntime final {
                 if (handler == handlers_.end()) {
                     service::common::fail(10004, "Background component is unavailable", 503);
                 }
-                const ruvia::stop_group handlerStop(context.stop_token(), pending->stop.token());
+                const ruvia::stop_group handlerStop{ context.stop_token(), pending->stop.token() };
                 result = service::message::rpc::Contract::success(co_await handler->second(context, message.get("operation"), message.get("payload"), handlerStop.token()));
             }
         } catch (const ruvia::http_error& error) {
@@ -238,7 +237,7 @@ class RpcConsumerRuntime final {
                     next = std::min(next, pending->deadline);
                 }
             }
-            (void)co_await wake_->receiver.receive_for(std::chrono::milliseconds(std::max<std::int64_t>(1, next - now)), stop);
+            (void)co_await wake_->receiver.receive({ .timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(1, next - now)), .stop_token_ = stop });
         }
         for (const auto& [entry, pending] : pending_) {
             pending->stop.request_stop();
@@ -339,7 +338,7 @@ class RpcConsumerRuntime final {
     std::map<std::string, Handler> handlers_;
     std::map<std::string, std::shared_ptr<Pending>> pending_;
     std::optional<Wake> wake_;
-    ruvia::web_worker_handle worker_;
+    ruvia::web_worker_ref worker_;
     std::unique_ptr<ruvia::stop_source> stop_;
     std::future<void> stopped_;
     std::future<void> cancellationsStopped_;

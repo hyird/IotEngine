@@ -75,21 +75,29 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         if (target == link.targets.end()) {
             throw std::invalid_argument("MQTT broker configuration is missing");
         }
-        auto connection = ruvia::from_json<Connection>(target->mqttConfig);
-
-        connection_ = std::move(connection);
+        auto connection = ruvia::parse_json<Connection>(target->mqttConfig);
+        if (!connection.has_value()) {
+            throw std::invalid_argument("invalid MQTT connection configuration");
+        }
+        connection_ = std::move(connection).take_value();
         const auto clientId = connection_.get<"clientId">().view();
         keepAlive_ = connection_.get<"keepAliveSeconds">().value_or(ruvia::int64{ 60 }).value_;
         if (clientId.empty() || !validText(clientId) || keepAlive_ < 1 || keepAlive_ > 65535) {
             throw std::invalid_argument("invalid MQTT client ID or keep alive");
         }
         for (const auto* device : devices) {
-            const auto configuration = ruvia::json_value::parse(std::string_view(device->calculationConfig));
+            const auto parsedConfiguration = ruvia::json_value::parse(device->calculationConfig);
+            if (!parsedConfiguration.has_value()) {
+                throw std::invalid_argument("invalid MQTT configuration");
+            }
+            const auto& configuration = parsedConfiguration.value();
 
             const auto reports = service::common::mqttReportConfigurations(configuration);
-            auto parsed = ruvia::from_json<Config>(reports.front());
-
-            const auto& config = parsed;
+            const auto parsed = ruvia::parse_json<Config>(reports.front());
+            if (!parsed.has_value()) {
+                throw std::invalid_argument("invalid MQTT report configuration");
+            }
+            const auto& config = parsed.value();
             const auto qos = config.get<"qos">().value_or(ruvia::int64{ 1 }).value_;
             if (qos < 0 || qos > 2) {
                 throw std::invalid_argument("invalid MQTT QoS");
@@ -103,7 +111,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             subscription.format = stringOption(config.get<"payloadFormat">(), "json");
             subscription.delimiter = stringOption(config.get<"delimiter">(), ",");
             subscription.recordDelimiter = stringOption(config.get<"recordDelimiter">(), "\n");
-            const auto parameters = ruvia::json_value::parse(std::string_view(device->parameters));
+            const auto parsedParameters = ruvia::json_value::parse(device->parameters);
+            if (!parsedParameters.has_value()) {
+                throw std::invalid_argument("固有属性必须是 JSON 对象");
+            }
+            const auto& parameters = parsedParameters.value();
             if (!parameters.is_object()) {
                 throw std::invalid_argument("固有属性必须是 JSON 对象");
             }
@@ -228,7 +240,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 (void)compileTemplate(value->view(), true);
             }
             for (const auto& wire : reports) {
-                const auto reportConfig = ruvia::from_json<Config>(wire);
+                const auto parsedReportConfig = ruvia::parse_json<Config>(wire);
+                if (!parsedReportConfig.has_value()) {
+                    throw std::invalid_argument("invalid MQTT report configuration");
+                }
+                const auto& reportConfig = parsedReportConfig.value();
 
                 auto report = reportFor(reportConfig, device, parameters);
                 for (const auto& previous : subscriptions_) {
@@ -482,7 +498,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             std::string topic = subscription->commandTopic;
             if (selected) {
                 bool first = true;
-                const auto properties = ruvia::json_value::parse(std::string_view(subscription->device->parameters));
+                const auto parsedProperties = ruvia::json_value::parse(subscription->device->parameters);
+                if (!parsedProperties.has_value()) {
+                    throw std::invalid_argument("固有属性必须是 JSON 对象");
+                }
+                const auto& properties = parsedProperties.value();
                 const auto resolvedTopic = deviceTopic(selected->topic, properties, false, true);
                 for (const auto level : service::utils::splitPayload(resolvedTopic, "/")) {
                     if (!first) {

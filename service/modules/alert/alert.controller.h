@@ -1,10 +1,9 @@
 #pragma once
+#include <controller.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
-
-#include <ruvia/web/controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -41,22 +40,22 @@ class AlertController final {
     ruvia::task<ruvia::http_response> rules(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = service::middleware::dataJson(co_await AlertService::instance().listRules(request, c.req().validated<AlertListQuery>()));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders44[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders44 });
     }
 
     ruvia::task<ruvia::http_response> templates(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, c.req().validated<AlertListQuery>()));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders50[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders50 });
     }
 
     ruvia::task<ruvia::http_response> templateDetail(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, id(c)));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders56[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders56 });
     }
 
     ruvia::task<void> alertEvents(ruvia::context& c) {
@@ -151,8 +150,8 @@ class AlertController final {
     ruvia::task<ruvia::http_response> applyTemplate(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, c.req().validated<ApplyTemplateInput>()));
-        c.draft().header("Content-Type", "application/json");
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders151[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders151 });
     }
 
     ruvia::task<ruvia::http_response> createTemplate(ruvia::context& c) {

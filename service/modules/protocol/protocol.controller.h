@@ -1,11 +1,10 @@
 #pragma once
 
+#include <controller.h>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
-
-#include <ruvia/web/controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -36,7 +35,7 @@ class ProtocolController final {
 
   private:
     ruvia::task<ruvia::http_response> externalIoModels(ruvia::context& c) {
-        const auto models = ProtocolService::externalIoModels(c.pool());
+        const auto models = ProtocolService::externalIoModels();
         co_return c.json(service::common::ok<ExternalIoModelsResponse>(c, models));
     }
 
@@ -50,9 +49,9 @@ class ProtocolController final {
         const auto& protocolValue = query.get<"protocol">();
         const auto protocol = protocolValue ? std::optional<std::string>(protocolValue->view()) : std::nullopt;
         const auto data = co_await ProtocolService::instance().list(request, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), protocol);
-        c.draft().header("Content-Type", "application/json");
         const auto payload = service::middleware::dataJson(data);
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders54[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders54 });
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c) {
@@ -63,17 +62,17 @@ class ProtocolController final {
             service::common::fail(16003, "protocol 不能为空", 400);
         }
         const auto data = co_await ProtocolService::instance().options(request, std::string(protocol->view()), static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()));
-        c.draft().header("Content-Type", "application/json");
         const auto payload = service::middleware::dataJson(data);
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders66[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders66 });
     }
 
     ruvia::task<ruvia::http_response> detail(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto data = co_await ProtocolService::instance().detail(request, id(c));
-        c.draft().header("Content-Type", "application/json");
         const auto payload = service::middleware::dataJson(data);
-        co_return c.body(std::string_view(payload));
+        const ruvia::http_header_view responseHeaders73[]{ { "Content-Type", "application/json" } };
+        co_return c.body(std::string_view(payload), { .headers_ = responseHeaders73 });
     }
 
     ruvia::task<ruvia::http_response> testExpression(ruvia::context& c) {

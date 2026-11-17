@@ -7,26 +7,24 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <db_executor.h>
+#include <db_query.h>
+#include <db_repository.h>
 #include <exception>
+#include <http_client.h>
 #include <map>
 #include <memory>
+#include <model.h>
 #include <optional>
+#include <redis_executor.h>
 #include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <ruvia/core/timer.h>
-#include <ruvia/web/db/db.h>
-#include <ruvia/web/db/db_query.h>
-#include <ruvia/web/db/db_repository.h>
-#include <ruvia/web/http_client.h>
-#include <ruvia/web/model.h>
-#include <ruvia/web/redis/redis_types.h>
-#include <ruvia/web/validation.h>
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
+#include <worker_timer.h>
 
 #include "service/common/database.h"
 #include "service/common/http.h"
@@ -89,7 +87,7 @@ class DebugIdle final {
 
     // disable: (ruvia::web_worker_context&, std::string_view id) -> ruvia::task<void>
     template <typename Disable>
-    static void watch(const ruvia::web_worker_handle& worker, DebugIdleKeys keys, std::string id, Disable disable) {
+    static void watch(const ruvia::web_worker_ref& worker, DebugIdleKeys keys, std::string id, Disable disable) {
         (void)worker.post([keys = std::move(keys), id = std::move(id), disable = std::move(disable)](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
             return run(context, std::move(keys), std::move(id), std::move(disable));
         });
@@ -175,9 +173,9 @@ class LinkService {
     ruvia::task<LinkPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string> keyword, std::optional<std::string> mode, std::optional<std::string> protocol, std::optional<std::string> status) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
-        ruvia::db_query count(c.pool());
+        ruvia::db_query count;
         auto countBuilder = c.db().template repository<entities::LinkEntity>().query_builder();
-        countBuilder.select({ { "value0", count.aggregate("count", { count.star() }) } });
+        countBuilder.select({ { "value0", ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }) } });
         applyFilters(countBuilder, count, keyword, mode, protocol, status);
         const auto countRows = co_await countBuilder.get_raw_many();
         const ruvia::int64 total = countRows.empty()
@@ -185,20 +183,20 @@ class LinkService {
             : toInt(countRows.front()[0].value().value_or(std::string_view{}));
 
         ruvia::db_query queryExpressions;
-        auto query = linkSelect(c.db(), c.pool());
+        auto query = linkSelect(c.db());
         applyFilters(query, queryExpressions, keyword, mode, protocol, status);
-        query.order_by((entities::LinkEntity::column<"execution">() == "edge").expression(queryExpressions), ruvia::db_order_direction::desc)
-            .add_order_by(entities::LinkEntity::column<"id">().expression(queryExpressions), ruvia::db_order_direction::desc)
+        query.order_by((entities::LinkEntity::column<"execution">() == "edge").expression(queryExpressions), ruvia::order_direction::desc)
+            .add_order_by(entities::LinkEntity::column<"id">().to_expr(), ruvia::order_direction::desc)
             .limit(static_cast<std::uint64_t>(pageSize))
             .offset(static_cast<std::uint64_t>((page - 1) * pageSize));
         const auto rows = co_await query.get_raw_many();
 
-        ruvia::boxed_array<LinkItemDto> links(ruvia::model_options{ .resource_ = c.arena() });
+        ruvia::boxed_array<LinkItemDto> links{};
         for (const auto& row : rows) {
-            auto& item = links.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            auto& item = links.emplace_back();
             co_await fill(c, item, row);
         }
-        LinkPageDataDto result(ruvia::model_options{ .resource_ = c.arena() });
+        LinkPageDataDto result{};
         result.set<"list">(std::move(links))
             .template set<"total">(total)
             .template set<"page">(page)
@@ -210,18 +208,18 @@ class LinkService {
     // Links among `ids` that pass the list filters, in the list row shape (live updates).
     template <typename Context>
     ruvia::task<ruvia::boxed_array<LinkItemDto>> listByIds(Context& c, const std::vector<std::string>& ids, std::optional<std::string> keyword, std::optional<std::string> mode, std::optional<std::string> protocol, std::optional<std::string> status) {
-        ruvia::boxed_array<LinkItemDto> links(ruvia::model_options{ .resource_ = c.arena() });
+        ruvia::boxed_array<LinkItemDto> links{};
         ruvia::db_query queryExpressions;
-        auto query = linkSelect(c.db(), c.pool());
+        auto query = linkSelect(c.db());
         const auto values = uuidList(queryExpressions, ids);
         if (!values) {
             co_return links;
         }
         applyFilters(query, queryExpressions, keyword, mode, protocol, status);
-        query.and_where(queryExpressions.binary(queryExpressions.column(entities::LinkEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values));
+        query.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(entities::LinkEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values)).owned()));
         const auto rows = co_await query.get_raw_many();
         for (const auto& row : rows) {
-            auto& item = links.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            auto& item = links.emplace_back();
             co_await fill(c, item, row);
         }
         co_return links;
@@ -232,13 +230,13 @@ class LinkService {
     template <typename Context>
     ruvia::task<std::vector<std::string>> linksOfDevices(Context& c, const std::vector<std::string>& deviceIds) {
         std::vector<std::string> result;
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query;
         const auto values = uuidList(query, deviceIds);
         if (!values) {
             co_return result;
         }
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder();
-        queryBuilder.select({ { "link_id", query.cast(query.column(service::device::entities::DeviceEntity::column_name<"link_id">()), ruvia::db_data_type::text) } }).distinct().where(query.binary(query.column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values));
+        queryBuilder.select({ { "link_id", ruvia::db_expr(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">())).cast(ruvia::db_data_type::text) } }).distinct().where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values)).owned()));
         const auto rows = co_await queryBuilder.get_raw_many();
         for (const auto& row : rows) {
             if (const auto id = row[0].value()) {
@@ -251,38 +249,35 @@ class LinkService {
     template <typename Context>
     ruvia::task<LinkItemDto> detail(Context& c, std::string_view id) {
         ruvia::db_query queryExpressions;
-        auto query = linkSelect(c.db(), c.pool());
-        query.where((entities::LinkEntity::column<"id">() == id &&
-                     entities::LinkEntity::column<"deleted_at">().is_null())
-                        .expression(queryExpressions))
+        auto query = linkSelect(c.db());
+        query.where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(queryExpressions)).owned()))
             .limit(1);
         const auto rows = co_await query.get_raw_many();
         if (rows.empty()) {
             service::common::fail(15001, "链路不存在", 404);
         }
-        LinkItemDto item(ruvia::model_options{ .resource_ = c.arena() });
+        LinkItemDto item{};
         co_await fill(c, item, rows.front());
         co_return item;
     }
 
     template <typename Context>
     LinkEnumsDto enums(Context& c) {
-        LinkEnumsDto result(ruvia::model_options{ .resource_ = c.arena() });
-        const auto modelOptions = ruvia::model_options{ .resource_ = c.arena() };
-        ruvia::boxed_array<ruvia::string> modes(modelOptions);
-        modes.emplace_back("TCP Server", modelOptions);
-        modes.emplace_back("TCP Client", modelOptions);
-        ruvia::boxed_array<ruvia::string> protocols(modelOptions);
-        protocols.emplace_back("SL651", modelOptions);
-        protocols.emplace_back("Modbus", modelOptions);
-        protocols.emplace_back("S7", modelOptions);
-        protocols.emplace_back("MC", modelOptions);
-        protocols.emplace_back("FINS", modelOptions);
-        protocols.emplace_back("DLT645", modelOptions);
-        protocols.emplace_back("MQTT", modelOptions);
-        ruvia::boxed_array<ruvia::string> statuses(modelOptions);
-        statuses.emplace_back("enabled", modelOptions);
-        statuses.emplace_back("disabled", modelOptions);
+        LinkEnumsDto result{};
+        ruvia::boxed_array<ruvia::string> modes{};
+        modes.emplace_back("TCP Server");
+        modes.emplace_back("TCP Client");
+        ruvia::boxed_array<ruvia::string> protocols{};
+        protocols.emplace_back("SL651");
+        protocols.emplace_back("Modbus");
+        protocols.emplace_back("S7");
+        protocols.emplace_back("MC");
+        protocols.emplace_back("FINS");
+        protocols.emplace_back("DLT645");
+        protocols.emplace_back("MQTT");
+        ruvia::boxed_array<ruvia::string> statuses{};
+        statuses.emplace_back("enabled");
+        statuses.emplace_back("disabled");
         result.set<"modes">(std::move(modes))
             .template set<"protocols">(std::move(protocols))
             .template set<"statuses">(std::move(statuses));
@@ -299,7 +294,7 @@ class LinkService {
         try {
             auto response = co_await c.client("link-public-ip").get("/").header("Accept", "text/plain").redirects(0).send();
             if (response.status().value() == 200) {
-                const auto body = co_await response.text(64U * 1024U);
+                const auto body = co_await response.bytes(64U * 1024U);
                 const auto resolved = parsePublicIp(body.text());
                 if (!resolved.empty()) {
                     cachedPublicIp_ = resolved;
@@ -332,7 +327,7 @@ class LinkService {
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        entities::LinkEntity link(c.pool());
+        entities::LinkEntity link;
         link.set<"id">(id);
         link.set<"name">(name);
         link.set<"protocol">(protocol);
@@ -352,9 +347,9 @@ class LinkService {
             co_await requireOwner(c, link.template get<"createdBy">()->view());
         }
         auto leaseTransaction = co_await c.db().begin_transaction();
-        ruvia::db_query lease(c.pool());
+        ruvia::db_query lease;
         auto leaseBuilder = leaseTransaction.template repository<entities::LinkEntity>().query_builder();
-        leaseBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().expression(lease) } }).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(lease)).set_lock(ruvia::db_lock_options{});
+        leaseBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() } }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(lease)).owned())).set_lock(ruvia::db_lock_options{});
         const auto leaseRows = co_await leaseBuilder.get_raw_many();
         if (!leaseRows.empty() && leaseRows.front()[0].value().value_or("") == "t") {
             co_await DebugIdle::touch(c.redis(), debugKeys(id));
@@ -395,12 +390,12 @@ return result
         if (reply.kind() != ruvia::redis_value::kind_type::array) {
             service::utils::redis::throwValue("read debug packets", reply);
         }
-        ruvia::boxed_array<AcquisitionDto> result(ruvia::model_options{ .resource_ = c.arena() });
+        ruvia::boxed_array<AcquisitionDto> result{};
         for (const auto& row : reply.array()) {
             if (row.kind() != ruvia::redis_value::kind_type::array || row.array().size() != 3) {
                 continue;
             }
-            auto& acquisition = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            auto& acquisition = result.emplace_back();
             acquisition.template set<"id">(row.array()[0].string());
             const auto metadata = row.array()[1].array();
             for (std::size_t index = 0; index + 1 < metadata.size(); index += 2) {
@@ -422,11 +417,11 @@ return result
                     acquisition.template set<"deviceId">(value);
                 }
             }
-            ruvia::boxed_array<PacketDto> packets(ruvia::model_options{ .resource_ = c.arena() });
+            ruvia::boxed_array<PacketDto> packets{};
             for (const auto& packetRow : row.array()[2].array()) {
                 const auto fields = packetRow.array()[1].array();
                 std::string eventId(packetRow.array()[0].string());
-                auto& packet = packets.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+                auto& packet = packets.emplace_back();
                 packet.template set<"id">(eventId);
                 for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
                     const auto name = fields[index].string();
@@ -485,17 +480,17 @@ return result
         }
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        ruvia::db_query current(c.pool());
+        ruvia::db_query current;
         auto currentBuilder = transaction.template repository<entities::LinkEntity>().query_builder();
-        currentBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().expression(current) } }).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(current)).set_lock(ruvia::db_lock_options{});
+        currentBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() } }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(current)).owned())).set_lock(ruvia::db_lock_options{});
         const auto currentRows = co_await currentBuilder.get_raw_many();
         if (currentRows.empty()) {
             service::common::fail(15001, "链路不存在", 404);
         }
         const bool changed = (currentRows.front()[0].value().value_or("") == "t") != enabled;
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query;
         auto queryBuilder = transaction.template repository<entities::LinkEntity>().update_builder();
-        queryBuilder.set(entities::LinkEntity::column_name<"debug_enabled">(), query.value(enabled)).set(entities::LinkEntity::column_name<"updated_at">(), query.call("now")).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(query)).and_where(query.binary(entities::LinkEntity::column<"debug_enabled">().expression(query), ruvia::db_binary_operator::is_distinct_from, query.value(enabled))).returning({ { "id", entities::LinkEntity::column<"id">().expression(query) } });
+        queryBuilder.set({ entities::LinkEntity::column_name<"debug_enabled">(), ruvia::db_expr::value(enabled) }).set({ entities::LinkEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(query)).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(entities::LinkEntity::column<"debug_enabled">().to_expr(), ruvia::db_binary_operator::is_distinct_from, ruvia::db_expr::value(enabled))).owned())).returning({ { "id", entities::LinkEntity::column<"id">().to_expr() } });
         if (changed) {
             (void)co_await queryBuilder.get_raw_many();
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
@@ -508,7 +503,7 @@ return result
         co_await transaction.commit();
         if (enabled) {
             DebugIdle::watch(
-                c.template worker_state<ruvia::web_worker_handle>(),
+                c.template worker_state<ruvia::web_worker_ref>(),
                 debugKeys(id),
                 std::string(id),
                 [](ruvia::web_worker_context& ctx, std::string_view linkId) -> ruvia::task<void> {
@@ -526,15 +521,11 @@ return result
     }
 
     template <typename Database>
-    static auto expiredDebugQuery(Database&& database, std::pmr::memory_resource* resource, std::string_view id) {
-        ruvia::db_query expressions(resource);
+    static auto expiredDebugQuery(Database&& database, std::string_view id) {
+        ruvia::db_query expressions;
         auto query = database.template repository<entities::LinkEntity>().query_builder();
-        query.select({
-                         { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().expression(expressions) },
-                         { "created_by", entities::LinkEntity::column<"created_by">().expression(expressions) },
-                         { "edge_node_id", db::emptyText(expressions, entities::LinkEntity::column_name<"edge_node_id">()) },
-                     })
-            .where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(expressions));
+        query.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() }, { "created_by", entities::LinkEntity::column<"created_by">().to_expr() }, { "edge_node_id", db::emptyText(expressions, entities::LinkEntity::column_name<"edge_node_id">()) } })
+            .where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(expressions)).owned()));
         return query;
     }
 
@@ -549,7 +540,7 @@ return result
         if (co_await DebugIdle::leased(c.redis(), debugKeys(id))) {
             co_return;
         }
-        auto lookup = expiredDebugQuery(c.db(), ruvia::process_resource(), id);
+        auto lookup = expiredDebugQuery(c.db(), id);
         const auto rows = co_await lookup.get_raw_many();
         if (rows.empty() || rows.front()[0].value().value_or("") != "t") {
             co_return;
@@ -558,7 +549,7 @@ return result
         const auto edgeNodeId = std::string(rows.front()[2].value().value_or(""));
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        auto lockedLookup = expiredDebugQuery(transaction, ruvia::process_resource(), id);
+        auto lockedLookup = expiredDebugQuery(transaction, id);
         lockedLookup.set_lock(ruvia::db_lock_options{});
         const auto current = co_await lockedLookup.get_raw_many();
         if (current.empty() || current.front()[0].value().value_or("") != "t") {
@@ -569,9 +560,9 @@ return result
             co_await transaction.commit();
             co_return;
         }
-        ruvia::db_query query(ruvia::process_resource());
+        ruvia::db_query query;
         auto queryBuilder = transaction.template repository<entities::LinkEntity>().update_builder();
-        queryBuilder.set(entities::LinkEntity::column_name<"debug_enabled">(), query.value(false)).set(entities::LinkEntity::column_name<"updated_at">(), query.call("now")).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(query)).and_where(query.binary(entities::LinkEntity::column<"debug_enabled">().expression(query), ruvia::db_binary_operator::equal, query.value(true))).returning({ { "id", entities::LinkEntity::column<"id">().expression(query) } });
+        queryBuilder.set({ entities::LinkEntity::column_name<"debug_enabled">(), ruvia::db_expr::value(false) }).set({ entities::LinkEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).expression(query)).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(entities::LinkEntity::column<"debug_enabled">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(true))).owned())).returning({ { "id", entities::LinkEntity::column<"id">().to_expr() } });
         const auto queryRows = co_await queryBuilder.get_raw_many();
         if (queryRows.empty()) {
             co_await transaction.commit();
@@ -589,9 +580,9 @@ return result
         if (body.get<"execution">() && body.get<"execution">()->view() == "edge") {
             service::common::fail(15002, "边缘连接参数请在设备表单中配置", 400);
         }
-        ruvia::db_query lookup(c.pool());
+        ruvia::db_query lookup;
         auto lookupBuilder = c.db().template repository<entities::LinkEntity>().query_builder();
-        lookupBuilder.select({ { "endpoint", db::jsonText(lookup, entities::LinkEntity::column<"endpoint">().expression(lookup), "mode") }, { "protocol", entities::LinkEntity::column<"protocol">().expression(lookup) }, { "created_by", entities::LinkEntity::column<"created_by">().expression(lookup) } }).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector").expression(lookup)).limit(1);
+        lookupBuilder.select({ { "endpoint", db::jsonText(lookup, entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, { "protocol", entities::LinkEntity::column<"protocol">().to_expr() }, { "created_by", entities::LinkEntity::column<"created_by">().to_expr() } }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector").expression(lookup)).owned())).limit(1);
         const auto rows = co_await lookupBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(15001, "链路不存在", 404);
@@ -615,17 +606,13 @@ return result
         const auto endpointJson = serializeEndpoint(mode, ip, port, targets);
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query;
         auto queryBuilder = transaction.template repository<entities::LinkEntity>().update_builder();
-        queryBuilder.set(entities::LinkEntity::column_name<"name">(), query.value(name)).set(entities::LinkEntity::column_name<"endpoint">(), query.cast(query.value(endpointJson), ruvia::db_data_type::jsonb)).set(entities::LinkEntity::column_name<"status">(), query.value(status)).set(entities::LinkEntity::column_name<"updated_at">(), query.call("now")).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector").expression(query));
-        const auto nameChanged = query.binary(entities::LinkEntity::column<"name">().expression(query), ruvia::db_binary_operator::is_distinct_from, query.value(name));
-        const auto endpointChanged = query.binary(
-            entities::LinkEntity::column<"endpoint">().expression(query),
-            ruvia::db_binary_operator::is_distinct_from,
-            query.cast(query.value(endpointJson), ruvia::db_data_type::jsonb)
-        );
-        const auto statusChanged = query.binary(entities::LinkEntity::column<"status">().expression(query), ruvia::db_binary_operator::is_distinct_from, query.value(status));
-        queryBuilder.and_where(query.binary(query.binary(nameChanged, ruvia::db_binary_operator::or_value, endpointChanged), ruvia::db_binary_operator::or_value, statusChanged));
+        queryBuilder.set({ entities::LinkEntity::column_name<"name">(), ruvia::db_expr::value(name) }).set({ entities::LinkEntity::column_name<"endpoint">(), ruvia::db_expr(ruvia::db_expr::value(endpointJson)).cast(ruvia::db_data_type::jsonb) }).set({ entities::LinkEntity::column_name<"status">(), ruvia::db_expr::value(status) }).set({ entities::LinkEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector").expression(query)).owned()));
+        const auto nameChanged = ruvia::db_expr::binary(entities::LinkEntity::column<"name">().to_expr(), ruvia::db_binary_operator::is_distinct_from, ruvia::db_expr::value(name));
+        const auto endpointChanged = ruvia::db_expr::binary(entities::LinkEntity::column<"endpoint">().to_expr(), ruvia::db_binary_operator::is_distinct_from, ruvia::db_expr(ruvia::db_expr::value(endpointJson)).cast(ruvia::db_data_type::jsonb));
+        const auto statusChanged = ruvia::db_expr::binary(entities::LinkEntity::column<"status">().to_expr(), ruvia::db_binary_operator::is_distinct_from, ruvia::db_expr::value(status));
+        queryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::binary(nameChanged, ruvia::db_binary_operator::or_, endpointChanged), ruvia::db_binary_operator::or_, statusChanged)).owned()));
         const auto updated = co_await queryBuilder.execute();
         if (updated.affected_rows() != 0) {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
@@ -653,10 +640,10 @@ return result
         }
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        ruvia::db_query expressions(c.pool());
+        ruvia::db_query expressions;
         const ruvia::db_assignment deletionChanges[]{
-            { entities::LinkEntity::column_name<"deleted_at">(), expressions.call("now") },
-            { entities::LinkEntity::column_name<"updated_at">(), expressions.call("now") }
+            { entities::LinkEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") },
+            { entities::LinkEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }
         };
         (void)co_await transaction.template repository<entities::LinkEntity>().update(
             entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null(),
@@ -676,28 +663,28 @@ return result
         const auto transport = required(endpoint.get<"transport">(), "请选择传输类型");
         const auto interfaceName = transport == "io" ? std::string{} : required(endpoint.get<"interfaceName">(), "请选择接口");
         validateEdgeEndpoint(endpoint, protocol, transport, interfaceName);
-        ruvia::db_query nodeQuery(c.pool());
+        ruvia::db_query nodeQuery;
         auto nodeQueryBuilder = tx.template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-        nodeQueryBuilder.select({ { "value0", db::integer(nodeQuery, 1) } }).where(nodeQuery.binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().expression(nodeQuery), ruvia::db_binary_operator::equal, db::uuid(nodeQuery, nodeId))).and_where(nodeQuery.binary(service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">().expression(nodeQuery), ruvia::db_binary_operator::equal, nodeQuery.value("approved"))).and_where(nodeQuery.binary(db::jsonText(nodeQuery, service::edge_node::entities::EdgeNodeEntity::column<"capability">().expression(nodeQuery), "deviceConfig"), ruvia::db_binary_operator::equal, nodeQuery.value("true")));
+        nodeQueryBuilder.select({ { "value0", db::integer(nodeQuery, 1) } }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr(), ruvia::db_binary_operator::equal, db::uuid(nodeQuery, nodeId))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("approved"))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(nodeQuery, service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("true"))).owned()));
         if (protocol == "MC" || protocol == "FINS" || protocol == "DLT645" || protocol == "ExternalIO") {
-            nodeQueryBuilder.and_where(nodeQuery.call("jsonb_exists", { db::jsonValue(nodeQuery, service::edge_node::entities::EdgeNodeEntity::column<"capability">().expression(nodeQuery), "protocols"), nodeQuery.value(protocol) }));
+            nodeQueryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::call("jsonb_exists", { db::jsonValue(nodeQuery, service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), "protocols"), ruvia::db_expr::value(protocol) })).owned()));
         }
         const auto node = co_await nodeQueryBuilder.get_raw_many();
         if (node.empty()) {
             service::common::fail(15002, "节点未批准或不支持采集配置", 400);
         }
         if (transport == "serial") {
-            ruvia::db_query serialQuery(c.pool());
+            ruvia::db_query serialQuery;
             auto serialQueryBuilder = tx.template repository<service::edge_node::entities::EdgeNodeSerialEntity>().query_builder();
-            serialQueryBuilder.select({ { "value0", db::integer(serialQuery, 1) } }).where(serialQuery.binary(service::edge_node::entities::EdgeNodeSerialEntity::column<"node_id">().expression(serialQuery), ruvia::db_binary_operator::equal, db::uuid(serialQuery, nodeId))).and_where(serialQuery.binary(service::edge_node::entities::EdgeNodeSerialEntity::column<"path">().expression(serialQuery), ruvia::db_binary_operator::equal, serialQuery.value(interfaceName))).and_where(serialQuery.unary(ruvia::db_unary_operator::is_true, service::edge_node::entities::EdgeNodeSerialEntity::column<"available">().expression(serialQuery)));
+            serialQueryBuilder.select({ { "value0", db::integer(serialQuery, 1) } }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeSerialEntity::column<"node_id">().to_expr(), ruvia::db_binary_operator::equal, db::uuid(serialQuery, nodeId))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeSerialEntity::column<"path">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(interfaceName))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_true, service::edge_node::entities::EdgeNodeSerialEntity::column<"available">().to_expr())).owned()));
             const auto serial = co_await serialQueryBuilder.get_raw_many();
             if (serial.empty()) {
                 service::common::fail(15002, "所选串口不存在或当前不可用", 409);
             }
         } else if (transport == "tcp") {
-            ruvia::db_query networkQuery(c.pool());
+            ruvia::db_query networkQuery;
             auto networkQueryBuilder = tx.template repository<service::edge_node::entities::EdgeNodeInterfaceEntity>().query_builder();
-            networkQueryBuilder.select({ { "ipv4", service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().expression(networkQuery) } }).where(networkQuery.binary(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"node_id">().expression(networkQuery), ruvia::db_binary_operator::equal, db::uuid(networkQuery, nodeId))).and_where(networkQuery.binary(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"name">().expression(networkQuery), ruvia::db_binary_operator::equal, networkQuery.value(interfaceName))).and_where(networkQuery.binary(networkQuery.coalesce({ service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().expression(networkQuery), networkQuery.value("") }), ruvia::db_binary_operator::not_equal, networkQuery.value(""))).limit(1);
+            networkQueryBuilder.select({ { "ipv4", service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr() } }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"node_id">().to_expr(), ruvia::db_binary_operator::equal, db::uuid(networkQuery, nodeId))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"name">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(interfaceName))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr(), ruvia::db_expr::value("") }), ruvia::db_binary_operator::not_equal, ruvia::db_expr::value(""))).owned())).limit(1);
             const auto network = co_await networkQueryBuilder.get_raw_many();
             if (network.empty()) {
                 service::common::fail(15002, "所选网口不存在或未上报 IPv4", 409);
@@ -735,16 +722,16 @@ return result
         }
         endpointJson += '}';
         // Serialize endpoint resolution within a node. IO devices own logical endpoints.
-        ruvia::db_query nodeLock(c.pool());
+        ruvia::db_query nodeLock;
         auto nodeLockBuilder = tx.template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-        nodeLockBuilder.select({ { "id", service::edge_node::entities::EdgeNodeEntity::column<"id">().expression(nodeLock) } }).where(nodeLock.binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().expression(nodeLock), ruvia::db_binary_operator::equal, db::uuid(nodeLock, nodeId)));
+        nodeLockBuilder.select({ { "id", service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr() } }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr(), ruvia::db_binary_operator::equal, db::uuid(nodeLock, nodeId))).owned()));
         nodeLockBuilder.set_lock(ruvia::db_lock_options{});
         (void)co_await nodeLockBuilder.get_raw_many();
-        ruvia::db_query existing(c.pool());
-        const auto existingEndpoint = entities::LinkEntity::column<"endpoint">().expression(existing);
-        auto sameSettings = (entities::LinkEntity::column<"protocol">() == protocol).expression(existing);
+        ruvia::db_query existing;
+        const auto existingEndpoint = entities::LinkEntity::column<"endpoint">().to_expr();
+        ruvia::db_expr sameSettings = (entities::LinkEntity::column<"protocol">() == protocol).expression(existing);
         auto compareSetting = [&](std::string_view key, std::string_view value, std::string_view fallback = "") {
-            sameSettings = existing.binary(sameSettings, ruvia::db_binary_operator::and_value, existing.binary(existing.coalesce({ db::jsonText(existing, existingEndpoint, key), existing.value(fallback) }), ruvia::db_binary_operator::equal, existing.value(value)));
+            sameSettings = ruvia::db_expr::binary(sameSettings, ruvia::db_binary_operator::and_, ruvia::db_expr::binary(ruvia::db_expr::coalesce({ db::jsonText(existing, existingEndpoint, key), ruvia::db_expr::value(fallback) }), ruvia::db_binary_operator::equal, ruvia::db_expr::value(value)));
         };
         if (transport == "serial") {
             compareSetting("baud_rate", std::to_string(endpoint.get<"baudRate">().value_or(9600)), "9600");
@@ -754,20 +741,20 @@ return result
             compareSetting("rs485", endpoint.get<"rs485">().value_or(false) ? "true" : "false", "false");
         }
         auto existingBuilder = tx.template repository<entities::LinkEntity>().query_builder();
-        existingBuilder.select({ { "id", db::text(existing, entities::LinkEntity::column<"id">().expression(existing)) }, { "value1", sameSettings }, { "protocol", entities::LinkEntity::column<"protocol">().expression(existing) } }).where((entities::LinkEntity::column<"execution">() == "edge" && entities::LinkEntity::column<"edge_node_id">() == nodeId && entities::LinkEntity::column<"deleted_at">().is_null()).expression(existing));
-        existingBuilder.and_where(existing.binary(db::jsonText(existing, existingEndpoint, "transport"), ruvia::db_binary_operator::equal, existing.value(transport)));
+        existingBuilder.select({ { "id", db::text(existing, entities::LinkEntity::column<"id">().to_expr()) }, { "value1", sameSettings }, { "protocol", entities::LinkEntity::column<"protocol">().to_expr() } }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"execution">() == "edge" && entities::LinkEntity::column<"edge_node_id">() == nodeId && entities::LinkEntity::column<"deleted_at">().is_null()).expression(existing)).owned()));
+        existingBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(existing, existingEndpoint, "transport"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(transport))).owned()));
         if (transport != "io") {
-            existingBuilder.and_where(existing.binary(db::jsonText(existing, existingEndpoint, "interface"), ruvia::db_binary_operator::equal, existing.value(interfaceName)));
+            existingBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(existing, existingEndpoint, "interface"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(interfaceName))).owned()));
         }
         if (transport == "tcp") {
-            existingBuilder.and_where(existing.binary(db::jsonText(existing, existingEndpoint, "mode"), ruvia::db_binary_operator::equal, existing.value(endpoint.get<"mode">()->view()))).and_where(existing.binary(db::jsonText(existing, existingEndpoint, "ip"), ruvia::db_binary_operator::equal, existing.value(endpoint.get<"ip">()->view()))).and_where(existing.binary(db::jsonText(existing, existingEndpoint, "port"), ruvia::db_binary_operator::equal, existing.value(std::to_string(*endpoint.get<"port">()))));
+            existingBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(existing, existingEndpoint, "mode"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(endpoint.get<"mode">()->view()))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(existing, existingEndpoint, "ip"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(endpoint.get<"ip">()->view()))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(existing, existingEndpoint, "port"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(std::to_string(*endpoint.get<"port">())))).owned()));
         } else if (transport == "io") {
             if (deviceId.empty()) {
-                existingBuilder.and_where(existing.value(false));
+                existingBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::value(false)).owned()));
             } else {
-                ruvia::db_query device(c.pool());
-                device.select(device.value(1)).from(service::device::entities::DeviceEntity::table_name(), "io_device").where(device.binary(service::device::entities::DeviceEntity::column<"id">().expression(device, "io_device"), ruvia::db_binary_operator::equal, db::uuid(device, deviceId))).and_where(device.binary(service::device::entities::DeviceEntity::column<"link_id">().expression(device, "io_device"), ruvia::db_binary_operator::equal, entities::LinkEntity::column<"id">().expression(device, "link")));
-                existingBuilder.and_where(existing.exists(device));
+                ruvia::db_query device;
+                device.select(ruvia::db_expr(ruvia::db_expr::value(1))).from(service::device::entities::DeviceEntity::table_name(), "io_device").where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::device::entities::DeviceEntity::column<"id">().with_alias("io_device").to_expr(), ruvia::db_binary_operator::equal, db::uuid(device, deviceId))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::device::entities::DeviceEntity::column<"link_id">().with_alias("io_device").to_expr(), ruvia::db_binary_operator::equal, entities::LinkEntity::column<"id">().with_alias("link").to_expr())).owned()));
+                existingBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_predicate::exists(device)).owned()));
             }
         }
         existingBuilder.limit(1);
@@ -776,24 +763,24 @@ return result
             const auto id = std::string(matches.front()[0].value().value_or(""));
             const bool same = matches.front()[1].value().value_or("") == "t";
             if (!same) {
-                ruvia::db_query attached(c.pool());
+                ruvia::db_query attached;
                 auto attachedBuilder = tx.template repository<service::device::entities::DeviceEntity>().query_builder();
-                attachedBuilder.select({ { "value0", attached.value(1) } }).where((service::device::entities::DeviceEntity::column<"link_id">() == id && service::device::entities::DeviceEntity::column<"deleted_at">().is_null()).expression(attached));
+                attachedBuilder.select({ { "value0", ruvia::db_expr::value(1) } }).where(ruvia::db_predicate(ruvia::db_expr((service::device::entities::DeviceEntity::column<"link_id">() == id && service::device::entities::DeviceEntity::column<"deleted_at">().is_null()).expression(attached)).owned()));
                 if (!deviceId.empty() && matches.front()[2].value().value_or("") == protocol) {
-                    attachedBuilder.and_where((service::device::entities::DeviceEntity::column<"id">() != deviceId).expression(attached));
+                    attachedBuilder.and_where(ruvia::db_predicate(ruvia::db_expr((service::device::entities::DeviceEntity::column<"id">() != deviceId).expression(attached)).owned()));
                 }
                 const auto attachedRows = co_await attachedBuilder.get_raw_many();
                 if (!attachedRows.empty()) {
                     service::common::fail(15002, "该接口已被设备使用，连接协议及共享串口参数必须一致", 409);
                 }
             }
-            ruvia::db_query update(c.pool());
+            ruvia::db_query update;
             auto updateBuilder = tx.template repository<entities::LinkEntity>().update_builder();
-            updateBuilder.set(entities::LinkEntity::column_name<"status">(), update.value("enabled")).where((entities::LinkEntity::column<"id">() == id).expression(update));
+            updateBuilder.set({ entities::LinkEntity::column_name<"status">(), ruvia::db_expr::value("enabled") }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id).expression(update)).owned()));
             if (!same) {
-                updateBuilder.set(entities::LinkEntity::column_name<"protocol">(), update.value(protocol)).set(entities::LinkEntity::column_name<"endpoint">(), update.cast(update.value(endpointJson), ruvia::db_data_type::jsonb)).set(entities::LinkEntity::column_name<"updated_at">(), update.call("now"));
+                updateBuilder.set({ entities::LinkEntity::column_name<"protocol">(), ruvia::db_expr::value(protocol) }).set({ entities::LinkEntity::column_name<"endpoint">(), ruvia::db_expr(ruvia::db_expr::value(endpointJson)).cast(ruvia::db_data_type::jsonb) }).set({ entities::LinkEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") });
             } else {
-                updateBuilder.and_where((entities::LinkEntity::column<"status">() != "enabled").expression(update));
+                updateBuilder.and_where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"status">() != "enabled").expression(update)).owned()));
             }
             (void)co_await updateBuilder.execute();
             co_return id;
@@ -804,11 +791,11 @@ return result
             --nameEnd;
         }
         const auto endpointName = name.substr(0, nameEnd) + " [" + id + "]";
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query;
         const std::array<std::string_view, 8> queryColumns{ entities::LinkEntity::column_name<"id">(), entities::LinkEntity::column_name<"name">(), entities::LinkEntity::column_name<"protocol">(), entities::LinkEntity::column_name<"endpoint">(), entities::LinkEntity::column_name<"status">(), entities::LinkEntity::column_name<"created_by">(), entities::LinkEntity::column_name<"execution">(), entities::LinkEntity::column_name<"edge_node_id">() };
         auto queryBuilder = tx.template repository<entities::LinkEntity>().insert_builder();
         ruvia::db_values_builder queryValues(queryColumns);
-        queryValues.row({ db::uuid(query, id), query.value(endpointName), query.value(protocol), query.cast(query.value(endpointJson), ruvia::db_data_type::jsonb), query.value("enabled"), db::uuid(query, c.userId), query.value("edge"), db::uuid(query, nodeId) });
+        queryValues.row({ db::uuid(query, id), ruvia::db_expr::value(endpointName), ruvia::db_expr::value(protocol), ruvia::db_expr(ruvia::db_expr::value(endpointJson)).cast(ruvia::db_data_type::jsonb), ruvia::db_expr::value("enabled"), db::uuid(query, c.userId), ruvia::db_expr::value("edge"), db::uuid(query, nodeId) });
         queryBuilder.insert_from(queryColumns, queryValues.query());
         (void)co_await queryBuilder.execute();
         co_return id;
@@ -816,11 +803,11 @@ return result
 
     template <typename Context>
     ruvia::task<void> retireUnusedDeviceEndpoint(Context& c, ruvia::db_transaction& tx, std::string_view id) {
-        ruvia::db_query attached(c.pool());
-        attached.select(attached.value(1)).from(service::device::entities::DeviceEntity::table_name()).where((service::device::entities::DeviceEntity::column<"link_id">() == id && service::device::entities::DeviceEntity::column<"deleted_at">().is_null()).expression(attached));
-        ruvia::db_query disable(c.pool());
+        ruvia::db_query attached;
+        attached.select(ruvia::db_expr(ruvia::db_expr::value(1))).from(service::device::entities::DeviceEntity::table_name()).where(ruvia::db_predicate(ruvia::db_expr((service::device::entities::DeviceEntity::column<"link_id">() == id && service::device::entities::DeviceEntity::column<"deleted_at">().is_null()).expression(attached)).owned()));
+        ruvia::db_query disable;
         auto disableBuilder = tx.template repository<entities::LinkEntity>().update_builder();
-        disableBuilder.set(entities::LinkEntity::column_name<"status">(), disable.value("disabled")).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"execution">() == "edge" && entities::LinkEntity::column<"status">() != "disabled").expression(disable)).and_where(disable.unary(ruvia::db_unary_operator::not_value, disable.exists(attached)));
+        disableBuilder.set({ entities::LinkEntity::column_name<"status">(), ruvia::db_expr::value("disabled") }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"execution">() == "edge" && entities::LinkEntity::column<"status">() != "disabled").expression(disable)).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_predicate::exists(attached))).owned()));
         (void)co_await disableBuilder.execute();
     }
 
@@ -985,13 +972,13 @@ return result
         return { entities::debugLeaseKey(id), entities::debugWatchKey(id) };
     }
 
-    static ruvia::db_expression displayName(ruvia::db_query& query) {
+    static ruvia::db_expr displayName(ruvia::db_query& query) {
         static constexpr std::string_view kNodeAlias = "edge_link_node";
-        ruvia::db_query node(query.resource());
-        node.select(node.coalesce({ node.null_if(service::edge_node::entities::EdgeNodeEntity::column<"name">().expression(node, kNodeAlias), node.value("")), node.null_if(service::edge_node::entities::EdgeNodeEntity::column<"hostname">().expression(node, kNodeAlias), node.value("")), service::edge_node::entities::EdgeNodeEntity::column<"imei">().expression(node, kNodeAlias) }))
+        ruvia::db_query node;
+        node.select(ruvia::db_expr(ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"name">().with_alias(kNodeAlias).to_expr(), ruvia::db_expr::value("")), ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"hostname">().with_alias(kNodeAlias).to_expr(), ruvia::db_expr::value("")), service::edge_node::entities::EdgeNodeEntity::column<"imei">().with_alias(kNodeAlias).to_expr() })))
             .from(service::edge_node::entities::EdgeNodeEntity::table_name(), kNodeAlias)
-            .where(node.binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().expression(node, kNodeAlias), ruvia::db_binary_operator::equal, entities::LinkEntity::column<"edge_node_id">().expression(node)));
-        return query.case_when({ { (entities::LinkEntity::column<"execution">() == "edge").expression(query), query.call("concat", { query.coalesce({ query.subquery(node), query.value("边缘节点") }), db::text(query, " · "), entities::LinkEntity::column<"protocol">().expression(query) }) } }, entities::LinkEntity::column<"name">().expression(query));
+            .where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().with_alias(kNodeAlias).to_expr(), ruvia::db_binary_operator::equal, entities::LinkEntity::column<"edge_node_id">().to_expr())).owned()));
+        return ruvia::db_expr::case_when({ { (entities::LinkEntity::column<"execution">() == "edge").expression(query), ruvia::db_expr::call("concat", { ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(node), ruvia::db_expr::value("边缘节点") }), db::text(query, " · "), entities::LinkEntity::column<"protocol">().to_expr() }) } }, entities::LinkEntity::column<"name">().to_expr());
     }
 
     template <typename Context>
@@ -999,9 +986,9 @@ return result
         if (!service::common::isUuid(nodeId)) {
             co_return false;
         }
-        ruvia::db_query query(ruvia::process_resource());
+        ruvia::db_query query;
         auto queryBuilder = c.db().template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-        queryBuilder.select({ { "enrollment_status", service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">().expression(query) }, { "capability", db::jsonText(query, service::edge_node::entities::EdgeNodeEntity::column<"capability">().expression(query), "deviceConfig") } }).where((service::edge_node::entities::EdgeNodeEntity::column<"id">() == nodeId).expression(query));
+        queryBuilder.select({ { "enrollment_status", service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">().to_expr() }, { "capability", db::jsonText(query, service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig") } }).where(ruvia::db_predicate(ruvia::db_expr((service::edge_node::entities::EdgeNodeEntity::column<"id">() == nodeId).expression(query)).owned()));
         const auto rows = co_await queryBuilder.get_raw_many();
         co_return !rows.empty() && rows.front()[0].value().value_or("") == "approved" &&
             rows.front()[1].value().value_or("") == "true";
@@ -1016,59 +1003,56 @@ return result
 
     // Change-feed ids come from producers outside this request; only UUIDs reach
     // SQL casts. nullopt when no valid id remains.
-    static std::optional<ruvia::db_expression> uuidList(ruvia::db_query& query, const std::vector<std::string>& ids) {
-        std::vector<ruvia::db_expression> values;
+    static std::optional<ruvia::db_expr> uuidList(ruvia::db_query& query, const std::vector<std::string>& ids) {
+        std::vector<ruvia::db_expr> values;
         for (const auto& id : ids) {
             if (service::common::isUuid(id)) {
-                values.push_back(query.cast(query.value(id), ruvia::db_data_type::uuid));
+                values.push_back(ruvia::db_expr(ruvia::db_expr::value(id)).cast(ruvia::db_data_type::uuid));
             }
         }
         if (values.empty()) {
             return std::nullopt;
         }
-        return query.list(values);
+        return ruvia::db_expr::list(values);
     }
 
     template <typename Database>
-    static auto linkSelect(Database&& database, std::pmr::memory_resource* resource) {
-        ruvia::db_query query(resource);
-        const auto endpoint = entities::LinkEntity::column<"endpoint">().expression(query);
-        const auto endpointPort = query.coalesce(
-            { query.null_if(db::jsonText(query, endpoint, "port"), query.value("")),
-              query.value("0") }
-        );
+    static auto linkSelect(Database&& database) {
+        ruvia::db_query query;
+        const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();
+        const auto endpointPort = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(db::jsonText(query, endpoint, "port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") });
         auto queryBuilder = database.template repository<entities::LinkEntity>().query_builder();
-        queryBuilder.select({ { "id", db::text(query, entities::LinkEntity::column<"id">().expression(query)) }, { "value1", displayName(query) }, { "protocol", entities::LinkEntity::column<"protocol">().expression(query) }, { "value3", db::jsonText(query, endpoint, "mode") }, { "value4", query.coalesce({ db::jsonText(query, endpoint, "ip"), query.value("") }) }, { "value5", endpointPort }, { "status", entities::LinkEntity::column<"status">().expression(query) }, { "created_by", db::text(query, entities::LinkEntity::column<"created_by">().expression(query)) }, { "created_at", query.call("iot_utc_timestamp", { entities::LinkEntity::column<"created_at">().expression(query) }) }, { "updated_at", query.call("iot_utc_timestamp", { entities::LinkEntity::column<"updated_at">().expression(query) }) }, { "execution", entities::LinkEntity::column<"execution">().expression(query) }, { "edge_node_id", db::emptyText(query, entities::LinkEntity::column_name<"edge_node_id">()) }, { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().expression(query) } });
+        queryBuilder.select({ { "id", db::text(query, entities::LinkEntity::column<"id">().to_expr()) }, { "value1", displayName(query) }, { "protocol", entities::LinkEntity::column<"protocol">().to_expr() }, { "value3", db::jsonText(query, endpoint, "mode") }, { "value4", ruvia::db_expr::coalesce({ db::jsonText(query, endpoint, "ip"), ruvia::db_expr::value("") }) }, { "value5", endpointPort }, { "status", entities::LinkEntity::column<"status">().to_expr() }, { "created_by", db::text(query, entities::LinkEntity::column<"created_by">().to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"created_at">().to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"updated_at">().to_expr() }) }, { "execution", entities::LinkEntity::column<"execution">().to_expr() }, { "edge_node_id", db::emptyText(query, entities::LinkEntity::column_name<"edge_node_id">()) }, { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() } });
         return queryBuilder;
     }
 
     static void applyFilters(auto& target, ruvia::db_query& query, const std::optional<std::string>& keyword, const std::optional<std::string>& mode, const std::optional<std::string>& protocol, const std::optional<std::string>& status) {
-        target.where(entities::LinkEntity::column<"deleted_at">().is_null().expression(query));
+        target.where(ruvia::db_predicate(ruvia::db_expr(entities::LinkEntity::column<"deleted_at">().is_null().expression(query)).owned()));
         static constexpr std::string_view kDeviceAlias = "linked_device";
-        ruvia::db_query devices(query.resource());
-        devices.select(devices.value(1)).from(service::device::entities::DeviceEntity::table_name(), kDeviceAlias).where(devices.binary(service::device::entities::DeviceEntity::column<"link_id">().expression(devices, kDeviceAlias), ruvia::db_binary_operator::equal, entities::LinkEntity::column<"id">().expression(devices))).and_where(devices.unary(ruvia::db_unary_operator::is_null, service::device::entities::DeviceEntity::column<"deleted_at">().expression(devices, kDeviceAlias)));
-        target.and_where(query.binary((entities::LinkEntity::column<"execution">() == "collector").expression(query), ruvia::db_binary_operator::or_value, query.exists(devices)));
+        ruvia::db_query devices;
+        devices.select(ruvia::db_expr(ruvia::db_expr::value(1))).from(service::device::entities::DeviceEntity::table_name(), kDeviceAlias).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::device::entities::DeviceEntity::column<"link_id">().with_alias(kDeviceAlias).to_expr(), ruvia::db_binary_operator::equal, entities::LinkEntity::column<"id">().to_expr())).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::device::entities::DeviceEntity::column<"deleted_at">().with_alias(kDeviceAlias).to_expr())).owned()));
+        target.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary((entities::LinkEntity::column<"execution">() == "collector").expression(query), ruvia::db_binary_operator::or_, ruvia::db_predicate::exists(devices))).owned()));
 
         if (keyword && !keyword->empty()) {
-            target.and_where(query.binary(displayName(query), ruvia::db_binary_operator::i_like, query.value("%" + *keyword + "%")));
+            target.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(displayName(query), ruvia::db_binary_operator::i_like, ruvia::db_expr::value("%" + *keyword + "%"))).owned()));
         }
         if (mode && !mode->empty()) {
-            target.and_where(query.binary(db::jsonText(query, entities::LinkEntity::column<"endpoint">().expression(query), "mode"), ruvia::db_binary_operator::equal, query.value(*mode)));
+            target.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(db::jsonText(query, entities::LinkEntity::column<"endpoint">().to_expr(), "mode"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(*mode))).owned()));
         }
         if (protocol && !protocol->empty()) {
-            target.and_where((entities::LinkEntity::column<"protocol">() == *protocol).expression(query));
+            target.and_where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"protocol">() == *protocol).expression(query)).owned()));
         }
         if (status && !status->empty()) {
-            target.and_where((entities::LinkEntity::column<"status">() == *status).expression(query));
+            target.and_where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"status">() == *status).expression(query)).owned()));
         }
     }
 
     template <typename Context>
     static ruvia::task<void> fillEndpoint(Context& c, LinkEndpointDto& endpoint, std::string_view id) {
-        ruvia::db_query query(c.pool());
-        const auto stored = entities::LinkEntity::column<"endpoint">().expression(query);
+        ruvia::db_query query;
+        const auto stored = entities::LinkEntity::column<"endpoint">().to_expr();
         auto queryBuilder = c.db().template repository<entities::LinkEntity>().query_builder();
-        queryBuilder.select({ { "value0", db::jsonText(query, stored, "transport") }, { "value1", db::jsonText(query, stored, "interface") }, { "value2", db::jsonText(query, stored, "baud_rate") }, { "value3", db::jsonText(query, stored, "data_bits") }, { "value4", db::jsonText(query, stored, "stop_bits") }, { "value5", db::jsonText(query, stored, "parity") }, { "value6", db::jsonText(query, stored, "rs485") } }).where((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"execution">() == "edge").expression(query)).limit(1);
+        queryBuilder.select({ { "value0", db::jsonText(query, stored, "transport") }, { "value1", db::jsonText(query, stored, "interface") }, { "value2", db::jsonText(query, stored, "baud_rate") }, { "value3", db::jsonText(query, stored, "data_bits") }, { "value4", db::jsonText(query, stored, "stop_bits") }, { "value5", db::jsonText(query, stored, "parity") }, { "value6", db::jsonText(query, stored, "rs485") } }).where(ruvia::db_predicate(ruvia::db_expr((entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"execution">() == "edge").expression(query)).owned())).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             co_return;
@@ -1110,20 +1094,18 @@ return result
     ruvia::task<void> fill(Context& c, LinkItemDto& item, const Row& row) {
         const auto id = std::string(row[0].value().value_or(std::string_view{}));
         const auto runtime = co_await loadRuntimeStatus(c, id);
-        ruvia::boxed_array<ruvia::string> clients(
-            ruvia::model_options{ .resource_ = c.arena() }
-        );
+        ruvia::boxed_array<ruvia::string> clients{};
         const auto clientText = runtime.text("clients");
         std::size_t start = 0;
         while (start < clientText.size()) {
             const auto end = clientText.find('\n', start);
-            clients.emplace_back(clientText.substr(start, end == std::string::npos ? std::string::npos : end - start), ruvia::model_options{ .resource_ = c.arena() });
+            clients.emplace_back(clientText.substr(start, end == std::string::npos ? std::string::npos : end - start));
             if (end == std::string::npos) {
                 break;
             }
             start = end + 1;
         }
-        RuntimeDto runtimeDto(ruvia::model_options{ .resource_ = c.arena() });
+        RuntimeDto runtimeDto{};
         runtimeDto.set<"state">(runtime.text("state", "stopped"));
         runtimeDto.set<"reason">(runtime.text("state_reason"));
         runtimeDto.set<"error">(runtime.text("error"));
@@ -1146,7 +1128,7 @@ return result
         item.set<"debugEnabled">(row[12].value().value_or("") == "t");
         item.set<"execution">(row[10].value().value_or("collector"));
         item.set<"edgeNodeId">(row[11].value().value_or(""));
-        LinkEndpointDto endpoint(ruvia::model_options{ .resource_ = c.arena() });
+        LinkEndpointDto endpoint{};
         endpoint.set<"mode">(row[3].value().value_or(std::string_view{}));
         endpoint.set<"ip">(row[4].value().value_or(std::string_view{}));
         endpoint.set<"port">(toInt(row[5].value().value_or(std::string_view{})));
@@ -1161,25 +1143,20 @@ return result
         static constexpr std::string_view kElements = "value";
         static constexpr std::string_view kTarget = "target";
         static constexpr std::string_view kPosition = "position";
-        ruvia::db_query query(c.pool());
-        const auto targets = query.coalesce(
-            { db::jsonValue(query, entities::LinkEntity::column<"endpoint">().expression(query), "targets"),
-              query.cast(query.value("[]"), ruvia::db_data_type::jsonb) }
-        );
-        const auto target = query.column(kTarget, kElements);
+        ruvia::db_query query;
+        const auto targets = ruvia::db_expr::coalesce({ db::jsonValue(query, entities::LinkEntity::column<"endpoint">().to_expr(), "targets"), ruvia::db_expr(ruvia::db_expr::value("[]")).cast(ruvia::db_data_type::jsonb) });
+        const auto target = ruvia::db_expr::column(kTarget, kElements);
         auto queryBuilder = c.db().template repository<entities::LinkEntity>().query_builder();
 
         const std::array<ruvia::db_source_column, 2> sourceColumns1{ { { .name_ = kTarget }, { .name_ = kPosition } } };
-        queryBuilder.select({ { "value0", db::jsonText(query, target, "id") }, { "value1", db::jsonText(query, target, "name") }, { "value2", db::jsonText(query, target, "ip") }, { "value3", db::jsonText(query, target, "port") }, { "value4", db::jsonText(query, target, "status") }, { "value5", db::jsonText(query, target, "mqtt") } }).join_function(ruvia::db_join_type::cross, query.call("jsonb_array_elements", { targets }), kElements, {}, { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 }).where(query.binary(entities::LinkEntity::column<"id">().expression(query), ruvia::db_binary_operator::equal, query.value(id))).order_by(query.column(kPosition, kElements));
+        queryBuilder.select({ { "value0", db::jsonText(query, target, "id") }, { "value1", db::jsonText(query, target, "name") }, { "value2", db::jsonText(query, target, "ip") }, { "value3", db::jsonText(query, target, "port") }, { "value4", db::jsonText(query, target, "status") }, { "value5", db::jsonText(query, target, "mqtt") } }).join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { targets }), kElements, {}, { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(entities::LinkEntity::column<"id">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(id))).owned())).order_by(ruvia::db_expr::column(kPosition, kElements));
         const auto rows = co_await queryBuilder.get_raw_many();
-        ruvia::boxed_array<LinkTargetDto> result(
-            ruvia::model_options{ .resource_ = c.arena() }
-        );
+        ruvia::boxed_array<LinkTargetDto> result{};
         for (const auto& row : rows) {
-            auto& target = result.emplace_back(ruvia::model_options{ .resource_ = c.arena() });
+            auto& target = result.emplace_back();
             const auto targetId = std::string(row[0].value().value_or(std::string_view{}));
             const auto prefix = "target:" + targetId + ':';
-            RuntimeDto targetRuntime(ruvia::model_options{ .resource_ = c.arena() });
+            RuntimeDto targetRuntime{};
             targetRuntime.set<"state">(runtime.text(prefix + "state", "stopped"))
                 .template set<"reason">(runtime.text(prefix + "reason"))
                 .template set<"error">(runtime.text(prefix + "error"));
@@ -1190,7 +1167,7 @@ return result
                 );
             }
             if (const auto json = row[5].value(); json && !json->empty()) {
-                auto mqtt = ruvia::from_json<MqttConnectionBody>(*json);
+                auto mqtt = std::move(ruvia::parse_json<MqttConnectionBody>(*json)).take_value();
                 {
                     target.set<"mqtt">(std::move(mqtt));
                 }
@@ -1373,42 +1350,23 @@ return result
 
     template <typename Context>
     ruvia::task<void> ensureAvailable(Context& c, const std::string& name, const std::string& mode, const std::string& ip, std::int64_t port, std::optional<std::string> excludedId) {
-        ruvia::db_query query(c.pool());
-        const auto endpoint = entities::LinkEntity::column<"endpoint">().expression(query);
+        ruvia::db_query query;
+        const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();
         const auto endpointPort = db::jsonText(query, endpoint, "port");
-        const auto endpointPortText = query.coalesce({ endpointPort, query.value("") });
-        const auto endpointPortIsInteger = query.binary(
-            endpointPortText,
-            ruvia::db_binary_operator::regex,
-            query.value("^[0-9]{1,5}$")
-        );
-        const auto safeEndpointPort = query.case_when(
-            { { endpointPortIsInteger, query.cast(endpointPort, ruvia::db_data_type::integer) } },
-            query.cast(query.value(std::int64_t{ 0 }), ruvia::db_data_type::integer)
-        );
-        const auto nameTaken = query.binary(entities::LinkEntity::column<"name">().expression(query), ruvia::db_binary_operator::equal, query.value(name));
+        const auto endpointPortText = ruvia::db_expr::coalesce({ endpointPort, ruvia::db_expr::value("") });
+        const auto endpointPortIsInteger = ruvia::db_expr::binary(endpointPortText, ruvia::db_binary_operator::regex, ruvia::db_expr::value("^[0-9]{1,5}$"));
+        const auto safeEndpointPort = ruvia::db_expr::case_when({ { endpointPortIsInteger, ruvia::db_expr(endpointPort).cast(ruvia::db_data_type::integer) } }, ruvia::db_expr(ruvia::db_expr::value(std::int64_t{ 0 })).cast(ruvia::db_data_type::integer));
+        const auto nameTaken = ruvia::db_expr::binary(entities::LinkEntity::column<"name">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(name));
         auto queryBuilder = c.db().template repository<entities::LinkEntity>().query_builder();
-        queryBuilder.select({ { "value0", db::integer(query, 1) } }).where(entities::LinkEntity::column<"deleted_at">().is_null().expression(query));
+        queryBuilder.select({ { "value0", db::integer(query, 1) } }).where(ruvia::db_predicate(ruvia::db_expr(entities::LinkEntity::column<"deleted_at">().is_null().expression(query)).owned()));
         if (mode == "TCP Server") {
-            const auto serverAddress = query.binary(
-                query.binary(entities::LinkEntity::column<"execution">().expression(query), ruvia::db_binary_operator::equal, query.value("collector")),
-                ruvia::db_binary_operator::and_value,
-                query.binary(
-                    query.binary(db::jsonText(query, endpoint, "mode"), ruvia::db_binary_operator::equal, query.value(mode)),
-                    ruvia::db_binary_operator::and_value,
-                    query.binary(
-                        query.binary(db::jsonText(query, endpoint, "ip"), ruvia::db_binary_operator::equal, query.value(ip)),
-                        ruvia::db_binary_operator::and_value,
-                        query.binary(safeEndpointPort, ruvia::db_binary_operator::equal, query.value(port))
-                    )
-                )
-            );
-            queryBuilder.and_where(query.binary(nameTaken, ruvia::db_binary_operator::or_value, serverAddress));
+            const auto serverAddress = ruvia::db_expr::binary(ruvia::db_expr::binary(entities::LinkEntity::column<"execution">().to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("collector")), ruvia::db_binary_operator::and_, ruvia::db_expr::binary(ruvia::db_expr::binary(db::jsonText(query, endpoint, "mode"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(mode)), ruvia::db_binary_operator::and_, ruvia::db_expr::binary(ruvia::db_expr::binary(db::jsonText(query, endpoint, "ip"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(ip)), ruvia::db_binary_operator::and_, ruvia::db_expr::binary(safeEndpointPort, ruvia::db_binary_operator::equal, ruvia::db_expr::value(port)))));
+            queryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(nameTaken, ruvia::db_binary_operator::or_, serverAddress)).owned()));
         } else {
-            queryBuilder.and_where(nameTaken);
+            queryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(nameTaken).owned()));
         }
         if (excludedId) {
-            queryBuilder.and_where(query.binary(entities::LinkEntity::column<"id">().expression(query), ruvia::db_binary_operator::not_equal, db::uuid(query, *excludedId)));
+            queryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(entities::LinkEntity::column<"id">().to_expr(), ruvia::db_binary_operator::not_equal, db::uuid(query, *excludedId))).owned()));
         }
         queryBuilder.limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
@@ -1424,9 +1382,9 @@ return result
         }
         static constexpr std::string_view kUserRoleAlias = "ur";
         static constexpr std::string_view kRoleAlias = "r";
-        ruvia::db_query query(c.pool());
+        ruvia::db_query query;
         auto queryBuilder = c.db().template repository<service::user::entities::UserRoleEntity>().query_builder(kUserRoleAlias);
-        queryBuilder.select({ { "value0", db::integer(query, 1) } }).template join<service::role::entities::RoleEntity>(ruvia::db_join_type::inner, kRoleAlias, query.binary(service::user::entities::UserRoleEntity::column<"role_id">().expression(query, kUserRoleAlias), ruvia::db_binary_operator::equal, service::role::entities::RoleEntity::column<"id">().expression(query, kRoleAlias))).where(query.binary(service::user::entities::UserRoleEntity::column<"user_id">().expression(query, kUserRoleAlias), ruvia::db_binary_operator::equal, query.value(c.userId))).and_where(query.binary(service::role::entities::RoleEntity::column<"code">().expression(query, kRoleAlias), ruvia::db_binary_operator::equal, query.value("superadmin"))).and_where(query.binary(service::role::entities::RoleEntity::column<"status">().expression(query, kRoleAlias), ruvia::db_binary_operator::equal, query.value("enabled"))).and_where(query.unary(ruvia::db_unary_operator::is_null, service::role::entities::RoleEntity::column<"deleted_at">().expression(query, kRoleAlias))).limit(1);
+        queryBuilder.select({ { "value0", db::integer(query, 1) } }).template join<service::role::entities::RoleEntity>(ruvia::db_join_type::inner, kRoleAlias, ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::user::entities::UserRoleEntity::column<"role_id">().with_alias(kUserRoleAlias).to_expr(), ruvia::db_binary_operator::equal, service::role::entities::RoleEntity::column<"id">().with_alias(kRoleAlias).to_expr())).owned())).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::user::entities::UserRoleEntity::column<"user_id">().with_alias(kUserRoleAlias).to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value(c.userId))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"code">().with_alias(kRoleAlias).to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("superadmin"))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"status">().with_alias(kRoleAlias).to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled"))).owned())).and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::role::entities::RoleEntity::column<"deleted_at">().with_alias(kRoleAlias).to_expr())).owned())).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(15007, "只能修改或删除自己创建的链路", 403);

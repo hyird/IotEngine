@@ -9,7 +9,7 @@
 #include <thread>
 #include <utility>
 
-#include <ruvia/core/worker_timer.h>
+#include <timeout_duration.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -100,7 +100,7 @@ PGconn* connect(const ruvia::db_config& config, std::stop_token stopToken) {
         return nullptr;
     }
     const auto timeout = config.connect_timeout_.value_or(std::chrono::seconds(5));
-    const auto deadline = ruvia::worker_timer_deadline_after(timeout.value());
+    const auto deadline = ruvia::deadline_after(timeout.value());
     for (;;) {
         const PostgresPollingStatusType status = PQconnectPoll(connection);
         if (status == PGRES_POLLING_OK) {

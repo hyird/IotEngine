@@ -1,12 +1,11 @@
 #pragma once
 
 #include <optional>
+#include <redis_executor.h>
 #include <string>
 #include <string_view>
+#include <task.h>
 #include <vector>
-
-#include <ruvia/core/task.h>
-#include <ruvia/web/redis/redis.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -36,7 +35,7 @@ return 1
 
 class RpcReceiptService final {
   public:
-    static ruvia::task<std::optional<RpcReplyRecord>> beginRequest(const ruvia::redis_handle& redis, const std::string& id) {
+    static ruvia::task<std::optional<RpcReplyRecord>> beginRequest(const ruvia::redis_executor& redis, const std::string& id) {
         const auto previous = co_await redis.get(service::message::rpc::Contract::reply(id));
         if (previous) {
             co_return RpcReplyRecord{ std::string(*previous) };
@@ -51,7 +50,7 @@ class RpcReceiptService final {
         co_return std::nullopt;
     }
 
-    static ruvia::task<void> saveAndAcknowledge(const ruvia::redis_handle& redis, const service::message::RedisChannelScope& scope, const std::string& id, std::string_view requestStream, std::string_view group, std::string_view messageId, const RpcReplyRecord& record) {
+    static ruvia::task<void> saveAndAcknowledge(const ruvia::redis_executor& redis, const service::message::RedisChannelScope& scope, const std::string& id, std::string_view requestStream, std::string_view group, std::string_view messageId, const RpcReplyRecord& record) {
         const auto replyKey = service::message::rpc::Contract::reply(id);
         const auto pending = service::message::consumer::deadlineKey(requestStream, group);
         const auto changed = service::message::consumer::deadlineChannel(scope, requestStream, group);

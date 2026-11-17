@@ -7,8 +7,8 @@
 #include <string>
 #include <string_view>
 
-#include <ruvia/web/context.h>
-#include <ruvia/web/web_worker.h>
+#include <context.h>
+#include <web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -85,7 +85,11 @@ class Service final {
         if (stop.stop_requested()) {
             service::common::fail(10004, "串口操作已取消", 503);
         }
-        const auto input = ruvia::from_json<service::message::serial_debug::Request>(payload, { .resource_ = ruvia::process_resource() });
+        const auto parsedInput = ruvia::parse_json<service::message::serial_debug::Request>(payload);
+        if (!parsedInput.has_value()) {
+            throw std::invalid_argument("invalid serial debug request");
+        }
+        const auto& input = parsedInput.value();
 
         const auto user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view()), node = std::string(input.get<"nodeId">().view());
         if (!service::common::isUuid(user) || !service::common::isUuid(connection) || !service::common::isUuid(node)) {
@@ -118,9 +122,9 @@ class Service final {
                 co_await deleteKeys(c, std::array<std::string_view, 2>{ BrowserBindingRecord::key(id), BrowserBindingRecord::sequenceKey(id) });
                 service::common::fail(17021, "串口打开指令未入队", 409);
             }
-            service::message::serial_debug::OpenReply reply(ruvia::model_options{ .resource_ = ruvia::process_resource() });
+            service::message::serial_debug::OpenReply reply;
             reply.set<"id">(id);
-            co_return service::message::rpc::encode(reply, ruvia::process_resource());
+            co_return service::message::rpc::encode(reply);
         }
         const auto bindingKey = BrowserBindingRecord::key(id);
         const auto stored = co_await c.redis().get(bindingKey);
@@ -143,10 +147,14 @@ class Service final {
                 service::common::fail(17019, "节点已断开或重新连接", 409);
             }
             const auto items = co_await c.redis().lrange(service::message::serial_debug::outputKey(node, id), 0, -1);
-            ruvia::boxed_array<service::message::serial_debug::Event> events(ruvia::model_options{ .resource_ = ruvia::process_resource() });
+            ruvia::boxed_array<service::message::serial_debug::Event> events;
             auto cursor = after->value_;
             for (const auto& item : items) {
-                auto event = ruvia::from_json<service::message::serial_debug::Event>(item, { .resource_ = ruvia::process_resource() });
+                auto parsedEvent = ruvia::parse_json<service::message::serial_debug::Event>(item);
+                if (!parsedEvent.has_value()) {
+                    throw std::runtime_error("invalid stored serial debug event");
+                }
+                auto event = std::move(parsedEvent).take_value();
                 if (event.get<"sequence">().value_ <= cursor) {
                     continue;
                 }
@@ -157,9 +165,9 @@ class Service final {
                 events.emplace_back(std::move(event));
                 cursor = sequence;
             }
-            service::message::serial_debug::EventsReply reply(ruvia::model_options{ .resource_ = ruvia::process_resource() });
+            service::message::serial_debug::EventsReply reply;
             reply.set<"events">(std::move(events)).set<"cursor">(cursor);
-            co_return service::message::rpc::encode(reply, ruvia::process_resource());
+            co_return service::message::rpc::encode(reply);
         }
         const auto sequenceKey = BrowserBindingRecord::sequenceKey(id);
         if (operation == "serial-close") {

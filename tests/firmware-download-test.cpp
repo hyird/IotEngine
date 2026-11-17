@@ -1,5 +1,7 @@
+#include <app.h>
 #include <asio.hpp>
 #include <chrono>
+#include <controller.h>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -10,9 +12,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-
-#include <ruvia/web/app.h>
-#include <ruvia/web/controller.h>
 
 namespace {
 
@@ -33,8 +32,8 @@ class FirmwareDownloadRoutes final {
     ruvia::task<ruvia::http_response> download(ruvia::context& c) {
         // The response must keep its file after this local path is destroyed.
         const auto path = c.worker_state<std::filesystem::path>();
-        c.draft().header("Content-Disposition", "attachment; filename=firmware.bin");
-        co_return co_await c.file({ .path_ = path, .content_type_ = "application/octet-stream" });
+        const ruvia::http_header_view headers[]{ { "Content-Disposition", "attachment; filename=firmware.bin" } };
+        co_return co_await c.file({ .path_ = path, .content_type_ = "application/octet-stream" }, { .headers_ = headers });
     }
 };
 
@@ -92,7 +91,7 @@ void serveAndVerify(const std::filesystem::path& path, const std::string& conten
     // Linux file reads use the same asynchronous I/O pool as the application.
     app.blocking_pool({ .thread_count_ = 1 })
         .listen({ .address_ = "127.0.0.1", .http_ = port })
-        .server({ .worker_count_ = 1 })
+        .workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .use_worker_state<std::filesystem::path>([path] {
             return path;
         })
@@ -116,11 +115,11 @@ void serveAndVerify(const std::filesystem::path& path, const std::string& conten
         started.get();
         verifyDownloads(port, content);
     } catch (...) {
-        app.stop();
+        app.request_stop();
         serving.join();
         throw;
     }
-    app.stop();
+    app.request_stop();
     serving.join();
     if (serverError) {
         std::rethrow_exception(serverError);

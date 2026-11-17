@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/web/web_worker.h>
+#include <web_worker.h>
 
 #include "service/features/observability/observability.service.h"
 
@@ -36,7 +36,7 @@ class ComponentLifecycle final {
 
     template <typename Runtime>
     void addRuntime(std::string name, std::shared_ptr<Runtime> runtime,
-                    ruvia::web_worker_handle worker) {
+                    ruvia::web_worker_ref worker) {
         add(Component{
             .name = std::move(name),
             .start = [runtime, worker] { runtime->start(worker); },

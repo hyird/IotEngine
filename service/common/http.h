@@ -1,15 +1,14 @@
 #pragma once
 
 #include <algorithm>
+#include <context.h>
 #include <cstdint>
+#include <http_error.h>
+#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include <ruvia/web/context.h>
-#include <ruvia/web/error.h>
-#include <ruvia/web/model.h>
 
 #include "service/common/uuid.h"
 #include "service/utils/number.h"
@@ -50,7 +49,7 @@ inline Page page(const ruvia::context_request& request) {
 [[noreturn]] inline void fail(std::int64_t code, std::string message, std::uint16_t status) {
     const auto codeText = std::to_string(code);
     throw ruvia::http_error(ruvia::http_error_info_options{
-        .status_ = ruvia::http_status_code::from_value(status),
+        .status_ = ruvia::http_status_code::try_from_value(status).value_or(ruvia::http_status::internal_server_error),
         .code_ = codeText,
         .message_ = message,
     });
@@ -80,22 +79,22 @@ inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
 }
 
 template <typename Response, typename Context, typename Data>
-Response ok(Context& c, Data&& data) {
-    Response response(ruvia::model_options{ .resource_ = c.arena() });
+Response ok(Context&, Data&& data) {
+    Response response;
     response.template set<"code">(0)
         .template set<"message">("ok")
         .template set<"data">(std::forward<Data>(data));
     return response;
 }
 
-inline OperationResponse operation(ruvia::context& c, std::string_view message) {
-    OperationResponse response(ruvia::model_options{ .resource_ = c.arena() });
+inline OperationResponse operation(ruvia::context&, std::string_view message) {
+    OperationResponse response;
     response.set<"code">(0).set<"message">(message);
     return response;
 }
 
-inline ErrorResponse error(ruvia::context& c, std::int64_t code, std::string_view message) {
-    ErrorResponse response(ruvia::model_options{ .resource_ = c.arena() });
+inline ErrorResponse error(ruvia::context&, std::int64_t code, std::string_view message) {
+    ErrorResponse response;
     response.set<"code">(code).set<"message">(message);
     return response;
 }
@@ -113,7 +112,7 @@ inline std::string clientIp(const ruvia::context& context) {
             return resolved;
         }
     }
-    return std::string(context.conn().remote().address());
+    return context.conn().remote().address().to_string();
 }
 
 } // namespace service::common

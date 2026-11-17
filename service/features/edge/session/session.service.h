@@ -12,9 +12,8 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/core/task.h>
-#include <ruvia/web/redis/redis_handle.h>
-#include <ruvia/web/redis/redis_types.h>
+#include <task.h>
+#include <redis_executor.h>
 
 #include "service/common/uuid.h"
 #include "service/features/edge/session/session.entity.h"

@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <string>
 
-#include <ruvia/web/dotenv.h>
+#include <env.h>
 
 #include "service/features/packet_log/packet_log.types.h"
 

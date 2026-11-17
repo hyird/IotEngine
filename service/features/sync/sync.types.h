@@ -13,7 +13,7 @@
 #include <system_error>
 #include <utility>
 
-#include <ruvia/web/model.h>
+#include <model.h>
 
 #include "service/features/collector/collector.protocol.h"
 #include "service/utils/crypto.h"
@@ -100,7 +100,11 @@ inline SourceValue sourceValueFromText(std::string_view text) {
 
 // 从规范化遥测的 {"values":{点位 ID:{"value":...}}} 中取源点位值；缺失、null 或非标量值不是有效样本。
 inline std::optional<SourceValue> sourceValue(std::string_view valuesJson, std::string_view pointId) {
-    const auto root = ruvia::json_value::parse(valuesJson);
+    const auto parsedRoot = ruvia::json_value::parse(valuesJson);
+    if (!parsedRoot.has_value()) {
+        throw std::invalid_argument("invalid telemetry values");
+    }
+    const auto& root = parsedRoot.value();
     const auto values = root.get<ruvia::json_value>("values").value();
     if (!values || !values->is_object()) {
         return std::nullopt;

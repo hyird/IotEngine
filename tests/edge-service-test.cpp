@@ -187,7 +187,7 @@ int main() {
         {
             constexpr std::string_view nodeId = "00000000-0000-4000-8000-0000000000aa";
             const auto statement = test::compileDatabaseStatement([nodeId](auto& database) {
-                return service::edge_node::EdgeService::pendingEnrollmentRemoval(database, std::pmr::new_delete_resource(), nodeId);
+                return service::edge_node::EdgeService::pendingEnrollmentRemoval(database, nodeId);
             });
             const auto& sql = statement.sql;
             const auto where = sql.find("WHERE");
