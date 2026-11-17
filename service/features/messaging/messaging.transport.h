@@ -97,7 +97,7 @@ ruvia::task<std::string> publishAndWake(
     std::size_t maxLength,
     std::string_view instance
 ) {
-    return addAndWake(redis, scope, stream, fields, workerIndex, task, maxLength == 0 ? 10000 : maxLength, instance);
+    co_return co_await addAndWake(redis, scope, stream, fields, workerIndex, task, maxLength == 0 ? 10000 : maxLength, instance);
 }
 
 template <typename Redis>

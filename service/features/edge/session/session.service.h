@@ -150,17 +150,17 @@ ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChanne
 
 template <typename Redis>
 ruvia::task<bool> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
-    return mutate(redis, scope, kClaimScript, nodeId, epoch, workerIndex, instance);
+    co_return co_await mutate(redis, scope, kClaimScript, nodeId, epoch, workerIndex, instance);
 }
 
 template <typename Redis>
 ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
-    return mutate(redis, scope, kRefreshScript, nodeId, epoch, workerIndex, instance);
+    co_return co_await mutate(redis, scope, kRefreshScript, nodeId, epoch, workerIndex, instance);
 }
 
 template <typename Redis>
 ruvia::task<bool> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
-    return mutate(redis, scope, kReleaseScript, nodeId, epoch, workerIndex, instance);
+    co_return co_await mutate(redis, scope, kReleaseScript, nodeId, epoch, workerIndex, instance);
 }
 } // namespace service::edge::session_state
 

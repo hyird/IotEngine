@@ -193,7 +193,7 @@ class CollectorWorker final {
     [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisBlocking_; }
 
     [[nodiscard]] ruvia::task<void> shutdownRedis() {
-        return redisClient_->shutdown();
+        co_await redisClient_->shutdown();
     }
 
   private:

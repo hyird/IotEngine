@@ -238,7 +238,7 @@ readGroupManyImpl(const Redis& redis, std::span<const std::string> streams, std:
 template <typename Redis>
 ruvia::task<std::vector<StreamBatch>>
 readGroupMany(const Redis& redis, std::span<const std::string> streams, std::string_view group, std::string_view consumer, std::string_view id, std::size_t count = 100) {
-    return readGroupManyImpl(redis, streams, group, consumer, id, std::nullopt, count);
+    co_return co_await readGroupManyImpl(redis, streams, group, consumer, id, std::nullopt, count);
 }
 
 template <typename Redis>

@@ -28,7 +28,7 @@ class OutboxService final {
 
     template <typename Database>
     static ruvia::task<void> enqueueQueryChange(Database& database, std::string_view topic, std::string_view eventId) {
-        return enqueueQueryChange(database, topic, std::string_view{}, eventId);
+        co_await enqueueQueryChange(database, topic, std::string_view{}, eventId);
     }
 
     template <typename Database>

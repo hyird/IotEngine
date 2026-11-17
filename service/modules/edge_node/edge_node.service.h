@@ -501,7 +501,8 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<IoStateDto> ioState(Context& c, std::string_view nodeId) {
-        return loadIoState(c, c.db(), nodeId);
+        auto database = c.db();
+        co_return co_await loadIoState(c, database, nodeId);
     }
 
     template <typename Context>
@@ -1368,7 +1369,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> validateFirmwareTarget(Context& c, std::string_view nodeId) {
-        return requireNodeCapability(c, nodeId, "firmwareUpdate", "远程刷写");
+        co_await requireNodeCapability(c, nodeId, "firmwareUpdate", "远程刷写");
     }
 
     template <typename Context, typename Transaction>
@@ -1832,7 +1833,7 @@ class EdgeService {
         service::message::serial_debug::Request request{};
         request.template set<"nodeId">(nodeId).template set<"userId">(c.userId).template set<"connectionId">(connectionId).template set<"sessionId">(sessionId);
         fill(request);
-        return service::utils::callRpc(c, "edge-serial", operation, service::message::rpc::encode(request));
+        co_return co_await service::utils::callRpc(c, "edge-serial", operation, service::message::rpc::encode(request));
     }
 
     template <typename Context, typename Fill = void (*)(service::message::terminal::Request&)>
@@ -1841,7 +1842,7 @@ class EdgeService {
         service::message::terminal::Request request{};
         request.template set<"nodeId">(nodeId).template set<"sessionId">(sessionId).template set<"connectionId">(connectionId).template set<"userId">(c.userId);
         fill(request);
-        return service::utils::callRpc(c, "edge-terminal", operation, service::message::rpc::encode(request));
+        co_return co_await service::utils::callRpc(c, "edge-terminal", operation, service::message::rpc::encode(request));
     }
 
     template <typename Context>
@@ -2365,7 +2366,7 @@ class EdgeService {
     }
 
     template <typename Context, typename Database>
-    static ruvia::task<IoStateDto> loadIoState(Context& c, Database&& database, std::string_view nodeId, std::string* validatedSession = nullptr) {
+    static ruvia::task<IoStateDto> loadIoState(Context& c, Database& database, std::string_view nodeId, std::string* validatedSession = nullptr) {
         using Node = entities::EdgeNodeEntity;
         using Binding = service::device::entities::ExternalIoBindingEntity;
         using Device = service::device::entities::DeviceEntity;

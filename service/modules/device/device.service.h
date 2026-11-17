@@ -77,9 +77,9 @@ class DeviceAccessService {
             return resolveActor(c, userId);
         };
         if constexpr (requires { c.template authorization<DeviceActor>(std::string{}, load); }) {
-            return c.template authorization<DeviceActor>("device-actor:" + std::string(userId), std::move(load));
+            co_return co_await c.template authorization<DeviceActor>("device-actor:" + std::string(userId), std::move(load));
         } else {
-            return resolveActor(c, userId);
+            co_return co_await resolveActor(c, userId);
         }
     }
 
@@ -331,7 +331,7 @@ class DeviceService {
     // 续期设备调试空闲租约（调试事件流心跳）。
     template <typename Redis>
     static ruvia::task<void> touchDebug(const Redis& redis, std::string_view id) {
-        return service::link::DebugIdle::touch(redis, debugIdleKeys(id));
+        co_await service::link::DebugIdle::touch(redis, debugIdleKeys(id));
     }
 
     // `onlyIds` re-reads just those devices through the same scoped query (live

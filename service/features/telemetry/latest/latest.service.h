@@ -37,7 +37,7 @@ inline constexpr std::string_view kOnlineDeadlinesBase =
 // Publishes realtime changes of the given devices; empty ids mean every device.
 template <typename Redis>
 ruvia::task<void> publishRealtimeChange(const Redis& redis, const service::message::RedisChannelScope& scope, std::span<const std::string> ids = {}) {
-    return service::live::publish(redis, scope, service::message::live::topic::kDeviceRealtime, ids);
+    co_await service::live::publish(redis, scope, service::message::live::topic::kDeviceRealtime, ids);
 }
 
 inline std::string onlineDeadlinesKey() {
@@ -169,7 +169,7 @@ ruvia::task<void> eraseDevice(const Redis& redis, const service::message::RedisC
 
 template <typename Redis>
 ruvia::task<void> signalFreshness(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view instance) {
-    return service::messaging::stream::wakeWorker(
+    co_await service::messaging::stream::wakeWorker(
         redis,
         scope,
         std::nullopt,
@@ -422,7 +422,7 @@ ruvia::task<void> expireStaleForKey(const Redis& redis, const service::message::
 
 template <typename Redis>
 ruvia::task<void> expireStale(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    return expireStaleForKey(redis, scope, kOnlineDeadlinesBase);
+    co_await expireStaleForKey(redis, scope, kOnlineDeadlinesBase);
 }
 
 template <typename Redis>
@@ -911,7 +911,7 @@ inline ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context) {
 
 inline ruvia::task<void> hydrate(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    return service::utils::initializeOnce(
+    co_await service::utils::initializeOnce(
         context,
         service::message::lock::kLatestHydration,
         service::message::telemetry::startupHydrationKey(identity.instanceId),

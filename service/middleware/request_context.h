@@ -81,9 +81,9 @@ class RequestContext {
     template <typename Value, typename Load>
     ruvia::task<Value> authorization(std::string key, Load load) {
         if (authorizations_ == nullptr) {
-            return load();
+            co_return co_await load();
         }
-        return authorizations_->get<Value>(std::move(key), std::move(load));
+        co_return co_await authorizations_->get<Value>(std::move(key), std::move(load));
     }
 
     std::string userId;

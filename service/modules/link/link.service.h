@@ -506,7 +506,7 @@ return result
                 debugKeys(id),
                 std::string(id),
                 [](ruvia::web_worker_context& ctx, std::string_view linkId) -> ruvia::task<void> {
-                    return LinkService::instance().disableExpiredDebug(ctx, linkId);
+                    co_await LinkService::instance().disableExpiredDebug(ctx, linkId);
                 }
             );
         }

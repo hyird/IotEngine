@@ -541,7 +541,7 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
 
 template <typename CheckToken>
 ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken) {
-    return serveLive(context, std::move(userId), std::move(channels), std::move(checkToken), [] {
+    co_await serveLive(context, std::move(userId), std::move(channels), std::move(checkToken), [] {
     });
 }
 

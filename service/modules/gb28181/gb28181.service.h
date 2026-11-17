@@ -58,7 +58,7 @@ class Gb28181Service final {
     ruvia::task<void> queryCatalog(Context& c, std::string_view deviceId) const {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
-        return callVoid(c, "catalog", service::message::rpc::encode(payload));
+        co_await callVoid(c, "catalog", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
@@ -66,7 +66,7 @@ class Gb28181Service final {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"name">(name);
-        return callVoid(c, "rename_device", service::message::rpc::encode(payload));
+        co_await callVoid(c, "rename_device", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
@@ -75,7 +75,7 @@ class Gb28181Service final {
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
         payload.template set<"name">(name);
-        return callVoid(c, "rename_channel", service::message::rpc::encode(payload));
+        co_await callVoid(c, "rename_channel", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
@@ -85,7 +85,7 @@ class Gb28181Service final {
         payload.template set<"channelId">(channelId);
         payload.template set<"action">(action);
         payload.template set<"speed">(speed);
-        return callVoid(c, "ptz", service::message::rpc::encode(payload));
+        co_await callVoid(c, "ptz", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
@@ -96,7 +96,7 @@ class Gb28181Service final {
         payload.template set<"pan">(pan);
         payload.template set<"tilt">(tilt);
         payload.template set<"zoom">(zoom);
-        return callVoid(c, "ptz.position", service::message::rpc::encode(payload));
+        co_await callVoid(c, "ptz.position", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
@@ -122,7 +122,7 @@ class Gb28181Service final {
     ruvia::task<void> renewPreview(Context& c, std::string_view sessionId) const {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"sessionId">(sessionId);
-        return callVoid(c, "preview.heartbeat", service::message::rpc::encode(payload));
+        co_await callVoid(c, "preview.heartbeat", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
@@ -139,20 +139,20 @@ class Gb28181Service final {
     ruvia::task<void> startRecording(Context& c, std::string_view streamId) const {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
-        return callVoid(c, "recording.start", service::message::rpc::encode(payload));
+        co_await callVoid(c, "recording.start", service::message::rpc::encode(payload));
     }
 
     template <typename Context>
     ruvia::task<void> stopRecording(Context& c, std::string_view streamId) const {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
-        return callVoid(c, "recording.stop", service::message::rpc::encode(payload));
+        co_await callVoid(c, "recording.stop", service::message::rpc::encode(payload));
     }
 
   private:
     template <typename Context>
     static ruvia::task<std::string> call(Context& c, std::string_view operation, std::string payload) {
-        return service::utils::callRpc(c, "gb28181", operation, std::move(payload));
+        co_return co_await service::utils::callRpc(c, "gb28181", operation, std::move(payload));
     }
 
     template <typename Context>

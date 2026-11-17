@@ -274,7 +274,7 @@ class VpnRuntimeService final {
 
     template <typename Transaction>
     static ruvia::task<void> lockAddressAllocation(Transaction& transaction) {
-        return transaction.advisory_lock(service::message::lock::kVpnAddressAllocation);
+        co_await transaction.advisory_lock(service::message::lock::kVpnAddressAllocation);
     }
 
     struct Peer final {
@@ -841,7 +841,7 @@ class VpnHubService final {
     }
 
     ruvia::task<void> initialize(ruvia::web_worker_context& context) {
-        return updateSchedule(context, "initialize");
+        co_await updateSchedule(context, "initialize");
     }
 
     ruvia::task<std::optional<std::chrono::milliseconds>> nextDeadline(ruvia::web_worker_context& context) {

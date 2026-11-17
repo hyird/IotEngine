@@ -943,14 +943,14 @@ return 1
 
     template <typename Context>
     static ruvia::task<void> queueEdgeConfig(Context& c, std::string_view peerId) {
-        return controlVoid(c, service::message::vpn::kQueueEdgeConfigOperation, service::message::rpc::encodeLinePair(peerId, c.userId));
+        co_await controlVoid(c, service::message::vpn::kQueueEdgeConfigOperation, service::message::rpc::encodeLinePair(peerId, c.userId));
     }
 
     template <typename Context>
     static ruvia::task<void> syncEdgeRoutes(Context& c, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId) {
         service::message::vpn::EdgeRouteSync request;
         request.set<"peerId">(peerId).set<"networkId">(networkId).set<"edgeNodeId">(edgeNodeId).set<"actorId">(std::string_view(c.userId));
-        return controlVoid(c, service::message::vpn::kSyncEdgeRoutesOperation, service::message::rpc::encode(request));
+        co_await controlVoid(c, service::message::vpn::kSyncEdgeRoutesOperation, service::message::rpc::encode(request));
     }
 
     template <typename Context>
@@ -977,7 +977,7 @@ return 1
 
     template <typename Context>
     static ruvia::task<std::string> control(Context& c, std::string_view operation, std::string payload) {
-        return service::utils::callRpc(c, service::message::vpn::kRpcComponent, operation, std::move(payload));
+        co_return co_await service::utils::callRpc(c, service::message::vpn::kRpcComponent, operation, std::move(payload));
     }
 
     template <typename Context>
@@ -987,7 +987,7 @@ return 1
 
     template <typename Context>
     static ruvia::task<void> reconcileHub(Context& c) {
-        return controlVoid(c, service::message::vpn::kReconcileOperation, std::string{});
+        co_await controlVoid(c, service::message::vpn::kReconcileOperation, std::string{});
     }
 };
 

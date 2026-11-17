@@ -149,22 +149,22 @@ class ProjectorStreams final {
 
     template <typename Redis>
     static ruvia::task<bool> claimLease(const Redis& redis, std::string_view key, std::string_view token) {
-        return leaseScript(redis, kClaimLeaseScript, key, token, true, "claim edge projector lease");
+        co_return co_await leaseScript(redis, kClaimLeaseScript, key, token, true, "claim edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> renewLease(const Redis& redis, std::string_view key, std::string_view token) {
-        return leaseScript(redis, kRenewLeaseScript, key, token, true, "renew edge projector lease");
+        co_return co_await leaseScript(redis, kRenewLeaseScript, key, token, true, "renew edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> leaseOwned(const Redis& redis, std::string_view key, std::string_view token) {
-        return leaseScript(redis, kLeaseOwnedScript, key, token, false, "check edge projector lease");
+        co_return co_await leaseScript(redis, kLeaseOwnedScript, key, token, false, "check edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> releaseLease(const Redis& redis, std::string_view key, std::string_view token) {
-        return leaseScript(redis, kReleaseLeaseScript, key, token, false, "release edge projector lease");
+        co_return co_await leaseScript(redis, kReleaseLeaseScript, key, token, false, "release edge projector lease");
     }
 
     template <typename Redis>

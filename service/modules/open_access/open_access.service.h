@@ -616,7 +616,7 @@ class AccessService final {
         if (!session.allowsDevice(deviceId)) {
             service::common::fail(19011, "AccessKey 无权访问该设备", 403);
         }
-        return realtimeData(c, deviceId);
+        co_return co_await realtimeData(c, deviceId);
     }
 
     ruvia::task<std::string> publicHistory(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
