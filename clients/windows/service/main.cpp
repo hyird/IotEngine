@@ -2,6 +2,8 @@
 #include <thread>
 
 #include "../common/ipc.h"
+#include "../common/files.h"
+#include "../common/text.h"
 #include "../common/product.h"
 #include "../common/win32.h"
 #include "vpn_connection_service.h"
@@ -34,6 +36,9 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
     try {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         VpnConnectionService vpnService(std::make_shared<DpapiClientStateStore>(), std::make_shared<WinHttpPlatformVpnApi>(), createWindowsWireGuardTunnel());
+        const auto ownerData = readFile(productDataDirectory() / L"owner.sid", 512);
+        std::string owner(ownerData.begin(), ownerData.end());
+        while (!owner.empty() && (owner.back() == '\r' || owner.back() == '\n' || owner.back() == ' ')) owner.pop_back();
         std::jthread sync([&] {
             try { vpnService.run(stopSource.get_token());
             } catch (const std::exception& error) {
@@ -47,7 +52,7 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
             }
         });
         report(SERVICE_RUNNING);
-        try { runPipeServer(stopSource.get_token(), [&](const Json& request) { return vpnService.executeCommand(request, stopSource.get_token()); });
+        try { runPipeServer({AgentService, PipeName}, utf16(owner), stopSource.get_token(), [&](const Json& request) { return vpnService.executeCommand(request, stopSource.get_token()); });
         } catch (const std::exception& error) {
             writeVpnLog("service exception", error.what());
             serviceError = ERROR_SERVICE_SPECIFIC_ERROR;

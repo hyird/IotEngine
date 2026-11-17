@@ -275,20 +275,55 @@ try {
     await request('PUT', `/v1/device/groups/${group}`, {name:`${tag}_updated`});
     assert.equal((await db`SELECT name FROM device_group WHERE id=${group}`)[0].name, `${tag}_updated`);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
-    await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:device:query","iot:device:edit","iot:device:delete","iot:device:share","iot:device-group:query","iot:device-group:share"]'::jsonb)`;
+    await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:device:query","iot:device:command","iot:device:edit","iot:device:delete","iot:device:share","iot:device-group:query","iot:device-group:share"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await request('GET', `/v1/device/${device}`, undefined, 18001, user);
     await request('GET', historyPath, undefined, 18001, user);
+    const modbusApi = '/v1/modbus-server';
+    const modbusPoints = `${modbusApi}/devices/${device}/points`;
+    const modbusCommand = `${modbusApi}/devices/${device}/commands`;
+    const modbusEvents = `${modbusApi}/events?deviceIds=${device}`;
+    const modbusCommandEvents = `${modbusApi}/commands/events?commandIds=${commandIds[0]}`;
+    const modbusPointId = crypto.randomUUID();
+    const write = { idempotency_key: crypto.randomUUID(), elements: [{ elementId: modbusPointId, value: '21' }] };
+    await db`UPDATE device SET status='enabled' WHERE id=${device}`;
+    await request('GET', `${modbusApi}/devices`, undefined, 11004, null);
+    await request('GET', modbusPoints, undefined, 11004, null);
+    await request('GET', modbusEvents, undefined, 11004, null);
+    await request('POST', modbusCommand, write, 11004, null);
+    await request('GET', modbusCommandEvents, undefined, 11004, null);
+    assert(!(await request('GET', `${modbusApi}/devices`, undefined, 0, user)).some((row: Row) => row.id === device));
+    await request('GET', modbusPoints, undefined, 18001, user);
+    await request('POST', modbusCommand, write, 18001, user);
+    await request('GET', `${modbusEvents},${device}`, undefined, 10002, user);
+    const modbus = await subscribe(modbusEvents, user);
+    const modbusView: View = new Map([['realtime', await snapshot(modbus, 'realtime')]]);
+    assert.deepEqual(rowsOf(modbusView, 'realtime'), []);
     assert((await request('GET', `/v1/device/${device}/share-targets`)).some((row: {subject_id:string}) => row.subject_id === user));
     await request('PUT', `/v1/device/${device}/shares`, {shares:[{subject_type:'user',subject_id:user,access_level:'view'}]});
     assert.equal((await request('GET', `/v1/device/${device}/shares`)).length, 1);
     assert.equal((await request('GET', historyPath, undefined, 0, user)).total, 3, 'a view share grants unpaged history');
     const shared = await subscribe('/v1/device/events', user);
     assert((await snapshot(shared, 'devices')).list.some((row: {id:string}) => row.id === device));
+    await redis.send('HSET', [
+        `iot:v2:device:${device}:latest`,
+        '_element_ids', JSON.stringify({[modbusPointId]: true}),
+        modbusPointId, JSON.stringify({id:modbusPointId,name:'Modbus setpoint',unit:'V',visible:true,quality:'missing',dataType:'UINT16'}),
+    ]);
+    assert((await request('GET', `${modbusApi}/devices`, undefined, 0, user)).some((row: Row) => row.id === device));
+    const accessiblePoints = await request('GET', modbusPoints, undefined, 0, user);
+    assert.deepEqual(accessiblePoints, [{id:modbusPointId,name:'Modbus setpoint',unit:'V',operations:[]}]);
+    await until(modbus, modbusView, () => rowsOf(modbusView, 'realtime').some(row => row.id === device));
+    assert.deepEqual(rowsOf(modbusView, 'realtime').map(row => row.id), [device]);
+    await request('POST', modbusCommand, write, 18005, user);
     await request('PUT', `/v1/device/${device}`, {name:'forbidden'}, 18005, user);
     await request('PUT', `/v1/device/${device}`, {parameters:{address:'forbidden'}}, 18005, user);
     await request('DELETE', `/v1/device/${device}`, undefined, 18005, user);
     await request('PUT', `/v1/device/${device}/shares`, {shares:[]});
+    await until(modbus, modbusView, () => rowsOf(modbusView, 'realtime').length === 0);
+    await request('GET', modbusPoints, undefined, 18001, user);
+    await request('POST', modbusCommand, write, 18001, user);
+    assert.equal((await db`SELECT count(*)::int AS count FROM command_request WHERE idempotency_key=${write.idempotency_key}`)[0].count, 0);
     await request('GET', historyPath, undefined, 18001, user);
     assert(!(await snapshot(shared, 'devices')).list.some((row: {id:string}) => row.id === device));
     await request('PUT', `/v1/device/groups/${group}/shares`, {shares:[{subject_type:'user',subject_id:user,access_level:'view'}]});
@@ -297,6 +332,7 @@ try {
     await request('PUT', `/v1/device/groups/${group}/shares`, {shares:[]});
     // Each channel enforces its own permission without terminating authorized channels.
     await db`UPDATE sys_role SET permissions='["iot:device:query"]'::jsonb WHERE id=${role}`;
+    await request('GET', modbusCommandEvents, undefined, 11007, user);
     console.log('device integration: channel permission isolation');
     const partial = await subscribe(`/v1/device/events?debugDeviceId=${device}&commandIds=${commandIds[0]}`, user);
     const initialChannels = new Map<string, any>();
@@ -311,6 +347,12 @@ try {
     assert.equal(initialChannels.get('commands').code, 11007);
     await db`UPDATE sys_role SET permissions='["iot:device-group:query"]'::jsonb WHERE id=${role}`;
     await request('GET', historyPath, undefined, 11007, user);
+    await request('GET', `${modbusApi}/devices`, undefined, 11007, user);
+    let revokedModbus = await modbus.next();
+    while (JSON.parse(revokedModbus.data).code === 0) revokedModbus = await modbus.next();
+    assert.equal(revokedModbus.event, 'realtime');
+    assert.equal(JSON.parse(revokedModbus.data).code, 11007);
+    await modbus.close();
     console.log('device integration: permission replacement');
     const revokedChannels = new Map<string, any>();
     while (revokedChannels.size < 3) {
@@ -355,7 +397,7 @@ try {
     await redis.send('DEL', [`iot:debug:v4:device:${device}`, `iot:debug:v4:acquisition:${acquisition}`, `iot:debug:v4:acquisition:${acquisition}:packets`, `iot:debug:v4:packet:${packet}`]);
     for (const stream of streams) await stream.close();
 
-    if (device) await redis.send('DEL', [`iot:v2:runtime:device:${device}`]);
+    if (device) await redis.send('DEL', [`iot:v2:runtime:device:${device}`, `iot:v2:device:${device}:latest`]);
     if (device) { await db`DELETE FROM device_data WHERE device_id=${device}`; await db`DELETE FROM device_access_grant WHERE device_id=${device}`; await db`DELETE FROM device WHERE id=${device}`; }
     if (group) { await db`DELETE FROM device_group_access_grant WHERE group_id=${group}`; await db`DELETE FROM device_group WHERE id=${group}`; }
     if (link) await db`DELETE FROM link WHERE id=${link}`;

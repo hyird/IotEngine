@@ -80,8 +80,8 @@ try {
         return points.every((point,index)=>point.sort===index);
     },'mixed native/derived pointOrder did not refresh metadata or append unlisted native points');
     const slConfig={storagePolicy:'report',responseMode:'M3',funcs:[{id:slFunc,funcCode:'32',dir:'UP',name:'rainfall',elements:[
-        {id:slFirst,name:'first',guideHex:'2610',encode:'BCD',length:2,digits:0},
-        {id:slSecond,name:'second',guideHex:'3910',encode:'BCD',length:2,digits:0},
+        {id:slFirst,name:'first',position:'2610',encode:'BCD',length:2,digits:0},
+        {id:slSecond,name:'second',position:'3910',encode:'BCD',length:2,digits:0},
     ]}],derivedPoints:[{id:slDerived,name:'derived rain',kind:'expression',valueType:'number',expression:'x * 2',inputs:[{alias:'x',pointId:slFirst}],unit:'mm',unitMode:'fixed',maxAgeSeconds:30,visible:true}]};
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${slModel},${slModel},'SL651',${slConfig}::jsonb,${admin})`;
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${slLink},${slLink},'SL651',${endpoint}::jsonb,'disabled','collector',${admin})`;

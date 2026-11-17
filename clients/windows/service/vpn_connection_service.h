@@ -38,7 +38,7 @@ private:
     Json disconnectLocked(std::stop_token stop);
     Json logoutLocked(std::stop_token stop);
     void acceptConfig(const Json& config, std::stop_token stop);
-    void apiFailure(const PlatformVpnApiError& error);
+    void apiFailure(const PlatformHttpError& error);
     void setStatus(std::string name, std::string error = {}, bool synced = false);
     Json success() const;
     std::shared_ptr<IClientStateStore> store_;

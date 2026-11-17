@@ -146,8 +146,8 @@ void testTimingFields() {
 
 // ---- SL651 ----
 void testSl651() {
-    const std::string guide = R"({"guideHex":"2019","encode":"BCD","length":3,"digits":1})";
-    const std::string offset = R"({"positionMode":"OFFSET","encode":"BCD","digits":0,"length":1,"byteOffset":0})";
+    const std::string guide = R"({"position":"2019","encode":"BCD","length":3,"digits":1})";
+    const std::string offset = R"({"positionMode":"OFFSET","encode":"BCD","digits":0,"length":1,"position":0})";
     const auto config = [](std::string_view function) {
         return R"({"storagePolicy":"report","responseMode":"M3","funcs":[)" + std::string(function) + "]}";
     };
@@ -177,17 +177,19 @@ void testSl651() {
              { "SL651", withElement(replaced(guide, R"("length":3)", R"("length":4)")), true, definition },
              { "SL651", withElement(replaced(guide, "2019", "ZZ19")), true, definition },
              { "SL651", withElement(replaced(guide, "2019", "FF19")), true, definition },
-             { "SL651", withElement(R"({"guideHex":"F0F0","encode":"HEX","length":5,"digits":0})"), true, kAccepted },
-             { "SL651", withElement(R"({"guideHex":"F0F0","encode":"HEX","length":6,"digits":0})"), true, definition },
+             { "SL651", withElement(R"({"position":"F0F0","encode":"HEX","length":5,"digits":0})"), true, kAccepted },
+             { "SL651", withElement(R"({"position":"F0F0","encode":"HEX","length":6,"digits":0})"), true, definition },
+             { "SL651", withElement(R"({"position":"2019","guideHex":"2019","encode":"BCD","length":3,"digits":1})"), true, definition },
+             { "SL651", withElement(R"({"positionMode":"OFFSET","position":0,"byteOffset":0,"encode":"BCD","length":1,"digits":0})"), true, definition },
              { "SL651", withElement(R"({"positionMode":"RELATIVE","encode":"BCD","digits":0,"length":1})"), true, definition },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":1e3)")), true, kAccepted },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":8388607)")), true, kAccepted },
-             { "SL651", withElement(replaced(replaced(offset, R"("byteOffset":0)", R"("byteOffset":8388607)"), R"("length":1)", R"("length":2)")), true, definition },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":-1)")), true, definition },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":0.5)")), true, definition },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":"1")")), true, definition },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":1e100)")), true, definition },
-             { "SL651", withElement(replaced(offset, R"("byteOffset":0)", R"("byteOffset":null)")), true, invalid },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":1e3)")), true, kAccepted },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":8388607)")), true, kAccepted },
+             { "SL651", withElement(replaced(replaced(offset, R"("position":0)", R"("position":8388607)"), R"("length":1)", R"("length":2)")), true, definition },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":-1)")), true, definition },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":0.5)")), true, definition },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":"1")")), true, definition },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":1e100)")), true, definition },
+             { "SL651", withElement(replaced(offset, R"("position":0)", R"("position":null)")), true, invalid },
              { "SL651", withElement(replaced(offset, R"("length":1)", R"("length":0)")), true, definition },
              { "SL651", withElement(replaced(offset, R"("length":1)", R"("length":1.5)")), true, definition },
              { "SL651", withElement(replaced(offset, R"("encode":"BCD",)", "")), true, definition },

@@ -112,6 +112,36 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows_modbus:
+    name: Windows Modbus Server installer
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.2.6
+        with:
+          cache: false
+      - name: Build and test the independent gateway and MSI
+        run: |
+          mise exec -- cmake -S clients/windows/modbus_server -B build/ci/windows-modbus -G "Visual Studio 18 2026" -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mise exec -- cmake --build build/ci/windows-modbus --config Release --target windows-modbus-installer-test --parallel 4
+      - name: Upload Modbus installer diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-modbus-install-logs-${{ github.sha }}
+          path: build/ci/windows-modbus/Release/modbus-*.log
+          if-no-files-found: ignore
+      - name: Upload Modbus installer
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: iot-engine-Windows-Modbus-X64-${{ github.sha }}
+          path: build/ci/windows-modbus/Release/IotEngine-Modbus-Setup-*-x64.msi
+          if-no-files-found: error
+          retention-days: 30
+
   web_quality:
     name: Web quality and contract tests
     runs-on: ubuntu-24.04

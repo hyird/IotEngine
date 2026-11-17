@@ -799,6 +799,9 @@ class ProtocolService {
 
     // 要素的跨字段规则：OFFSET 按偏移与长度定位；GUIDE 的引导符须与长度、小数位定义一致。
     static bool sl651ElementValid(const Sl651Element& element) {
+        if (element.is_present<"guideHex">() || element.is_present<"byteOffset">()) {
+            return false;
+        }
         const auto& lengthValue = element.get<"length">();
         const auto& digitsValue = element.get<"digits">();
         const auto& encoding = element.get<"encode">();
@@ -807,11 +810,12 @@ class ProtocolService {
         if (!encoding || !length || !digits) {
             return false;
         }
+        const auto& position = element.get<"position">();
         if (element.get<"positionMode">() && element.get<"positionMode">()->view() == "OFFSET") {
-            const auto offset = element.get<"byteOffset">() ? kSl651ByteOffset.value(*element.get<"byteOffset">()) : std::optional<std::int64_t>{ 0 };
+            const auto offset = position ? kSl651ByteOffset.value(*position) : std::nullopt;
             return offset && *length >= 1 && *offset + *length <= 8388608;
         }
-        const auto& guide = element.get<"guideHex">();
+        const auto guide = position ? position->get<ruvia::string>() : std::nullopt;
         if (!guide || !(HexText{ .minimum = 4, .maximum = 4 }(*guide) || HexText{ .minimum = 6, .maximum = 6 }(*guide))) {
             return false;
         }

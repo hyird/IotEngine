@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -10,8 +11,13 @@
 
 namespace service::configuration {
 
+class InvalidSl651Configuration final : public std::invalid_argument {
+  public:
+    using std::invalid_argument::invalid_argument;
+};
+
 // 数据库中的协议配置保留未知字段；这里仅解码两种执行目标实际消费的字段。
-RUVIA_MODEL(ElementConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(byteOrder, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(registerType, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(address, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quantity, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(decimals, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(writable, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(area, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dbNumber, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(start, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(startBit, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(size, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(bit, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(identifier, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(encode, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(guideHex, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(length, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(digits, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(positionMode, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(byteOffset, ruvia::json_value, RUVIA_NULLABLE));
+RUVIA_MODEL(ElementConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(byteOrder, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(registerType, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(address, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quantity, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(decimals, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(writable, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(area, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dbNumber, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(start, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(startBit, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(size, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(bit, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(identifier, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(encode, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(position, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(length, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(digits, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(positionMode, ruvia::string, RUVIA_NULLABLE));
 
 RUVIA_MODEL(FunctionConfig, RUVIA_OPTIONAL_FIELD(funcCode, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dir, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(elements, ruvia::array<ElementConfig>, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(responseElements, ruvia::array<ElementConfig>, RUVIA_NULLABLE));
 
@@ -63,6 +69,7 @@ struct DeviceModel {
     bool enabled = false;
     std::string execution;
     bool available = true;
+    bool configurationInvalid = false;
     std::vector<service::message::realtime::Point> points;
     std::vector<service::common::DerivedPoint> derivedPoints;
     std::vector<FunctionDefinition> functions;

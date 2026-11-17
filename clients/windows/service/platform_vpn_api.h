@@ -1,17 +1,16 @@
 #pragma once
-#include "../common/json.h"
+#include "../common/platform_http.h"
 #include <functional>
 #include <stop_token>
 #include <mutex>
 namespace iotvpn::service {
-struct PlatformVpnApiError : std::runtime_error {
-    int httpStatus, code;
-    PlatformVpnApiError(std::string message, int status, int apiCode = 0)
-        : std::runtime_error(std::move(message)), httpStatus(status), code(apiCode) {}
-    bool isPeerUnavailable() const { return code == 21003 || code == 21004 || httpStatus == 404 || httpStatus == 410; }
-    bool isAuth() const { return !isPeerUnavailable() && (httpStatus == 401 || httpStatus == 403 || code == 11002 || code == 11004 || code == 11005 || code == 11006 || code == 11007 || code == 11008); }
-    bool isTokenExpired() const { return httpStatus == 401 || code == 11004 || code == 11005 || code == 11006; }
-};
+inline bool vpnPeerUnavailable(const PlatformHttpError& error) {
+    return error.code == 21003 || error.code == 21004 || error.httpStatus == 404 || error.httpStatus == 410;
+}
+inline bool vpnAuthorizationRequired(const PlatformHttpError& error) {
+    return !vpnPeerUnavailable(error) && (error.httpStatus == 401 || error.httpStatus == 403 ||
+        error.isTokenExpired() || error.code == 11002 || error.code == 11007 || error.code == 11008);
+}
 struct IPlatformVpnApi {
     virtual ~IPlatformVpnApi() = default;
     virtual void closeSession() noexcept = 0;
@@ -44,12 +43,6 @@ private:
     std::wstring host_;
     unsigned short port_;
     bool tls_;
-};
-class SseParser {
-public:
-    bool feed(std::string_view bytes, const std::function<bool(std::string_view, std::string_view)>& callback);
-private:
-    std::string line_, data_, event_ = "message";
 };
 std::string canonicalId(std::string_view id);
 }

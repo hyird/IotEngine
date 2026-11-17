@@ -43,7 +43,7 @@ set_target_properties(vpn_common PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$
 
 file(GLOB service_sources CONFIGURE_DEPENDS "service/*.cpp")
 list(FILTER service_sources EXCLUDE REGEX "/main.cpp$")
-add_library(vpn_service_runtime STATIC ${service_sources})
+add_library(vpn_service_runtime STATIC ${service_sources} common/platform_http.cpp)
 target_link_libraries(vpn_service_runtime PUBLIC vpn_common winhttp bcrypt)
 add_executable(vpn_service service/main.cpp assets/product.rc)
 target_link_libraries(vpn_service PRIVATE vpn_service_runtime)
@@ -106,6 +106,8 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/iot-egine.vcxproj"
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/app.manifest"
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/main.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/service_repair.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/service_repair.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/connection_controller.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/text.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/text.h"

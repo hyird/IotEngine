@@ -160,8 +160,8 @@ function configuration(protocol: Protocol, explicit: boolean) {
                     ...(explicit ? { dataType: 'BCD', length: index ? '6' : '1', digits: index ? '3' : '0', decimals: 3, writable: true } : {}) })) };
             break;
         case 'SL651': {
-            const elements = points.map((point, index) => ({ ...point, ...(index ? { id: ids[2] } : {}), guideHex: index ? '3912' : '3812', encode: 'BCD', length: 2, digits: 2,
-                ...(explicit ? { positionMode: 'OFFSET', byteOffset: index ? 2 : 12 } : {}) }));
+            const elements = points.map((point, index) => ({ ...point, ...(index ? { id: ids[2] } : {}), position: explicit ? (index ? 8 : 12) : (index ? '3912' : '3812'), encode: 'BCD', length: 2, digits: 2,
+                ...(explicit ? { positionMode: 'OFFSET' } : {}) }));
             config = { ...common, ...(explicit ? { responseMode: 'M3' } : {}), funcs: [
                 { funcCode: '38', name: 'control', dir: 'DOWN', elements,
                     responseElements: [{ ...elements[0], name: 'response to control' }] },
@@ -278,8 +278,8 @@ async function assertCollector(version: string, present: (fixture: Fixture) => b
                 assert.equal(value.function_code, element.functionCode); assert.equal(value.direction, element.direction);
                 assert.equal(value.response_element, element.response ? '1' : '0');
                 assert.equal(value.writable, element.direction === 'DOWN' && !element.response ? '1' : '0');
-                assert.equal(value.encoding, point.encode); assert.equal(value.guide_hex, point.guideHex);
-                assert.equal(value.position_mode, point.positionMode ?? 'GUIDE'); assert.equal(value.byte_offset, String(point.byteOffset ?? 0));
+                assert.equal(value.encoding, point.encode); assert.equal(value.guide_hex, point.positionMode === 'OFFSET' ? '' : point.position);
+                assert.equal(value.position_mode, point.positionMode ?? 'GUIDE'); assert.equal(value.byte_offset, String(point.positionMode === 'OFFSET' ? point.position : 0));
             } else {
                 assert.equal(value.data_type, point.dataType ?? (fixture.protocol === 'S7' ? 'UINT8' : fixture.protocol === 'DLT645' ? 'BCD' : 'UINT16'));
                 assert.equal(value.byte_order, fixture.protocol === 'S7' ? '' : point.byteOrder ?? (fixture.protocol === 'MC' ? 'LITTLE_ENDIAN' : fixture.config.byteOrder ?? 'BIG_ENDIAN'));
@@ -411,8 +411,8 @@ function assertEdge(snapshot: Snapshot, enabled: (fixture: Fixture) => boolean, 
                 assert.equal(text(value, 2), element.functionCode); assert.equal(number(value, 10), Number(element.response));
                 assert.equal(number(value, 11), Number(element.direction === 'DOWN' && !element.response));
                 assert.equal(text(value, 6), point.encode); assert.equal(number(value, 7), point.length); assert.equal(number(value, 8), point.digits);
-                assert.deepEqual(value.get(9), Buffer.from(point.guideHex, 'hex'));
-                assert.equal(number(value, 12), Number(point.positionMode === 'OFFSET')); assert.equal(number(value, 13), point.byteOffset ?? 0);
+                assert.deepEqual(value.get(9) ?? Buffer.alloc(0), Buffer.from(point.positionMode === 'OFFSET' ? '' : point.position, 'hex'));
+                assert.equal(number(value, 12), Number(point.positionMode === 'OFFSET')); assert.equal(number(value, 13), point.positionMode === 'OFFSET' ? point.position : 0);
             } else {
                 const modbus = fixture.protocol === 'Modbus', s7 = fixture.protocol === 'S7';
                 assert.equal(text(value, s7 ? 10 : modbus ? 6 : 5), point.dataType ?? (s7 ? 'UINT8' : fixture.protocol === 'DLT645' ? 'BCD' : 'UINT16'));
@@ -580,7 +580,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
         assert.equal(egress!.readUInt16BE(egress!.length - 2), slCrc(egress!.subarray(0, -2)));
         const expectedBody = Buffer.concat(requested.map((input: Json) => {
             const point = down.elements.find((point: Json) => point.id === input.elementId);
-            return Buffer.from(point.guideHex + input.value.replace('.', ''), 'hex');
+            return Buffer.from(point.position + input.value.replace('.', ''), 'hex');
         }));
         assert.deepEqual(egress!.subarray(22, -3), expectedBody, 'Collector encoded values from another UP/DOWN/response occurrence or reordered request values');
 
@@ -771,6 +771,22 @@ try {
     const changedRepeat = await captured(changed.revision);
     assert.deepEqual(changedRepeat.items, changed.items, 'updated same-revision rebuild was nondeterministic');
     assert.deepEqual(changedRepeat.commit, changed.commit);
+
+    const invalidSl651 = fixtures.find(fixture => fixture.protocol === 'SL651' && fixture.explicit)!;
+    const corrupted = structuredClone(invalidSl651.config);
+    corrupted.funcs[0].responseElements[0].position = 'not-an-offset';
+    await db`UPDATE protocol_config SET config=${corrupted}::jsonb WHERE id=${invalidSl651.model}`;
+    await http('PUT', `/v1/protocol/configs/${invalidSl651.model}`, { remark: 'invalid historical position' });
+    const quarantined = await sync();
+    const healthySl651 = fixtures.find(fixture => fixture.protocol === 'SL651' && !fixture.explicit)!;
+    assert.equal(number(payloads(quarantined, 11, invalidSl651.edge)[0], 24), 0);
+    assert.equal(payloads(quarantined, 15, invalidSl651.edge).length, 0, 'invalid response position leaked a partial SL651 function');
+    assert.equal(payloads(quarantined, 15, healthySl651.edge).length, elements(healthySl651).length);
+    const healthy = (fixture: Fixture) => fixture !== invalidSl651;
+    await assertCollector(await waitForCollector(healthy), healthy);
+    await http('PUT', `/v1/protocol/configs/${invalidSl651.model}`, { config: invalidSl651.config });
+    await assertCollector(await waitForCollector(() => true), () => true);
+    assertEdge(await sync(), () => true);
 
     for (const scope of ['device', 'model', 'link'] as const) {
         for (const fixture of fixtures.filter(fixture => !fixture.explicit)) {

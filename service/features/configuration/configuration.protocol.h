@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <limits>
@@ -8,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 #include <model.h>
 
@@ -143,6 +145,52 @@ inline bool configWritable(const std::optional<ruvia::json_value>& value) {
     return trueText(value->view());
 }
 
+inline void decodeSl651Position(collector::ElementDefinition& element, const ElementConfig& source, bool edge) {
+    // 0.3.70 校验重组正文上限为 64 KiB，Collector 配置允许 8 MiB。
+    const std::int64_t maxBody = edge ? 65536 : 8388608;
+    element.positionMode = configText(source.get<"positionMode">(), "GUIDE");
+    const auto& position = source.get<"position">();
+    const auto invalidPosition = [&] {
+        return InvalidSl651Configuration("invalid SL651 position: function=" + element.functionCode + " element=" + element.configKey);
+    };
+    if (element.digits < 0 || element.digits > 7 || element.length < 0 || element.length > maxBody) {
+        throw invalidPosition();
+    }
+    if (element.positionMode == "OFFSET") {
+        element.byteOffset = position && position->is_number() ? configIntegerText(position->view(), -1) : -1;
+        if (element.byteOffset < 0 || element.byteOffset >= maxBody ||
+            element.length < 1 || element.length > maxBody - element.byteOffset ||
+            (edge && element.writable && element.byteOffset < 8)) {
+            throw invalidPosition();
+        }
+    } else if (element.positionMode == "GUIDE" && position) {
+        element.guideHex = configText(position->get<ruvia::string>());
+        if (element.guideHex.size() != 4 && element.guideHex.size() != 6) {
+            throw invalidPosition();
+        }
+        const auto guide = service::message::fromHex(element.guideHex);
+        if (guide.empty() || (guide.front() == 0xff) != (guide.size() == 3)) {
+            throw invalidPosition();
+        }
+        if (edge) {
+            const auto lead = guide.front();
+            const auto last = guide.back();
+            if (lead < 0xf0 || lead == 0xff) {
+                if (element.length == 0 || element.length != (last >> 3U) || element.digits != (last & 7U)) {
+                    throw invalidPosition();
+                }
+            } else if (last != lead ||
+                       (lead == 0xf0 && element.length != 5) ||
+                       (lead == 0xf1 && element.length != 6) ||
+                       (lead > 0xf3 && element.length == 0)) {
+                throw invalidPosition();
+            }
+        }
+    } else {
+        throw invalidPosition();
+    }
+}
+
 // 配置数组顺序就是协议要素顺序；尤其 SL651 的无标识/定长字段不能按 id 或地址重排。
 inline void decodeModelElements(DeviceModel& model) {
     auto& device = model.device;
@@ -182,14 +230,12 @@ inline void decodeModelElements(DeviceModel& model) {
         element.functionCode = functionCode;
         element.direction = direction;
         element.responseElement = response;
-        element.guideHex = configText(source.get<"guideHex">());
         element.encoding = configText(source.get<"encode">());
         element.length = configInteger(source.get<"length">(), device.protocol == "DLT645" ? 4 : 0);
         element.digits = configInteger(source.get<"digits">(), device.protocol == "DLT645" ? 2 : 0);
-        element.positionMode = configText(source.get<"positionMode">(), "GUIDE");
-        element.byteOffset = configInteger(source.get<"byteOffset">());
         if (device.protocol == "SL651") {
             element.writable = direction == "DOWN" && !response;
+            decodeSl651Position(element, source, model.execution == "edge");
         }
         if (device.protocol == "DLT645") {
             element.guideHex = configText(source.get<"identifier">());
@@ -224,10 +270,17 @@ inline void decodeModelElements(DeviceModel& model) {
         if (const auto raw = config.get<ruvia::json_value>("funcs").value()) {
             const auto functions = raw->get<ruvia::array<FunctionConfig>>();
             if (!functions) {
-                throw std::invalid_argument("invalid SL651 functions");
+                throw InvalidSl651Configuration("invalid SL651 functions");
             }
             for (const auto& function : *functions) {
-                auto& definition = model.functions.emplace_back(FunctionDefinition{ configText(function.get<"funcCode">()), configText(function.get<"name">()), configText(function.get<"dir">()) });
+                auto code = configText(function.get<"funcCode">());
+                std::ranges::transform(code, code.begin(), [](unsigned char ch) {
+                    return ch >= 'a' && ch <= 'f' ? static_cast<char>(ch - 'a' + 'A') : static_cast<char>(ch);
+                });
+                if (model.execution == "edge" && (code.size() != 2 || service::message::fromHex(code).empty())) {
+                    throw InvalidSl651Configuration("invalid SL651 function code");
+                }
+                auto& definition = model.functions.emplace_back(FunctionDefinition{ std::move(code), configText(function.get<"name">()), configText(function.get<"dir">()) });
                 if (const auto& elements = function.get<"elements">()) {
                     for (const auto& element : *elements) {
                         append(element, definition.code, definition.direction);

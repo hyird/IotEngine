@@ -33,6 +33,7 @@
 #include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.service.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/utils/log.h"
 #include "service/utils/number.h"
 #include "service/utils/startup.h"
 #include "service/utils/uuid.h"
@@ -297,7 +298,16 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         model.endpoint.dataBits = configInteger(endpoint.get<"data_bits">(), 8);
         model.endpoint.stopBits = configInteger(endpoint.get<"stop_bits">(), 1);
         model.endpoint.parity = configText(endpoint.get<"parity">(), "none");
-        decodeModelElements(model);
+        try {
+            decodeModelElements(model);
+        } catch (const InvalidSl651Configuration& error) {
+            LOG_WARN << "SL651 配置无效 device=" << device.id << " model=" << device.modelId << ": " << error.what();
+            model.configurationInvalid = true;
+            model.enabled = false;
+            model.functions.clear();
+            device.elements.clear();
+            model.points.clear();
+        }
         model.calculation.config = device.calculationConfig;
         devices.push_back(std::move(model));
     }
@@ -324,6 +334,9 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         .add_order_by(Binding::column<"point_id">("b").to_expr());
     for (const auto& row : co_await ioBuilder.get_raw_many()) {
         auto& model = *byId.at(cell(row, 0));
+        if (model.configurationInvalid) {
+            continue;
+        }
         model.externalIoModelId = cell(row, 1);
         model.deviceDerivedConfig = cell(row, 2);
         model.externalIoConfig = cell(row, 3);
@@ -410,7 +423,9 @@ ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinit
     std::vector<service::collector::DeviceDefinition> devices;
     devices.reserve(models.size());
     for (auto& model : models) {
-        devices.push_back(std::move(model.device));
+        if (model.enabled) {
+            devices.push_back(std::move(model.device));
+        }
     }
     co_return devices;
 }

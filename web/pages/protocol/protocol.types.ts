@@ -302,10 +302,9 @@ export interface SL651Element {
     name: string;
     /** 要素分组名称；独立于功能码主卡片分组。 */
     group?: string;
-    guideHex: string;
+    /** 引导符为十六进制字符串，固定位置为从重组正文起算的零基字节偏移。 */
+    position: string | number;
     positionMode?: 'GUIDE' | 'OFFSET';
-    /** 从重组正文首字节（流水号）起算的零基字节偏移。 */
-    byteOffset?: number;
     encode: SL651EncodeType;
     length: number;
     digits: number;

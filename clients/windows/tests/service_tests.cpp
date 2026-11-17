@@ -64,7 +64,7 @@ struct Api final : IPlatformVpnApi {
     Json refresh(std::string_view token, std::stop_token) override { ++refreshCalls; lastRefresh = token; return refreshedData; }
     Json devices(std::string_view token, std::stop_token) override {
         lastAccess = token;
-        if (++deviceCalls == 1 && firstDeviceExpired) throw PlatformVpnApiError("expired", 401, 11006);
+        if (++deviceCalls == 1 && firstDeviceExpired) throw PlatformHttpError("expired", 401, 11006);
         return Json::array({{{"id", Edge}}});
     }
     Json apply(std::string_view, std::string_view peer, const Json& body, std::stop_token) override {
@@ -72,10 +72,10 @@ struct Api final : IPlatformVpnApi {
         Json result = current;
         if (peer.empty()) {
             ++postCalls;
-            if (enrollmentNetworkUnavailable) throw PlatformVpnApiError("network unavailable", 404);
+            if (enrollmentNetworkUnavailable) throw PlatformHttpError("network unavailable", 404);
             if (enrollmentAlreadyRevoked) {
                 enrollmentAlreadyRevoked = false;
-                throw PlatformVpnApiError("enrollment already revoked", 410, 21009);
+                throw PlatformHttpError("enrollment already revoked", 410, 21009);
             }
             const auto publicKey = body.at("publicKey").get<std::string>();
             if (registeredPublicKey != publicKey || registeredPeer.empty()) {
@@ -83,7 +83,7 @@ struct Api final : IPlatformVpnApi {
             }
             result["peerId"] = registeredPeer; result["publicKey"] = registeredPublicKey;
         } else {
-            if (peerUnavailable) { peerUnavailable = false; throw PlatformVpnApiError("peer reclaimed", 404, 21004); }
+            if (peerUnavailable) { peerUnavailable = false; throw PlatformHttpError("peer reclaimed", 404, 21004); }
             result["peerId"] = std::string(peer); result["publicKey"] = Json(Key);
         }
         result["edgeNodeIds"] = body.at("edgeNodeIds");
@@ -95,13 +95,13 @@ struct Api final : IPlatformVpnApi {
         return result;
     }
     Json config(std::string_view, std::string_view, std::stop_token) override {
-        if (peerUnavailable) { peerUnavailable = false; throw PlatformVpnApiError("peer reclaimed", 404, 21004); }
+        if (peerUnavailable) { peerUnavailable = false; throw PlatformHttpError("peer reclaimed", 404, 21004); }
         return current;
     }
     void remove(std::string_view, std::string_view peer, std::stop_token) override {
         ++removeCalls; removedPeers.emplace_back(peer); if (beforeRemove) beforeRemove();
-        if (removeFailures > 0) { --removeFailures; throw PlatformVpnApiError("platform offline", 503); }
-        if (removeFails) throw PlatformVpnApiError("platform offline", 503);
+        if (removeFailures > 0) { --removeFailures; throw PlatformHttpError("platform offline", 503); }
+        if (removeFails) throw PlatformHttpError("platform offline", 503);
     }
     void watchConfig(std::string_view, std::string_view, const std::function<void(const Json&)>& receive, std::stop_token stop) override {
         if (watch) watch(receive, stop);
@@ -353,7 +353,7 @@ int main(int argc, char** argv) {
     });
     test("permission revocation stops a live stream", [] {
         auto state = initialState(); state["connectRequested"] = true; Fixture fixture(state);
-        fixture.api->watch = [](const auto& receive, std::stop_token) { receive(config()); throw PlatformVpnApiError("permission removed", 403, 11007); };
+        fixture.api->watch = [](const auto& receive, std::stop_token) { receive(config()); throw PlatformHttpError("permission removed", 403, 11007); };
         std::jthread worker([&](std::stop_token stop) { fixture.connectionService->run(stop); });
         waitFor([&] { return fixture.connectionService->status().state == "AuthorizationRequired"; }); worker.request_stop(); worker.join();
         require(!fixture.tunnel->on && fixture.tunnel->applies == 1, "revoked tunnel remained active");
@@ -366,11 +366,11 @@ int main(int argc, char** argv) {
             receive(config("172.16.0.0/16", attempt));
             if (attempt == 1) {
                 fixture.api->refreshedData = loginResponse("access-two", "refresh-two");
-                throw PlatformVpnApiError("first token expired", 401, 11006);
+                throw PlatformHttpError("first token expired", 401, 11006);
             }
             if (attempt == 2) {
                 fixture.api->refreshedData = loginResponse("access-three", "refresh-three");
-                throw PlatformVpnApiError("second token expired", 401, 11006);
+                throw PlatformHttpError("second token expired", 401, 11006);
             }
             holdUntilCancelled(stop);
         };

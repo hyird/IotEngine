@@ -1,13 +1,14 @@
 #include "../common/ipc.h"
+#include "../common/product.h"
 #include "../service/vpn_connection_service.h"
 #include <iostream>
 #include <chrono>
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--local") {
         try {
-            const auto status = iotvpn::pipeRequest({{"command","status"}},15000);
+            const auto status = iotvpn::pipeRequest({iotvpn::AgentService, iotvpn::PipeName}, {{"command","status"}},15000);
             if (!status.value("success",false)) throw std::runtime_error("Local status failed");
-            const auto devices = iotvpn::pipeRequest({{"command","devices"}},30000);
+            const auto devices = iotvpn::pipeRequest({iotvpn::AgentService, iotvpn::PipeName}, {{"command","devices"}},30000);
             if (!devices.value("success",false)) throw std::runtime_error(devices.value("message","Device request failed"));
             std::cout << "PASS installed service identity, IPC and devices=" << devices.at("devices").size() << '\n';
             return 0;

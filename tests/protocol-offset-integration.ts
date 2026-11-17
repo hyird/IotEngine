@@ -15,7 +15,7 @@ const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access
 
 // Raw JSON preserves exponent notation and rejects numeric strings at the API boundary.
 function payload(name: string, offset: string | undefined, length: string, field: string) {
-    const element = `{"id":"offset-element","name":"偏移量","positionMode":"OFFSET","encode":"BCD","digits":0,"length":${length}${offset === undefined ? '' : `,"byteOffset":${offset}`}}`;
+    const element = `{"id":"offset-element","name":"偏移量","positionMode":"OFFSET","encode":"BCD","digits":0,"length":${length}${offset === undefined ? '' : `,"position":${offset}`}}`;
     return `{"name":${JSON.stringify(name)},"protocol":"SL651","config":{"responseMode":"M3","storagePolicy":"report","funcs":[{"id":"offset-function","funcCode":"E1","dir":"UP","name":"偏移测试","${field}":[${element}]}]}}`;
 }
 
@@ -27,7 +27,7 @@ async function write(method: string, path: string, body: string, valid: boolean)
 }
 
 const cases: [string | undefined, string, boolean][] = [
-    [undefined, '1', true], ['0', '8388608', true], ['8388607', '1', true],
+    [undefined, '1', false], ['0', '8388608', true], ['8388607', '1', true],
     ['1e3', '2e0', true], ['8388607', '2', false], ['8388608', '1', false],
     ['-1', '1', false], ['0.5', '1', false], ['"1"', '1', false],
     ['null', '1', false], ['true', '1', false], ['1e100', '1', false],

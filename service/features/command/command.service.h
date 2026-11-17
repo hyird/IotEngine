@@ -675,6 +675,9 @@ class SubmissionService final {
         if (models.empty()) {
             service::common::fail(18010, "边缘设备协议配置不可用", 400);
         }
+        if (models.front().configurationInvalid) {
+            service::common::fail(18010, "边缘设备 SL651 协议配置无效", 400);
+        }
         const auto& device = models.front().device;
         const auto& ioPoints = models.front().externalIo;
         const auto ioPoint = std::find_if(ioPoints.begin(), ioPoints.end(), [&](const auto& point) {

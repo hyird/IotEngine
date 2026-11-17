@@ -86,7 +86,7 @@ function frame(sequence: number, sendingSecond = 5, observationMinute = 4, value
 try {
     await jsonRequest('POST','/v1/protocol/configs', { protocol:'SL651',name:tag,enabled:true,
         config:{responseMode:'M2',storagePolicy:'report',funcs:[{funcCode:'32',dir:'UP',name:'report',elements:[{
-            id:pointId,name:'level',guideHex:'3912',encode:'BCD',length:2,digits:2,
+            id:pointId,name:'level',position:'3912',encode:'BCD',length:2,digits:2,
         }]}]}});
     const protocol = (await db`SELECT id FROM protocol_config WHERE name=${tag}`)[0].id;
     await jsonRequest('POST','/v1/link',{name:tag,protocol:'SL651',execution:'collector',status:'enabled',

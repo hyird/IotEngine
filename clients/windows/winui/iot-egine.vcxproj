@@ -38,7 +38,7 @@
     <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;ws2_32.lib;normaliz.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="main.cpp"/><ClCompile Include="..\common\text.cpp"/><ClCompile Include="..\common\files.cpp"/><ClCompile Include="..\common\json.cpp"/><ClCompile Include="..\common\data_protection.cpp"/><ClCompile Include="..\common\ipc.cpp"/>
+    <ClCompile Include="main.cpp"/><ClCompile Include="service_repair.cpp"/><ClCompile Include="..\common\text.cpp"/><ClCompile Include="..\common\files.cpp"/><ClCompile Include="..\common\json.cpp"/><ClCompile Include="..\common\data_protection.cpp"/><ClCompile Include="..\common\ipc.cpp"/>
     <ClInclude Include="connection_controller.h"/><ClInclude Include="credentials.h"/>
     <ResourceCompile Include="..\assets\product.rc"/>
     <Manifest Include="app.manifest"/>

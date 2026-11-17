@@ -30,6 +30,7 @@
 #include <microsoft.ui.xaml.window.h>
 #include "connection_controller.h"
 #include "credentials.h"
+#include "service_repair.h"
 #include <fstream>
 #include <map>
 #include <cstdio>
@@ -150,7 +151,7 @@ struct App : ApplicationT<App,Markup::IXamlMetadataProvider> {
             model=std::make_unique<iotvpn::gui::ConnectionController>([this](const Json& request,std::stop_token stop) {
                 if(startupOptions.test) return fixture(request);
                 try {
-                    auto result=iotvpn::pipeRequest(request,90000,stop);
+                    auto result=iotvpn::pipeRequest({iotvpn::AgentService, iotvpn::PipeName},request,90000,stop);
                     if(request.value("command","")=="login" && result.value("success",false)) {
                         try { if(request.value("rememberCredentials",false)) iotvpn::gui::Credentials().save(request.at("username").get_ref<const std::string&>(),request.at("password").get_ref<const std::string&>()); else iotvpn::gui::Credentials().clear(); }
                         catch(...) { result["message"]="登录成功，但保存账号失败，请重试。"; }

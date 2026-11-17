@@ -367,7 +367,7 @@ class DeviceService {
     }
 
     template <typename Context>
-    ruvia::task<DeviceRealtimePageDto> realtime(Context& c, const std::vector<std::string>* onlyIds = nullptr) {
+    ruvia::task<DeviceRealtimePageDto> realtime(Context& c, const std::vector<std::string>* onlyIds = nullptr, bool onlyEnabled = false) {
         DeviceRealtimePageDto result{};
         const auto ids = onlyIds ? validIds(*onlyIds) : std::vector<std::string>{};
         if (onlyIds && ids.empty()) {
@@ -382,6 +382,10 @@ class DeviceService {
         queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")) }, { "protocol_params", db::jsonText(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d"), "device_code") }, { "value2", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d")) }, { "value3", ruvia::db_expr::column(kAccessRankColumn, "d") }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")) } }) }, { "endpoint", ruvia::db_expr::case_when({ { executionIsEdge, db::jsonText(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"endpoint">(), "l"), "transport") } }) } }).from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).owned())).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn, "d"), ruvia::db_binary_operator::greater, db::integer(0)).owned())).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
         if (onlyIds) {
             restrictIds(queryBuilder, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ids);
+        }
+        if (onlyEnabled) {
+            const auto status = ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">(), "d");
+            queryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr::binary(status, ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")).owned()));
         }
         const auto rows = co_await queryBuilder.get_raw_many();
         ruvia::boxed_array<DeviceRealtimeDto> items{};
@@ -495,6 +499,47 @@ class DeviceService {
         co_await fillLatest(c, itemById);
         co_await deviceCommandPort(c).fillOperations(c, itemById, id);
         co_return item;
+    }
+
+    ruvia::task<ruvia::boxed_array<ModbusPoint>> modbusPoints(service::middleware::RequestContext& c, std::string_view id) {
+        const auto device = co_await detail(c, id);
+        if (str(device.get<"status">()) != "enabled") {
+            service::common::fail(18001, "设备不存在或未启用", 404);
+        }
+        using Operation = std::pair<std::string, std::string>;
+        std::map<std::string, std::vector<Operation>, std::less<>> operationsByPoint;
+        if (const auto& operations = device.get<"commandOperations">(); device.get<"canCommand">().value_or(false) && operations) {
+            for (const auto& operation : *operations) {
+                if (const auto& elements = operation.get<"elements">()) {
+                    for (const auto& element : *elements) {
+                        if (const auto& elementId = element.get<"elementId">(); elementId && !elementId->view().empty()) {
+                            const Operation item{ str(operation.get<"mqttMessageId">()), str(operation.get<"name">()) };
+                            auto& entries = operationsByPoint[std::string(elementId->view())];
+                            if (std::ranges::find(entries, item) == entries.end()) {
+                                entries.push_back(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ruvia::boxed_array<ModbusPoint> result;
+        if (const auto& elements = device.get<"elements">()) {
+            for (const auto& element : *elements) {
+                const auto pointId = str(element.get<"id">());
+                if (pointId.empty() || !element.get<"visible">().value_or(false)) {
+                    continue;
+                }
+                ruvia::boxed_array<ModbusPointOperation> operations;
+                if (const auto found = operationsByPoint.find(pointId); found != operationsByPoint.end()) {
+                    for (const auto& [operationId, name] : found->second) {
+                        operations.emplace_back().set<"id">(operationId).set<"name">(name);
+                    }
+                }
+                result.emplace_back().set<"id">(pointId).set<"name">(str(element.get<"name">())).set<"unit">(str(element.get<"unit">())).set<"operations">(std::move(operations));
+            }
+        }
+        co_return result;
     }
 
     template <typename Context>

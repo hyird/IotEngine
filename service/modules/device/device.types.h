@@ -204,6 +204,12 @@ RUVIA_MODEL(DeviceDetailResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVI
 RUVIA_MODEL(DeviceCommandStatusesResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, DeviceCommandStatusesDto));
 RUVIA_MODEL(DeviceOptionsResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, ruvia::boxed_array<DeviceOptionDto>));
 RUVIA_MODEL(DeviceRealtimeResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, DeviceRealtimePageDto));
+RUVIA_MODEL(ModbusDevicesQuery, RUVIA_REQUIRED_FIELD(deviceIds, ruvia::string, RUVIA_MIN(36, "至少指定一个设备 ID"), RUVIA_MAX(4735, "最多订阅 128 个设备")));
+RUVIA_MODEL(ModbusCommandEventsQuery, RUVIA_REQUIRED_FIELD(commandIds, ruvia::string, RUVIA_MIN(36, "至少指定一个命令 ID"), RUVIA_MAX(9471, "最多订阅 256 条命令")));
+RUVIA_MODEL(ModbusPointOperation, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string));
+RUVIA_MODEL(ModbusPoint, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(unit, ruvia::string), RUVIA_REQUIRED_FIELD(operations, ruvia::boxed_array<ModbusPointOperation>));
+RUVIA_MODEL(ModbusPointsResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(data, ruvia::boxed_array<ModbusPoint>));
+
 RUVIA_MODEL(DeviceGroupListResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, ruvia::boxed_array<DeviceGroupItemDto>));
 
 } // namespace service::device

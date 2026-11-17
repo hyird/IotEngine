@@ -72,6 +72,53 @@ try {
     assert.equal(await policyState(), before, 'repeated migration was not skipped');
     console.log('PASS fresh schema and repeated migration');
 
+    // Exercise the actual upgrade, including rollback and retry, in this isolated database.
+    const positionId = crypto.randomUUID();
+    const oldPositionConfig = {
+        storagePolicy: 'report', responseMode: 'M3', marker: 'keep', funcs: [{
+            funcCode: '32', dir: 'DOWN', elements: [
+                { id: 'guide', positionMode: null, guideHex: '39 12', byteOffset: 7, extra: 'keep' },
+                { id: 'offset', positionMode: 'OFFSET', guideHex: '3912', byteOffset: ' 00000008 ' },
+                { id: 'default', positionMode: 'OFFSET' },
+                { id: 'invalid', positionMode: 'OFFSET', byteOffset: -1 },
+            ], responseElements: [{ id: 'response', guideHex: 'F3F3' },
+                { id: 'unreadable', positionMode: 'OFFSET', byteOffset: { invalid: true } }],
+        }, { funcCode: '31', elements: null, responseElements: null }],
+    };
+    await db`INSERT INTO protocol_config (id, protocol, name, config, created_by)
+        VALUES (${positionId}, 'SL651', 'position migration test', ${JSON.stringify(oldPositionConfig)}::jsonb,
+            '00000000-0000-7000-8000-000000000002')`;
+    await db`DELETE FROM sys_schema_migrations WHERE migration_id='0003_sl651_position'`;
+    await db.unsafe(`CREATE FUNCTION reject_sl651_position() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.name = 'position migration test' THEN RAISE EXCEPTION 'position migration injected failure'; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER reject_sl651_position BEFORE UPDATE ON protocol_config
+FOR EACH ROW EXECUTE FUNCTION reject_sl651_position();`);
+    assert.match(await migrate(true, 168, false), /position migration injected failure/);
+    let [positionRow] = await db`SELECT config FROM protocol_config WHERE id=${positionId}`;
+    assert.deepEqual(positionRow.config, oldPositionConfig, 'failed migration modified the legacy configuration');
+    assert.equal((await db`SELECT migration_id FROM sys_schema_migrations WHERE migration_id='0003_sl651_position'`).length, 0);
+    await db.unsafe('DROP TRIGGER reject_sl651_position ON protocol_config; DROP FUNCTION reject_sl651_position();');
+    await migrate(true, 168);
+    [positionRow] = await db`SELECT config FROM protocol_config WHERE id=${positionId}`;
+    assert.deepEqual(positionRow.config, {
+        storagePolicy: 'report', responseMode: 'M3', marker: 'keep', funcs: [{
+            funcCode: '32', dir: 'DOWN', elements: [
+                { id: 'guide', position: '3912', extra: 'keep' },
+                { id: 'offset', positionMode: 'OFFSET', position: 8 },
+                { id: 'default', positionMode: 'OFFSET', position: 0 },
+                { id: 'invalid', positionMode: 'OFFSET', position: -1 },
+            ], responseElements: [{ id: 'response', position: 'F3F3' },
+                { id: 'unreadable', positionMode: 'OFFSET', position: { invalid: true } }],
+        }, { funcCode: '31', elements: [] }],
+    });
+    await migrate(true, 168);
+    assert.deepEqual((await db`SELECT config FROM protocol_config WHERE id=${positionId}`)[0].config, positionRow.config);
+    await db`DELETE FROM protocol_config WHERE id=${positionId}`;
+    console.log('PASS SL651 position migration, rollback and repeat');
+
     const checksums = await scalar(db.unsafe(schemaChecksumQuery));
     const [initial] = await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`;
     assert(initial, 'migration 0001_initial is missing');

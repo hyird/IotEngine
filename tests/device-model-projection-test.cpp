@@ -29,10 +29,11 @@ void require(bool condition, std::string_view message) {
     }
 }
 
-DeviceModel project(std::string_view protocol, std::string_view config) {
+DeviceModel project(std::string_view protocol, std::string_view config, std::string_view execution = {}) {
     DeviceModel model;
     model.device.protocol = protocol;
     model.device.calculationConfig = config;
+    model.execution = execution;
     decodeModelElements(model);
     return model;
 }
@@ -60,11 +61,11 @@ std::vector<DeviceModel> protocolFixtures() {
     models.push_back(project("SL651", R"({"funcs":[
         {"funcCode":"99","name":"empty","dir":"UP","elements":[],"responseElements":[]},
         {"funcCode":null,"name":null,"dir":null,"elements":null,"responseElements":null},
-        {"funcCode":"32","name":"report","dir":"UP","elements":[{"id":"z","writable":true}],"responseElements":[{"id":"m","writable":true}]},
+        {"funcCode":"32","name":"report","dir":"UP","elements":[{"id":"z","position":"3810","writable":true}],"responseElements":[{"id":"m","position":"3910","writable":true}]},
         {"funcCode":"01","name":"command","dir":"DOWN","elements":[
-            {"id":"b","name":"level","unit":"m","encode":"BCD","guideHex":"01AF","length":"4","digits":"2","positionMode":"OFFSET","byteOffset":"9","writable":false},
-            {"id":"a","encode":null,"length":null,"digits":null,"positionMode":null,"byteOffset":null}],
-            "responseElements":[{"id":"0","encode":"HEX","guideHex":"FF","length":1,"digits":0,"writable":true}]}]})"));
+            {"id":"b","name":"level","unit":"m","encode":"BCD","position":9,"length":"4","digits":"2","positionMode":"OFFSET","writable":false},
+            {"id":"a","encode":null,"length":null,"digits":null,"positionMode":null,"position":"3110"}],
+            "responseElements":[{"id":"0","encode":"HEX","position":"3108","length":1,"digits":0,"writable":true}]}]})"));
     return models;
 }
 
@@ -141,9 +142,49 @@ void testSl651(const DeviceModel& model) {
     require(e.size() == 5 && e[0].id == "z" && e[1].id == "m" && e[2].id == "b" && e[3].id == "a" && e[4].id == "0", "SL651 normal/response array order changed");
     require(!e[0].writable && !e[1].writable && e[2].writable && e[3].writable && !e[4].writable, "SL651 writability must derive from DOWN and nonresponse, not explicit writable");
     require(!e[0].responseElement && e[1].responseElement && !e[2].responseElement && !e[3].responseElement && e[4].responseElement && e[1].configKey == "response:m" && e[2].configKey == "element:b" && e[0].functionCode == "32" && e[2].functionCode == "01" && e[0].direction == "UP" && e[2].direction == "DOWN", "SL651 function/response identity changed");
-    require(e[2].encoding == "BCD" && e[2].guideHex == "01AF" && e[2].length == 4 && e[2].digits == 2 && e[2].positionMode == "OFFSET" && e[2].byteOffset == 9 && e[3].encoding.empty() && e[3].length == 0 && e[3].digits == 0 && e[3].positionMode == "GUIDE" && e[3].byteOffset == 0, "SL651 explicit/null positioning or encoding changed");
+    require(e[2].encoding == "BCD" && e[2].guideHex.empty() && e[2].length == 4 && e[2].digits == 2 && e[2].positionMode == "OFFSET" && e[2].byteOffset == 9 && e[3].encoding.empty() && e[3].length == 0 && e[3].digits == 0 && e[3].positionMode == "GUIDE" && e[3].byteOffset == 0, "SL651 explicit/null positioning or encoding changed");
     const auto empty = project("SL651", R"({"funcs":[{}]})");
     require(empty.functions.size() == 1 && empty.functions[0].code.empty() && empty.device.elements.empty(), "SL651 absent function metadata must retain the empty function");
+}
+
+void testInvalidSl651Position() {
+    for (const auto element : {
+             R"({"positionMode":"OFFSET","length":1,"position":null})",
+             R"({"positionMode":"OFFSET","length":1,"position":"8"})",
+             R"({"positionMode":"OFFSET","length":1,"position":-1})",
+             R"({"positionMode":"OFFSET","length":1,"position":8.00000000000000001})",
+             R"({"positionMode":"OFFSET","length":2,"position":8388607})",
+             R"({"positionMode":"OFFSET","length":1})",
+             R"({"positionMode":"OTHER","position":"3912"})",
+             R"({"position":"FF12"})",
+             R"({"position":"391Z"})",
+         }) {
+        try {
+            (void)project("SL651", std::string(R"({"funcs":[{"funcCode":"32","responseElements":[)") + element + "]}]}");
+        } catch (const service::configuration::InvalidSl651Configuration&) {
+            continue;
+        }
+        throw std::runtime_error("invalid SL651 response position reached the runtime projection");
+    }
+}
+
+void testSl651LegacyEdgeLimits() {
+    const auto config = R"({"funcs":[{"funcCode":"e1","dir":"DOWN",
+        "elements":[{"id":"write","positionMode":"OFFSET","position":8,"length":2,"digits":0,"encode":"HEX"}],
+        "responseElements":[{"id":"reply","positionMode":"OFFSET","position":0,"length":2,"digits":0,"encode":"HEX"}]}]})";
+    const auto valid = project("SL651", config, "edge");
+    require(valid.functions[0].code == "E1" && valid.device.elements[0].byteOffset == 8 && valid.device.elements[1].byteOffset == 0, "legacy Edge must retain writable and response offsets");
+    for (const auto offset : { "7", "65535" }) {
+        auto invalid = std::string(config);
+        invalid.replace(invalid.find(R"("position":8)") + std::string_view(R"("position":)").size(), 1, offset);
+        require(project("SL651", invalid, "collector").device.elements.size() == 2, "Edge bounds leaked into Collector projection");
+        try {
+            (void)project("SL651", invalid, "edge");
+        } catch (const service::configuration::InvalidSl651Configuration&) {
+            continue;
+        }
+        throw std::runtime_error("invalid fixed position reached the legacy Edge projection");
+    }
 }
 
 void testMqtt() {
@@ -335,9 +376,9 @@ void testRealtimeReadModel() {
     require(model.derivedPoints.size() == 2 && model.derivedPoints[0].id == "d1" && model.derivedPoints[1].id == "d2", "edge derived projection lost dependency order");
     require(model.device.elements[0].writable && model.device.elements[1].writable, "legacy imported writable text/numeric values no longer match old SQL projection");
     const auto sl651 = project("SL651", R"({"funcs":[
-        {"funcCode":"32","dir":"UP","elements":[{"id":"image","encode":"JPEG"},{"id":"up","encode":"BCD"}],
-         "responseElements":[{"id":"response"}]},
-        {"funcCode":"01","dir":"DOWN","elements":[{"id":"down"}]}]})");
+        {"funcCode":"32","dir":"UP","elements":[{"id":"image","encode":"JPEG","position":"F3F3"},{"id":"up","encode":"BCD","position":"3910"}],
+         "responseElements":[{"id":"response","position":"3910"}]},
+        {"funcCode":"01","dir":"DOWN","elements":[{"id":"down","position":"3910"}]}]})");
     require(sl651.points.size() == 1 && sl651.points[0].id == "up", "realtime SL651 catalog exposed image, DOWN or response-only fields");
 }
 
@@ -478,8 +519,10 @@ std::vector<pb::ConfigItem> expectedItems(const DeviceModel& m, std::size_t inde
             t->set_length(e.length);
             t->set_digits(e.digits);
             // Fixture bytes are intentionally independent of the production HEX parser.
-            t->set_guide(e.id == "b" ? std::string("\x01\xaf", 2) : e.id == "0" ? std::string("\xff", 1)
-                                                                                : "");
+            if (e.id == "z") t->set_guide("\x38\x10", 2);
+            if (e.id == "m") t->set_guide("\x39\x10", 2);
+            if (e.id == "a") t->set_guide("\x31\x10", 2);
+            if (e.id == "0") t->set_guide("\x31\x08", 2);
             t->set_response_element(e.responseElement);
             t->set_writable(e.writable);
             t->set_fixed_position(e.positionMode == "OFFSET");
@@ -660,25 +703,25 @@ void testExplicitWireSettings(std::vector<DeviceModel> models) {
 DeviceModel repeatedSl651Model() {
     return project("SL651", R"({"funcs":[
         {"funcCode":"32","name":"first report","dir":"UP","elements":[
-            {"id":"shared","name":"report 32","unit":"cm","encode":"BCD","guideHex":"3912","length":2,"digits":2},
-            {"id":"anchor","name":"anchor","unit":"m","encode":"BCD","guideHex":"3810","length":2,"digits":0}],
-         "responseElements":[{"id":"shared","name":"response 32","unit":"response32","encode":"HEX","guideHex":"3718","length":3,"digits":0}]},
+            {"id":"shared","name":"report 32","unit":"cm","encode":"BCD","position":"3912","length":2,"digits":2},
+            {"id":"anchor","name":"anchor","unit":"m","encode":"BCD","position":"3810","length":2,"digits":0}],
+         "responseElements":[{"id":"shared","name":"response 32","unit":"response32","encode":"HEX","position":"3718","length":3,"digits":0}]},
         {"funcCode":"35","name":"later report","dir":"UP","elements":[
-            {"id":"shared","name":"report 35","unit":"mm","encode":"BCD","guideHex":"3621","length":4,"digits":1,"positionMode":"OFFSET","byteOffset":12},
-            {"id":"tail","name":"tail","unit":"s","encode":"BCD","guideHex":"3510","length":2,"digits":0},
-            {"id":"image","name":"image","encode":"JPEG"}]},
+            {"id":"shared","name":"report 35","unit":"mm","encode":"BCD","position":12,"length":4,"digits":1,"positionMode":"OFFSET"},
+            {"id":"tail","name":"tail","unit":"s","encode":"BCD","position":"3510","length":2,"digits":0},
+            {"id":"image","name":"image","encode":"JPEG","position":"F3F3"}]},
         {"funcCode":"4C","name":"first command","dir":"DOWN","elements":[
-            {"id":"shared","name":"command 4C","unit":"command4C","encode":"BCD","guideHex":"3411","length":2,"digits":1},
-            {"id":"other","name":"other 4C","unit":"other4C","encode":"BCD","guideHex":"3310","length":2,"digits":0}],
+            {"id":"shared","name":"command 4C","unit":"command4C","encode":"BCD","position":"3411","length":2,"digits":1},
+            {"id":"other","name":"other 4C","unit":"other4C","encode":"BCD","position":"3310","length":2,"digits":0}],
          "responseElements":[
-            {"id":"shared","name":"response 4C","unit":"response4C","encode":"HEX","guideHex":"3220","length":4,"digits":0},
-            {"id":"response-only","name":"response only","encode":"HEX","length":1}]},
+            {"id":"shared","name":"response 4C","unit":"response4C","encode":"HEX","position":"3220","length":4,"digits":0},
+            {"id":"response-only","name":"response only","encode":"HEX","position":"3008","length":1}]},
         {"funcCode":"4D","name":"different set","dir":"DOWN","elements":[
-            {"id":"shared","name":"command 4D","unit":"command4D","encode":"BCD","guideHex":"3112","length":2,"digits":2},
-            {"id":"third","name":"third 4D","encode":"BCD","guideHex":"3010","length":2,"digits":0}]},
+            {"id":"shared","name":"command 4D","unit":"command4D","encode":"BCD","position":"3112","length":2,"digits":2},
+            {"id":"third","name":"third 4D","encode":"BCD","position":"3010","length":2,"digits":0}]},
         {"funcCode":"4E","name":"identical set","dir":"DOWN","elements":[
-            {"id":"shared","name":"command 4E","unit":"command4E","encode":"BCD","guideHex":"2910","length":2,"digits":0},
-            {"id":"other","name":"other 4E","encode":"BCD","guideHex":"2810","length":2,"digits":0}]}]})");
+            {"id":"shared","name":"command 4E","unit":"command4E","encode":"BCD","position":"2910","length":2,"digits":0},
+            {"id":"other","name":"other 4E","encode":"BCD","position":"2810","length":2,"digits":0}]}]})");
 }
 
 void testRepeatedSl651Projection() {
@@ -750,7 +793,7 @@ void testRepeatedSl651Projection() {
         const bool response = index == 2 || index == 8 || index == 9;
         require(element.id == ids[index] && element.name == names[index] && element.functionCode == codes[index] && element.responseElement == response && element.direction == (index < 6 ? "UP" : "DOWN") && element.writable == (index >= 6 && !response) && element.configKey == std::string(response ? "response:" : "element:") + std::string(ids[index]), "repeated SL651 occurrence identity, metadata or function association changed");
     }
-    require(elements[0].unit == "cm" && elements[0].guideHex == "3912" && elements[0].length == 2 && elements[0].digits == 2 && elements[2].unit == "response32" && elements[2].encoding == "HEX" && elements[2].length == 3 && elements[3].unit == "mm" && elements[3].guideHex == "3621" && elements[3].length == 4 && elements[3].digits == 1 && elements[3].positionMode == "OFFSET" && elements[3].byteOffset == 12 && elements[6].unit == "command4C" && elements[6].guideHex == "3411" && elements[6].digits == 1 && elements[8].unit == "response4C" && elements[8].guideHex == "3220" && elements[8].length == 4 && elements[10].unit == "command4D" && elements[10].guideHex == "3112" && elements[10].digits == 2 && elements[12].unit == "command4E" && elements[12].guideHex == "2910" && elements[12].digits == 0, "repeated SL651 occurrences overwrote each other's encoding or metadata");
+    require(elements[0].unit == "cm" && elements[0].guideHex == "3912" && elements[0].length == 2 && elements[0].digits == 2 && elements[2].unit == "response32" && elements[2].encoding == "HEX" && elements[2].length == 3 && elements[3].unit == "mm" && elements[3].guideHex.empty() && elements[3].length == 4 && elements[3].digits == 1 && elements[3].positionMode == "OFFSET" && elements[3].byteOffset == 12 && elements[6].unit == "command4C" && elements[6].guideHex == "3411" && elements[6].digits == 1 && elements[8].unit == "response4C" && elements[8].guideHex == "3220" && elements[8].length == 4 && elements[10].unit == "command4D" && elements[10].guideHex == "3112" && elements[10].digits == 2 && elements[12].unit == "command4E" && elements[12].guideHex == "2910" && elements[12].digits == 0, "repeated SL651 occurrences overwrote each other's encoding or metadata");
     require(model.points.size() == 3 && model.points[0].id == "shared" && model.points[0].name == "report 35" && model.points[0].unit == "mm" && model.points[1].id == "anchor" && model.points[2].id == "tail", "realtime repeated SL651 IDs must keep first position and last UP metadata only");
 
     configureIdentity(model, 5);
@@ -1030,6 +1073,8 @@ int main() {
         const auto models = protocolFixtures();
         testDecoderDefaultsAndOrder(models);
         testSl651(models.back());
+        testInvalidSl651Position();
+        testSl651LegacyEdgeLimits();
         testMqtt();
         testDisabledExternalIoProjection();
         testDerivedFunctionLevel();

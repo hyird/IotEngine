@@ -1307,23 +1307,33 @@ export function industrialConfigSchema(protocol: 'MC' | 'FINS' | 'DLT645') {
 }
 const sl651ElementSchema = z
     .object({
-        guideHex: z.string().optional().default(''),
+        position: z.union([z.string(), z.number()]),
         positionMode: z.enum(['GUIDE', 'OFFSET']).optional().default('GUIDE'),
-        byteOffset: z.number().int().min(0).max(8388607).optional().default(0),
         encode: z.enum(['BCD', 'HEX', 'DICT', 'JPEG', 'TIME_YYMMDDHHMMSS']),
         length: z.number().int().min(0).max(8388608),
         digits: z.number().int().min(0).max(7),
     })
+    .passthrough()
     .superRefine((element, context) => {
+        if (Object.hasOwn(element, 'guideHex') || Object.hasOwn(element, 'byteOffset')) {
+            context.addIssue({ code: 'custom', message: '旧定位字段必须先迁移' });
+        }
         if (element.positionMode === 'OFFSET') {
-            if (element.length < 1 || element.byteOffset + element.length > 8388608)
+            if (
+                typeof element.position !== 'number' ||
+                !Number.isInteger(element.position) ||
+                element.position < 0 ||
+                element.position > 8388607 ||
+                element.length < 1 ||
+                element.position + element.length > 8388608
+            )
                 context.addIssue({
                     code: 'custom',
                     message: '固定位置的长度须大于零，偏移加长度不能超出正文上限',
                 });
             return;
         }
-        const guide = element.guideHex;
+        const guide = typeof element.position === 'string' ? element.position : '';
         if (!/^(?:[0-9a-fA-F]{4}|[fF]{2}[0-9a-fA-F]{4})$/.test(guide)) {
             context.addIssue({ code: 'custom', message: '引导符须为两字节，FF 扩展须为三字节' });
             return;
@@ -1587,6 +1597,45 @@ export const protocolUpdateSchema = baseSchema.partial().superRefine((value, con
         context.addIssue(issue);
 });
 
+function migrateSl651Offset(value: unknown): unknown {
+    if (typeof value !== 'string') return value ?? 0;
+    const text = value.trim();
+    if (/^0*[0-9]{1,7}$/.test(text)) return Number(text);
+    if (text.length > 128) return value;
+    // 用原始字符串确认小数部分为零，避免 Number 把历史小数舍入成整数。
+    const match = /^(-?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]{1,4}))?$/.exec(text);
+    if (!match) return value;
+    const [, sign, whole, fraction = '', exponent = '0'] = match;
+    const digits = (whole + fraction).replace(/^0+/, '');
+    if (!whole && !fraction) return value;
+    if (!digits) return 0;
+    const integerDigits = digits.length + Number(exponent) - fraction.length;
+    if (
+        sign ||
+        integerDigits < 1 ||
+        integerDigits > 7 ||
+        /[1-9]/.test(digits.slice(integerDigits))
+    ) {
+        return value;
+    }
+    const offset = Number(digits.slice(0, integerDigits).padEnd(integerDigits, '0'));
+    return offset <= 8388607 ? offset : value;
+}
+
+function migrateSl651Position(element: Record<string, unknown>) {
+    if (element.positionMode === null) delete element.positionMode;
+    if (!Object.hasOwn(element, 'position')) {
+        if (element.positionMode === 'OFFSET') {
+            element.position = migrateSl651Offset(element.byteOffset);
+        } else {
+            const guide = element.guideHex ?? '';
+            element.position = typeof guide === 'string' ? guide.replace(/[ \t\r\n]/g, '') : guide;
+        }
+    }
+    delete element.guideHex;
+    delete element.byteOffset;
+}
+
 export function parseProtocolImport(text: string, protocol: z.infer<typeof protocolTypeSchema>) {
     let rawItems: unknown;
     try {
@@ -1609,6 +1658,23 @@ export function parseProtocolImport(text: string, protocol: z.infer<typeof proto
             throw new Error(
                 `第 ${i + 1} 项协议类型为 ${actualProtocol}，不能导入到 ${protocol} 页面`
             );
+        }
+        if (protocol === 'SL651') {
+            const config = (rawItem as Record<string, unknown>).config;
+            if (isObject(config) && Array.isArray(config.funcs)) {
+                for (const func of config.funcs) {
+                    if (!isObject(func)) continue;
+                    if (func.elements === null) func.elements = [];
+                    if (func.responseElements === null) delete func.responseElements;
+                    for (const key of ['elements', 'responseElements']) {
+                        const elements = func[key];
+                        if (!Array.isArray(elements)) continue;
+                        for (const element of elements) {
+                            if (isObject(element)) migrateSl651Position(element);
+                        }
+                    }
+                }
+            }
         }
         const parsedItem = protocolCreateSchema.safeParse(rawItem);
         if (!parsedItem.success) {

@@ -3355,6 +3355,7 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
         const [funcId, setFuncId] = useState<string>();
         const [current, setCurrent] = useState<SL651.Element>();
         const [form] = Form.useForm();
+        const positionMode = Form.useWatch('positionMode', form);
         const groupNames = useMemo(() => {
             const type = types.find((t) => t.id === typeId);
             const config = type?.config as SL651.Config | undefined;
@@ -3400,9 +3401,11 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
             const elementFields = {
                 name: values.name,
                 group: normalizeGroupName(values.group) || undefined,
-                guideHex: (values.guideHex ?? '').replace(/\s/g, ''),
+                position:
+                    values.positionMode === 'OFFSET'
+                        ? values.position
+                        : String(values.position ?? '').replace(/\s/g, ''),
                 positionMode: values.positionMode ?? 'GUIDE',
-                byteOffset: values.byteOffset ?? 0,
                 encode: values.encode,
                 length: values.length,
                 digits: values.digits,
@@ -3446,86 +3449,114 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
                 onOk={handleOk}
                 confirmLoading={saveMutation.isPending}
                 forceRender
-                width={520}
             >
                 <Form form={form} layout="vertical">
+                    <Row gutter={12}>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
+                                label="要素名称"
+                                name="name"
+                                rules={[{ required: true, message: '请输入名称' }]}
+                            >
+                                <Input />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
+                                label="分组"
+                                name="group"
+                                extra="留空归入未分组；拖动到其他分组可换组"
+                            >
+                                <AutoComplete
+                                    allowClear
+                                    options={groupOptions.options}
+                                    placeholder="例如：基础信息、告警、控制"
+                                    filterOption={false}
+                                    onDropdownVisibleChange={groupOptions.onDropdownVisibleChange}
+                                    onSearch={groupOptions.onSearch}
+                                />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item label="定位方式" name="positionMode" initialValue="GUIDE">
+                                <Select
+                                    options={[
+                                        { value: 'GUIDE', label: '按引导符' },
+                                        { value: 'OFFSET', label: '固定位置' },
+                                    ]}
+                                    onChange={(value) =>
+                                        form.setFieldValue('position', value === 'OFFSET' ? 0 : '')
+                                    }
+                                />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
+                                label={
+                                    positionMode === 'OFFSET' ? '正文偏移（字节）' : '引导符（HEX）'
+                                }
+                                name="position"
+                                extra={
+                                    positionMode === 'OFFSET'
+                                        ? '从流水号首字节计 0，分包先重组；偏移 8 跳过流水号和发报时间。'
+                                        : undefined
+                                }
+                                rules={[
+                                    {
+                                        required: true,
+                                        message:
+                                            positionMode === 'OFFSET'
+                                                ? '请输入正文偏移'
+                                                : '请输入引导符',
+                                    },
+                                ]}
+                            >
+                                {positionMode === 'OFFSET' ? (
+                                    <InputNumber
+                                        min={0}
+                                        max={8388607}
+                                        precision={0}
+                                        className="!w-full"
+                                    />
+                                ) : (
+                                    <Input placeholder="例如：3912、FFB028 或 F3F3" />
+                                )}
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
+                                label="编码"
+                                name="encode"
+                                rules={[{ required: true, message: '请选择编码' }]}
+                            >
+                                <Select options={EncodeList.map((e) => ({ value: e, label: e }))} />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
+                                label="长度（变长要素填 0）"
+                                name="length"
+                                rules={[{ required: true, message: '请输入长度' }]}
+                            >
+                                <InputNumber min={0} className="!w-full" />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item label="单位" name="unit">
+                                <Input placeholder="例如 V、℃、m³/s" />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
+                                label="小数位数"
+                                name="digits"
+                                rules={[{ required: true, message: '请输入小数位数' }]}
+                            >
+                                <InputNumber min={0} max={7} className="!w-full" />
+                            </Form.Item>
+                        </Col>
+                    </Row>
                     <PointAccessFields />
-                    <Form.Item
-                        label="要素名称"
-                        name="name"
-                        rules={[{ required: true, message: '请输入名称' }]}
-                    >
-                        <Input />
-                    </Form.Item>
-                    <Form.Item
-                        label="分组"
-                        name="group"
-                        extra="留空归入未分组；拖动到其他分组可换组"
-                    >
-                        <AutoComplete
-                            allowClear
-                            options={groupOptions.options}
-                            placeholder="例如：基础信息、告警、控制"
-                            filterOption={false}
-                            onDropdownVisibleChange={groupOptions.onDropdownVisibleChange}
-                            onSearch={groupOptions.onSearch}
-                        />
-                    </Form.Item>
-                    <Form.Item label="定位方式" name="positionMode" initialValue="GUIDE">
-                        <Select
-                            options={[
-                                { value: 'GUIDE', label: '按引导符' },
-                                { value: 'OFFSET', label: '固定位置' },
-                            ]}
-                        />
-                    </Form.Item>
-                    <Form.Item
-                        label="正文偏移（字节）"
-                        name="byteOffset"
-                        initialValue={0}
-                        extra="固定位置使用：从流水号首字节计 0，分包先重组；偏移 8 跳过流水号和发报时间。"
-                    >
-                        <InputNumber min={0} max={8388607} precision={0} className="!w-full" />
-                    </Form.Item>
-                    <Form.Item
-                        label="引导符（HEX，仅按引导符时使用）"
-                        name="guideHex"
-                        normalize={(value: string) => value.replace(/\s/g, '')}
-                        rules={[
-                            ({ getFieldValue }) => ({
-                                validator: (_, value) =>
-                                    getFieldValue('positionMode') === 'OFFSET' || value
-                                        ? Promise.resolve()
-                                        : Promise.reject(new Error('请输入引导符')),
-                            }),
-                        ]}
-                    >
-                        <Input placeholder="例如：3912、FFB028 或 F3F3" />
-                    </Form.Item>
-                    <Form.Item
-                        label="编码"
-                        name="encode"
-                        rules={[{ required: true, message: '请选择编码' }]}
-                    >
-                        <Select options={EncodeList.map((e) => ({ value: e, label: e }))} />
-                    </Form.Item>
-                    <Form.Item
-                        label="长度（变长要素填 0）"
-                        name="length"
-                        rules={[{ required: true, message: '请输入长度' }]}
-                    >
-                        <InputNumber min={0} className="!w-full" />
-                    </Form.Item>
-                    <Form.Item label="单位" name="unit">
-                        <Input placeholder="例如 V、℃、m³/s" />
-                    </Form.Item>
-                    <Form.Item
-                        label="小数位数"
-                        name="digits"
-                        rules={[{ required: true, message: '请输入小数位数' }]}
-                    >
-                        <InputNumber min={0} max={7} className="!w-full" />
-                    </Form.Item>
                     <Form.Item label="备注" name="remark">
                         <Input.TextArea rows={2} />
                     </Form.Item>
@@ -3825,28 +3856,23 @@ const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseEleme
             const values = await form.validateFields();
             const type = types.find((t) => t.id === typeId);
             if (!type) return;
-            // 过滤掉不完整的要素
-            const cleanedElements = (values.responseElements || [])
-                .filter(
-                    (ele: Partial<SL651.Element>) =>
-                        ele.name?.trim() &&
-                        (ele.positionMode === 'OFFSET' || ele.guideHex?.replace(/\s/g, '')) &&
-                        ele.encode &&
-                        ele.length !== undefined
-                )
-                .map((ele: Partial<SL651.Element>) => ({
+            const cleanedElements = (values.responseElements || []).map(
+                (ele: Partial<SL651.Element>) => ({
                     id: ele.id || createUuid(),
                     name: ele.name?.trim(),
                     group: normalizeGroupName(ele.group) || undefined,
-                    guideHex: ele.guideHex?.replace(/\s/g, '') ?? '',
+                    position:
+                        typeof ele.position === 'string'
+                            ? ele.position.replace(/\s/g, '')
+                            : ele.position,
                     positionMode: ele.positionMode ?? 'GUIDE',
-                    byteOffset: ele.byteOffset ?? 0,
                     encode: ele.encode,
                     length: ele.length,
                     digits: Number.isFinite(ele.digits) ? ele.digits : 0,
                     unit: ele.unit?.trim() || undefined,
                     remark: ele.remark?.trim() || undefined,
-                }));
+                })
+            );
             const config = type.config as SL651.Config;
             const newFuncs = config.funcs.map((f) => {
                 if (f.id !== func.id) return f;
@@ -3894,7 +3920,13 @@ const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseEleme
                                             render: (field) => (
                                                 <Form.Item
                                                     name={[field.name, 'name']}
-                                                    rules={[{ required: true, message: '必填' }]}
+                                                    rules={[
+                                                        {
+                                                            required: true,
+                                                            whitespace: true,
+                                                            message: '请输入要素名称',
+                                                        },
+                                                    ]}
                                                     className="!mb-0"
                                                 >
                                                     <Input placeholder="要素名称" />
@@ -3922,20 +3954,6 @@ const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseEleme
                                             ),
                                         },
                                         {
-                                            label: '引导符',
-                                            render: (field) => (
-                                                <Form.Item
-                                                    name={[field.name, 'guideHex']}
-                                                    normalize={(value: string) =>
-                                                        value.replace(/\s/g, '')
-                                                    }
-                                                    className="!mb-0"
-                                                >
-                                                    <Input placeholder="例如 3912；固定位置可留空" />
-                                                </Form.Item>
-                                            ),
-                                        },
-                                        {
                                             label: '定位方式',
                                             render: (field) => (
                                                 <Form.Item
@@ -3948,24 +3966,48 @@ const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseEleme
                                                             { value: 'GUIDE', label: '按引导符' },
                                                             { value: 'OFFSET', label: '固定位置' },
                                                         ]}
+                                                        onChange={(value) =>
+                                                            form.setFieldValue(
+                                                                [
+                                                                    'responseElements',
+                                                                    field.name,
+                                                                    'position',
+                                                                ],
+                                                                value === 'OFFSET' ? 0 : ''
+                                                            )
+                                                        }
                                                     />
                                                 </Form.Item>
                                             ),
                                         },
                                         {
-                                            label: '正文偏移（从流水号计 0）',
+                                            label: '引导符 / 正文偏移',
                                             render: (field) => (
-                                                <Form.Item
-                                                    name={[field.name, 'byteOffset']}
-                                                    initialValue={0}
-                                                    className="!mb-0"
-                                                >
-                                                    <InputNumber
-                                                        min={0}
-                                                        max={8388607}
-                                                        precision={0}
-                                                        className="!w-full"
-                                                    />
+                                                <Form.Item noStyle shouldUpdate>
+                                                    {() => (
+                                                        <Form.Item
+                                                            name={[field.name, 'position']}
+                                                            className="!mb-0"
+                                                            rules={[
+                                                                { required: true, message: '必填' },
+                                                            ]}
+                                                        >
+                                                            {form.getFieldValue([
+                                                                'responseElements',
+                                                                field.name,
+                                                                'positionMode',
+                                                            ]) === 'OFFSET' ? (
+                                                                <InputNumber
+                                                                    min={0}
+                                                                    max={8388607}
+                                                                    precision={0}
+                                                                    className="!w-full"
+                                                                />
+                                                            ) : (
+                                                                <Input placeholder="例如 3912" />
+                                                            )}
+                                                        </Form.Item>
+                                                    )}
                                                 </Form.Item>
                                             ),
                                         },
@@ -4057,7 +4099,7 @@ const ResponseElementsModal = forwardRef<ResponseElementsModalRef, ResponseEleme
                                             id: createUuid(),
                                             name: '',
                                             group: undefined,
-                                            guideHex: '',
+                                            position: '',
                                             encode: 'BCD',
                                             length: 1,
                                             digits: 0,
@@ -4156,8 +4198,8 @@ const SL651ConfigPage = () => {
                         </div>
                         <div className="mt-0.5 text-[12px] text-slate-400">
                             {element.positionMode === 'OFFSET'
-                                ? `正文偏移 ${element.byteOffset ?? 0} 字节`
-                                : `引导符 ${element.guideHex}`}
+                                ? `正文偏移 ${element.position} 字节`
+                                : `引导符 ${element.position}`}
                         </div>
                     </div>
                     <Space size={4} className="shrink-0">

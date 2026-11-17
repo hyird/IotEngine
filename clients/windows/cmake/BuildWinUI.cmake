@@ -8,6 +8,12 @@ if(NOT DEFINED BUILD_ROOT OR NOT DEFINED SOURCE_ROOT OR NOT DEFINED LOCK_FILE)
   message(FATAL_ERROR "BUILD_ROOT, SOURCE_ROOT and LOCK_FILE are required.")
 endif()
 
+if(NOT DEFINED WINUI_PROJECT)
+  set(WINUI_PROJECT "${SOURCE_ROOT}/winui/iot-egine.vcxproj")
+  set(WINUI_TARGET "iot-egine")
+  set(WINUI_OUTPUT "${BUILD_ROOT}/windows-winui/Release")
+endif()
+
 function(run_checked)
   execute_process(
     COMMAND ${ARGV}
@@ -94,6 +100,7 @@ file(READ "${LOCK_FILE}" _lock_json)
 string(JSON _package_count LENGTH "${_lock_json}")
 set(_packages_root "${BUILD_ROOT}/windows-winui-tools/packages")
 file(MAKE_DIRECTORY "${_packages_root}")
+file(LOCK "${BUILD_ROOT}/windows-winui-tools/prepare.lock" GUARD PROCESS TIMEOUT 900)
 math(EXPR _last_package "${_package_count} - 1")
 if(_package_count GREATER 0)
   foreach(_index RANGE 0 ${_last_package})
@@ -176,18 +183,22 @@ if(NOT EXISTS "${_msbuild}")
   message(FATAL_ERROR "MSBuild.exe is missing: ${_msbuild}")
 endif()
 set(_toolset "v143")
-if(NOT EXISTS "${_vs}/MSBuild/Microsoft/VC/v170/Platforms/x64/PlatformToolsets/v143" AND
+if(DEFINED WINUI_TOOLSET AND NOT WINUI_TOOLSET STREQUAL "")
+  set(_toolset "${WINUI_TOOLSET}")
+elseif(NOT EXISTS "${_vs}/MSBuild/Microsoft/VC/v170/Platforms/x64/PlatformToolsets/v143" AND
    EXISTS "${_vs}/MSBuild/Microsoft/VC/v180/Platforms/x64/PlatformToolsets/v145")
   set(_toolset "v145")
 endif()
-run_checked("${_msbuild}" "${SOURCE_ROOT}/winui/iot-egine.vcxproj"
+run_checked("${_msbuild}" "${WINUI_PROJECT}"
   /p:Configuration=Release /p:Platform=x64 "/p:PlatformToolset=${_toolset}" /m:4 /v:minimal /nologo)
 
-set(_output "${BUILD_ROOT}/windows-winui/Release")
-if(NOT EXISTS "${_output}/iot-egine.exe")
-  message(FATAL_ERROR "WinUI build did not produce ${_output}/iot-egine.exe")
+set(_output "${WINUI_OUTPUT}")
+if(NOT EXISTS "${_output}/${WINUI_TARGET}.exe")
+  message(FATAL_ERROR "WinUI build did not produce ${_output}/${WINUI_TARGET}.exe")
 endif()
-file(COPY_FILE "${SOURCE_ROOT}/assets/product.svg" "${_output}/product.svg" ONLY_IF_DIFFERENT)
+if(WINUI_TARGET STREQUAL "iot-egine")
+  file(COPY_FILE "${SOURCE_ROOT}/assets/product.svg" "${_output}/product.svg" ONLY_IF_DIFFERENT)
+endif()
 file(GLOB _crt_candidates LIST_DIRECTORIES true
   "${_vs}/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT")
 list(SORT _crt_candidates ORDER DESCENDING)

@@ -1,0 +1,53 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="IotEngine Modbus Server" Manufacturer="IotEngine" Version="$(var.Version)"
+           Scope="perMachine" UpgradeCode="5D0DA35B-F352-45EC-8A5D-10F164ECB379">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of IotEngine Modbus Server is installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Launch Condition="VersionNT64 AND Privileged" Message="IotEngine Modbus Server requires an administrator on Windows x64." />
+    <Property Id="MODBUSOWNER" Secure="yes">
+      <RegistrySearch Id="ExistingModbusOwner" Root="HKLM" Key="Software\IotEngine\Modbus" Name="Owner"
+                      Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="MODBUSOWNER" Value="[UserSID]" Before="InstallInitialize" Sequence="execute" Condition="NOT MODBUSOWNER" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="IotEngine Modbus Server">
+        <Directory Id="GUIFOLDER" Name="Gui" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Gateway" Title="IotEngine Modbus Server" Level="1">
+      <Component Directory="INSTALLFOLDER" Guid="CF137C6C-5A42-4355-9AC2-B29ADA76721E" Bitness="always64">
+        <File Id="ModbusServiceExe" Source="$(var.Service)" KeyPath="yes" />
+        <ServiceInstall Name="IotEngine.Modbus" DisplayName="IotEngine Modbus Server"
+                        Description="Serves platform device data via Modbus TCP."
+                        Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+        <ServiceControl Name="IotEngine.Modbus" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER" Guid="7DD6462C-81EE-450B-AC92-D45195740DB9" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="Software\IotEngine\Modbus" Name="Owner" Value="[MODBUSOWNER]" Type="string" KeyPath="yes">
+          <PermissionEx Sddl="D:P(A;;KA;;;SY)(A;;KA;;;BA)" />
+        </RegistryValue>
+        <Shortcut Id="ModbusStartMenu" Directory="ProgramMenuFolder" Name="IotEngine Modbus Server"
+                  Target="[#ModbusGuiExe]" WorkingDirectory="GUIFOLDER" />
+      </Component>
+      <Component Directory="GUIFOLDER" Guid="DB86F57B-2A00-40C5-B0AB-4B00894A7C0E" Bitness="always64">
+        <File Id="ModbusGuiExe" Source="$(var.Gui)\IotEngine.Modbus.exe" KeyPath="yes" />
+      </Component>
+      <Files Directory="GUIFOLDER" Include="$(var.Gui)\**">
+        <Exclude Files="$(var.Gui)\IotEngine.Modbus.exe" />
+        <Exclude Files="$(var.Gui)\**\*.pdb" />
+        <Exclude Files="$(var.Gui)\**\*.ilk" />
+        <Exclude Files="$(var.Gui)\**\*.lib" />
+        <Exclude Files="$(var.Gui)\**\*.exp" />
+        <Exclude Files="$(var.Gui)\**\DirectML.dll" />
+        <Exclude Files="$(var.Gui)\**\onnxruntime*.dll" />
+      </Files>
+      <Component Directory="INSTALLFOLDER" Guid="077D455B-5737-45CD-9000-10D0DE1F599F">
+        <File Source="$(var.Readme)" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER" Guid="44AE79F7-D94E-4C66-8FA5-0FB53F288087">
+        <File Source="$(var.JsonLicense)" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

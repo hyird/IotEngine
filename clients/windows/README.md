@@ -1,5 +1,7 @@
 # iot-egine Windows 客户端
 
+独立网关的安装和配置见 [Windows Modbus Server](modbus_server/README.md)。
+
 Windows 10/11 x64，C++20 / C++/WinRT + WinUI 3 原生 Fluent 控件，WiX 7.0.1 Burn EXE 内嵌 MSI。Windows App SDK 随包部署，用户无需另装运行时。
 
 界面支持 Per-Monitor V2、高分屏缩放、紧凑窗口布局、系统主题。平台地址不显示在界面。勾选“记住账号密码”后，成功登录的凭据存入当前用户 Windows 凭据管理器；取消勾选会清除保存项。

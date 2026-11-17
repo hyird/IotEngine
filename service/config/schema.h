@@ -2319,6 +2319,67 @@ END;
 $node_order$;
 )sql"),
     }),
+    ruvia::db_migration({
+        .id_ = "0003_sl651_position",
+        .sql_ = std::string(R"sql(DO $sl651_position$
+BEGIN
+PERFORM pg_advisory_xact_lock()sql" + std::to_string(service::message::lock::kAcquisitionConfiguration) + R"sql();
+WITH migrated AS (
+    SELECT p.id, jsonb_set(p.config, '{funcs}', COALESCE((
+        SELECT jsonb_agg(
+            CASE WHEN jsonb_typeof(f.value) = 'object' THEN
+                (CASE WHEN f.value->'responseElements' = 'null'::jsonb
+                    THEN f.value - 'responseElements' ELSE f.value END) || COALESCE((
+                SELECT jsonb_object_agg(a.key, COALESCE((
+                    SELECT jsonb_agg(
+                        CASE WHEN jsonb_typeof(e.value) = 'object' THEN
+                            (CASE WHEN e.value->'positionMode' = 'null'::jsonb
+                                THEN e.value - 'positionMode' ELSE e.value END
+                                - 'guideHex' - 'byteOffset') || jsonb_build_object(
+                                'position', CASE
+                                    WHEN e.value ? 'position' THEN e.value->'position'
+                                    WHEN e.value->>'positionMode' = 'OFFSET' THEN
+                                        CASE WHEN offset_number.value BETWEEN 0 AND 8388607
+                                            AND trunc(offset_number.value) = offset_number.value
+                                            THEN to_jsonb(offset_number.value::integer)
+                                            ELSE COALESCE(NULLIF(e.value->'byteOffset', 'null'::jsonb), '0'::jsonb)
+                                        END
+                                    ELSE CASE jsonb_typeof(e.value->'guideHex')
+                                        WHEN 'string' THEN to_jsonb(translate(e.value->>'guideHex', E' \t\r\n', ''))
+                                        ELSE COALESCE(NULLIF(e.value->'guideHex', 'null'::jsonb), '""'::jsonb)
+                                    END
+                                END)
+                        ELSE e.value END ORDER BY e.ordinality)
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(a.value) = 'array' THEN a.value ELSE '[]'::jsonb END
+                    ) WITH ORDINALITY AS e(value, ordinality)
+                    CROSS JOIN LATERAL (SELECT btrim(e.value->>'byteOffset', E' \t\r\n\f\v') AS value) AS offset_text
+                    CROSS JOIN LATERAL (SELECT CASE
+                        WHEN jsonb_typeof(e.value->'byteOffset') = 'number' THEN (e.value->'byteOffset')::numeric
+                        WHEN jsonb_typeof(e.value->'byteOffset') = 'string'
+                            AND offset_text.value ~ '^0*[0-9]{1,7}$'
+                            THEN COALESCE(NULLIF(ltrim(offset_text.value, '0'), ''), '0')::numeric
+                        WHEN jsonb_typeof(e.value->'byteOffset') = 'string'
+                            AND length(offset_text.value) <= 128
+                            AND offset_text.value ~ '^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]{1,4})?$'
+                            THEN offset_text.value::numeric
+                    END AS value) AS offset_number
+                ), '[]'::jsonb))
+                FROM jsonb_each(f.value) AS a(key, value)
+                WHERE (a.key IN ('elements', 'responseElements') AND jsonb_typeof(a.value) = 'array')
+                    OR (a.key = 'elements' AND a.value = 'null'::jsonb)
+            ), '{}'::jsonb) ELSE f.value END ORDER BY f.ordinality)
+        FROM jsonb_array_elements(p.config->'funcs') WITH ORDINALITY AS f(value, ordinality)
+    ), '[]'::jsonb)) AS config
+    FROM public.protocol_config p
+    WHERE p.protocol = 'SL651' AND jsonb_typeof(p.config->'funcs') = 'array'
+)
+UPDATE public.protocol_config p SET config = migrated.config
+FROM migrated WHERE p.id = migrated.id AND p.config IS DISTINCT FROM migrated.config;
+END;
+$sl651_position$;
+)sql"),
+    }),
 };
 // clang-format on
 

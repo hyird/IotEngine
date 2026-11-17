@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
             waitSelected(0);watch.request_stop();watch.join();if(watchFailure)std::rethrow_exception(watchFailure);
             api.remove(token,peer,{});
             try{(void)api.config(token,peer,{});throw std::runtime_error("revoked peer accepted");}
-            catch(const PlatformVpnApiError& error){if(!error.isPeerUnavailable())throw;}
+            catch(const PlatformHttpError& error){if(!vpnPeerUnavailable(error))throw;}
             api.closeSession();
             if(api.devices(token,{}).size()!=1)throw std::runtime_error("native authentication restore failed");
             api.closeSession();
