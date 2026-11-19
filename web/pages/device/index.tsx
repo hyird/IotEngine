@@ -2688,7 +2688,7 @@ const SortableDeviceCard = memo(
             <div
                 ref={handle.setNodeRef}
                 data-device-id={device.id}
-                className="flex h-full min-w-0 flex-col"
+                className="flex h-full min-w-0 flex-col motion-reduce:transition-none!"
                 style={{
                     gridColumn: span > 1 ? `span ${span}` : undefined,
                     transform: CSS.Translate.toString(handle.transform),

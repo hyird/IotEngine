@@ -6,6 +6,7 @@ import {
     DndContext,
     type DragEndEvent,
     type DraggableAttributes,
+    DragOverlay,
     type DraggableSyntheticListeners,
     type KeyboardCoordinateGetter,
     KeyboardSensor,
@@ -17,6 +18,7 @@ import {
 } from '@dnd-kit/core';
 import {
     arrayMove,
+    rectSortingStrategy,
     SortableContext,
     useSortable,
     verticalListSortingStrategy,
@@ -73,7 +75,6 @@ export function SortableGroupHandle() {
 }
 
 const groupName = (item: SortableItem) => item.group?.trim() ?? '';
-const preserveItemSlots = () => null;
 
 interface DragHandleProps {
     attributes: DraggableAttributes;
@@ -105,6 +106,7 @@ function useSortableFrame(id: string, disabled: boolean, tableRow: boolean) {
         id,
         disabled,
         transition: tableRow ? { duration: 180, easing: 'ease' } : undefined,
+        animateLayoutChanges: ({ isSorting, wasDragging }) => isSorting || wasDragging,
     });
     const style: CSSProperties = {
         transform: CSS.Translate.toString(
@@ -179,7 +181,7 @@ function SortableItemFrame<T extends SortableItem>({
         <div
             ref={frame.setNodeRef}
             data-point-id={item.id}
-            className="h-full min-w-0"
+            className="h-full min-w-0 motion-reduce:transition-none!"
             style={frame.style}
         >
             {renderItem(item, frame.dragHandle, index)}
@@ -214,13 +216,16 @@ function GroupSectionFrame<T>({
     children: ReactNode;
 }) {
     // 未分组只作为投放目标，不参与分组之间的排序。
-    const handle = useSortable({ id: section.id, disabled });
+    const handle = useSortable({
+        id: section.id,
+        disabled: { draggable: disabled || !section.name, droppable: disabled },
+    });
     return (
         <section
             ref={handle.setNodeRef}
             data-card-group={section.name}
             data-group-name={section.name}
-            className={className}
+            className={`${className} motion-reduce:transition-none!`}
             style={{
                 transform: CSS.Translate.toString(handle.transform),
                 transition: handle.transition,
@@ -260,7 +265,7 @@ function GroupSectionFrame<T>({
 }
 
 /**
- * 受控的可拖拽卡片列表：分组内排序、跨组移动和分组排序都只在保存成功后生效，
+ * 受控的可拖拽列表：拖动期间预览让位，跨组预览不写入配置；
  * 失败或取消时保持原有顺序与分组。
  */
 export function SortableGroupList<T extends SortableItem>({
@@ -278,24 +283,37 @@ export function SortableGroupList<T extends SortableItem>({
     const { message } = App.useApp();
     const [saving, setSaving] = useState(false);
     const savingRef = useRef(false);
+    const sectionIds = useRef(new Map<string, number>());
     // 空的“未分组”只在拖动卡片时作为投放目标出现，平时不占位。
     const [draggingItem, setDraggingItem] = useState(false);
+    const [activeId, setActiveId] = useState<UniqueIdentifier>();
+    const [preview, setPreview] = useState<T[]>();
+    const collisionPosition = useRef<{ x: number; y: number } | null>(null);
+    const previewPosition = useRef<{ x: number; y: number } | null>(null);
     const locked = disabled || saving;
     const layout = useMemo(() => {
         const indices = new Map(items.map((item, index) => [item.id, index]));
         const ordered = grouped ? orderPoints(items) : [...items];
         const sections = new Map<string, GroupSection<T>>();
+        const sectionId = (name: string) => {
+            let id = sectionIds.current.get(name);
+            if (id === undefined) {
+                id = sectionIds.current.size;
+                sectionIds.current.set(name, id);
+            }
+            return id;
+        };
         for (const item of ordered) {
             const name = grouped ? groupName(item) : '';
             let section = sections.get(name);
             if (!section) {
-                section = { id: sections.size, name, items: [] };
+                section = { id: sectionId(name), name, items: [] };
                 sections.set(name, section);
             }
             section.items.push(item);
         }
         if (grouped && sections.size > 0 && !sections.has('')) {
-            sections.set('', { id: sections.size, name: '', items: [] });
+            sections.set('', { id: sectionId(''), name: '', items: [] });
         }
         const groupOf = new Map<UniqueIdentifier, string>();
         for (const section of sections.values()) {
@@ -304,6 +322,21 @@ export function SortableGroupList<T extends SortableItem>({
         }
         return { indices, ordered, sections: [...sections.values()], groupOf };
     }, [items, grouped]);
+    // 分组 ID 始终来自受控数据，避免跨组预览导致空组消失或 ID 改变。
+    const display = useMemo(() => {
+        if (!preview) return layout;
+        const sections = layout.sections.map((section) => ({
+            ...section,
+            items: preview.filter((item) => groupName(item) === section.name),
+        }));
+        const groupOf = new Map<UniqueIdentifier, string>();
+        for (const section of sections) {
+            groupOf.set(section.id, section.name);
+            for (const item of section.items) groupOf.set(item.id, section.name);
+        }
+        return { ...layout, ordered: preview, sections, groupOf };
+    }, [layout, preview]);
+    const activeItem = items.find((item) => item.id === activeId);
 
     const isGroupId = (id: UniqueIdentifier) => typeof id === 'number';
     const collisionDetection: CollisionDetection = (args) => {
@@ -311,9 +344,20 @@ export function SortableGroupList<T extends SortableItem>({
             if (args.pointerCoordinates && pointerWithin(args).length === 0) return [];
             return closestCenter(args);
         }
+        const position = args.pointerCoordinates ?? {
+            x: args.collisionRect.left,
+            y: args.collisionRect.top,
+        };
+        collisionPosition.current = position;
+        // 换组引发的重排不是新的拖动动作，避免静止指针在收缩的分组间反复换组。
+        if (previewPosition.current?.x === position.x && previewPosition.current?.y === position.y)
+            return [{ id: args.active.id }];
         const draggingGroup = isGroupId(args.active.id);
         const droppableContainers = draggingGroup
-            ? args.droppableContainers.filter((container) => isGroupId(container.id))
+            ? args.droppableContainers.filter(
+                  (container) =>
+                      isGroupId(container.id) && Boolean(layout.groupOf.get(container.id))
+              )
             : args.droppableContainers;
         const scoped = { ...args, droppableContainers };
         const hits: Collision[] = args.pointerCoordinates ? pointerWithin(scoped) : [];
@@ -333,8 +377,8 @@ export function SortableGroupList<T extends SortableItem>({
         const { active, over, collisionRect, droppableRects, droppableContainers } = args.context;
         if (!active || !collisionRect) return;
         const targets: UniqueIdentifier[] = isGroupId(active.id)
-            ? layout.sections.filter((section) => section.name).map((section) => section.id)
-            : layout.sections.flatMap((section) => [
+            ? display.sections.filter((section) => section.name).map((section) => section.id)
+            : display.sections.flatMap((section) => [
                   ...(grouped ? [section.id] : []),
                   ...section.items.map((item) => item.id),
               ]);
@@ -359,23 +403,23 @@ export function SortableGroupList<T extends SortableItem>({
     );
 
     const nextOrder = (activeId: UniqueIdentifier, overId: UniqueIdentifier): T[] | undefined => {
-        const target = layout.groupOf.get(overId);
+        const target = display.groupOf.get(overId);
         if (target === undefined) return;
         if (isGroupId(activeId)) {
-            const from = layout.sections.findIndex((section) => section.id === activeId);
-            const to = layout.sections.findIndex((section) => section.name === target);
+            const from = display.sections.findIndex((section) => section.id === activeId);
+            const to = display.sections.findIndex((section) => section.name === target);
             if (from < 0 || to < 0 || from === to) return;
-            return arrayMove(layout.sections, from, to).flatMap((section) => section.items);
+            return arrayMove(display.sections, from, to).flatMap((section) => section.items);
         }
-        const from = layout.ordered.findIndex((item) => item.id === activeId);
+        const from = display.ordered.findIndex((item) => item.id === activeId);
         if (from < 0) return;
-        const source = layout.ordered[from];
-        const overIndex = layout.ordered.findIndex((item) => item.id === overId);
+        const source = display.ordered[from];
+        const overIndex = display.ordered.findIndex((item) => item.id === overId);
         if (!grouped || groupName(source) === target) {
             if (overIndex < 0 || overIndex === from) return;
-            return arrayMove(layout.ordered, from, overIndex);
+            return arrayMove(display.ordered, from, overIndex);
         }
-        const rest = layout.ordered.filter((item) => item.id !== activeId);
+        const rest = display.ordered.filter((item) => item.id !== activeId);
         let insertion = rest.findIndex((item) => item.id === overId);
         if (insertion < 0) {
             // 投放到分组本身时追加到该组末尾；空分组（未分组）追加到列表末尾。
@@ -392,8 +436,11 @@ export function SortableGroupList<T extends SortableItem>({
     };
 
     const reorder = async ({ active, over }: DragEndEvent) => {
-        if (disabled || savingRef.current || !over || active.id === over.id) return;
-        const next = nextOrder(active.id, over.id);
+        if (disabled || savingRef.current || !over) {
+            setPreview(undefined);
+            return;
+        }
+        const next = nextOrder(active.id, over.id) ?? preview;
         if (!next) return;
         savingRef.current = true;
         setSaving(true);
@@ -404,45 +451,75 @@ export function SortableGroupList<T extends SortableItem>({
         } finally {
             savingRef.current = false;
             setSaving(false);
+            setPreview(undefined);
         }
     };
 
     if (items.length === 0 && !table) return <>{empty ?? <Empty description="暂无配置项" />}</>;
     const renderGrid = (sectionItems: T[]) => (
-        <ItemGrid minItemWidth={minItemWidth}>
-            {renderItem &&
-                sectionItems.map((item) => (
-                    <SortableItemFrame
-                        key={item.id}
-                        item={item}
-                        index={layout.indices.get(item.id) ?? 0}
-                        disabled={locked || item.sortable === false}
-                        renderItem={renderItem}
-                    />
-                ))}
-        </ItemGrid>
+        <SortableContext items={sectionItems.map((item) => item.id)} strategy={rectSortingStrategy}>
+            <ItemGrid minItemWidth={minItemWidth}>
+                {renderItem &&
+                    sectionItems.map((item) => (
+                        <SortableItemFrame
+                            key={item.id}
+                            item={item}
+                            index={layout.indices.get(item.id) ?? 0}
+                            disabled={locked || item.sortable === false}
+                            renderItem={renderItem}
+                        />
+                    ))}
+            </ItemGrid>
+        </SortableContext>
     );
     return (
         <DndContext
             sensors={sensors}
             collisionDetection={collisionDetection}
-            onDragStart={({ active }) => setDraggingItem(!isGroupId(active.id))}
-            onDragCancel={() => setDraggingItem(false)}
+            onDragStart={({ active }) => {
+                previewPosition.current = null;
+                setActiveId(active.id);
+                setDraggingItem(!isGroupId(active.id));
+            }}
+            onDragOver={({ active, over }) => {
+                if (
+                    !grouped ||
+                    locked ||
+                    !over ||
+                    isGroupId(active.id) ||
+                    display.groupOf.get(active.id) === display.groupOf.get(over.id)
+                )
+                    return;
+                const next = nextOrder(active.id, over.id);
+                if (next) {
+                    previewPosition.current = collisionPosition.current;
+                    setPreview(next);
+                }
+            }}
+            onDragCancel={() => {
+                setActiveId(undefined);
+                setDraggingItem(false);
+                setPreview(undefined);
+            }}
             onDragEnd={(event) => {
+                setActiveId(undefined);
                 setDraggingItem(false);
                 void reorder(event);
             }}
         >
             <SortableContext
-                items={[
-                    ...(grouped ? layout.sections.map((section) => section.id) : []),
-                    ...layout.ordered.map((item) => item.id),
-                ]}
-                strategy={table && !grouped ? verticalListSortingStrategy : preserveItemSlots}
+                items={
+                    grouped
+                        ? layout.sections
+                              .filter((section) => section.name)
+                              .map((section) => section.id)
+                        : layout.ordered.map((item) => item.id)
+                }
+                strategy={verticalListSortingStrategy}
             >
                 {grouped ? (
                     <div className="flex flex-col gap-6" data-sortable-cards>
-                        {layout.sections
+                        {display.sections
                             .filter((section) => section.items.length > 0 || draggingItem)
                             .map((section) => (
                                 <GroupSectionFrame
@@ -471,6 +548,21 @@ export function SortableGroupList<T extends SortableItem>({
                     <div data-sortable-cards>{renderGrid(layout.ordered)}</div>
                 )}
             </SortableContext>
+            {grouped && renderItem && (
+                <DragOverlay
+                    dropAnimation={
+                        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                            ? null
+                            : undefined
+                    }
+                >
+                    {activeItem ? (
+                        <div aria-hidden="true" inert className="pointer-events-none shadow-xl">
+                            {renderItem(activeItem, null, layout.indices.get(activeItem.id) ?? 0)}
+                        </div>
+                    ) : null}
+                </DragOverlay>
+            )}
         </DndContext>
     );
 }
