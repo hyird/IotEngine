@@ -179,7 +179,7 @@ inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root,
     const ruvia::json_value* current = &root;
     for (const auto& key : jsonFieldSegments(path)) {
         if (current->is_object()) {
-            auto member = current->get<ruvia::json_value>(key).value();
+            auto member = current->get<ruvia::json_value>(key).take_value();
             if (!member) {
                 return std::nullopt;
             }
@@ -213,19 +213,7 @@ inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root,
             return std::nullopt;
         }
     }
-    // 当前公开 parse_json 不接受动态 token；移动赋值会复制借用内容并拥有存储。
-    // 子 token 必须独立拥有内容，不能借用调用方 root 的存储。
-    ruvia::json_value owned;
-    if (step) {
-        owned = std::move(*step);
-        return owned;
-    }
-    auto result = ruvia::json_value::parse(root.view());
-    if (!result.has_value()) {
-        return std::nullopt;
-    }
-    owned = std::move(result).take_value();
-    return owned;
+    return current->clone();
 }
 
 // Compile JSON value placeholders without interpreting their domain-specific meaning.

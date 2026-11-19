@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -8,7 +9,6 @@
 #include <event_loop.h>
 #include <exception>
 #include <functional>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1190,9 +1190,27 @@ class CollectorWorker final {
         protocolDeadlines_.erase(current);
     }
 
+    static void appendStreamMessages(std::vector<message::StreamMessage>& messages, std::span<const ruvia::redis_stream_entry> entries) {
+        if (messages.empty()) {
+            messages.reserve(entries.size());
+        }
+        for (const auto& entry : entries) {
+            // Deleted pending entries still need their ID so the consumer can finalize them.
+            message::StreamMessage message{ std::string(entry.id()), {} };
+            const auto fields = entry.fields();
+            message.fields.reserve(fields.size());
+            for (const auto& field : fields) {
+                auto& target = message.fields.emplace_back();
+                target.name.assign(field.key());
+                target.value.assign(field.value());
+            }
+            messages.push_back(std::move(message));
+        }
+    }
+
     ruvia::task<void> waitForWork() {
         try {
-            const std::vector<std::string> streams{
+            const std::array streams{
                 configStream(),
                 controlStream(),
                 commandStream(true),
@@ -1200,6 +1218,10 @@ class CollectorWorker final {
                 egressStream(),
                 linkEventStream()
             };
+            std::array<ruvia::redis_stream_read_view, streams.size()> reads;
+            for (std::size_t index = 0; index < streams.size(); ++index) {
+                reads[index] = { .stream_ = streams[index], .id_ = ">" };
+            }
             while (!stopping_) {
                 auto deadline = (std::min)(nextStateRefresh_, nextConfigRecovery_);
                 if (nextOwnershipRefresh_) {
@@ -1209,38 +1231,49 @@ class CollectorWorker final {
                                               std::chrono::duration_cast<std::chrono::milliseconds>(
                                                   deadline - std::chrono::steady_clock::now()
                                               ));
-                auto batches = co_await utils::redis::readGroupManyBlockingUntil(
-                    redisBlocking_,
-                    streams,
+                const auto batches = co_await redisBlocking_.with_options({ .stop_token_ = scope_.token() }).xread_group(
                     collectorGroup(),
                     consumer_,
-                    scope_.token(),
-                    until,
-                    1
+                    reads,
+                    { .count_ = 1, .block_ = ruvia::redis_block_wait::for_duration(until) }
                 );
                 if (stopping_) {
                     co_return;
                 }
-                if (batches.empty()) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (nextOwnershipRefresh_ && now >= *nextOwnershipRefresh_) {
-                        (void)co_await refreshConfigState(false);
+                if (batches) {
+                    bool received = false;
+                    for (const auto& batch : *batches) {
+                        const auto entries = batch.entries();
+                        if (entries.empty()) {
+                            continue;
+                        }
+                        const auto stream = batch.stream();
+                        auto ready = readyMessages_.find(stream);
+                        if (ready == readyMessages_.end()) {
+                            std::vector<message::StreamMessage> messages;
+                            appendStreamMessages(messages, entries);
+                            readyMessages_.try_emplace(std::string(stream), std::move(messages));
+                        } else {
+                            appendStreamMessages(ready->second, entries);
+                        }
+                        received = true;
                     }
-                    if (now >= nextConfigRecovery_) {
-                        nextConfigRecovery_ = now + kConfigRecoveryWindow;
-                        (void)co_await refreshConfigState(true);
+                    if (received) {
+                        scheduleTick();
+                        co_return;
                     }
-                    if (now >= nextStateRefresh_) {
-                        co_await renewWorkerState();
-                    }
-                    continue;
                 }
-                for (auto& batch : batches) {
-                    auto& ready = readyMessages_[batch.stream];
-                    ready.insert(ready.end(), std::make_move_iterator(batch.messages.begin()), std::make_move_iterator(batch.messages.end()));
+                const auto now = std::chrono::steady_clock::now();
+                if (nextOwnershipRefresh_ && now >= *nextOwnershipRefresh_) {
+                    (void)co_await refreshConfigState(false);
                 }
-                scheduleTick();
-                co_return;
+                if (now >= nextConfigRecovery_) {
+                    nextConfigRecovery_ = now + kConfigRecoveryWindow;
+                    (void)co_await refreshConfigState(true);
+                }
+                if (now >= nextStateRefresh_) {
+                    co_await renewWorkerState();
+                }
             }
         } catch (const std::exception& error) {
             if (!stopping_) {
@@ -1260,15 +1293,12 @@ class CollectorWorker final {
             readyMessages_.erase(ready);
             co_return messages;
         }
-        auto messages = co_await utils::redis::readGroup(
-            redis_,
-            stream,
-            group,
-            consumer_,
-            recovering ? "0" : ">",
-            std::chrono::milliseconds(0),
-            count
-        );
+        const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = recovering ? "0" : ">" } };
+        const auto batches = co_await redis_.xread_group(group, consumer_, reads, { .count_ = count });
+        std::vector<message::StreamMessage> messages;
+        if (batches && !batches->empty()) {
+            appendStreamMessages(messages, batches->front().entries());
+        }
         if (recovering && messages.empty()) {
             recovering = false;
         }

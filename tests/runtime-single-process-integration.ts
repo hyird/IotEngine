@@ -30,6 +30,7 @@ const lock = 5282804697543808076n;
 let child: Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
 let output: Promise<string> | undefined;
 let locked = false;
+let shutdownExitCode: number | null = null;
 try {
     const socket = createServer();
     await new Promise<void>((resolve, reject) => {
@@ -106,7 +107,7 @@ try {
     if (child && child.exitCode === null) {
         child.kill('SIGTERM');
         const timeout = setTimeout(() => child?.kill('SIGKILL'), 10000);
-        await child.exited;
+        shutdownExitCode = await child.exited;
         clearTimeout(timeout);
     }
     await output;
@@ -114,3 +115,4 @@ try {
     await coordinator.close();
     await rm(directory, {recursive: true, force: true});
 }
+assert.equal(shutdownExitCode, 0, 'Service and Collector Workers must retire before graceful SIGTERM exit');

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -30,7 +29,7 @@ class CommandProcessingRuntime final {
     ~CommandProcessingRuntime() { stop(); }
 
     void start(ruvia::web_worker_ref worker) {
-        if (stopped_.valid()) {
+        if (stopped_) {
             return;
         }
         if (!worker.valid()) {
@@ -44,7 +43,8 @@ class CommandProcessingRuntime final {
 
     void stop() noexcept {
         if (stop_) {
-            utils::stopWorkerTask(*stop_, stopped_);
+            stop_->request_stop();
+            utils::joinWorkerTask(stopped_);
             stop_.reset();
         }
     }
@@ -110,7 +110,7 @@ class CommandProcessingRuntime final {
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
 };
 
 } // namespace service::command

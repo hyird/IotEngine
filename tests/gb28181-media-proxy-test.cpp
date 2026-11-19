@@ -214,32 +214,32 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
             auto response = co_await http.get("/media/rtp/playlist.m3u8?token=test").send();
             require(response.status().value() == 200, "HLS proxy status failed");
             require(response.header("Cache-Control") == "no-cache", "media response headers were lost");
-            const auto body = co_await response.bytes();
+            const auto body = co_await response.collect_body();
             require(body.text() == "#EXTM3U\nsegment.ts?token=test\n", "HLS child URL did not retain authorization");
         }
         {
             auto response = co_await http.get("/media/rtp/large.live.flv").send();
-            const auto body = co_await response.bytes(4U * 1024U * 1024U);
+            const auto body = co_await response.collect_body(4U * 1024U * 1024U);
             require(body.size() == 3U * 1024U * 1024U && body.bytes().front() == std::byte{ 'm' } && body.bytes().back() == std::byte{ 'm' }, "media stream was truncated at the proxy buffering limit");
         }
         {
             auto response = co_await http.post("/media/index/api/webrtc?app=rtp&stream=test").header("Content-Type", "application/sdp").header("Accept", "application/json").body(kOffer).send();
             require(response.status().value() == 200 && response.header("Content-Type") == "application/json", "WebRTC response metadata was lost");
-            const auto body = co_await response.bytes();
+            const auto body = co_await response.collect_body();
             require(body.text() == R"({"code":0,"sdp":"answer"})", "WebRTC response body was changed");
         }
         {
             auto response = co_await http.get("/media/rtp/segment.ts").header("Range", "bytes=2-5").send();
             require(response.status().value() == 206, "media partial response status was lost");
             require(response.header("Content-Range") == "bytes 2-5/10" && response.header("Accept-Ranges") == "bytes", "media partial response headers were lost");
-            const auto body = co_await response.bytes();
+            const auto body = co_await response.collect_body();
             require(body.text() == std::string_view("a\0bc", 4), "media partial response binary body was changed");
         }
         {
             auto response = co_await http.get("/media/rtp/redirect.live.flv").redirects(0).send();
             require(response.status().value() == 302, "media proxy followed an upstream redirect");
             require(response.header("Location") == "/rtp/redirected.live.flv", "media redirect Location was lost");
-            const auto body = co_await response.bytes();
+            const auto body = co_await response.collect_body();
             require(body.text() == "moved" && origin.redirectRequests.load() == 1, "media redirect body changed or upstream was followed");
         }
         {

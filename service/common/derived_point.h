@@ -164,7 +164,7 @@ class DerivedPointError final : public std::runtime_error {
 };
 
 inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& config) {
-    const auto raw = config.get<ruvia::json_value>("derivedPoints").value();
+    const auto raw = config.get<ruvia::json_value>("derivedPoints").take_value();
     if (!raw) {
         return {};
     }
@@ -213,10 +213,10 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
 // EdgeNode 计算派生点的公式函数级别：能力上报写入 edge_node.capability.derivedFunctionLevel；
 // 该键缺失的历史记录按 derivedPoints=true 视为级别 1。0 表示固件不支持派生点。
 inline unsigned derivedFunctionLevel(const ruvia::json_value& capability) {
-    if (const auto level = capability.get<ruvia::int64>("derivedFunctionLevel").value()) {
+    if (const auto level = capability.get<ruvia::int64>("derivedFunctionLevel").take_value()) {
         return level->value_ > 0 ? static_cast<unsigned>((std::min)(level->value_, std::int64_t{ 1024 })) : 0U;
     }
-    const auto supported = capability.get<ruvia::bool_value>("derivedPoints").value();
+    const auto supported = capability.get<ruvia::bool_value>("derivedPoints").take_value();
     return supported && static_cast<bool>(*supported) ? service::utils::Expression::kBasicFunctionLevel : 0U;
 }
 
@@ -276,22 +276,22 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
         std::set<std::string, std::less<>> canonicalSourceIds;
         const auto collect = [&](const ruvia::json_value& array) {
             (void)array.for_each_element([&](const ruvia::json_value& value) {
-                if (const auto id = value.get<ruvia::string>("id").value()) {
+                if (const auto id = value.get<ruvia::string>("id").take_value()) {
                     sourceIds.emplace(id->view());
                 }
                 return true;
             });
         };
         for (auto name : { "registers", "areas", "points" }) {
-            if (auto array = source.get<ruvia::json_value>(name).value()) {
+            if (auto array = source.get<ruvia::json_value>(name).take_value()) {
                 collect(*array);
             }
         }
-        if (const auto functions = source.get<ruvia::json_value>("funcs").value()) {
+        if (const auto functions = source.get<ruvia::json_value>("funcs").take_value()) {
             (void)functions->for_each_element([&](const ruvia::json_value& function) {
-                const auto direction = function.get<ruvia::string>("dir").value();
+                const auto direction = function.get<ruvia::string>("dir").take_value();
                 if (direction && direction->view() == "UP") {
-                    if (auto elements = function.get<ruvia::json_value>("elements").value()) {
+                    if (auto elements = function.get<ruvia::json_value>("elements").take_value()) {
                         collect(*elements);
                     }
                 }

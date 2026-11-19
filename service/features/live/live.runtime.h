@@ -2,8 +2,8 @@
 
 #include <chrono>
 #include <cstddef>
-#include <future>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,7 +46,8 @@ class LiveChangeRuntime final {
         if (!stop_) {
             return;
         }
-        service::utils::stopWorkerTask(*stop_, stopped_);
+        stop_->request_stop();
+        service::utils::joinWorkerTask(stopped_);
         stop_.reset();
     }
 
@@ -91,7 +92,7 @@ class LiveChangeRuntime final {
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
     std::size_t collectorWorkerCount_;
 };
 

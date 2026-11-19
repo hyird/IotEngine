@@ -38,7 +38,7 @@ inline bool mqttTopicMatches(std::string_view filter, std::string_view topic) {
 }
 
 inline std::string mqttDeviceIdentifier(std::string_view name, const ruvia::json_value& properties) {
-    const auto value = properties.get<ruvia::string>(name).value();
+    const auto value = properties.get<ruvia::string>(name).take_value();
     if (name.empty() || !value || value->view().empty()) {
         throw std::invalid_argument("设备标识固有属性不能为空: " + std::string(name));
     }
@@ -55,7 +55,7 @@ inline std::string mqttPropertyTopic(std::string_view topic, const ruvia::json_v
         first = false;
         if (level.starts_with("{param:") && level.ends_with('}')) {
             const auto name = level.substr(7, level.size() - 8);
-            const auto value = properties.get<ruvia::json_value>(name).value();
+            const auto value = properties.get<ruvia::json_value>(name).take_value();
             std::optional<utils::PayloadScalar> scalar;
             if (value) {
                 if (const auto text = value->get<ruvia::string>()) {
@@ -121,18 +121,18 @@ RUVIA_MODEL(MqttReport, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_
 
 // 将每条上报配置投影到同一解码契约。旧单消息配置同样只经过这一入口。
 inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value& config) {
-    const auto reports = config.get<ruvia::json_value>("reports").value();
+    const auto reports = config.get<ruvia::json_value>("reports").take_value();
     if (!reports) {
         return { std::string(config.view()) };
     }
     const auto decoded = reports->get<ruvia::array<MqttReport>>();
-    const auto points = config.get<ruvia::json_value>("points").value();
+    const auto points = config.get<ruvia::json_value>("points").take_value();
     if (!decoded || decoded->empty() || decoded->size() > 32 || !points || !points->is_array()) {
         throw std::invalid_argument("MQTT 上报消息须为 1–32 条，并定义设备属性");
     }
     std::set<std::string, std::less<>> pointIds, reportIds, names, topics;
     (void)points->for_each_element([&](const ruvia::json_value& point) {
-        if (const auto id = point.get<ruvia::string>("id").value()) {
+        if (const auto id = point.get<ruvia::string>("id").take_value()) {
             pointIds.emplace(id->view());
         }
         return true;
@@ -181,7 +181,7 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
         projected["payloadFormat"] = "\"json\"";
         std::string mapped = "[";
         (void)points->for_each_element([&](const ruvia::json_value& point) {
-            const auto id = point.get<ruvia::string>("id").value();
+            const auto id = point.get<ruvia::string>("id").take_value();
             if (!id) {
                 throw std::invalid_argument("设备属性标识无效");
             }

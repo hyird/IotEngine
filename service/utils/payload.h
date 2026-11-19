@@ -213,8 +213,7 @@ class PayloadRecord {
             if (!parsed.has_value()) {
                 throw std::invalid_argument("JSON 无效");
             }
-            json_.emplace();
-            *json_ = std::move(parsed).take_value();
+            json_.emplace(std::move(parsed).take_value().into_owned());
         }
         if (format == "text") {
             columns_ = splitPayload(input, delimiter);

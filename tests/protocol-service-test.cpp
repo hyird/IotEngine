@@ -37,9 +37,7 @@ std::optional<std::string> outcome(const std::function<void()>& action) {
 }
 
 ruvia::json_value json(const std::string& text) {
-    ruvia::json_value value;
-    value = ruvia::json_value::parse(text).take_value();
-    return value;
+    return ruvia::json_value::parse(text).take_value().into_owned();
 }
 
 struct ConfigCase {

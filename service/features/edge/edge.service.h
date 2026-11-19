@@ -27,6 +27,7 @@
 #include <vector>
 #include <web_worker.h>
 
+#include "service/common/database.h"
 #include "service/common/derived_point.h"
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -147,66 +148,37 @@ redis.call('SETEX', KEYS[2], 604800, ARGV[1])
 return #ARGV - 1
 )lua";
 
-// Mapped physical column `Name` of `Entity`, qualified by the query alias `table`.
-template <typename Entity, ruvia::fixed_string Name>
-ruvia::db_expr column(ruvia::db_query& query, std::string_view table = {}) {
-    return ruvia::db_expr::column(Entity::template column<Name>().name(), table);
+// Keep the PostgreSQL path bound as one text[] parameter.
+inline ruvia::db_expr jsonPath(std::string_view path) {
+    return ruvia::db_expr::value(path).cast(ruvia::db_type_definition{ .data_type_ = ruvia::db_data_type::text, .array_ = true });
 }
 
-inline ruvia::db_expr jsonGet(ruvia::db_query& query, ruvia::db_expr value, std::string_view key) {
-    return ruvia::db_expr::binary(std::move(value), ruvia::db_binary_operator::json_get, (ruvia::db_expr::value(key)).cast(ruvia::db_data_type::text));
-}
-
-inline ruvia::db_expr jsonText(ruvia::db_query& query, ruvia::db_expr value, std::string_view key) {
-    return ruvia::db_expr::binary(std::move(value), ruvia::db_binary_operator::json_get_text, (ruvia::db_expr::value(key)).cast(ruvia::db_data_type::text));
-}
-
-inline ruvia::db_expr jsonText(ruvia::db_query& query, std::string_view column, std::string_view table, std::string_view key) {
-    return jsonText(query, ruvia::db_expr::column(column, table), key);
-}
-
-inline ruvia::db_expr jsonPath(ruvia::db_query& query, std::string_view path) {
-    return (ruvia::db_expr::value(path)).cast(ruvia::db_type_definition{ .data_type_ = ruvia::db_data_type::text, .array_ = true });
-}
-
-inline ruvia::db_expr toJsonb(ruvia::db_query& query, ruvia::db_expr value) {
-    return ruvia::db_expr::call("to_jsonb", { std::move(value) });
-}
-
-inline ruvia::db_expr toJsonbText(ruvia::db_query& query, std::string_view value) {
-    return toJsonb(query, (ruvia::db_expr::value(value)).cast(ruvia::db_data_type::text));
-}
-
-inline ruvia::db_expr textDefault(ruvia::db_query& query, ruvia::db_expr value, std::string_view fallback) {
+inline ruvia::db_expr textDefault(ruvia::db_expr value, std::string_view fallback) {
     return ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(std::move(value), ruvia::db_expr::value(std::string_view{})), (ruvia::db_expr::value(fallback)).cast(ruvia::db_data_type::text) });
 }
 
-inline ruvia::db_expr booleanText(ruvia::db_query& query, ruvia::db_expr value) {
+inline ruvia::db_expr booleanText(ruvia::db_expr value) {
     const auto lower = ruvia::db_expr::call(
         "lower",
         { ruvia::db_expr::coalesce({ std::move(value), (ruvia::db_expr::value(std::string_view{})).cast(ruvia::db_data_type::text) }) }
     );
     return ruvia::db_expr::case_when(
-        { { ruvia::db_expr::binary(lower, ruvia::db_binary_operator::equal, (ruvia::db_expr::value(std::string_view{ "true" })).cast(ruvia::db_data_type::text)),
+        { { lower == ruvia::db_expr::value("true").cast(ruvia::db_data_type::text),
             (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) },
-          { ruvia::db_expr::binary(lower, ruvia::db_binary_operator::equal, (ruvia::db_expr::value(std::string_view{ "t" })).cast(ruvia::db_data_type::text)),
+          { lower == ruvia::db_expr::value("t").cast(ruvia::db_data_type::text),
             (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) },
-          { ruvia::db_expr::binary(lower, ruvia::db_binary_operator::equal, (ruvia::db_expr::value(std::string_view{ "1" })).cast(ruvia::db_data_type::text)),
+          { lower == ruvia::db_expr::value("1").cast(ruvia::db_data_type::text),
             (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) } },
         (ruvia::db_expr::value(false)).cast(ruvia::db_data_type::boolean)
     );
 }
 
-inline ruvia::db_expr jsonKey(ruvia::db_query& query, std::string_view value) {
-    return (ruvia::db_expr::value(value)).cast(ruvia::db_data_type::text);
-}
-
-inline ruvia::db_expr configVersion(ruvia::db_query& query, ruvia::db_expr status, std::string_view key) {
-    const auto text = jsonText(query, jsonGet(query, std::move(status), "config"), key);
+inline ruvia::db_expr configVersion(const ruvia::db_expr& status, std::string_view key) {
+    const auto text = status.json_get("config").json_get_text(key);
     const auto valid = ruvia::db_expr::binary(
         text,
         ruvia::db_binary_operator::regex,
-        (ruvia::db_expr::value(std::string_view{ "^-?[0-9]{1,18}$" })).cast(ruvia::db_data_type::text)
+        ruvia::db_expr::value("^-?[0-9]{1,18}$").cast(ruvia::db_data_type::text)
     );
     return ruvia::db_expr::coalesce(
         { ruvia::db_expr::case_when({ { valid, (text).cast(ruvia::db_data_type::big_int) } }),
@@ -214,13 +186,9 @@ inline ruvia::db_expr configVersion(ruvia::db_query& query, ruvia::db_expr statu
     );
 }
 
-inline ruvia::db_expr configVersion(ruvia::db_query& query, std::string_view table, std::string_view key) {
-    return configVersion(query, column<persistence::EdgeNodeEntity, "status">(query, table), key);
-}
-
-inline ruvia::db_expr configState(ruvia::db_query& query, ruvia::db_expr status) {
+inline ruvia::db_expr configState(const ruvia::db_expr& status) {
     return ruvia::db_expr::coalesce(
-        { jsonText(query, jsonGet(query, std::move(status), "config"), "state"),
+        { status.json_get("config").json_get_text("state"),
           (ruvia::db_expr::value(std::string_view{ "idle" })).cast(ruvia::db_data_type::text) }
     );
 }
@@ -241,75 +209,108 @@ inline bool needsConfigurationReplay(std::uint64_t desiredRevision, std::uint64_
     return protocol == "MC" || protocol == "FINS" || protocol == "DLT645" || protocol == "ExternalIO";
 }
 
-inline ruvia::db_expr capabilityEnabled(ruvia::db_query& query, std::string_view table) {
-    return booleanText(query, jsonText(query, column<persistence::EdgeNodeEntity, "capability">(query, table), "deviceConfig"));
+inline ruvia::db_predicate capabilityEnabled() {
+    return booleanText(persistence::EdgeNodeEntity::column<"capability">().to_expr().json_get_text("deviceConfig")).is_true();
 }
 
 template <typename Database>
 auto queueSnapshotQuery(Database&& database, std::string_view nodeId) {
+    using Node = persistence::EdgeNodeEntity;
+    using ruvia::db_expr;
+    using ruvia::db_data_type;
+    using service::common::database::text;
+
     ruvia::db_query next;
-    const auto desired = configVersion(next, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "desiredVersion");
-    const auto active = configVersion(next, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "activeVersion");
+    const auto desired = configVersion(Node::column<"status">(), "desiredVersion");
+    const auto active = configVersion(Node::column<"status">(), "activeVersion");
     const auto nowMilliseconds = (ruvia::db_expr::binary((ruvia::db_expr::call("clock_timestamp")).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }))).cast(ruvia::db_data_type::big_int);
     next.select({
-                    ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name()),
+                    Node::column<"id">().to_expr(),
                     (ruvia::db_expr::greatest({ nowMilliseconds, ruvia::db_expr::binary(desired, ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })), ruvia::db_expr::binary(active, ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })) })).as("revision"),
                 })
-        .from(service::edge::persistence::EdgeNodeEntity::table_name())
-        .where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned()))
-        .and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"enrollment_status">().name()), ruvia::db_binary_operator::equal, ruvia::db_expr::value(std::string_view{ "approved" }))).owned()))
-        .and_where(capabilityEnabled(next, {}));
+        .from(Node::table_name())
+        .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
+        .and_where(Node::column<"enrollment_status">() == "approved")
+        .and_where(capabilityEnabled());
 
-    ruvia::db_query update;
-    const auto status = ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name(), "node");
+    const auto status = Node::column<"status">("node").to_expr();
     const auto statusWithVersion = ruvia::db_expr::call(
         "jsonb_set",
-        { status, jsonPath(update, "{config,desiredVersion}"), toJsonb(update, ruvia::db_expr::column("revision", "next")), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }
+        { status, jsonPath("{config,desiredVersion}"), db_expr::call("to_jsonb", { db_expr::column("revision", "next") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
     const auto statusWithState = ruvia::db_expr::call(
         "jsonb_set",
-        { statusWithVersion, jsonPath(update, "{config,state}"), toJsonbText(update, "pending"), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }
+        { statusWithVersion, jsonPath("{config,state}"), db_expr::call("to_jsonb", { text("pending") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
     const auto statusWithMessage = ruvia::db_expr::call(
         "jsonb_set",
-        { statusWithState, jsonPath(update, "{config,message}"), toJsonbText(update, ""), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }
+        { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text("") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
-    auto updateBuilder = database.template repository<service::edge::persistence::EdgeNodeEntity>().update_builder("node");
-    updateBuilder.with("next", next).set({ service::edge::persistence::EdgeNodeEntity::column<"status">().name(), statusWithMessage }).set({ service::edge::persistence::EdgeNodeEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") }).update_from_cte("next").where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name(), "node"), ruvia::db_binary_operator::equal, ruvia::db_expr::column("id", "next"))).owned())).returning({ { "revision", ruvia::db_expr::column("revision", "next") } });
+    auto updateBuilder = database.template repository<Node>().update_builder("node");
+    updateBuilder.with("next", next)
+        .set({ Node::column<"status">().name(), statusWithMessage })
+        .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+        .update_from_cte("next")
+        .where(Node::column<"id">("node").to_expr() == db_expr::column("id", "next"))
+        .returning({ { "revision", db_expr::column("revision", "next") } });
     return updateBuilder;
 }
 
 template <typename Database>
 auto requeueDesiredQuery(Database&& database, std::string_view nodeId) {
-    ruvia::db_query query;
-    auto queryBuilder = database.template repository<service::edge::persistence::EdgeNodeEntity>().query_builder();
-    queryBuilder.select({ { "status", configVersion(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "desiredVersion") }, { "value1", configState(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name())) }, { "value2", configVersion(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "activeVersion") }, { "value3", ruvia::db_expr::coalesce({ jsonText(query, jsonGet(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "config"), "message"), ruvia::db_expr::value(std::string_view{}) }) } }).where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"enrollment_status">().name()), ruvia::db_binary_operator::equal, ruvia::db_expr::value(std::string_view{ "approved" }))).owned())).and_where(ruvia::db_predicate((capabilityEnabled(query, {})).owned()));
+    using Node = persistence::EdgeNodeEntity;
+    using ruvia::db_expr;
+    const auto status = Node::column<"status">().to_expr();
+    auto queryBuilder = database.template repository<Node>().query_builder();
+    queryBuilder.select({
+                    { "status", configVersion(status, "desiredVersion") },
+                    { "value1", configState(status) },
+                    { "value2", configVersion(status, "activeVersion") },
+                    { "value3", db_expr::coalesce({ status.json_get("config").json_get_text("message"), db_expr::value(std::string_view{}) }) }
+                })
+        .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
+        .and_where(Node::column<"enrollment_status">() == "approved")
+        .and_where(capabilityEnabled());
     return queryBuilder;
 }
 
 template <typename Database>
 auto requeuePendingQuery(Database&& database, std::string_view nodeId, std::uint64_t revision, std::string_view expectedState, std::string_view expectedMessage) {
-    ruvia::db_query query;
-    const auto status = ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name());
+    using Node = persistence::EdgeNodeEntity;
+    using ruvia::db_expr;
+    using ruvia::db_data_type;
+    using service::common::database::text;
+    const auto status = Node::column<"status">().to_expr();
     const auto statusWithState = ruvia::db_expr::call(
         "jsonb_set",
-        { status, jsonPath(query, "{config,state}"), toJsonbText(query, "pending"), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }
+        { status, jsonPath("{config,state}"), db_expr::call("to_jsonb", { text("pending") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
-    auto queryBuilder = database.template repository<service::edge::persistence::EdgeNodeEntity>().update_builder();
-    queryBuilder.set({ service::edge::persistence::EdgeNodeEntity::column<"status">().name(), ruvia::db_expr::call("jsonb_set", { statusWithState, jsonPath(query, "{config,message}"), toJsonbText(query, ""), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }) }).set({ service::edge::persistence::EdgeNodeEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(configVersion(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "desiredVersion"), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(static_cast<std::int64_t>(revision))).cast(ruvia::db_data_type::big_int))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(configState(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name())), ruvia::db_binary_operator::equal, ruvia::db_expr::value(expectedState))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::coalesce({ jsonText(query, jsonGet(query, status, "config"), "message"), ruvia::db_expr::value(std::string_view{}) }), ruvia::db_binary_operator::equal, ruvia::db_expr::value(expectedMessage))).owned()));
+    auto queryBuilder = database.template repository<Node>().update_builder();
+    queryBuilder.set({ Node::column<"status">().name(), db_expr::call("jsonb_set", { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text("") }), db_expr::value(true).cast(db_data_type::boolean) }) })
+        .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+        .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
+        .and_where(configVersion(status, "desiredVersion") == db_expr::value(static_cast<std::int64_t>(revision)).cast(db_data_type::big_int))
+        .and_where(configState(status) == expectedState)
+        .and_where(db_expr::coalesce({ status.json_get("config").json_get_text("message"), db_expr::value(std::string_view{}) }) == expectedMessage);
     return queryBuilder;
 }
 
 template <typename Database>
 auto rejectBuildQuery(Database&& database, std::string_view message, std::string_view nodeId, std::uint64_t revision) {
-    ruvia::db_query query;
-    const auto status = ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name());
+    using Node = persistence::EdgeNodeEntity;
+    using ruvia::db_expr;
+    using ruvia::db_data_type;
+    using service::common::database::text;
+    const auto status = Node::column<"status">().to_expr();
     const auto statusWithState = ruvia::db_expr::call(
         "jsonb_set",
-        { status, jsonPath(query, "{config,state}"), toJsonbText(query, "rejected"), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }
+        { status, jsonPath("{config,state}"), db_expr::call("to_jsonb", { text("rejected") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
-    auto queryBuilder = database.template repository<service::edge::persistence::EdgeNodeEntity>().update_builder();
-    queryBuilder.set({ service::edge::persistence::EdgeNodeEntity::column<"status">().name(), ruvia::db_expr::call("jsonb_set", { statusWithState, jsonPath(query, "{config,message}"), toJsonb(query, (ruvia::db_expr::value(message)).cast(ruvia::db_data_type::text)), (ruvia::db_expr::value(true)).cast(ruvia::db_data_type::boolean) }) }).set({ service::edge::persistence::EdgeNodeEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::binary(configVersion(query, ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name()), "desiredVersion"), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(static_cast<std::int64_t>(revision))).cast(ruvia::db_data_type::big_int))).owned()));
+    auto queryBuilder = database.template repository<Node>().update_builder();
+    queryBuilder.set({ Node::column<"status">().name(), db_expr::call("jsonb_set", { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text(message) }), db_expr::value(true).cast(db_data_type::boolean) }) })
+        .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+        .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
+        .and_where(configVersion(status, "desiredVersion") == db_expr::value(static_cast<std::int64_t>(revision)).cast(db_data_type::big_int));
     return queryBuilder;
 }
 
@@ -452,29 +453,45 @@ inline std::int64_t storageIntervalSeconds(std::string_view value) noexcept {
 }
 
 inline std::int64_t storageIntervalSeconds(const ruvia::json_value& config) {
-    const auto value = config.get<ruvia::int64>("storageIntervalSeconds").value();
+    const auto value = config.get<ruvia::int64>("storageIntervalSeconds").take_value();
     return value ? std::clamp<std::int64_t>(value->value_, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
 }
 
 // Device metadata of every approved or pending node, or of one node when `nodeId` is set.
 template <typename Database>
 auto catalogQuery(Database&& database, std::optional<std::string_view> nodeId) {
-    using config::detail::column;
     using Node = service::edge::persistence::EdgeNodeEntity;
     using DeviceRow = service::configuration::persistence::DeviceEntity;
     using LinkRow = service::configuration::persistence::LinkEntity;
     using ModelRow = service::configuration::persistence::DeviceModelEntity;
-    using Op = ruvia::db_binary_operator;
-    ruvia::db_query query;
-    const auto protocolParams = column<DeviceRow, "protocol_params">(query, "d");
-    const auto modelConfig = column<ModelRow, "config">(query, "p");
+    using ruvia::db_data_type;
+    using config::detail::textDefault;
+    const auto protocolParams = DeviceRow::column<"protocol_params">("d").to_expr();
+    const auto modelConfig = ModelRow::column<"config">("p").to_expr();
+    const auto nodeKey = Node::column<"id">("n").to_expr();
+    const auto deviceKey = DeviceRow::column<"id">("d").to_expr();
     auto queryBuilder = database.template repository<Node>().query_builder("n");
-    queryBuilder.select({ { "value0", (column<Node, "id">(query, "n")).cast(ruvia::db_data_type::text) }, { "value1", (column<DeviceRow, "id">(query, "d")).cast(ruvia::db_data_type::text) }, { "value2", (column<DeviceRow, "link_id">(query, "d")).cast(ruvia::db_data_type::text) }, { "value3", config::detail::jsonText(query, protocolParams, "device_code") }, { "value4", column<ModelRow, "protocol">(query, "p") }, { "value6", config::detail::textDefault(query, config::detail::jsonText(query, modelConfig, "storagePolicy"), "report") }, { "value7", config::detail::textDefault(query, config::detail::jsonText(query, protocolParams, "online_timeout"), "300") } }).template join<LinkRow>(ruvia::db_join_type::left, "l", ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::binary(column<LinkRow, "edge_node_id">(query, "l"), Op::equal, column<Node, "id">(query, "n")), Op::and_, ruvia::db_expr::binary(ruvia::db_expr::binary(column<LinkRow, "execution">(query, "l"), Op::equal, ruvia::db_expr::value(std::string_view{ "edge" })), Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, column<LinkRow, "deleted_at">(query, "l"))))).owned())).template join<DeviceRow>(ruvia::db_join_type::left, "d", ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::binary(column<DeviceRow, "link_id">(query, "d"), Op::equal, column<LinkRow, "id">(query, "l")), Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, column<DeviceRow, "deleted_at">(query, "d")))).owned())).template join<ModelRow>(ruvia::db_join_type::left, "p", ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::binary(column<ModelRow, "device_id">(query, "p"), Op::equal, column<DeviceRow, "id">(query, "d")), Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, column<ModelRow, "deleted_at">(query, "p")))).owned()));
-    queryBuilder.add_select({ { "value8", config::detail::textDefault(query, config::detail::jsonText(query, modelConfig, "storageIntervalSeconds"), "0") } });
+    queryBuilder.select({
+                    { "value0", nodeKey.cast(db_data_type::text) },
+                    { "value1", deviceKey.cast(db_data_type::text) },
+                    { "value2", DeviceRow::column<"link_id">("d").to_expr().cast(db_data_type::text) },
+                    { "value3", protocolParams.json_get_text("device_code") },
+                    { "value4", ModelRow::column<"protocol">("p").to_expr() },
+                    { "value6", textDefault(modelConfig.json_get_text("storagePolicy"), "report") },
+                    { "value7", textDefault(protocolParams.json_get_text("online_timeout"), "300") }
+                })
+        .template join<LinkRow>(ruvia::db_join_type::left, "l",
+            (LinkRow::column<"edge_node_id">("l").to_expr() == nodeKey) &&
+            ((LinkRow::column<"execution">("l") == "edge") && LinkRow::column<"deleted_at">("l").is_null()))
+        .template join<DeviceRow>(ruvia::db_join_type::left, "d",
+            (DeviceRow::column<"link_id">("d").to_expr() == LinkRow::column<"id">("l").to_expr()) && DeviceRow::column<"deleted_at">("d").is_null())
+        .template join<ModelRow>(ruvia::db_join_type::left, "p",
+            (ModelRow::column<"device_id">("p").to_expr() == deviceKey) && ModelRow::column<"deleted_at">("p").is_null());
+    queryBuilder.add_select({ { "value8", textDefault(modelConfig.json_get_text("storageIntervalSeconds"), "0") } });
     if (nodeId) {
-        queryBuilder.where(ruvia::db_predicate((ruvia::db_expr::binary(column<Node, "id">(query, "n"), Op::equal, (ruvia::db_expr::value(*nodeId)).cast(ruvia::db_data_type::uuid))).owned()));
+        queryBuilder.where(nodeKey == ruvia::db_expr::value(*nodeId).cast(db_data_type::uuid));
     }
-    queryBuilder.order_by(column<Node, "id">(query, "n")).add_order_by(column<DeviceRow, "id">(query, "d"));
+    queryBuilder.order_by(nodeKey).add_order_by(deviceKey);
     return queryBuilder;
 }
 
@@ -783,7 +800,7 @@ class ConfigService final {
         using Entity = persistence::EdgeAcquisitionSnapshotEntity;
         ruvia::db_find_options options;
         options.where_ = (Entity::column<"node_id">() == nodeId) && (Entity::column<"revision">() == static_cast<std::int64_t>(revision));
-        const auto row = co_await c.db().template repository<Entity>().find_one(options);
+        const auto row = co_await c.db().template repository<Entity>().find_first(options);
         if (!row) {
             co_return std::nullopt;
         }
@@ -965,9 +982,10 @@ class ConfigService final {
             }
         }
         for (const auto& name : requiredProtocols) {
-            ruvia::db_query capability;
             auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
-            capabilityBuilder.select({ { "capability", ruvia::db_expr::coalesce({ ruvia::db_expr::call("jsonb_exists", { config::detail::jsonGet(capability, ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"capability">().name()), "protocols"), ruvia::db_expr::value(name) }), ruvia::db_expr::value(false) }) } }).where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned()));
+            const auto protocols = persistence::EdgeNodeEntity::column<"capability">().to_expr().json_get("protocols");
+            capabilityBuilder.select({ { "capability", ruvia::db_expr::coalesce({ ruvia::db_expr::call("jsonb_exists", { protocols, ruvia::db_expr::value(name) }), ruvia::db_expr::value(false) }) } })
+                .where(persistence::EdgeNodeEntity::column<"id">().to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
             const auto rows = co_await capabilityBuilder.get_raw_many();
             if (rows.empty() || rows.front()[0].value().value_or("") != "t") {
                 co_await fence.commit();
@@ -1056,7 +1074,7 @@ class ConfigService final {
         using Entity = persistence::EdgeAcquisitionSnapshotEntity;
         ruvia::db_find_options options;
         options.where_ = (Entity::column<"node_id">() == nodeId) && (Entity::column<"digest">() == digest);
-        const auto row = co_await c.db("edge-configuration-read").template repository<Entity>().find_one(options);
+        const auto row = co_await c.db("edge-configuration-read").template repository<Entity>().find_first(options);
         if (!row) {
             co_return std::nullopt;
         }
@@ -1114,7 +1132,7 @@ class ConfigService final {
                 throw std::runtime_error("invalid snapshot device policy");
             }
             const auto& config = parsedConfig.value();
-            const auto policy = config.get<ruvia::string>("storagePolicy").value();
+            const auto policy = config.get<ruvia::string>("storagePolicy").take_value();
             const auto protocol = protocol::TelemetryValues::protocolName(device.protocol());
             if (!policy || (policy->view() != "report" && policy->view() != "change") || protocol.empty()) {
                 throw std::runtime_error("invalid snapshot device policy");
@@ -1137,11 +1155,11 @@ class ConfigService final {
             throw std::runtime_error("invalid edge capability");
         }
         const auto& capabilityJson = parsedCapability.value();
-        const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu").value();
+        const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu").take_value();
         const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(capabilityJson);
-        const bool derivedOutputTypes = static_cast<bool>(capabilityJson.template get<ruvia::bool_value>("derivedOutputTypes").value().value_or(ruvia::bool_value{ false }));
-        const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").value();
-        const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported").value() : std::nullopt;
+        const bool derivedOutputTypes = static_cast<bool>(capabilityJson.template get<ruvia::bool_value>("derivedOutputTypes").take_value().value_or(ruvia::bool_value{ false }));
+        const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").take_value();
+        const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported").take_value() : std::nullopt;
         const bool externalIoSupported = externalIoSupportedValue && static_cast<bool>(*externalIoSupportedValue);
         ruvia::db_query dtu;
         auto dtuBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeDtuEntity>().query_builder();
@@ -1440,12 +1458,11 @@ class EdgeControlService final {
   public:
     static ruvia::task<std::optional<std::chrono::milliseconds>> expirePendingIo(ruvia::web_worker_context& context) {
         using Task = persistence::EdgeTaskEntity;
-        ruvia::db_query query;
         const auto pending = (Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"));
-        const auto deadline = (config::detail::jsonText(query, Task::column<"request">().to_expr(), "startBeforeMs")).cast(ruvia::db_data_type::big_int);
+        const auto deadline = Task::column<"request">().to_expr().json_get_text("startBeforeMs").cast(ruvia::db_data_type::big_int);
         const auto now = ruvia::db_expr::binary((ruvia::db_expr::call("clock_timestamp")).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
         auto expired = context.db().repository<Task>().update_builder();
-        expired.set({ Task::column<"status">().name(), ruvia::db_expr::value("failed") }).set({ Task::column<"result">().name(), (ruvia::db_expr::value(R"({"message":"控制发送期限已过，未执行"})")).cast(ruvia::db_data_type::jsonb) }).set({ Task::column<"updated_at">().name(), ruvia::db_expr::call("now") }).set({ Task::column<"completed_at">().name(), ruvia::db_expr::call("now") }).where(pending).and_where(ruvia::db_predicate((ruvia::db_expr::binary(deadline, ruvia::db_binary_operator::less_equal, now)).owned()));
+        expired.set({ Task::column<"status">().name(), ruvia::db_expr::value("failed") }).set({ Task::column<"result">().name(), (ruvia::db_expr::value(R"({"message":"控制发送期限已过，未执行"})")).cast(ruvia::db_data_type::jsonb) }).set({ Task::column<"updated_at">().name(), ruvia::db_expr::call("now") }).set({ Task::column<"completed_at">().name(), ruvia::db_expr::call("now") }).where(pending).and_where(deadline <= now);
         (void)co_await expired.execute();
         auto next = context.db().repository<Task>().query_builder();
         next.select({ { "delay", (ruvia::db_expr::binary(ruvia::db_expr::aggregate("min", { deadline }), ruvia::db_binary_operator::subtract, now)).cast(ruvia::db_data_type::big_int) } }).where(pending);
@@ -1503,7 +1520,7 @@ class EdgeControlService final {
                 service::common::fail(10002, "Invalid node IO request", 400);
             }
             using Task = persistence::EdgeTaskEntity;
-            const auto task = co_await context.db().repository<Task>().find_one({ .where_ = Task::column<"id">() == service::common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending") });
+            const auto task = co_await context.db().repository<Task>().find_first({ .where_ = Task::column<"id">() == service::common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending") });
             if (!task) {
                 service::common::fail(10002, "Node IO task is unavailable", 409);
             }

@@ -713,14 +713,14 @@ class SubmissionService final {
                 throw std::runtime_error("invalid external IO capability");
             }
             const auto& root = parsedRoot.value();
-            const auto io = root.get<ruvia::json_value>("externalIo").value();
+            const auto io = root.get<ruvia::json_value>("externalIo").take_value();
             bool allowed = false;
-            if (io && io->get<ruvia::bool_value>("supported").value().value_or(ruvia::bool_value{ false }).value_) {
-                if (const auto channels = io->get<ruvia::json_value>("channels").value()) {
+            if (io && io->get<ruvia::bool_value>("supported").take_value().value_or(ruvia::bool_value{ false }).value_) {
+                if (const auto channels = io->get<ruvia::json_value>("channels").take_value()) {
                     (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-                        const auto name = channel.get<ruvia::string>("channel").value();
-                        const auto kind = channel.get<ruvia::string>("kind").value();
-                        allowed = allowed || (name && kind && name->view() == ioPoint->channel && kind->view() == "DO" && channel.get<ruvia::bool_value>("available").value().value_or(ruvia::bool_value{ false }).value_ && channel.get<ruvia::bool_value>("controllable").value().value_or(ruvia::bool_value{ false }).value_);
+                        const auto name = channel.get<ruvia::string>("channel").take_value();
+                        const auto kind = channel.get<ruvia::string>("kind").take_value();
+                        allowed = allowed || (name && kind && name->view() == ioPoint->channel && kind->view() == "DO" && channel.get<ruvia::bool_value>("available").take_value().value_or(ruvia::bool_value{ false }).value_ && channel.get<ruvia::bool_value>("controllable").take_value().value_or(ruvia::bool_value{ false }).value_);
                         return true;
                     });
                 }

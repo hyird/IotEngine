@@ -137,7 +137,7 @@ class VpnController final {
             scope->networkId = co_await VpnService::instance().desktopPeerNetworkId(request, peerId);
             scope->edgeNodeIds.clear();
             const auto parsed = ruvia::json_value::parse(config).take_value();
-            if (const auto ids = parsed.get<ruvia::array<ruvia::string>>("edgeNodeIds").value()) {
+            if (const auto ids = parsed.get<ruvia::array<ruvia::string>>("edgeNodeIds").take_value()) {
                 for (const auto& id : *ids) {
                     scope->edgeNodeIds.emplace(id.view());
                 }
@@ -183,14 +183,9 @@ class VpnController final {
         }
         leases.request_stop();
         co_await leases.join();
-        // Cleanup must survive cancellation of the HTTP connection. Expiry is
-        // the fallback if Redis or the API process itself is unavailable.
+        // Expiry is the fallback if the Worker or Redis is unavailable.
         try {
-            // Empty tokens inherit request cancellation; an independent state
-            // replaces it while the handle still observes Worker shutdown.
-            ruvia::stop_source cleanupStop;
-            service::middleware::RequestContext cleanup(c, userId, cleanupStop.token());
-            co_await VpnService::instance().closeDesktopSession(cleanup, peerId, connectionId);
+            co_await VpnService::instance().closeDesktopSession(request, peerId, connectionId);
         } catch (...) {
             if (!failure) {
                 failure = std::current_exception();

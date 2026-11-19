@@ -51,7 +51,7 @@ class DeptService {
             co_await c.db().template repository<entities::DeptEntity>().count(options)
         );
         auto query = departmentSelect(c);
-        query.where(ruvia::db_predicate(ruvia::db_expr(options.where_).owned()))
+        query.where(options.where_)
             .order_by(ruvia::db_expr::column(entities::DeptEntity::column_name<"sort_order">()))
             .add_order_by(ruvia::db_expr::column(entities::DeptEntity::column_name<"id">()))
             .limit(pageSize)
@@ -146,7 +146,6 @@ class DeptService {
             co_await ensureCodeAvailable(c, body.get<"code">()->view(), id);
         }
 
-        ruvia::db_query query;
         std::vector<ruvia::db_assignment> changes;
         bool changed = false;
         auto append = [&](std::string_view column, const ruvia::db_expr& value) {
@@ -154,27 +153,27 @@ class DeptService {
             changed = true;
         };
         if (body.get<"name">()) {
-            append(entities::DeptEntity::column_name<"name">(), ruvia::db_expr::value(body.get<"name">()->view()).expression(query));
+            append(entities::DeptEntity::column_name<"name">(), ruvia::db_expr::value(body.get<"name">()->view()));
         }
         if (body.get<"code">()) {
-            append(entities::DeptEntity::column_name<"code">(), ruvia::db_expr::null_if(ruvia::db_expr::value(body.get<"code">()->view()).expression(query), ruvia::db_expr::value("").expression(query)).expression(query));
+            append(entities::DeptEntity::column_name<"code">(), ruvia::db_expr::null_if(ruvia::db_expr::value(body.get<"code">()->view()), ruvia::db_expr::value("")));
         }
         if (body.get<"parentId">()) {
-            append(entities::DeptEntity::column_name<"parent_id">(), ruvia::db_expr(ruvia::db_expr::null_if(ruvia::db_expr::value(parentId).expression(query), ruvia::db_expr::value("").expression(query)).expression(query)).cast(ruvia::db_data_type::uuid).expression(query));
+            append(entities::DeptEntity::column_name<"parent_id">(), ruvia::db_expr::null_if(ruvia::db_expr::value(parentId), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid));
         }
         if (body.get<"leaderId">()) {
-            append(entities::DeptEntity::column_name<"leader_id">(), ruvia::db_expr(ruvia::db_expr::null_if(ruvia::db_expr::value(leaderId).expression(query), ruvia::db_expr::value("").expression(query)).expression(query)).cast(ruvia::db_data_type::uuid).expression(query));
+            append(entities::DeptEntity::column_name<"leader_id">(), ruvia::db_expr::null_if(ruvia::db_expr::value(leaderId), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid));
         }
         if (body.get<"sortOrder">()) {
-            append(entities::DeptEntity::column_name<"sort_order">(), ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"sortOrder">())).expression(query));
+            append(entities::DeptEntity::column_name<"sort_order">(), ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"sortOrder">())));
         }
         if (body.get<"status">()) {
-            append(entities::DeptEntity::column_name<"status">(), ruvia::db_expr::value(body.get<"status">()->view()).expression(query));
+            append(entities::DeptEntity::column_name<"status">(), ruvia::db_expr::value(body.get<"status">()->view()));
         }
         if (!changed) {
             co_return;
         }
-        changes.push_back({ entities::DeptEntity::column_name<"updated_at">(), ruvia::db_expr::call("now").expression(query) });
+        changes.push_back({ entities::DeptEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") });
         (void)co_await c.db().template repository<entities::DeptEntity>().update(entities::DeptEntity::column<"id">() == id, changes);
     }
 
@@ -191,10 +190,9 @@ class DeptService {
         if (co_await c.db().template repository<entities::DeptEntity>().exists(children)) {
             service::common::fail(14005, "部门存在子部门，不能删除", 409);
         }
-        ruvia::db_query expressions;
         const ruvia::db_assignment deletionChanges[]{
-            { entities::DeptEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now").expression(expressions) },
-            { entities::DeptEntity::column_name<"updated_at">(), ruvia::db_expr::call("now").expression(expressions) }
+            { entities::DeptEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") },
+            { entities::DeptEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }
         };
         (void)co_await c.db().template repository<entities::DeptEntity>().update(
             entities::DeptEntity::column<"id">() == id,
@@ -211,16 +209,16 @@ class DeptService {
         auto departments = c.db().template repository<entities::DeptEntity>();
         auto seed = departments.query_builder("seed");
         seed.select({ { "id" } })
-            .where(ruvia::db_predicate(ruvia::db_expr(entities::DeptEntity::column<"parent_id">() == currentId && entities::DeptEntity::column<"deleted_at">().is_null()).owned()));
+            .where(entities::DeptEntity::column<"parent_id">() == currentId && entities::DeptEntity::column<"deleted_at">().is_null());
         auto recursive = departments.query_builder("d");
         recursive.select({ { "id" } })
             .join_cte(db_join_type::inner, "descendants", "x", ruvia::db_expr::binary(entities::DeptEntity::column<"parent_id">().with_alias("d").to_expr(), db_binary_operator::equal, entities::DeptEntity::column<"id">().with_alias("x").to_expr()).expression(expressions))
-            .where(ruvia::db_predicate(ruvia::db_expr(entities::DeptEntity::column<"deleted_at">().is_null()).owned()));
+            .where(entities::DeptEntity::column<"deleted_at">().is_null());
         seed.combine(db_set_operation::union_all, recursive);
         auto query = departments.query_builder("candidate");
         query.with("descendants", seed, { .recursive_ = true })
             .join_cte(db_join_type::inner, "descendants", "x", ruvia::db_expr::binary(entities::DeptEntity::column<"id">().with_alias("candidate").to_expr(), db_binary_operator::equal, entities::DeptEntity::column<"id">().with_alias("x").to_expr()).expression(expressions))
-            .where(ruvia::db_predicate(ruvia::db_expr(entities::DeptEntity::column<"id">() == parentId).owned()));
+            .where(entities::DeptEntity::column<"id">() == parentId);
         return query;
     }
 
@@ -230,7 +228,7 @@ class DeptService {
         using entities::DeptEntity;
         db_query expressions;
         auto query = c.db().template repository<DeptEntity>().query_builder("d");
-        query.select({ { "id", ruvia::db_expr(DeptEntity::column<"id">().with_alias("d").to_expr()).cast(db_data_type::text).expression(expressions) }, { "name", DeptEntity::column<"name">().with_alias("d").to_expr() }, { "code", ruvia::db_expr::coalesce({ ruvia::db_expr(DeptEntity::column<"code">().with_alias("d").to_expr()).cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "parent_id", ruvia::db_expr::coalesce({ ruvia::db_expr(DeptEntity::column<"parent_id">().with_alias("d").to_expr()).cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "parent_name", ruvia::db_expr::coalesce({ ruvia::db_expr(DeptEntity::column<"name">().with_alias("parent").to_expr()).cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "leader_id", ruvia::db_expr::coalesce({ ruvia::db_expr(DeptEntity::column<"leader_id">().with_alias("d").to_expr()).cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "leader_name", ruvia::db_expr::coalesce({ service::user::entities::UserEntity::column<"nickname">().with_alias("u").to_expr(), service::user::entities::UserEntity::column<"username">().with_alias("u").to_expr(), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "sort_order", DeptEntity::column<"sort_order">().with_alias("d").to_expr() }, { "status", DeptEntity::column<"status">().with_alias("d").to_expr() }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"created_at">().with_alias("d").to_expr() }).expression(expressions) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"updated_at">().with_alias("d").to_expr() }).expression(expressions) } });
+        query.select({ { "id", DeptEntity::column<"id">().with_alias("d").to_expr().cast(db_data_type::text).expression(expressions) }, { "name", DeptEntity::column<"name">().with_alias("d").to_expr() }, { "code", ruvia::db_expr::coalesce({ DeptEntity::column<"code">().with_alias("d").to_expr().cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "parent_id", ruvia::db_expr::coalesce({ DeptEntity::column<"parent_id">().with_alias("d").to_expr().cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "parent_name", ruvia::db_expr::coalesce({ DeptEntity::column<"name">().with_alias("parent").to_expr().cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "leader_id", ruvia::db_expr::coalesce({ DeptEntity::column<"leader_id">().with_alias("d").to_expr().cast(db_data_type::text).expression(expressions), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "leader_name", ruvia::db_expr::coalesce({ service::user::entities::UserEntity::column<"nickname">().with_alias("u").to_expr(), service::user::entities::UserEntity::column<"username">().with_alias("u").to_expr(), ruvia::db_expr::value("").expression(expressions) }).expression(expressions) }, { "sort_order", DeptEntity::column<"sort_order">().with_alias("d").to_expr() }, { "status", DeptEntity::column<"status">().with_alias("d").to_expr() }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"created_at">().with_alias("d").to_expr() }).expression(expressions) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"updated_at">().with_alias("d").to_expr() }).expression(expressions) } });
         query.template join<DeptEntity>(db_join_type::left, "parent", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(DeptEntity::column<"id">().with_alias("parent").to_expr(), db_binary_operator::equal, DeptEntity::column<"parent_id">().with_alias("d").to_expr()).expression(expressions)).owned()))
             .template join<service::user::entities::UserEntity>(db_join_type::left, "u", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::binary(service::user::entities::UserEntity::column<"id">().with_alias("u").to_expr(), db_binary_operator::equal, DeptEntity::column<"leader_id">().with_alias("d").to_expr()).expression(expressions), db_binary_operator::and_, ruvia::db_expr::unary(db_unary_operator::is_null, service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").to_expr()).expression(expressions)).expression(expressions)).owned()));
         return query;

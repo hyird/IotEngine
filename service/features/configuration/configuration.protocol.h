@@ -214,7 +214,7 @@ inline void decodeModelElements(DeviceModel& model) {
             element.byteOrder = configText(source.get<"byteOrder">(), device.protocol == "MC" ? "LITTLE_ENDIAN" : "BIG_ENDIAN");
         }
         if (device.protocol == "Modbus" && !source.get<"byteOrder">()) {
-            const auto byteOrder = config.get<ruvia::string>("byteOrder").value();
+            const auto byteOrder = config.get<ruvia::string>("byteOrder").take_value();
             element.byteOrder = byteOrder ? std::string(byteOrder->view()) : "BIG_ENDIAN";
         }
         element.registerType = configText(source.get<"registerType">());
@@ -267,7 +267,7 @@ inline void decodeModelElements(DeviceModel& model) {
             device.elements.push_back(std::move(element));
         }
     } else if (device.protocol == "SL651") {
-        if (const auto raw = config.get<ruvia::json_value>("funcs").value()) {
+        if (const auto raw = config.get<ruvia::json_value>("funcs").take_value()) {
             const auto functions = raw->get<ruvia::array<FunctionConfig>>();
             if (!functions) {
                 throw InvalidSl651Configuration("invalid SL651 functions");
@@ -296,7 +296,7 @@ inline void decodeModelElements(DeviceModel& model) {
     } else if (device.protocol != "ExternalIO") {
         const auto arrayKey = device.protocol == "Modbus" ? "registers" : device.protocol == "S7" ? "areas"
                                                                                                   : "points";
-        if (const auto raw = config.get<ruvia::json_value>(arrayKey).value()) {
+        if (const auto raw = config.get<ruvia::json_value>(arrayKey).take_value()) {
             const auto elements = raw->get<ruvia::array<ElementConfig>>();
             if (!elements) {
                 throw std::invalid_argument("invalid protocol elements");
@@ -307,7 +307,7 @@ inline void decodeModelElements(DeviceModel& model) {
             }
         }
     }
-    if (const auto raw = config.get<ruvia::json_value>("derivedPoints").value()) {
+    if (const auto raw = config.get<ruvia::json_value>("derivedPoints").take_value()) {
         const auto points = raw->get<ruvia::array<service::common::DerivedPointConfig>>();
         if (!points) {
             throw std::invalid_argument("invalid derived points");

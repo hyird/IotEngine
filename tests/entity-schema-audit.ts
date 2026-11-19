@@ -56,13 +56,13 @@ try {
         WHERE c.table_schema='public' AND c.constraint_type='PRIMARY KEY'`;
     const primaryKeys = new Set(primaryRows.map((row: any) => `${row.table_name}.${row.column_name}`));
     const inferredTypes: Record<string, string> = {
-        'std::pmr::string': 'text', 'ruvia::string': 'text', bool: 'boolean',
+        'std::string': 'text', 'std::pmr::string': 'text', 'ruvia::string': 'text', bool: 'boolean',
         'std::int16_t': 'small_int', 'std::int32_t': 'integer', 'std::int64_t': 'big_int',
-        float: 'real', double: 'double_value',
+        float: 'real', double: 'double_',
     };
     const databaseTypes: Record<string, string> = {
         text: 'text', varchar: 'varchar', int2: 'small_int', int4: 'integer', int8: 'big_int',
-        bool: 'boolean', float4: 'real', float8: 'double_value', numeric: 'numeric',
+        bool: 'boolean', float4: 'real', float8: 'double_', numeric: 'numeric',
         uuid: 'uuid', json: 'json', jsonb: 'jsonb', inet: 'inet',
         timestamptz: 'timestamp_tz', timestamp: 'timestamp', date: 'date', bytea: 'bytea',
     };

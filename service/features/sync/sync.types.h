@@ -105,28 +105,28 @@ inline std::optional<SourceValue> sourceValue(std::string_view valuesJson, std::
         throw std::invalid_argument("invalid telemetry values");
     }
     const auto& root = parsedRoot.value();
-    const auto values = root.get<ruvia::json_value>("values").value();
+    const auto values = root.get<ruvia::json_value>("values").take_value();
     if (!values || !values->is_object()) {
         return std::nullopt;
     }
-    const auto point = values->get<ruvia::json_value>(pointId).value();
+    const auto point = values->get<ruvia::json_value>(pointId).take_value();
     if (!point) {
         return std::nullopt;
     }
     const auto scalar = [](const ruvia::json_value& holder, std::string_view field) -> std::optional<SourceValue> {
-        const auto value = holder.get<ruvia::json_value>(field).value();
+        const auto value = holder.get<ruvia::json_value>(field).take_value();
         if (!value || value->is_null()) {
             return std::nullopt;
         }
         if (value->is_boolean()) {
-            const bool flag = static_cast<bool>(*holder.get<ruvia::bool_value>(field).value());
+            const bool flag = static_cast<bool>(*holder.get<ruvia::bool_value>(field).take_value());
             return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
         }
         if (value->is_number()) {
             return sourceValueFromText(value->view());
         }
         if (value->is_string()) {
-            return sourceValueFromText(holder.get<ruvia::string>(field).value()->view());
+            return sourceValueFromText(holder.get<ruvia::string>(field).take_value()->view());
         }
         return std::nullopt;
     };

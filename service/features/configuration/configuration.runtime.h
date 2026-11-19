@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -31,7 +30,7 @@ class Reconciler final {
     ~Reconciler() { stop(); }
 
     void start(ruvia::web_worker_ref worker) {
-        if (stopped_.valid()) {
+        if (stopped_) {
             return;
         }
         if (!worker.valid()) {
@@ -45,7 +44,8 @@ class Reconciler final {
 
     void stop() noexcept {
         if (stop_) {
-            utils::stopWorkerTask(*stop_, stopped_);
+            stop_->request_stop();
+            utils::joinWorkerTask(stopped_);
             stop_.reset();
         }
     }
@@ -124,7 +124,7 @@ class Reconciler final {
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
 };
 
 } // namespace service::configuration

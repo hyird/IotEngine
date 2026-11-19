@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -58,7 +57,7 @@ class PersistenceRuntime final {
         }
         stop_->request_stop();
         for (auto& completion : stopped_) {
-            utils::stopWorkerTask(*stop_, completion);
+            utils::joinWorkerTask(completion);
         }
         stop_.reset();
     }
@@ -156,7 +155,7 @@ class PersistenceRuntime final {
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::array<std::future<void>, kRoutes.size() + 1> stopped_;
+    std::array<std::optional<ruvia::root_task<void>>, kRoutes.size() + 1> stopped_;
 };
 
 } // namespace service::telemetry

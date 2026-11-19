@@ -41,16 +41,6 @@ inline ruvia::db_expr uuid(std::string_view value) {
     return ruvia::db_expr::value(value).cast(ruvia::db_data_type::uuid);
 }
 
-// object -> 'key'
-inline ruvia::db_expr jsonValue(const ruvia::db_expr& object, std::string_view key) {
-    return ruvia::db_expr::binary(object, ruvia::db_binary_operator::json_get, text(key));
-}
-
-// object ->> 'key'
-inline ruvia::db_expr jsonText(const ruvia::db_expr& object, std::string_view key) {
-    return ruvia::db_expr::binary(object, ruvia::db_binary_operator::json_get_text, text(key));
-}
-
 inline ruvia::db_expr andAll(const ruvia::db_expr& first, const ruvia::db_expr& second) {
     return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, second);
 }

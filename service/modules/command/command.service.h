@@ -116,11 +116,10 @@ class CommandService final {
   private:
     template <typename Context>
     static ruvia::task<service::device::DeviceCommandStatusDto> readCommandStatus(Context& context, std::string_view commandId) {
-        ruvia::db_query statusQuery;
-        const auto createdAtMs = ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"created_at">()).expression(statusQuery)).extract(ruvia::db_date_part::epoch).expression(statusQuery), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }).expression(statusQuery)).expression(statusQuery)).cast(ruvia::db_data_type::big_int).expression(statusQuery);
-        const auto completedAtMs = ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"completed_at">()).expression(statusQuery)).extract(ruvia::db_date_part::epoch).expression(statusQuery), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }).expression(statusQuery)).expression(statusQuery)).cast(ruvia::db_data_type::big_int).expression(statusQuery);
+        const auto createdAtMs = ruvia::db_expr::binary(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"created_at">()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int);
+        const auto completedAtMs = ruvia::db_expr::binary(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"completed_at">()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int);
         auto statusQueryBuilder = context.db().template repository<service::command::entities::CommandOperationEntity>().query_builder();
-        statusQueryBuilder.select({ { "device_id", ruvia::db_expr(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"device_id">()).expression(statusQuery)).cast(ruvia::db_data_type::text).expression(statusQuery) }, { "device_code", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"device_code">()).expression(statusQuery) }, { "protocol", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"protocol">()).expression(statusQuery) }, { "status", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"status">()).expression(statusQuery) }, { "reason", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"reason">()).expression(statusQuery) }, { "value5", ruvia::db_expr(createdAtMs).cast(ruvia::db_data_type::text).expression(statusQuery) }, { "value6", ruvia::db_expr::coalesce({ ruvia::db_expr(completedAtMs).cast(ruvia::db_data_type::text).expression(statusQuery), ruvia::db_expr::value("0").expression(statusQuery) }).expression(statusQuery) } }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"id">()).expression(statusQuery), ruvia::db_binary_operator::equal, ruvia::db_expr(ruvia::db_expr::value(commandId).expression(statusQuery)).cast(ruvia::db_data_type::uuid).expression(statusQuery)).expression(statusQuery)).owned()));
+        statusQueryBuilder.select({ { "device_id", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"device_id">()).cast(ruvia::db_data_type::text) }, { "device_code", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"device_code">()) }, { "protocol", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"protocol">()) }, { "status", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"status">()) }, { "reason", ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"reason">()) }, { "value5", ruvia::db_expr(createdAtMs).cast(ruvia::db_data_type::text) }, { "value6", ruvia::db_expr::coalesce({ ruvia::db_expr(completedAtMs).cast(ruvia::db_data_type::text), ruvia::db_expr::value("0") }) } }).where(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"id">()) == ruvia::db_expr::value(commandId).cast(ruvia::db_data_type::uuid));
         const auto rows = co_await statusQueryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(18012, "下发记录不存在", 404);
@@ -156,13 +155,12 @@ class CommandService final {
             result.template set<"completedAtMs">(completedAt);
         }
 
-        ruvia::db_query actualQuery;
         const auto jsonKey = [&](std::string_view key) {
-            return ruvia::db_expr(ruvia::db_expr::value(key).expression(actualQuery)).cast(ruvia::db_data_type::text).expression(actualQuery);
+            return ruvia::db_expr::value(key).cast(ruvia::db_data_type::text);
         };
         auto actualQueryBuilder = context.db().template repository<service::command::entities::CommandOperationEntity>().query_builder("operation");
         const std::array<ruvia::db_source_column, 2> sourceColumns1{ { { .name_ = "value" }, { .name_ = "idx" } } };
-        actualQueryBuilder.select({ { "value", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a").expression(actualQuery), ruvia::db_binary_operator::json_get_text, jsonKey("elementId")).expression(actualQuery) }, { "value1", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a").expression(actualQuery), ruvia::db_binary_operator::json_get_text, jsonKey("name")).expression(actualQuery) }, { "value2", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a").expression(actualQuery), ruvia::db_binary_operator::json_get_text, jsonKey("kind")).expression(actualQuery) }, { "value3", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a").expression(actualQuery), ruvia::db_binary_operator::json_get_text, jsonKey("value")).expression(actualQuery) }, { "value4", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a").expression(actualQuery), ruvia::db_binary_operator::json_get_text, jsonKey("unit")).expression(actualQuery) } }).join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"actual_values">(), "operation").expression(actualQuery) }).expression(actualQuery), "a", {}, { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 }).where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"id">(), "operation").expression(actualQuery), ruvia::db_binary_operator::equal, ruvia::db_expr(ruvia::db_expr::value(commandId).expression(actualQuery)).cast(ruvia::db_data_type::uuid).expression(actualQuery)).expression(actualQuery)).owned())).order_by(ruvia::db_expr::column("idx", "a").expression(actualQuery));
+        actualQueryBuilder.select({ { "value", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("elementId")) }, { "value1", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("name")) }, { "value2", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("kind")) }, { "value3", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("value")) }, { "value4", ruvia::db_expr::binary(ruvia::db_expr::column("value", "a"), ruvia::db_binary_operator::json_get_text, jsonKey("unit")) } }).join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"actual_values">(), "operation") }), "a", {}, { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 }).where(ruvia::db_expr::column(service::command::entities::CommandOperationEntity::column_name<"id">(), "operation") == ruvia::db_expr::value(commandId).cast(ruvia::db_data_type::uuid)).order_by(ruvia::db_expr::column("idx", "a"));
         const auto actual = co_await actualQueryBuilder.get_raw_many();
         const auto actualCount = std::min<std::size_t>(actual.size(), 8);
         if (actualCount != 0) {
@@ -230,22 +228,18 @@ class CommandService final {
 
         ruvia::db_query modbus;
         const auto modbusElement = ruvia::db_expr::column("element", "elements");
-        const auto modbusRegisterType = db::jsonText(
-            modbusElement,
-            "registerType"
+        const auto modbusRegisterType = modbusElement.json_get_text("registerType"
         );
         ruvia::db_query modbusLabelOne;
         const auto modbusLabelOneElement = ruvia::db_expr::column("element", "elements");
         const std::array<ruvia::db_source_column, 1> sourceColumns2{ { { .name_ = "value" } } };
         modbusLabelOne
-            .select(ruvia::db_expr(db::jsonText(ruvia::db_expr::column("value", "mapping"), "label")))
+            .select(ruvia::db_expr(ruvia::db_expr::column("value", "mapping").json_get_text("label")))
             .from_function(
                 ruvia::db_expr::call(
                     "jsonb_array_elements",
                     { ruvia::db_expr::coalesce(
-                        { db::jsonValue(
-                              db::jsonValue(modbusLabelOneElement, "dictConfig"),
-                              "items"
+                        { modbusLabelOneElement.json_get("dictConfig").json_get("items"
                           ),
                           emptyArray() }
                     ) }
@@ -253,20 +247,18 @@ class CommandService final {
                 "mapping",
                 { .columns_ = sourceColumns2 }
             )
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(db::jsonText(ruvia::db_expr::column("value", "mapping"), "key"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("1")).owned()))
+            .where(ruvia::db_expr::column("value", "mapping").json_get_text("key") == "1")
             .limit(1);
         ruvia::db_query modbusLabelZero;
         const auto modbusLabelZeroElement = ruvia::db_expr::column("element", "elements");
         const std::array<ruvia::db_source_column, 1> sourceColumns3{ { { .name_ = "value" } } };
         modbusLabelZero
-            .select(ruvia::db_expr(db::jsonText(ruvia::db_expr::column("value", "mapping"), "label")))
+            .select(ruvia::db_expr(ruvia::db_expr::column("value", "mapping").json_get_text("label")))
             .from_function(
                 ruvia::db_expr::call(
                     "jsonb_array_elements",
                     { ruvia::db_expr::coalesce(
-                        { db::jsonValue(
-                              db::jsonValue(modbusLabelZeroElement, "dictConfig"),
-                              "items"
+                        { modbusLabelZeroElement.json_get("dictConfig").json_get("items"
                           ),
                           emptyArray() }
                     ) }
@@ -274,7 +266,7 @@ class CommandService final {
                 "mapping",
                 { .columns_ = sourceColumns3 }
             )
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(db::jsonText(ruvia::db_expr::column("value", "mapping"), "key"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("0")).owned()))
+            .where(ruvia::db_expr::column("value", "mapping").json_get_text("key") == "0")
             .limit(1);
         const auto modbusPreset = ruvia::db_expr::case_when(
             { { ruvia::db_expr::binary(modbusRegisterType, ruvia::db_binary_operator::equal, ruvia::db_expr::value("COIL")),
@@ -293,7 +285,7 @@ class CommandService final {
             .join(ruvia::db_join_type::inner, service::device::entities::DeviceModelEntity::table_name(), db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"protocol">(), "p"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("Modbus"))), "p")
             .join_function(
                 ruvia::db_join_type::cross,
-                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ db::jsonValue(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p"), "registers"), emptyArray() }) }),
+                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p").json_get("registers"), emptyArray() }) }),
                 {},
                 "elements",
                 { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns4 }
@@ -306,12 +298,12 @@ class CommandService final {
                 { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns5 }
             );
         addDeviceFilters(modbus);
-        modbus.and_where(ruvia::db_predicate(makeWritable(db::jsonText(modbusElement, "writable")).owned()));
+        modbus.and_where(ruvia::db_predicate(makeWritable(modbusElement.json_get_text("writable")).owned()));
 
         ruvia::db_query s7;
         const auto s7Element = ruvia::db_expr::column("element", "elements");
         const auto s7Preset = ruvia::db_expr::case_when(
-            { { ruvia::db_expr::binary(db::jsonText(s7Element, "dataType"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("BOOL")),
+            { { ruvia::db_expr::binary(s7Element.json_get_text("dataType"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("BOOL")),
                 ruvia::db_expr::value("[{\"label\":\"1\",\"value\":\"1\"},"
                                       "{\"label\":\"0\",\"value\":\"0\"}]")
                     .cast(ruvia::db_data_type::jsonb) } },
@@ -329,14 +321,14 @@ class CommandService final {
             .join(ruvia::db_join_type::inner, service::device::entities::DeviceModelEntity::table_name(), db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"protocol">(), "p"), ruvia::db_binary_operator::in, ruvia::db_expr::list({ ruvia::db_expr::value("S7"), ruvia::db_expr::value("MC"), ruvia::db_expr::value("FINS"), ruvia::db_expr::value("DLT645"), ruvia::db_expr::value("MQTT") }))), "p")
             .join_function(
                 ruvia::db_join_type::cross,
-                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ db::jsonValue(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p"), "areas"), db::jsonValue(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p"), "points"), emptyArray() }) }),
+                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p").json_get("areas"), ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p").json_get("points"), emptyArray() }) }),
                 {},
                 "elements",
                 { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns6 }
             )
             .join_function(ruvia::db_join_type::left, ruvia::db_expr::call("jsonb_array_elements", { s7Preset }), db::boolean(true), "presets", { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns7 });
         addDeviceFilters(s7);
-        s7.and_where(ruvia::db_predicate(makeWritable(db::jsonText(s7Element, "writable")).owned()));
+        s7.and_where(ruvia::db_predicate(makeWritable(s7Element.json_get_text("writable")).owned()));
 
         ruvia::db_query sl651;
         const auto function = ruvia::db_expr::column("function", "functions");
@@ -344,33 +336,33 @@ class CommandService final {
         const std::array<ruvia::db_source_column, 2> sourceColumns8{ { { .name_ = "function" }, { .name_ = "function_position" } } };
         const std::array<ruvia::db_source_column, 2> sourceColumns9{ { { .name_ = "element" }, { .name_ = "element_position" } } };
         const std::array<ruvia::db_source_column, 2> sourceColumns10{ { { .name_ = "preset" }, { .name_ = "preset_position" } } };
-        sl651.select({ ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), db::jsonText(function, "funcCode"), ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(db::jsonText(function, "name"), ruvia::db_expr::value("")), db::jsonText(function, "funcCode") }), sl651Element, ruvia::db_expr::binary(ruvia::db_expr::column("function_position", "functions"), ruvia::db_binary_operator::add, db::integer(2)), ruvia::db_expr::column("element_position", "elements"), ruvia::db_expr::column("preset", "presets"), ruvia::db_expr::column("preset_position", "presets") })
+        sl651.select({ ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), function.json_get_text("funcCode"), ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(function.json_get_text("name"), ruvia::db_expr::value("")), function.json_get_text("funcCode") }), sl651Element, ruvia::db_expr::binary(ruvia::db_expr::column("function_position", "functions"), ruvia::db_binary_operator::add, db::integer(2)), ruvia::db_expr::column("element_position", "elements"), ruvia::db_expr::column("preset", "presets"), ruvia::db_expr::column("preset_position", "presets") })
             .from(service::device::entities::DeviceEntity::table_name(), "d")
             .join(ruvia::db_join_type::inner, service::device::entities::DeviceModelEntity::table_name(), db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"protocol">(), "p"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("SL651"))), "p")
             .join_function(
                 ruvia::db_join_type::cross,
-                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ db::jsonValue(ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p"), "funcs"), emptyArray() }) }),
+                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"config">(), "p").json_get("funcs"), emptyArray() }) }),
                 {},
                 "functions",
                 { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns8 }
             )
             .join_function(
                 ruvia::db_join_type::cross,
-                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ db::jsonValue(function, "elements"), emptyArray() }) }),
+                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ function.json_get("elements"), emptyArray() }) }),
                 {},
                 "elements",
                 { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns9 }
             )
             .join_function(
                 ruvia::db_join_type::left,
-                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ db::jsonValue(sl651Element, "options"), emptyArray() }) }),
+                ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ sl651Element.json_get("options"), emptyArray() }) }),
                 db::boolean(true),
                 "presets",
                 { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns10 }
             );
         addDeviceFilters(sl651);
-        sl651.and_where(ruvia::db_predicate(ruvia::db_expr::binary(db::jsonText(function, "dir"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("DOWN")).owned()));
-        sl651.and_where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::coalesce({ db::jsonText(sl651Element, "encode"), ruvia::db_expr::value("") }), ruvia::db_binary_operator::not_equal, ruvia::db_expr::value("JPEG")).owned()));
+        sl651.and_where(function.json_get_text("dir") == "DOWN");
+        sl651.and_where(ruvia::db_expr::coalesce({ sl651Element.json_get_text("encode"), ruvia::db_expr::value("") }) != "JPEG");
 
         modbus.combine(ruvia::db_set_operation::union_all, s7)
             .combine(ruvia::db_set_operation::union_all, sl651);
@@ -380,7 +372,7 @@ class CommandService final {
         queryBuilder.with("command_element", modbus, { .columns_ = sourceColumns11 });
         const auto element = ruvia::db_expr::column("element", "command_element");
         const auto preset = ruvia::db_expr::column("preset", "command_element");
-        queryBuilder.select({ { "device_id", db::text(ruvia::db_expr::column("device_id", "command_element")) }, { "operation_key", ruvia::db_expr::column("operation_key", "command_element") }, { "operation_name", ruvia::db_expr::column("operation_name", "command_element") }, { "value3", db::jsonText(element, "id") }, { "value4", db::jsonText(element, "name") }, { "value5", ruvia::db_expr::coalesce({ db::jsonText(element, "unit"), ruvia::db_expr::value("") }) }, { "value6", ruvia::db_expr::coalesce({ db::jsonText(element, "registerType"), ruvia::db_expr::value("") }) }, { "value7", ruvia::db_expr::coalesce({ db::jsonText(element, "dataType"), ruvia::db_expr::value("") }) }, { "value8", db::jsonText(element, "size") }, { "value9", ruvia::db_expr::coalesce({ db::jsonText(element, "encode"), ruvia::db_expr::value("") }) }, { "value10", db::jsonText(element, "length") }, { "value11", db::jsonText(element, "digits") }, { "value12", db::jsonText(preset, "label") }, { "value13", db::jsonText(preset, "value") }, { "operation_position", ruvia::db_expr::column("operation_position", "command_element") }, { "element_position", ruvia::db_expr::column("element_position", "command_element") }, { "preset_position", ruvia::db_expr::column("preset_position", "command_element") } }).from_cte("command_element").order_by(ruvia::db_expr::column("device_id", "command_element")).add_order_by(ruvia::db_expr::column("operation_position", "command_element")).add_order_by(ruvia::db_expr::column("operation_key", "command_element")).add_order_by(ruvia::db_expr::column("element_position", "command_element")).add_order_by(ruvia::db_expr::column("preset_position", "command_element"), ruvia::order_direction::asc, ruvia::db_nulls_order::last);
+        queryBuilder.select({ { "device_id", db::text(ruvia::db_expr::column("device_id", "command_element")) }, { "operation_key", ruvia::db_expr::column("operation_key", "command_element") }, { "operation_name", ruvia::db_expr::column("operation_name", "command_element") }, { "value3", element.json_get_text("id") }, { "value4", element.json_get_text("name") }, { "value5", ruvia::db_expr::coalesce({ element.json_get_text("unit"), ruvia::db_expr::value("") }) }, { "value6", ruvia::db_expr::coalesce({ element.json_get_text("registerType"), ruvia::db_expr::value("") }) }, { "value7", ruvia::db_expr::coalesce({ element.json_get_text("dataType"), ruvia::db_expr::value("") }) }, { "value8", element.json_get_text("size") }, { "value9", ruvia::db_expr::coalesce({ element.json_get_text("encode"), ruvia::db_expr::value("") }) }, { "value10", element.json_get_text("length") }, { "value11", element.json_get_text("digits") }, { "value12", preset.json_get_text("label") }, { "value13", preset.json_get_text("value") }, { "operation_position", ruvia::db_expr::column("operation_position", "command_element") }, { "element_position", ruvia::db_expr::column("element_position", "command_element") }, { "preset_position", ruvia::db_expr::column("preset_position", "command_element") } }).from_cte("command_element").order_by(ruvia::db_expr::column("device_id", "command_element")).add_order_by(ruvia::db_expr::column("operation_position", "command_element")).add_order_by(ruvia::db_expr::column("operation_key", "command_element")).add_order_by(ruvia::db_expr::column("element_position", "command_element")).add_order_by(ruvia::db_expr::column("preset_position", "command_element"), ruvia::order_direction::asc, ruvia::db_nulls_order::last);
         const auto rows = co_await queryBuilder.get_raw_many();
 
         struct OptionData {
@@ -460,8 +452,8 @@ class CommandService final {
             using Model = service::protocol::entities::ProtocolConfigEntity;
             auto ioBuilder = c.db().template repository<Source>().query_builder("s");
             ioBuilder.select({ { "point", db::text(Binding::column<"point_id">().with_alias("b").to_expr()) }, { "config", Model::column<"config">().with_alias("p").to_expr() } })
-                .template join<Binding>(ruvia::db_join_type::inner, "b", ruvia::db_predicate(ruvia::db_expr::binary(Binding::column<"device_id">().with_alias("b").to_expr(), ruvia::db_binary_operator::equal, Source::column<"device_id">().with_alias("s").to_expr()).owned()))
-                .template join<Model>(ruvia::db_join_type::inner, "p", ruvia::db_predicate(ruvia::db_expr::binary(Model::column<"id">().with_alias("p").to_expr(), ruvia::db_binary_operator::equal, Source::column<"protocol_config_id">().with_alias("s").to_expr()).owned()))
+                .template join<Binding>(ruvia::db_join_type::inner, "b", Binding::column<"device_id">().with_alias("b").to_expr() == Source::column<"device_id">().with_alias("s").to_expr())
+                .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">().with_alias("p").to_expr() == Source::column<"protocol_config_id">().with_alias("s").to_expr())
                 .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(Source::column<"device_id">().with_alias("s").to_expr(), ruvia::db_binary_operator::equal, db::uuid(*onlyDevice)), ruvia::db_expr::binary(Binding::column<"kind">().with_alias("b").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("DO"))).owned()));
             for (const auto& row : co_await ioBuilder.get_raw_many()) {
                 const std::string pointId(row[0].value().value_or(""));
@@ -600,7 +592,7 @@ class CommandService final {
         auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder();
         queryBuilder.select({ { "value0", service::device::DeviceAccessService::remoteControlEnabled(protocolParams) } })
             .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(deviceId)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())).owned()))
+            .and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()).is_null())
             .limit(1);
         return queryBuilder;
     }

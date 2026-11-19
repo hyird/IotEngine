@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -31,7 +30,7 @@ class DispatcherRuntime final {
     ~DispatcherRuntime() { stop(); }
 
     void start(ruvia::web_worker_ref worker) {
-        if (stopped_.valid()) {
+        if (stopped_) {
             return;
         }
         if (!worker.valid()) {
@@ -53,8 +52,9 @@ class DispatcherRuntime final {
 
     void stop() noexcept {
         if (stop_) {
-            utils::stopWorkerTask(*stop_, stopped_);
-            utils::stopWorkerTask(*stop_, leasesStopped_);
+            stop_->request_stop();
+            utils::joinWorkerTask(stopped_);
+            utils::joinWorkerTask(leasesStopped_);
             stop_.reset();
         }
     }
@@ -144,8 +144,8 @@ class DispatcherRuntime final {
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
-    std::future<void> leasesStopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
+    std::optional<ruvia::root_task<void>> leasesStopped_;
 };
 
 } // namespace service::edge

@@ -124,7 +124,7 @@ void testTemplates() {
     require(typed.get<"reportTemplate">() && typed.get<"reportTemplate">()->view() == report, "report template metadata was dropped or normalized");
     const auto serializedText = ruvia::to_json(typed);
     const auto serialized = ruvia::json_value::parse(serializedText).take_value();
-    const auto storedReport = serialized.get<ruvia::string>("reportTemplate").value();
+    const auto storedReport = serialized.get<ruvia::string>("reportTemplate").take_value();
     require(storedReport && storedReport->view() == report, "preview serialization lost report template");
     const auto metadataResult = preview(metadata, "devices", R"({"temperature":8})", "D001");
     require(metadataResult.get<"records">()[0].get<"points">()[0].get<"value">().view() == "8", "report metadata altered canonical preview");

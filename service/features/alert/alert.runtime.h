@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -36,7 +35,7 @@ class AlertRuntime final {
     ~AlertRuntime() { stop(); }
 
     void start(ruvia::web_worker_ref worker) {
-        if (maintenance_.valid() || telemetry_.valid()) {
+        if (maintenance_ || telemetry_) {
             return;
         }
         if (!worker.valid()) {
@@ -58,8 +57,9 @@ class AlertRuntime final {
 
     void stop() noexcept {
         if (stop_) {
-            service::utils::stopWorkerTask(*stop_, maintenance_);
-            service::utils::stopWorkerTask(*stop_, telemetry_);
+            stop_->request_stop();
+            service::utils::joinWorkerTask(maintenance_);
+            service::utils::joinWorkerTask(telemetry_);
             stop_.reset();
         }
     }
@@ -219,8 +219,8 @@ class AlertRuntime final {
     }
 
     std::optional<ruvia::stop_source> stop_;
-    std::future<void> maintenance_;
-    std::future<void> telemetry_;
+    std::optional<ruvia::root_task<void>> maintenance_;
+    std::optional<ruvia::root_task<void>> telemetry_;
 };
 
 } // namespace service::alert

@@ -69,10 +69,10 @@ class SyncRuleService final {
         const auto timestamp = [&q](const ruvia::db_expr& value) {
             return ruvia::db_expr::call("iot_utc_timestamp", { value }).expression(q);
         };
-        builder.select({ { "id", ruvia::db_expr(Rule::column<"id">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", ruvia::db_expr(Rule::column<"source_device_id">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "sd").expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", ruvia::db_expr(Rule::column<"target_device_id">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "td").expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", ruvia::db_expr(Rule::column<"deadband">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "status", ruvia::db_expr(Rule::column<"status">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", ruvia::db_expr(State::column<"observed_at_ms">().with_alias("st").to_expr()).cast(Type::text).expression(q) }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", ruvia::db_expr(State::column<"command_id">().with_alias("st").to_expr()).cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).over(ruvia::db_window_options{}).expression(q)).cast(Type::text).expression(q) }, { "lower_limit", ruvia::db_expr(Rule::column<"lower_limit">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "upper_limit", ruvia::db_expr(Rule::column<"upper_limit">().with_alias("r").to_expr()).cast(Type::text).expression(q) }, { "clamped", ruvia::db_expr::coalesce({ State::column<"clamped">().with_alias("st").to_expr(), ruvia::db_expr::value(false).expression(q) }).expression(q) } })
+        builder.select({ { "id", Rule::column<"id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", Rule::column<"source_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "sd").expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", Rule::column<"target_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "td").expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", Rule::column<"deadband">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "status", Rule::column<"status">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", State::column<"observed_at_ms">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", State::column<"command_id">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).over(ruvia::db_window_options{}).expression(q)).cast(Type::text).expression(q) }, { "lower_limit", Rule::column<"lower_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "upper_limit", Rule::column<"upper_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "clamped", ruvia::db_expr::coalesce({ State::column<"clamped">().with_alias("st").to_expr(), ruvia::db_expr::value(false).expression(q) }).expression(q) } })
             .template join<State>(ruvia::db_join_type::left, "st", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(State::column<"rule_id">().with_alias("st").to_expr(), Op::equal, Rule::column<"id">().with_alias("r").to_expr()).expression(q)).owned()))
             .template join<Operation>(ruvia::db_join_type::left, "co", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Operation::column<"id">().with_alias("co").to_expr(), Op::equal, State::column<"command_id">().with_alias("st").to_expr()).expression(q)).owned()));
-        visibleRules(builder, q, actor, parameters);
+        visibleRules(builder, actor, parameters);
         builder.order_by(Rule::column<"created_at">().with_alias("r").to_expr(), ruvia::order_direction::desc)
             .add_order_by(Rule::column<"id">().with_alias("r").to_expr(), ruvia::order_direction::desc)
             .limit(static_cast<std::uint64_t>(pageSize))
@@ -195,10 +195,9 @@ class SyncRuleService final {
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
         co_await ensureConsistent(c, transaction, rule, std::nullopt);
-        ruvia::db_query q;
         const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
         ruvia::db_values_builder values(columns);
-        values.row({ ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q), ruvia::db_expr::value(rule.name).expression(q), ruvia::db_expr(ruvia::db_expr::value(rule.sourceDeviceId).expression(q)).cast(Type::uuid).expression(q), ruvia::db_expr::value(rule.sourcePointId).expression(q), ruvia::db_expr(ruvia::db_expr::value(rule.targetDeviceId).expression(q)).cast(Type::uuid).expression(q), ruvia::db_expr::value(rule.targetPointId).expression(q), ruvia::db_expr::value(rule.expression).expression(q), ruvia::db_expr(ruvia::db_expr::value(rule.deadband).expression(q)).cast(Type::double_).expression(q), limitValue(q, rule.lowerLimit), limitValue(q, rule.upperLimit), ruvia::db_expr(ruvia::db_expr::value(rule.status).expression(q)).cast({ .custom_name_ = "status_enum" }).expression(q), ruvia::db_expr(ruvia::db_expr::value(c.userId).expression(q)).cast(Type::uuid).expression(q) });
+        values.row({ ruvia::db_expr::value(id).cast(Type::uuid), ruvia::db_expr::value(rule.name), ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.sourcePointId), ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.targetPointId), ruvia::db_expr::value(rule.expression), ruvia::db_expr::value(rule.deadband).cast(Type::double_), limitValue(rule.lowerLimit), limitValue(rule.upperLimit), ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
         auto insert = transaction.template repository<Rule>().insert_builder();
         insert.insert_from(columns, values.query());
         (void)co_await insert.execute();
@@ -215,21 +214,20 @@ class SyncRuleService final {
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
         co_await ensureConsistent(c, transaction, rule, std::string(id));
-        ruvia::db_query q;
         auto updateBuilder = transaction.template repository<Rule>().update_builder();
-        updateBuilder.set({ Rule::column_name<"name">(), ruvia::db_expr::value(rule.name).expression(q) })
-            .set({ Rule::column_name<"source_device_id">(), ruvia::db_expr(ruvia::db_expr::value(rule.sourceDeviceId).expression(q)).cast(Type::uuid).expression(q) })
-            .set({ Rule::column_name<"source_point_id">(), ruvia::db_expr::value(rule.sourcePointId).expression(q) })
-            .set({ Rule::column_name<"target_device_id">(), ruvia::db_expr(ruvia::db_expr::value(rule.targetDeviceId).expression(q)).cast(Type::uuid).expression(q) })
-            .set({ Rule::column_name<"target_point_id">(), ruvia::db_expr::value(rule.targetPointId).expression(q) })
-            .set({ Rule::column_name<"expression">(), ruvia::db_expr::value(rule.expression).expression(q) })
-            .set({ Rule::column_name<"deadband">(), ruvia::db_expr(ruvia::db_expr::value(rule.deadband).expression(q)).cast(Type::double_).expression(q) })
-            .set({ Rule::column_name<"lower_limit">(), limitValue(q, rule.lowerLimit) })
-            .set({ Rule::column_name<"upper_limit">(), limitValue(q, rule.upperLimit) })
-            .set({ Rule::column_name<"status">(), ruvia::db_expr(ruvia::db_expr::value(rule.status).expression(q)).cast({ .custom_name_ = "status_enum" }).expression(q) })
-            .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now").expression(q) })
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"id">().to_expr(), Op::equal, ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q)).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().to_expr()).expression(q)).owned()));
+        updateBuilder.set({ Rule::column_name<"name">(), ruvia::db_expr::value(rule.name) })
+            .set({ Rule::column_name<"source_device_id">(), ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid) })
+            .set({ Rule::column_name<"source_point_id">(), ruvia::db_expr::value(rule.sourcePointId) })
+            .set({ Rule::column_name<"target_device_id">(), ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid) })
+            .set({ Rule::column_name<"target_point_id">(), ruvia::db_expr::value(rule.targetPointId) })
+            .set({ Rule::column_name<"expression">(), ruvia::db_expr::value(rule.expression) })
+            .set({ Rule::column_name<"deadband">(), ruvia::db_expr::value(rule.deadband).cast(Type::double_) })
+            .set({ Rule::column_name<"lower_limit">(), limitValue(rule.lowerLimit) })
+            .set({ Rule::column_name<"upper_limit">(), limitValue(rule.upperLimit) })
+            .set({ Rule::column_name<"status">(), ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" }) })
+            .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now") })
+            .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
+            .and_where(Rule::column<"deleted_at">().to_expr().is_null());
         if ((co_await updateBuilder.execute()).affected_rows() == 0) {
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
@@ -243,12 +241,11 @@ class SyncRuleService final {
         const auto existing = co_await requireRule(c, id);
         co_await requireAccess(c, existing.first, existing.second, false);
         auto transaction = co_await c.db().begin_transaction();
-        ruvia::db_query q;
         auto removal = transaction.template repository<Rule>().update_builder();
-        removal.set({ Rule::column_name<"deleted_at">(), ruvia::db_expr::call("now").expression(q) })
-            .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now").expression(q) })
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"id">().to_expr(), Op::equal, ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q)).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().to_expr()).expression(q)).owned()));
+        removal.set({ Rule::column_name<"deleted_at">(), ruvia::db_expr::call("now") })
+            .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now") })
+            .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
+            .and_where(Rule::column<"deleted_at">().to_expr().is_null());
         if ((co_await removal.execute()).affected_rows() == 0) {
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
@@ -271,8 +268,8 @@ class SyncRuleService final {
         std::string status;
     };
 
-    static ruvia::db_expr limitValue(ruvia::db_query& q, const std::optional<double>& limit) {
-        return limit ? ruvia::db_expr(ruvia::db_expr::value(*limit).expression(q)).cast(Type::double_).expression(q) : ruvia::db_expr(ruvia::db_expr::null().expression(q)).cast(Type::double_).expression(q);
+    static ruvia::db_expr limitValue(const std::optional<double>& limit) {
+        return limit ? ruvia::db_expr::value(*limit).cast(Type::double_) : ruvia::db_expr::null().cast(Type::double_);
     }
 
     struct CatalogPoint {
@@ -352,8 +349,8 @@ class SyncRuleService final {
         }
         auto builder = c.db().template repository<Device>().query_builder();
         builder.select({ { "remote_control", service::device::DeviceAccessService::remoteControlEnabled(Device::column<"protocol_params">().to_expr()) } })
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(Device::column<"id">().to_expr(), Op::equal, ruvia::db_expr::value(targetDeviceId).cast(Type::uuid)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">().to_expr()).owned()));
+            .where(Device::column<"id">().to_expr() == ruvia::db_expr::value(targetDeviceId).cast(Type::uuid))
+            .and_where(Device::column<"deleted_at">().to_expr().is_null());
         const auto rows = co_await builder.get_raw_many();
         const bool remoteControl = !rows.empty() && rows.front()[0].value().value_or(std::string_view{}) == "t";
         if (!service::device::DeviceAccessService::capabilities(decision.actor, decision.level, remoteControl).canCommand) {
@@ -363,11 +360,10 @@ class SyncRuleService final {
 
     template <typename Context>
     ruvia::task<std::pair<std::string, std::string>> requireRule(Context& c, std::string_view id) {
-        ruvia::db_query q;
         auto builder = c.db().template repository<Rule>().query_builder();
-        builder.select({ { "source_device_id", ruvia::db_expr(Rule::column<"source_device_id">().to_expr()).cast(Type::text).expression(q) }, { "target_device_id", ruvia::db_expr(Rule::column<"target_device_id">().to_expr()).cast(Type::text).expression(q) } })
-            .where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"id">().to_expr(), Op::equal, ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q)).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().to_expr()).expression(q)).owned()));
+        builder.select({ { "source_device_id", Rule::column<"source_device_id">().to_expr().cast(Type::text) }, { "target_device_id", Rule::column<"target_device_id">().to_expr().cast(Type::text) } })
+            .where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
+            .and_where(Rule::column<"deleted_at">().to_expr().is_null());
         const auto rows = co_await builder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
@@ -377,22 +373,20 @@ class SyncRuleService final {
 
     template <typename Context>
     static ruvia::task<void> clearState(Context& c, ruvia::db_transaction& transaction, std::string_view id) {
-        ruvia::db_query q;
         auto removal = transaction.template repository<State>().delete_builder();
-        removal.where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(State::column<"rule_id">().to_expr(), Op::equal, ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q)).expression(q)).owned()));
+        removal.where(State::column<"rule_id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid));
         (void)co_await removal.execute();
     }
 
     // 在规则写锁内校验名称唯一与规则间（含派生点依赖）不成环。
     template <typename Context>
     ruvia::task<void> ensureConsistent(Context& c, ruvia::db_transaction& transaction, const NormalizedRule& rule, const std::optional<std::string>& excluded) {
-        ruvia::db_query q;
         auto names = transaction.template repository<Rule>().query_builder();
-        names.select({ { "id", ruvia::db_expr(Rule::column<"id">().to_expr()).cast(Type::text).expression(q) } })
-            .where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"name">().to_expr(), Op::equal, ruvia::db_expr::value(rule.name).expression(q)).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().to_expr()).expression(q)).owned()));
+        names.select({ { "id", Rule::column<"id">().to_expr().cast(Type::text) } })
+            .where(Rule::column<"name">().to_expr() == ruvia::db_expr::value(rule.name))
+            .and_where(Rule::column<"deleted_at">().to_expr().is_null());
         if (excluded) {
-            names.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"id">().to_expr(), Op::not_equal, ruvia::db_expr(ruvia::db_expr::value(*excluded).expression(q)).cast(Type::uuid).expression(q)).expression(q)).owned()));
+            names.and_where(Rule::column<"id">().to_expr() != ruvia::db_expr::value(*excluded).cast(Type::uuid));
         }
         if (!(co_await names.get_raw_many()).empty()) {
             service::common::fail(kSyncRuleNameTaken, "同步规则名称已存在", 409);
@@ -400,13 +394,12 @@ class SyncRuleService final {
         if (rule.status != "enabled") {
             co_return;
         }
-        ruvia::db_query r;
         auto enabled = transaction.template repository<Rule>().query_builder();
-        enabled.select({ { "source_device_id", ruvia::db_expr(Rule::column<"source_device_id">().to_expr()).cast(Type::text).expression(r) }, { "source_point_id", Rule::column<"source_point_id">().to_expr() }, { "target_device_id", ruvia::db_expr(Rule::column<"target_device_id">().to_expr()).cast(Type::text).expression(r) }, { "target_point_id", Rule::column<"target_point_id">().to_expr() } })
-            .where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().to_expr()).expression(r)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr(Rule::column<"status">().to_expr()).cast(Type::text).expression(r), Op::equal, ruvia::db_expr::value("enabled").expression(r)).expression(r)).owned()));
+        enabled.select({ { "source_device_id", Rule::column<"source_device_id">().to_expr().cast(Type::text) }, { "source_point_id", Rule::column<"source_point_id">().to_expr() }, { "target_device_id", Rule::column<"target_device_id">().to_expr().cast(Type::text) }, { "target_point_id", Rule::column<"target_point_id">().to_expr() } })
+            .where(Rule::column<"deleted_at">().to_expr().is_null())
+            .and_where(Rule::column<"status">().to_expr().cast(Type::text) == "enabled");
         if (excluded) {
-            enabled.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"id">().to_expr(), Op::not_equal, ruvia::db_expr(ruvia::db_expr::value(*excluded).expression(r)).cast(Type::uuid).expression(r)).expression(r)).owned()));
+            enabled.and_where(Rule::column<"id">().to_expr() != ruvia::db_expr::value(*excluded).cast(Type::uuid));
         }
         SyncPropagationGraph graph;
         std::set<std::string, std::less<>> sourceDevices{ rule.sourceDeviceId };
@@ -463,7 +456,7 @@ class SyncRuleService final {
                 continue;
             }
             const auto text = [&parsed](std::string_view name) {
-                const auto value = parsed.template get<ruvia::string>(name).value();
+                const auto value = parsed.template get<ruvia::string>(name).take_value();
                 return value ? std::string(value->view()) : std::string{};
             };
             CatalogPoint point;
@@ -473,7 +466,7 @@ class SyncRuleService final {
             point.dataType = text("dataType");
             point.unit = text("unit");
             point.writable = text("access") == "rw";
-            if (const auto sort = parsed.template get<ruvia::int64>("sort").value()) {
+            if (const auto sort = parsed.template get<ruvia::int64>("sort").take_value()) {
                 point.sort = static_cast<std::int64_t>(*sort);
             }
             result.insert_or_assign(point.id, std::move(point));
@@ -505,7 +498,7 @@ class SyncRuleService final {
         }
         const auto combined = ruvia::db_expr::binary(ruvia::db_expr::binary(derivedArray(Model::column<"config">().with_alias("p").to_expr()), Op::json_concat, derivedArray(Model::column<"config">().with_alias("io").to_expr())).expression(q), Op::json_concat, derivedArray(IoSource::column<"derived_config">().with_alias("s").to_expr())).expression(q);
         auto builder = database.template repository<Device>().query_builder("d");
-        builder.select({ { "id", ruvia::db_expr(Device::column<"id">().with_alias("d").to_expr()).cast(Type::text).expression(q) }, { "derived", ruvia::db_expr(ruvia::db_expr::call("jsonb_build_object", { ruvia::db_expr(ruvia::db_expr::value("derivedPoints").expression(q)).cast(Type::text).expression(q), combined }).expression(q)).cast(Type::text).expression(q) } })
+        builder.select({ { "id", Device::column<"id">().with_alias("d").to_expr().cast(Type::text).expression(q) }, { "derived", ruvia::db_expr(ruvia::db_expr::call("jsonb_build_object", { ruvia::db_expr(ruvia::db_expr::value("derivedPoints").expression(q)).cast(Type::text).expression(q), combined }).expression(q)).cast(Type::text).expression(q) } })
             .template join<Model>(ruvia::db_join_type::left, "p", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Model::column<"id">().with_alias("p").to_expr(), Op::equal, Device::column<"protocol_config_id">().with_alias("d").to_expr()).expression(q)).owned()))
             .template join<IoSource>(ruvia::db_join_type::left, "s", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(IoSource::column<"device_id">().with_alias("s").to_expr(), Op::equal, Device::column<"id">().with_alias("d").to_expr()).expression(q)).owned()))
             .template join<Model>(ruvia::db_join_type::left, "io", ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Model::column<"id">().with_alias("io").to_expr(), Op::equal, IoSource::column<"protocol_config_id">().with_alias("s").to_expr()).expression(q)).owned()))
@@ -558,7 +551,7 @@ class SyncRuleService final {
             std::string name = points[index].second;
             if (index < replies.size() && replies[index].kind() == ruvia::redis_value::kind_type::string) {
                 const auto parsed = ruvia::json_value::parse(replies[index].string()).take_value();
-                if (const auto value = parsed.template get<ruvia::string>("name").value(); value && !value->view().empty()) {
+                if (const auto value = parsed.template get<ruvia::string>("name").take_value(); value && !value->view().empty()) {
                     name = std::string(value->view());
                 }
             }
@@ -568,26 +561,25 @@ class SyncRuleService final {
     }
 
     // 规则可见范围：未删除，源与目标设备都在当前账号的数据范围内；可按名称关键字筛选。
-    static void visibleRules(auto& builder, ruvia::db_query& q, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
+    static void visibleRules(auto& builder, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
         const auto rank = std::string_view(service::device::kAccessRankColumn);
         service::device::DeviceAccessService::addScopedDevicesCtes(builder, actor);
-        builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", ruvia::db_expr::binary(ruvia::db_expr::column(Device::column_name<"id">(), "sd").expression(q), Op::equal, Rule::column<"source_device_id">().with_alias("r").to_expr()).expression(q))
-            .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", ruvia::db_expr::binary(ruvia::db_expr::column(Device::column_name<"id">(), "td").expression(q), Op::equal, Rule::column<"target_device_id">().with_alias("r").to_expr()).expression(q))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Rule::column<"deleted_at">().with_alias("r").to_expr()).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(rank, "sd").expression(q), Op::greater, ruvia::db_expr::value(0).expression(q)).expression(q)).owned()))
-            .and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(ruvia::db_expr::column(rank, "td").expression(q), Op::greater, ruvia::db_expr::value(0).expression(q)).expression(q)).owned()));
+        builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", ruvia::db_expr::column(Device::column_name<"id">(), "sd") == Rule::column<"source_device_id">("r").to_expr())
+            .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", ruvia::db_expr::column(Device::column_name<"id">(), "td") == Rule::column<"target_device_id">("r").to_expr())
+            .and_where(Rule::column<"deleted_at">().with_alias("r").to_expr().is_null())
+            .and_where(ruvia::db_expr::column(rank, "sd") > 0)
+            .and_where(ruvia::db_expr::column(rank, "td") > 0);
         if (const auto& keyword = parameters.template get<"keyword">(); keyword && !service::utils::trim(keyword->view()).empty()) {
-            builder.and_where(ruvia::db_predicate(ruvia::db_expr(ruvia::db_expr::binary(Rule::column<"name">().with_alias("r").to_expr(), Op::i_like, ruvia::db_expr::value("%" + service::utils::trim(keyword->view()) + "%").expression(q)).expression(q)).owned()));
+            builder.and_where(Rule::column<"name">("r").ilike("%" + service::utils::trim(keyword->view()) + "%"));
         }
     }
 
     // 请求页超出末页时窗口计数没有行可携带，单独统计可见规则总数。
     template <typename Context>
     static ruvia::task<std::int64_t> visibleCount(Context& c, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
-        ruvia::db_query q;
         auto builder = c.db().template repository<Rule>().query_builder("r");
-        builder.select({ { "total", ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).cast(Type::text).expression(q) } });
-        visibleRules(builder, q, actor, parameters);
+        builder.select({ { "total", ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }).cast(Type::text) } });
+        visibleRules(builder, actor, parameters);
         const auto rows = co_await builder.get_raw_many();
         co_return rows.empty() ? 0 : service::utils::parseInt64(rows.front()[0].value()).value_or(0);
     }

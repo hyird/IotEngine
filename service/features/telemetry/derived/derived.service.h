@@ -124,7 +124,7 @@ class DerivedService final {
             throw std::runtime_error("invalid telemetry values");
         }
         const auto& root = parsedRoot.value();
-        const auto values = root.get<ruvia::json_value>("values").value();
+        const auto values = root.get<ruvia::json_value>("values").take_value();
         if (!values) {
             throw std::runtime_error("sample has no values");
         }
@@ -224,7 +224,7 @@ class DerivedService final {
             throw std::runtime_error("invalid telemetry values");
         }
         const auto& root = parsedRoot.value();
-        const auto values = root.get<ruvia::json_value>("values").value();
+        const auto values = root.get<ruvia::json_value>("values").take_value();
         if (!values || !values->is_object()) {
             throw std::runtime_error("sample has no values");
         }

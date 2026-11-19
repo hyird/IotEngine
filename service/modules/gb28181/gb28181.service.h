@@ -249,7 +249,7 @@ class MediaProxyService final {
             }
         }
         if (request.method() == "POST") {
-            upstreamRequest.body(co_await request.text());
+            upstreamRequest.body(co_await request.collect_body());
         }
         // The registered client, upstream socket, and response body all belong to
         // the accepting Service Worker. Ruvia supplies cancellation and backpressure.
@@ -267,7 +267,7 @@ class MediaProxyService final {
         // Upstream failures before the head commits still become error responses.
         auto& writer = context.stream({ .status_ = upstream.status(), .headers_ = headers });
         if (upstream.ok() && upstreamPath.ends_with(".m3u8")) {
-            const auto playlist = co_await upstream.bytes(2U * 1024U * 1024U);
+            const auto playlist = co_await upstream.collect_body(2U * 1024U * 1024U);
             const auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
@@ -280,7 +280,7 @@ class MediaProxyService final {
             co_await upstream.stream().pipe_to(writer);
         }
         if (!writer.aborted()) {
-            co_await writer.end();
+            co_await writer.finish();
         }
     }
 

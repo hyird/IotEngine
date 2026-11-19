@@ -325,6 +325,7 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
 ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
     using namespace service::utils::redis;
     const std::vector<std::string> streams{ "consumer-recovery-test" };
+    const ruvia::redis_stream_read_view reads[]{ { .stream_ = streams.front(), .id_ = ">" } };
     constexpr std::string_view group = "consumer-test-group";
     co_await ensureGroup(redis, streams.front(), group);
     require(integer(co_await redis.command("PTTL", streams.front())) == -1, "persistent consumer group unexpectedly acquired stream expiry");
@@ -332,15 +333,16 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
     co_await withConsumerNotifications(redis, kChannels, worker, streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
         const auto first = co_await redis.command("XADD", streams.front(), "*", "value", "pending");
         require(first.kind() == ruvia::redis_value::kind_type::string, "cannot seed pending stream entry");
-        const auto owned = co_await readGroupMany(redis, streams, group, "old-owner", ">", 1);
-        require(owned.size() == 1 && owned.front().messages.size() == 1, "initial consumer did not own entry");
-        (void)co_await redis.command("XCLAIM", streams.front(), group, "old-owner", "0", owned.front().messages.front().id, "IDLE", "60001", "JUSTID");
-        const auto fresh = co_await readGroupMany(redis, streams, group, "new-owner", ">", 1);
-        require(fresh.empty(), "reading new entries implicitly claimed a pending entry");
+        const auto owned = co_await redis.xread_group(group, "old-owner", reads, { .count_ = 1 });
+        require(owned && owned->size() == 1 && owned->front().entries().size() == 1, "initial consumer did not own entry");
+        const auto ownedId = owned->front().entries().front().id();
+        (void)co_await redis.command("XCLAIM", streams.front(), group, "old-owner", "0", ownedId, "IDLE", "60001", "JUSTID");
+        const auto fresh = co_await redis.xread_group(group, "new-owner", reads, { .count_ = 1 });
+        require(!fresh, "reading new entries implicitly claimed a pending entry");
 
         bool recovering = true;
         auto claimed = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
-        require(claimed.size() == 1 && claimed.front().messages.front().id == owned.front().messages.front().id, "explicit consumer recovery lost pending work");
+        require(claimed.size() == 1 && claimed.front().messages.front().id == ownedId, "explicit consumer recovery lost pending work");
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, claimed.front().messages);
 
         (void)co_await redis.command("XADD", streams.front(), "*", "value", "new");
@@ -348,6 +350,25 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         auto newEntries = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
         require(newEntries.size() == 1 && newEntries.front().messages.front().get("value") == "new", "an empty pending claim hid newly published work");
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, newEntries.front().messages);
+
+        const auto deleted = co_await redis.command("XADD", streams.front(), "*", "value", "deleted");
+        require(deleted.kind() == ruvia::redis_value::kind_type::string, "cannot seed a deleted pending entry");
+        const auto deletedId = deleted.string();
+        const auto delivered = co_await redis.xread_group(group, "new-owner", reads, { .count_ = 1 });
+        require(delivered && delivered->size() == 1 && delivered->front().entries().size() == 1 &&
+                    delivered->front().entries().front().id() == deletedId,
+                "cannot make the deleted entry pending");
+        (void)co_await redis.command("XDEL", streams.front(), deletedId);
+        const ruvia::redis_stream_read_view pendingReads[]{ { .stream_ = streams.front(), .id_ = "0" } };
+        const auto deletedPending = co_await redis.xread_group(group, "new-owner", pendingReads, { .count_ = 1 });
+        require(deletedPending && deletedPending->size() == 1 && deletedPending->front().entries().size() == 1 &&
+                    deletedPending->front().entries().front().id() == deletedId &&
+                    deletedPending->front().entries().front().fields().empty(),
+                "pending read discarded the deleted entry's ID");
+        require(integer(co_await redis.command("XACK", streams.front(), group, deletedId)) == 1, "cannot acknowledge the deleted pending entry");
+        const auto emptyPending = co_await redis.xread_group(group, "new-owner", pendingReads, { .count_ = 1 });
+        require(emptyPending && emptyPending->size() == 1 && emptyPending->front().entries().empty(),
+                "drained pending read returned work");
 
         (void)co_await redis.command("XGROUP", "DESTROY", streams.front(), group);
         (void)co_await redis.command("XADD", streams.front(), "*", "value", "restored");
@@ -449,8 +470,9 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
     )lua";
         const std::string_view backlogKeys[]{ backlogStreams.front() };
         (void)co_await redis.eval(kSeedLargePendingScript, backlogKeys);
-        const auto legacy = co_await readGroupMany(redis, backlogStreams, group, "dead-legacy-owner", ">", 300);
-        require(legacy.size() == 1 && legacy.front().messages.size() == 300, "legacy owner did not acquire the multi-page pending backlog");
+        const ruvia::redis_stream_read_view backlogReads[]{ { .stream_ = backlogStreams.front(), .id_ = ">" } };
+        const auto legacy = co_await redis.xread_group(group, "dead-legacy-owner", backlogReads, { .count_ = 300 });
+        require(legacy && legacy->size() == 1 && legacy->front().entries().size() == 300, "legacy owner did not acquire the multi-page pending backlog");
         co_await withConsumerNotifications(redis, kChannels, worker, backlogStreams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& backlogNotifications) -> ruvia::task<void> {
             bool bootstrap = true;
             std::size_t recoveredCount = 0;

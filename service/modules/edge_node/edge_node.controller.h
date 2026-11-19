@@ -418,7 +418,7 @@ class EdgeManagementController final {
     ruvia::task<ruvia::http_response> saveDtuChannel(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& body = c.req().validated<DtuChannelBody>();
-        const auto raw = co_await c.req().text();
+        const auto raw = co_await c.req().body_text();
         co_await EdgeService::instance().saveDtuChannel(request, c.req().validated<EdgeIdParams>().get<"id">().view(), body, raw);
         co_return c.json(service::common::operation("ok"));
     }

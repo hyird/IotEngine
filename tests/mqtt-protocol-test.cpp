@@ -14,7 +14,7 @@ void require(bool value, const char* message) {
 std::unique_ptr<ProtocolSession> userSession(const std::shared_ptr<RuntimeSnapshot>& snapshot) {
     for (auto& device : snapshot->devices) {
         const auto config = ruvia::json_value::parse(std::string_view(device.calculationConfig)).take_value();
-        if (!config.get<ruvia::string>("identityProperty").value()) {
+        if (!config.get<ruvia::string>("identityProperty").take_value()) {
             device.calculationConfig.insert(1, "\"identityProperty\":\"serial\",");
         }
         if (device.calculationConfig.find("$point:请求编号") != std::string::npos && std::none_of(device.elements.begin(), device.elements.end(), [](const auto& point) {

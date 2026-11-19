@@ -103,9 +103,10 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [`ef73cb5a749afcf713d5c9a16384dabcb2886f26`](https://github.com/hyird/Ruvia/commit/ef73cb5a749afcf713d5c9a16384dabcb2886f26)，直接使用经 SHA-256 校验的上游提交归档（`4b6a95cc3a63c8b1c0fc09b4e31a658f05b159312ed5b038bb21c4aba02951c0`），不应用本地 Ruvia 补丁。原 `v1.0.0` 标签下载返回 404，不再作为构建来源。
+当前固定 Ruvia [`85b3822ac4583ab3ca3cc6b785b7d7c38696b5b8`](https://github.com/hyird/Ruvia/commit/85b3822ac4583ab3ca3cc6b785b7d7c38696b5b8)，直接使用经 SHA-256 校验的上游提交归档（`794173716ec96decf433e20f11544c034ed83647a05abd3cdac99437dc1b3e72`），不应用本地 Ruvia 补丁。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
-响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`，不使用跨替换的 `policy()` 模拟已删除的 `draft()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，提交前失败仍转为原 HTTP/JSON 错误。
+桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
+响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 `ports/vcpkg/asio` 固定官方稳定版 `1.38.2` 及归档 SHA-512，Linux 和 Windows 共用。
 每条实时连接和在途 RPC 独占订阅连接，不占普通命令池；订阅确认后才读取快照或发出请求，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
@@ -116,15 +117,17 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 
 RPC 请求流只属于接入请求的 Service Worker。启动时先通过共享 `kEnsureGroupScript` 原子创建消费组并设置 24 小时 TTL，再开放监视任务与消费者就绪；缺组恢复沿同一入口携带 TTL，不留下 `MKSTREAM` 后未设置过期的窗口。每分钟只续基础设施租约，续租失败在一秒后重试，不执行周期性业务查询。`rpc-startup-lease-integration` 使用独立 MANAGED fixture，在首次就绪时立即检查各 Worker 请求流 TTL，验证缺组重建后的真实 RPC 回执，并在首分钟内 `SIGKILL` 后检查残留租约；测试仅缩短已有的有界 TTL 来验证无人清理时的过期，不修改产品租约配置。
 连接预算须包含普通池、后台持久消费者，以及每条 SSE/WebSocket 和每个在途 RPC 的独立订阅连接，并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
 运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。回执保留清理按最早到期时间认领。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
-查询表达式使用公开且拥有存储的 `db_expr`，通过 `db_expr::column()`、`value()`、`call()` 等构建；不调用已收为私有的 `db_query` 节点构建方法，不增加兼容包装。`db_query` 只组装语句并通过 `compile(driver, mode)` 编译，保持参数绑定与事务边界。
-业务读写使用实体 `repository().query_builder()` 与写 Builder。
+查询直接将拥有存储的 `db_expr` 与 `db_predicate` 交给 Builder，JSON 字段通过 `json_get()`、`json_get_text()` 读取。
+需要复用 SQL 节点时在目标查询上使用 `expression(query)`，不为转换表达式另建查询。
+`db_query` 组装语句并通过 `compile(driver, mode)` 编译，保留参数绑定与事务边界。
+业务读写使用实体 `repository().query_builder()` 与写 Builder。单条查询使用仓储 `find_first()` 或 Builder `get_first()`，无匹配时返回空值。
 `db_find_options`、CTE、窗口与 upsert 的 span 参数使用具名容器，覆盖 Builder 导入前的借用期；
 实体 Builder 的冲突更新通过 `db_conflict_options::update_columns_` 显式限定默认更新列，并由 `update_set_` 覆盖自定义赋值，保持原有状态和操作员自定义字段；只提供 `update_set_` 而不限定 `update_columns_` 仍会默认更新其余已插入列。直接调用 `db_query::on_conflict()` 时，两组赋值列不得重复。
 读写 Builder 的 `query()` 视图用于组合事务 CTE，调用方先保存具名 Builder；导入时克隆 AST 与参数，覆盖源 Builder 的借用期。
 复杂查询使用公开的无实体 LATERAL JOIN 与 `db_selection::star()`，保持关联条件、星号展开和原子提交边界。
 Ruvia 的 mimalloc 依赖由根 `vcpkg.json` 统一提供；仅在非 Windows 平台启用 `override`，并由 Ruvia 整体链接静态库以替换进程的 `malloc` / `new`。Windows 保持原有分配器集成。
 Ruvia 已移除 `request_memory`、`process_resource()` 及上下文的 `arena()` / `pool()`；Model、查询、结果与任务使用各自拥有的存储。应用仅为自身临时容器保留操作级标准 PMR arena，普通 PMR 容器使用标准默认资源，序列化响应不借用 arena。业务运行状态、连接及异步操作仍归所属 Worker；迁移描述符使用 `std::string` 持有 SQL，既有迁移 ID 和 SQL 原文保持不变。
-`json_value::parse()` / `json_object::parse()` 返回 `model_parse_result`，显式检查结果后才读取或提取；动态 token 只可移动，默认借用输入。`parse_json<Model>()` 拥有模型中的字符串与动态字段，但不接受裸动态 token；裸 token 需要跨越输入寿命时，通过默认构造 token 的移动赋值取得自有存储。`from_json<Model>()` 只接收已有 token，并返回需检查或提取的解析结果，不能把临时字符串转换成悬空视图。固定结构的解析与校验失败必须在所属请求或协议边界保留既有错误契约。
+`json_value::parse()` / `json_object::parse()` 返回 `model_parse_result`；借用左值输入，或在解析成功后接管 `std::string` 右值。动态 token 的移动保留借用关系，跨输入寿命用 `clone()` 或 `into_owned()`；临时字段查找结果用 `take_value()` 提取，字段本身仍可能借用原 token。`parse_json<Model>()` 拥有模型中的字符串与动态字段；`from_json<Model>()` 接收已有 token，返回需检查或提取的解析结果。解析和校验失败继续在所属请求或协议边界返回既有错误。
 
 SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 读取，Redis 实体列名通过 `column_index<...>()`、`columns_type` 和列描述的 `name.view()` 读取；事务级 advisory lock 统一使用公开 `db_transaction::advisory_lock` 与 `try_advisory_lock` API。
 直接使用 `column_name<...>()` 可保持实体编译期字段归属校验，同时避免在协程表达式中构造临时字段引用对象触发 MSVC 内部编译错误。
@@ -144,10 +147,10 @@ SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
 数据库连接池默认每个 Worker、每个数据库别名一条连接，迁移使用独立连接。保留 30 秒逐语句查询超时，显式禁用新增的整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。PostgreSQL 通知连接通过公开 `timeout_duration::value()` 读取超时，并使用饱和截止时间计算。
-独立 PostgreSQL、Redis 客户端分别通过 `db()`、`redis()` 获取操作能力，HTTP 客户端使用 `client()`；应用通过 `app.db()`、`app.redis()`、`app.client()` 注册，每个 Worker 持有独立客户端。HTTP 请求使用 Builder，缓冲正文通过 `text()` / `bytes()` 读取，媒体流通过 `stream().pipe_to()` 转发。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
+独立 PostgreSQL、Redis 客户端分别通过 `db()`、`redis()` 获取操作能力，HTTP 客户端使用 `client()`；应用通过 `app.db()`、`app.redis()`、`app.client()` 注册，每个 Worker 持有独立客户端。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 `event_loop` 通过 `worker()` 暴露稳定的 `worker_ref`，投递、身份与定时器使用该能力；`root_task` 结果通过 `std::move(task).get()` 消费。停止使用 `request_stop()` 后仍须 join，应用通过 `workers()` 配置 Worker 数量并显式安装进程信号处理，保持正常停机路径。
-JWT 验证通过 `jwt_result::has_value()` 判定令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。HTTP 上传通过 `context::request_body()` 流式读取，客户端缓冲响应通过 `bytes()` 取得拥有正文的结果，再调用结果的 `text()`，不改变固件分块与代理背压行为。
+JWT 验证通过 `jwt_result::has_value()` 判定令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。HTTP 上传通过 `context::request_body()` 流式读取；缓冲请求使用借用视图 `req().body_text()`，媒体 POST 转发使用 `req().collect_body()` 将拥有的请求正文交给客户端 Builder。客户端缓冲响应使用 `collect_body()`，对结果调用 `text()` / `bytes()` 取得视图；媒体流仍通过 `stream().pipe_to()` 转发，固件上传继续分块。
 
 ### Worker 装配与启动认领
 
@@ -162,7 +165,8 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 才启动 Collector、GB28181 和业务消费任务。latest 分页恢复合并为一次最终实时通知。
 
 `ComponentLifecycle` 归属 observability 的运行监督，只有装配入口引用；
-各 runtime 自己持有取消源和完成句柄，复用的启动、停止函数不持有运行状态。
+各 Service Worker runtime 持有取消源，通过 `web_worker_ref::try_start()` 获取 `root_task<void>`，收到实际业务就绪信号后才完成启动。停机先取消，再等待句柄完成，确保作业及其上下文退役。
+`runtime-single-process-integration` 验证投影完成前不就绪，以及 `SIGTERM` 后进程正常退出。
 Collector 与 GB28181 在同一 Collector event loop 上分别装配，先停止两者业务，
 再等待该 loop 的 Redis `shutdown()`、销毁借用对象，最后停止并 join 线程。
 设备协议端点位于 `gateway.transport.h`，保留唯一 Ruvia 路由宏和固件线协议。
@@ -172,6 +176,7 @@ runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属
 业务持久化和后台清理分别归 service、runtime，不建立跨 Worker 回调或预设插件入口。
 
 持久 Stream 消费将领取和 pending 可见期限登记放在同一 Lua 中，确认时原子清除期限。
+Collector 的普通消费组读取使用 `xread_group()`，保留阻塞截止时间与取消；键扫描使用 `scan()` 的返回游标逐页遍历。
 消费者自己的独立 Pub/Sub 连接只传递输入与期限变化通知，先确认订阅再读取持久状态，
 按最早真实 pending/业务截止唤醒；没有 pending 时不运行固定周期的 PEL 扫描。
 通知读取与截止等待分开，健康连接不会因截止到来而重连，也不占用命令池的阻塞连接。

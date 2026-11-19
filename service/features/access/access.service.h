@@ -409,7 +409,7 @@ class DeliveryService final {
     }
 
     static std::string jsonFieldOr(const ruvia::json_value& object, std::string_view field, std::string_view fallback) {
-        const auto value = object.get<ruvia::json_value>(field).value();
+        const auto value = object.get<ruvia::json_value>(field).take_value();
         return value ? std::string(value->view()) : std::string(fallback);
     }
 
@@ -439,7 +439,7 @@ class DeliveryService final {
         if (!parsed.value().is_object()) {
             return mergeEventData(deviceJson, "{}");
         }
-        const auto values = parsed.value().get<ruvia::json_value>("values").value();
+        const auto values = parsed.value().get<ruvia::json_value>("values").take_value();
         if (!values || !values->is_object()) {
             return mergeEventData(deviceJson, rawData);
         }
@@ -453,15 +453,15 @@ class DeliveryService final {
                 if (!item.is_object()) {
                     return true;
                 }
-                const auto type = item.get<ruvia::string>("type").value();
-                const auto value = item.get<ruvia::json_value>("value").value();
-                const auto text = item.get<ruvia::string>("value").value();
+                const auto type = item.get<ruvia::string>("type").take_value();
+                const auto value = item.get<ruvia::json_value>("value").take_value();
+                const auto text = item.get<ruvia::string>("value").take_value();
                 const bool jpeg = type && type->view() == "JPEG";
                 const bool dataUrl = text && text->view().starts_with("data:image/");
                 if (!value || (!jpeg && !dataUrl)) {
                     return true;
                 }
-                const auto name = item.get<ruvia::string>("name").value();
+                const auto name = item.get<ruvia::string>("name").take_value();
                 image = "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" +
                     service::utils::jsonQuoted(name ? name->view() : std::string_view("image")) +
                     ",\"data\":" + std::string(value->view()) +

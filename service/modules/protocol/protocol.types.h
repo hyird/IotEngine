@@ -276,7 +276,7 @@ struct HexText {
 inline bool nativePointsWithoutConversion(const ruvia::json_value& points) {
     bool valid = true;
     (void)points.for_each_element([&](const ruvia::json_value& point) {
-        valid = !point.get<ruvia::json_value>("scale").value() && !point.get<ruvia::json_value>("offset").value();
+        valid = !point.get<ruvia::json_value>("scale").take_value() && !point.get<ruvia::json_value>("offset").take_value();
         return valid;
     });
     return valid;

@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -574,7 +573,8 @@ class FirmwareCleanupRuntime final {
         if (!stop_) {
             return;
         }
-        service::utils::stopWorkerTask(*stop_, stopped_);
+        stop_->request_stop();
+        service::utils::joinWorkerTask(stopped_);
         stop_.reset();
     }
 
@@ -651,7 +651,7 @@ class FirmwareCleanupRuntime final {
 
     const std::filesystem::path directory_;
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
     std::unique_ptr<ruvia::stop_source> wake_;
 };
 

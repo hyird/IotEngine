@@ -61,12 +61,12 @@ inline bool decimalText(std::string_view raw, bool allowNegative) {
 }
 
 inline std::optional<std::string> scalarText(const ruvia::json_value& object, std::string_view field) {
-    const auto value = object.get<ruvia::json_value>(field).value();
+    const auto value = object.get<ruvia::json_value>(field).take_value();
     if (!value || value->is_null()) {
         return std::nullopt;
     }
     if (value->is_string()) {
-        const auto decoded = object.get<ruvia::string>(field).value();
+        const auto decoded = object.get<ruvia::string>(field).take_value();
         auto text = service::utils::trim(decoded->view());
         if (text.size() > 128) {
             service::common::fail(17002, "告警条件值过长", 400);

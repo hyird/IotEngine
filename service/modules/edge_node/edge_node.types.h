@@ -222,9 +222,9 @@ struct Request final {
             fields |= bit;
             return true;
         });
-        const auto id = value.get<ruvia::string>("id").value();
-        const auto event = value.get<ruvia::string>("event").value();
-        const auto data = value.get<ruvia::json_value>("data").value();
+        const auto id = value.get<ruvia::string>("id").take_value();
+        const auto event = value.get<ruvia::string>("event").take_value();
+        const auto data = value.get<ruvia::json_value>("data").take_value();
         if (!id || !service::common::isUuid(id->view()) || !event || event->empty() ||
             event->view().size() > 128 || !data || !validFields || fields != 7U) {
             throw EventError(10002, "事件编号、名称或参数无效");

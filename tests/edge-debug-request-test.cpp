@@ -39,7 +39,7 @@ class EventProbe final {
     }
 
     ruvia::task<ruvia::http_response> probe(ruvia::context& c) {
-        const auto wire = co_await c.req().text();
+        const auto wire = co_await c.req().body_text();
         auto request = service::edge_node::debug::Request::parse(wire);
         service::edge_node::debug::SessionIdentity identity{
             service::utils::nextUuid(c.worker_state<service::common::UuidV7State>())

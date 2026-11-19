@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -67,9 +66,9 @@ class RpcConsumerRuntime final {
             return;
         }
         stop_->request_stop();
-        service::utils::stopWorkerTask(*stop_, stopped_);
-        service::utils::stopWorkerTask(*stop_, cancellationsStopped_);
-        service::utils::stopWorkerTask(*stop_, monitorStopped_);
+        service::utils::joinWorkerTask(stopped_);
+        service::utils::joinWorkerTask(cancellationsStopped_);
+        service::utils::joinWorkerTask(monitorStopped_);
         stop_.reset();
     }
 
@@ -340,9 +339,9 @@ class RpcConsumerRuntime final {
     std::optional<Wake> wake_;
     ruvia::web_worker_ref worker_;
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
-    std::future<void> cancellationsStopped_;
-    std::future<void> monitorStopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
+    std::optional<ruvia::root_task<void>> cancellationsStopped_;
+    std::optional<ruvia::root_task<void>> monitorStopped_;
 };
 
 } // namespace service::messaging::rpc

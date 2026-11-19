@@ -113,7 +113,7 @@ class OperationsService final {
             const ruvia::redis_find_options options{
                 .where_ = entities::WorkerSnapshotEntity::column<"id">() == snapshotId
             };
-            const auto snapshot = co_await snapshots.find_one(options);
+            const auto snapshot = co_await snapshots.find_first(options);
             if (!snapshot) {
                 continue;
             }

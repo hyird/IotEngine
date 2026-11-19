@@ -190,81 +190,6 @@ ruvia::task<std::string> lastEntryId(const Redis& redis, std::string_view stream
     co_return std::string(entry.array().front().string());
 }
 
-inline std::vector<StreamBatch> streamBatches(const std::optional<std::vector<ruvia::redis_stream_read_result>>& result) {
-    std::vector<StreamBatch> batches;
-    if (!result) {
-        return batches;
-    }
-    batches.reserve(result->size());
-    for (const auto& stream : *result) {
-        StreamBatch batch;
-        batch.stream.assign(stream.stream());
-        batch.messages.reserve(stream.entries().size());
-        for (const auto& entry : stream.entries()) {
-            service::message::StreamMessage message;
-            message.id.assign(entry.id());
-            message.fields.reserve(entry.fields().size());
-            for (const auto& field : entry.fields()) {
-                message.fields.push_back({ std::string(field.key()), std::string(field.value()) });
-            }
-            batch.messages.push_back(std::move(message));
-        }
-        if (!batch.messages.empty()) {
-            batches.push_back(std::move(batch));
-        }
-    }
-    return batches;
-}
-
-template <typename Redis>
-ruvia::task<std::vector<StreamBatch>>
-readGroupManyImpl(const Redis& redis, std::span<const std::string> streams, std::string_view group, std::string_view consumer, std::string_view id, std::optional<std::chrono::milliseconds> block, std::size_t count) {
-    if (streams.empty()) {
-        co_return std::vector<StreamBatch>{};
-    }
-    std::vector<ruvia::redis_stream_read_view> reads;
-    reads.reserve(streams.size());
-    for (const auto& stream : streams) {
-        reads.push_back({ .stream_ = stream, .id_ = id });
-    }
-    ruvia::redis_x_read_group_options options;
-    options.count_ = count;
-    if (block) {
-        options.block_ = ruvia::redis_block_wait::for_duration(*block);
-    }
-    co_return streamBatches(co_await redis.xread_group(group, consumer, reads, options));
-}
-
-template <typename Redis>
-ruvia::task<std::vector<StreamBatch>>
-readGroupMany(const Redis& redis, std::span<const std::string> streams, std::string_view group, std::string_view consumer, std::string_view id, std::size_t count = 100) {
-    co_return co_await readGroupManyImpl(redis, streams, group, consumer, id, std::nullopt, count);
-}
-
-template <typename Redis>
-ruvia::task<std::vector<StreamBatch>>
-readGroupManyBlockingUntil(const Redis& redis, std::span<const std::string> streams, std::string_view group, std::string_view consumer, ruvia::stop_token stopToken, std::optional<std::chrono::milliseconds> timeout, std::size_t count = 100) {
-    if (streams.empty()) {
-        co_return std::vector<StreamBatch>{};
-    }
-
-    std::vector<ruvia::redis_stream_read_view> reads;
-    reads.reserve(streams.size());
-    for (const auto& stream : streams) {
-        reads.push_back({ .stream_ = stream, .id_ = ">" });
-    }
-
-    ruvia::redis_x_read_group_options options;
-    options.count_ = count;
-    options.block_ = timeout.has_value()
-        ? ruvia::redis_block_wait::for_duration(*timeout)
-        : ruvia::redis_block_wait::indefinitely();
-    auto result = co_await redis.with_options({ .stop_token_ = std::move(stopToken) })
-                      .xread_group(group, consumer, reads, std::move(options));
-
-    co_return streamBatches(result);
-}
-
 inline constexpr std::string_view kConsumeGroupScript = R"lua(
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
@@ -568,25 +493,6 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
     co_return std::vector<StreamBatch>{};
 }
 
-template <typename Redis>
-ruvia::task<std::vector<service::message::StreamMessage>>
-readGroup(const Redis& redis, std::string_view stream, std::string_view group, std::string_view consumer, std::string_view id, std::chrono::milliseconds block, std::size_t count = 100) {
-    const std::vector<std::string> streams{ std::string(stream) };
-    auto batches = co_await readGroupManyImpl(
-        redis,
-        streams,
-        group,
-        consumer,
-        id,
-        block.count() > 0 ? std::optional<std::chrono::milliseconds>(block) : std::nullopt,
-        count
-    );
-    if (batches.empty()) {
-        co_return std::vector<service::message::StreamMessage>{};
-    }
-    co_return std::move(batches.front().messages);
-}
-
 inline constexpr std::string_view kAcknowledgeScript = R"lua(
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 redis.call('ZREM', KEYS[2], ARGV[2])
@@ -750,22 +656,13 @@ ruvia::task<std::vector<service::message::StreamField>> hashEntries(const Redis&
 template <typename Redis>
 ruvia::task<std::vector<std::string>> keysMatching(const Redis& redis, std::string_view pattern) {
     std::vector<std::string> result;
-    std::string cursor = "0";
+    ruvia::redis_scan_options options{ .match_ = pattern, .count_ = 100 };
     do {
-        const auto page = co_await redis.command("SCAN", cursor, "MATCH", pattern, "COUNT", "100");
-        if (page.kind() != redis_value::kind_type::array || page.array().size() != 2 ||
-            page.array()[0].kind() != redis_value::kind_type::string ||
-            page.array()[1].kind() != redis_value::kind_type::array) {
-            throwValue("SCAN", page);
-        }
-        cursor.assign(page.array()[0].string());
-        for (const auto& value : page.array()[1].array()) {
-            if (value.kind() != redis_value::kind_type::string) {
-                throwValue("SCAN key", page);
-            }
-            result.emplace_back(value.string());
-        }
-    } while (cursor != "0");
+        const auto page = co_await redis.scan(options);
+        const auto entries = page.entries();
+        result.insert(result.end(), entries.begin(), entries.end());
+        options.cursor_ = page.next_cursor();
+    } while (options.cursor_);
     co_return result;
 }
 

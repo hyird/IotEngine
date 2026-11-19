@@ -9,7 +9,6 @@
 #include <db_executor.h>
 #include <exception>
 #include <functional>
-#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -50,7 +49,7 @@ class DeliveryRuntime final {
     ~DeliveryRuntime() { stop(); }
 
     void start(ruvia::web_worker_ref worker) {
-        if (stopped_.valid()) {
+        if (stopped_) {
             return;
         }
         if (!worker.valid()) {
@@ -64,7 +63,8 @@ class DeliveryRuntime final {
 
     void stop() noexcept {
         if (stop_) {
-            utils::stopWorkerTask(*stop_, stopped_);
+            stop_->request_stop();
+            utils::joinWorkerTask(stopped_);
             stop_.reset();
         }
     }
@@ -474,7 +474,7 @@ class DeliveryRuntime final {
         }
         (void)object.for_each_field(
             [&](std::string_view name, const ruvia::json_value&) {
-                const auto value = object.get<ruvia::string>(name).value();
+                const auto value = object.get<ruvia::string>(name).take_value();
                 if (value) {
                     validateWebhookHeader(name, value->view(), true);
                     result.emplace_back(name, value->view());
@@ -486,7 +486,7 @@ class DeliveryRuntime final {
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
 };
 
 } // namespace service::access

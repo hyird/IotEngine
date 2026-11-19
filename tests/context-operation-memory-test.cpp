@@ -175,7 +175,7 @@ ruvia::task<void> verifyHttpRequest(ruvia::event_loop loop, std::uint16_t port) 
     {
         const auto http = client.client();
         auto response = co_await http.get("/operation-memory").send();
-        const auto body = co_await response.bytes();
+        const auto body = co_await response.collect_body();
         check(response.status() == ruvia::http_status::ok && body.text() == R"({"value":"operation storage released"})", "serialized result did not survive operation storage release");
     }
     co_await client.shutdown();

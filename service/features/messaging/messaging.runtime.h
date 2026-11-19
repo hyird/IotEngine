@@ -5,7 +5,6 @@
 #include <channel.h>
 #include <chrono>
 #include <exception>
-#include <future>
 #include <memory>
 #include <optional>
 #include <stop_token.h>
@@ -57,7 +56,8 @@ class OutboxRuntime final : private OutboxService {
         }
         notifier_.stop();
         if (stopSource_) {
-            service::utils::stopWorkerTask(*stopSource_, stopped_);
+            stopSource_->request_stop();
+            service::utils::joinWorkerTask(stopped_);
         }
         wakeChannel_.reset();
         stopSource_.reset();
@@ -166,7 +166,7 @@ class OutboxRuntime final : private OutboxService {
     std::unique_ptr<ruvia::stop_source> stopSource_;
     std::unique_ptr<WakeChannel> wakeChannel_;
     ruvia::web_worker_ref worker_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
     std::atomic_bool running_{ false };
 };
 

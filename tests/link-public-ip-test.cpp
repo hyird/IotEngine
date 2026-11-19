@@ -160,7 +160,7 @@ ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Ori
             const auto before = origin.requests.load();
             auto response = co_await http.get("/test/ip").send();
             require(response.status().value() == 200, "public IP handler failed");
-            const auto body = co_await response.bytes();
+            const auto body = co_await response.collect_body();
             const std::string_view expected = scenario == 0 ? "203.0.113.7" : scenario == 4 ? "2001:db8::1"
                                                                                             : "";
             require(body.text() == expected, "public IP response validation failed");

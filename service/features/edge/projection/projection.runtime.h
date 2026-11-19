@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -54,7 +53,7 @@ class ProjectionRuntime final {
         }
         stopSource_.emplace();
         try {
-            service::utils::startWorkerTask(std::move(worker), stopSource_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+            service::utils::startWorkerTask(worker, stopSource_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
                 stop_ = stop;
                 leaseScope_ = std::make_unique<ruvia::task_scope>(context.worker());
                 return run(context, ready);
@@ -68,7 +67,8 @@ class ProjectionRuntime final {
     void stop() noexcept {
         running_.store(false);
         if (stopSource_) {
-            service::utils::stopWorkerTask(*stopSource_, stopped_);
+            stopSource_->request_stop();
+            service::utils::joinWorkerTask(stopped_);
             leaseScope_.reset();
             stopSource_.reset();
         }
@@ -545,7 +545,7 @@ class ProjectionRuntime final {
     std::string instance_;
     std::optional<ruvia::stop_source> stopSource_;
     ruvia::stop_token stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
     std::unique_ptr<ruvia::task_scope> leaseScope_;
     std::size_t workerIndex_ = 0;
     std::atomic_bool running_{ false };

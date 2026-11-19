@@ -132,7 +132,7 @@ class RawAcquisition final {
                 throw std::invalid_argument("invalid decoded acquisition values");
             }
             const auto& root = parsedRoot.value();
-            const auto points = root.get<ruvia::json_value>("values").value();
+            const auto points = root.get<ruvia::json_value>("values").take_value();
             if (!points || !points->is_object()) {
                 throw std::invalid_argument("invalid decoded acquisition values");
             }

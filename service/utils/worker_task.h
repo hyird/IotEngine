@@ -1,18 +1,20 @@
 #pragma once
 
+#include <event_loop.h>
 #include <exception>
 #include <future>
 #include <iostream>
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <stop_token.h>
+#include <system_error>
 #include <task.h>
 #include <utility>
 #include <web_worker.h>
 
 namespace service::utils {
 
-// Borrowed startup signal; its storage belongs to runWorkerTask's coroutine.
+// Borrowed startup signal; the Worker callback owns its promise.
 class WorkerReady final {
   public:
     explicit WorkerReady(std::promise<void>& promise) : promise_(promise) {}
@@ -31,19 +33,28 @@ class WorkerReady final {
     bool signalled_ = false;
 };
 
+// Startup and shutdown run off the target Worker. Ruvia keeps the callable
+// alive across co_await and retires it before publishing root completion.
 template <typename Run>
-ruvia::task<void> runWorkerTask(ruvia::web_worker_context& context, std::shared_ptr<std::promise<void>> ready, std::shared_ptr<std::promise<void>> done, ruvia::stop_token stop, Run run) {
-    WorkerReady signal(*ready);
-    const ruvia::stop_group combined({ context.stop_token(), stop });
-    try {
-        co_await run(context, signal, combined.token());
-        if (!signal.signalled()) {
-            throw std::runtime_error("Worker task ended before becoming ready");
-        }
-    } catch (...) {
-        if (!signal.signalled()) {
-            ready->set_exception(std::current_exception());
-        } else if (!combined.token().stop_requested()) {
+void startWorkerTask(const ruvia::web_worker_ref& worker, ruvia::stop_token stop, std::optional<ruvia::root_task<void>>& completion, Run run) {
+    if (completion) {
+        throw std::logic_error("Worker task is already started");
+    }
+    std::promise<void> ready;
+    auto startup = ready.get_future();
+    auto started = worker.try_start([ready = std::move(ready), ownerStop = std::move(stop), run = std::move(run)](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
+        WorkerReady signal(ready);
+        const ruvia::stop_group combined({ context.stop_token(), std::move(ownerStop) });
+        const auto cancellation = combined.token();
+        try {
+            co_await run(context, signal, cancellation);
+        } catch (...) {
+            if (cancellation.stop_requested()) {
+                co_return;
+            }
+            if (!signal.signalled()) {
+                throw;
+            }
             try {
                 throw;
             } catch (const std::exception& error) {
@@ -52,43 +63,30 @@ ruvia::task<void> runWorkerTask(ruvia::web_worker_context& context, std::shared_
                 std::cerr << "Worker task failed: unknown exception\n";
             }
         }
-    }
-    done->set_value();
-}
-
-// All persistent cancellation/completion state is owned explicitly by runtime.
-// Startup and shutdown are called off the target Worker's event loop.
-template <typename Run>
-void startWorkerTask(ruvia::web_worker_ref worker, ruvia::stop_token stop, std::future<void>& completion, Run run) {
-    if (completion.valid()) {
-        throw std::logic_error("Worker task is already started");
-    }
-    auto ready = std::make_shared<std::promise<void>>();
-    auto done = std::make_shared<std::promise<void>>();
-    auto startup = ready->get_future();
-    completion = done->get_future();
-    if (!worker.post([ready, done, stop, run = std::move(run)](ruvia::web_worker_context& context) mutable {
-                   return runWorkerTask(context, ready, done, stop, std::move(run));
-               })
-             .accepted()) {
-        completion = {};
+        if (!signal.signalled() && !cancellation.stop_requested()) {
+            throw std::runtime_error("Worker task ended before becoming ready");
+        }
+    });
+    if (!started.accepted()) {
         throw std::runtime_error("Worker rejected task startup");
     }
+    auto root = std::move(started).take_value();
     try {
         startup.get();
-    } catch (...) {
-        completion.wait();
-        completion = {};
-        throw;
+    } catch (const std::future_error&) {
+        // Destroying the unsignalled callback wakes startup even if the job
+        // never ran. Join and propagate the original failure or cancellation.
+        std::move(root).get();
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "Worker task stopped before becoming ready");
     }
+    completion.emplace(std::move(root));
 }
 
-inline void stopWorkerTask(ruvia::stop_source& stop, std::future<void>& completion) noexcept {
-    stop.request_stop();
-    if (completion.valid()) {
-        completion.wait();
+inline void joinWorkerTask(std::optional<ruvia::root_task<void>>& completion) noexcept {
+    if (completion) {
+        completion->wait();
+        completion.reset();
     }
-    completion = {};
 }
 
 } // namespace service::utils

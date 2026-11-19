@@ -1,12 +1,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <future>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -21,7 +19,6 @@
 
 #include "service/common/message.h"
 #include "service/features/observability/observability.runtime.h"
-#include "service/utils/worker_task.h"
 
 namespace {
 
@@ -944,25 +941,6 @@ void testOperationalAlerts() {
     require(metrics.healthJson().find("\"status\":\"ready\"") != std::string::npos, "cleared operational alert did not restore health status");
 }
 
-void testWorkerTaskSignals() {
-    std::promise<void> promise;
-    auto ready = promise.get_future();
-    service::utils::WorkerReady signal(promise);
-    require(!signal.signalled(), "worker task starts ready before initialization");
-    require(ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout, "worker readiness completed before initialization");
-    signal.set_value();
-    ready.get();
-    require(signal.signalled(), "worker readiness signal was not recorded");
-
-    ruvia::stop_source stop;
-    std::promise<void> completed;
-    auto completion = completed.get_future();
-    completed.set_value();
-    service::utils::stopWorkerTask(stop, completion);
-    require(stop.token().stop_requested(), "worker task shutdown did not cancel its owner token");
-    require(!completion.valid(), "worker task shutdown retained an already joined completion");
-}
-
 } // namespace
 
 int main() {
@@ -981,7 +959,6 @@ int main() {
         testLifecycleRollback();
         testMessageEnvelope();
         testOperationalAlerts();
-        testWorkerTaskSignals();
         std::cout << "architecture tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

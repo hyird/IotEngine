@@ -2261,7 +2261,8 @@ void testAtomicStreamFinalizationContract() {
         };
         (void)co_await redisCommand(redis, { "XGROUP", "CREATE", "command-input", "collector-group", "0", "MKSTREAM" });
         (void)co_await redisCommand(redis, { "XADD", "command-input", "10-0", "command_id", "command-1" });
-        (void)co_await redisCommand(redis, { "XREADGROUP", "GROUP", "collector-group", "collector-0", "COUNT", "1", "STREAMS", "command-input", ">" });
+        const ruvia::redis_stream_read_view reads[]{ { .stream_ = "command-input", .id_ = ">" } };
+        (void)co_await redis.xread_group("collector-group", "collector-0", reads, { .count_ = 1 });
         const auto pendingKey = service::message::consumer::deadlineKey("command-input", "collector-group");
         const auto deadlineChannel = service::message::consumer::deadlineChannel(kChannels, "command-input", "collector-group");
         const auto deadLetterChannel = service::message::consumer::inputChannel(kChannels, "dead-letter");
@@ -2474,8 +2475,7 @@ void testLatestProjectionRejectsRedisErrors() {
 
 void testEventPublicationNotifiesConsumers() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        const std::array<std::string, 1> streams{ service::message::access::stream::event() };
-        const auto& stream = streams.front();
+        const auto stream = service::message::access::stream::event();
         const auto wake = service::message::workerWakeStream(std::nullopt, "event-process");
         const auto inputChannel = service::message::consumer::inputChannel(kChannels, stream);
         const auto wakeChannel = service::message::consumer::inputChannel(kChannels, wake);
@@ -2498,10 +2498,16 @@ void testEventPublicationNotifiesConsumers() {
         const auto wakeRows = co_await redisCommand(redis, { "XRANGE", wake, "-", "+" });
         require(wakeRows.array().size() == 1 && wakeRows.array().front().array().front().string() == wakeId, "wake notification did not identify the durable task");
         co_await service::utils::redis::ensureGroup(redis, stream, "event-delivery");
-        const auto batches = co_await service::utils::redis::readGroupMany(redis, streams, "event-delivery", "receiver", ">", 1);
-        require(batches.size() == 1 && batches.front().messages.size() == 1, "notified event was not readable by its consumer");
-        const auto& event = batches.front().messages.front();
-        require(event.id == id && event.get("event_id") == "event-atomic" && event.get("device_id") == "device-atomic" && event.get("data_json") == data, "persisted event identity or JSON changed before delivery");
+        const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = ">" } };
+        const auto batches = co_await redis.xread_group("event-delivery", "receiver", reads, { .count_ = 1 });
+        require(batches && batches->size() == 1 && batches->front().entries().size() == 1, "notified event was not readable by its consumer");
+        const auto& event = batches->front().entries().front();
+        const auto fieldValue = [&event](std::string_view name) -> std::string_view {
+            const auto fields = event.fields();
+            const auto match = std::ranges::find_if(fields, [name](const auto& field) { return field.key() == name; });
+            return match == fields.end() ? std::string_view{} : match->value();
+        };
+        require(event.id() == id && fieldValue("event_id") == "event-atomic" && fieldValue("device_id") == "device-atomic" && fieldValue("data_json") == data, "persisted event identity or JSON changed before delivery");
         auto replay = redis.pipeline();
         service::access::event::queue(replay, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data, "event-process");
         (void)co_await std::move(replay).exec();

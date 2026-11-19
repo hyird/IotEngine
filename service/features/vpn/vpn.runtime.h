@@ -4,7 +4,6 @@
 #include <channel.h>
 #include <chrono>
 #include <exception>
-#include <future>
 #include <iostream>
 #include <optional>
 #include <redis_executor.h>
@@ -32,7 +31,7 @@ class VpnHubRuntime final {
     ~VpnHubRuntime() { stop(); }
 
     void start(ruvia::web_worker_ref worker) {
-        if (stopped_.valid()) {
+        if (stopped_) {
             return;
         }
         stop_.emplace();
@@ -43,7 +42,8 @@ class VpnHubRuntime final {
 
     void stop() noexcept {
         if (stop_) {
-            service::utils::stopWorkerTask(*stop_, stopped_);
+            stop_->request_stop();
+            service::utils::joinWorkerTask(stopped_);
             stop_.reset();
         }
     }
@@ -141,7 +141,7 @@ class VpnHubRuntime final {
 
     VpnHubService& service_;
     std::optional<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
 };
 
 } // namespace service::vpn

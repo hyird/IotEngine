@@ -118,10 +118,10 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectMessage(subscription, channel, "device-a");
     const auto wideText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "wide");
     const auto wide = ruvia::json_value::parse(wideText).take_value();
-    require(wide.get<ruvia::string>("value").value()->view() == "18446744073709549568" && wide.get<ruvia::string>("dataType").value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
+    require(wide.get<ruvia::string>("value").take_value()->view() == "18446744073709549568" && wide.get<ruvia::string>("dataType").take_value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
     const auto floatText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "float");
     const auto floatValue = ruvia::json_value::parse(floatText).take_value();
-    require(floatValue.get<ruvia::string>("value").value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
+    require(floatValue.get<ruvia::string>("value").take_value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
     co_await expectQuiet(redis, subscription, channel);
 
     // Due online deadline: claim, mark stale and publish the expired id once.

@@ -224,7 +224,7 @@ return changed and 1 or 0
             }
             const auto& decoded = parsedDecoded.value();
 
-            const auto values = decoded.get<ruvia::json_value>("values").value();
+            const auto values = decoded.get<ruvia::json_value>("values").take_value();
             if (!values || !values->is_object()) {
                 throw std::invalid_argument("invalid debug parsed values");
             }

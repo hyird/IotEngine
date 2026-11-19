@@ -33,7 +33,7 @@ std::string receiptStreamFor(std::string_view ownerToken) {
 } // namespace
 
 void GbProjectionRuntime::start(ruvia::web_worker_ref worker) {
-    if (stopped_.valid()) {
+    if (stopped_) {
         throw std::logic_error("GB28181 projection runtime is already started");
     }
     stop_.emplace();
@@ -44,7 +44,8 @@ void GbProjectionRuntime::start(ruvia::web_worker_ref worker) {
 
 void GbProjectionRuntime::stop() noexcept {
     if (stop_) {
-        utils::stopWorkerTask(*stop_, stopped_);
+        stop_->request_stop();
+        utils::joinWorkerTask(stopped_);
         stop_.reset();
     }
 }

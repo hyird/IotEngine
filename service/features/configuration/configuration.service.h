@@ -57,7 +57,7 @@ template <typename Database>
 ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view nodeId) {
     ruvia::db_find_options options;
     options.where_ = persistence::AcquisitionEpochEntity::column<"node_id">() == nodeId;
-    const auto row = co_await database.template repository<persistence::AcquisitionEpochEntity>().find_one(options);
+    const auto row = co_await database.template repository<persistence::AcquisitionEpochEntity>().find_first(options);
     co_return row ? row->template get<"epoch">() : -1;
 }
 
@@ -180,43 +180,31 @@ bool cellBool(const Row& row, std::size_t column) {
     return value == "t" || value == "true" || value == "1";
 }
 
-// 所有未删除设备的同一模型联表；关联对象的删除/启停与执行位置由调用边界选择。
-inline void joinDeviceModels(auto& target, ruvia::db_query& query) {
-    using Op = ruvia::db_binary_operator;
-    using Device = persistence::DeviceEntity;
-    using Link = persistence::LinkEntity;
-    using Model = persistence::DeviceModelEntity;
-    target.template join<Link>(ruvia::db_join_type::inner, "l", ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"id">("l").to_expr(), Op::equal, Device::column<"link_id">("d").to_expr())).owned())).template join<Model>(ruvia::db_join_type::inner, "p", ruvia::db_predicate((ruvia::db_expr::binary(Model::column<"device_id">("p").to_expr(), Op::equal, Device::column<"id">("d").to_expr())).owned())).and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Device::column<"deleted_at">("d").to_expr())).owned()));
-}
-
 } // namespace detail
 
 // 设备参数与协议默认值的唯一数据库投影；调用方追加真实执行上下文的筛选。
 template <typename Database>
 auto deviceModelsQuery(Database&& database) {
-    using Op = ruvia::db_binary_operator;
     using Type = ruvia::db_data_type;
     using Device = persistence::DeviceEntity;
     using Link = persistence::LinkEntity;
     using Model = persistence::DeviceModelEntity;
 
-    ruvia::db_query deviceQuery;
     const auto parameters = Device::column<"protocol_params">("d").to_expr();
     const auto config = Model::column<"config">("p").to_expr();
-    const auto jsonText = [&](ruvia::db_expr object, std::string_view key) {
-        return ruvia::db_expr::binary(object, Op::json_get_text, ruvia::db_expr::value(key));
+    const auto defaultText = [](const ruvia::db_expr& object, std::string_view key, std::string_view fallback) {
+        return ruvia::db_expr::coalesce({ object.json_get_text(key), ruvia::db_expr::value(fallback) });
     };
-    const auto defaultText = [&](ruvia::db_expr object, std::string_view key, std::string_view fallback) {
-        return ruvia::db_expr::coalesce({ jsonText(object, key), ruvia::db_expr::value(fallback) });
-    };
-    const auto heartbeat = ruvia::db_expr::binary(parameters, Op::json_get, ruvia::db_expr::value("heartbeat"));
-    const auto registration = ruvia::db_expr::binary(parameters, Op::json_get, ruvia::db_expr::value("registration"));
-    const auto connection = ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr::value("connection"));
-    const auto packet = ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr::value("packet"));
+    const auto heartbeat = parameters.json_get("heartbeat");
+    const auto registration = parameters.json_get("registration");
+    const auto connection = config.json_get("connection");
+    const auto packet = config.json_get("packet");
     auto deviceQueryBuilder = database.template repository<Device>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (Device::column<"id">("d").to_expr()).cast(Type::text) }, { "value1", jsonText(parameters, "device_code") }, { "name", Device::column<"name">("d").to_expr() }, { "link_id", (Device::column<"link_id">("d").to_expr()).cast(Type::text) }, { "endpoint", jsonText(Link::column<"endpoint">("l").to_expr(), "mode") }, { "value5", defaultText(parameters, "target_id", "") }, { "protocol", Model::column<"protocol">("p").to_expr() }, { "value7", defaultText(parameters, "timezone", service::message::device::kDefaultTimezone) }, { "value8", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(jsonText(parameters, "online_timeout"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value9", defaultText(heartbeat, "mode", "OFF") }, { "value10", defaultText(heartbeat, "content", "") }, { "value11", defaultText(registration, "mode", "OFF") }, { "value12", defaultText(registration, "content", "") }, { "value13", defaultText(parameters, "modbus_mode", "TCP") }, { "value14", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(jsonText(parameters, "slave_id"), ruvia::db_expr::value("")), ruvia::db_expr::value("1") }) }, { "value15", defaultText(connection, "mode", "RACK_SLOT") }, { "value16", defaultText(connection, "connectionType", "PG") }, { "value17", defaultText(connection, "rack", "0") }, { "value18", defaultText(connection, "slot", "1") }, { "value19", defaultText(connection, "localTSAP", "0100") }, { "value20", defaultText(connection, "remoteTSAP", "0101") }, { "value21", defaultText(connection, "handshakeTimeout", "5000") }, { "value22", defaultText(connection, "directProbeTimeout", "5000") }, { "value23", defaultText(connection, "probeMode", "STANDARD") }, { "value24", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(jsonText(config, "readInterval"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value25", defaultText(config, "storagePolicy", "report") }, { "value26", defaultText(config, "commandFastReadDuration", "60") }, { "value27", defaultText(config, "commandFastReadInterval", "1") }, { "value28", defaultText(packet, "mergeGap", "100") }, { "value29", defaultText(packet, "maxQuantity", "125") }, { "value30", (Model::column<"id">("p").to_expr()).cast(Type::text) }, { "value31", defaultText(config, "responseMode", "M1") }, { "debug_enabled", Device::column<"debug_enabled">("d").to_expr() }, { "value33", defaultText(connection, "frame", "3E") }, { "value34", defaultText(connection, "version", "2007") }, { "value35", defaultText(connection, "network", "0") }, { "value36", defaultText(connection, "station", "255") }, { "value37", defaultText(connection, "moduleIo", "1023") }, { "value38", defaultText(connection, "multidrop", "0") }, { "value39", defaultText(connection, "monitoringTimer", "16") }, { "value40", defaultText(connection, "destinationNetwork", "0") }, { "value41", defaultText(connection, "destinationNode", "0") }, { "value42", defaultText(connection, "destinationUnit", "0") }, { "value43", defaultText(connection, "sourceNetwork", "0") }, { "value44", defaultText(connection, "sourceNode", "0") }, { "value45", defaultText(connection, "sourceUnit", "0") }, { "value46", defaultText(connection, "wakeupBytes", "4") }, { "value47", defaultText(connection, "writePassword", "") }, { "value48", defaultText(connection, "operatorCode", "") }, { "value49", (config).cast(Type::text) }, { "value50", defaultText(parameters, "parameters", "{}") }, { "value51", (Link::column<"endpoint">("l").to_expr()).cast(Type::text) }, { "value52", Link::column<"name">("l").to_expr() }, { "status", Link::column<"status">("l").to_expr() }, { "value54", Link::column<"debug_enabled">("l").to_expr() }, { "value55", Device::column<"status">("d").to_expr() }, { "enabled", Model::column<"enabled">("p").to_expr() }, { "execution", Link::column<"execution">("l").to_expr() }, { "deleted_at", ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">("l").to_expr()), Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">("p").to_expr())) } });
+    deviceQueryBuilder.select({ { "id", (Device::column<"id">("d").to_expr()).cast(Type::text) }, { "value1", parameters.json_get_text("device_code") }, { "name", Device::column<"name">("d").to_expr() }, { "link_id", (Device::column<"link_id">("d").to_expr()).cast(Type::text) }, { "endpoint", Link::column<"endpoint">("l").to_expr().json_get_text("mode") }, { "value5", defaultText(parameters, "target_id", "") }, { "protocol", Model::column<"protocol">("p").to_expr() }, { "value7", defaultText(parameters, "timezone", service::message::device::kDefaultTimezone) }, { "value8", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(parameters.json_get_text("online_timeout"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value9", defaultText(heartbeat, "mode", "OFF") }, { "value10", defaultText(heartbeat, "content", "") }, { "value11", defaultText(registration, "mode", "OFF") }, { "value12", defaultText(registration, "content", "") }, { "value13", defaultText(parameters, "modbus_mode", "TCP") }, { "value14", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(parameters.json_get_text("slave_id"), ruvia::db_expr::value("")), ruvia::db_expr::value("1") }) }, { "value15", defaultText(connection, "mode", "RACK_SLOT") }, { "value16", defaultText(connection, "connectionType", "PG") }, { "value17", defaultText(connection, "rack", "0") }, { "value18", defaultText(connection, "slot", "1") }, { "value19", defaultText(connection, "localTSAP", "0100") }, { "value20", defaultText(connection, "remoteTSAP", "0101") }, { "value21", defaultText(connection, "handshakeTimeout", "5000") }, { "value22", defaultText(connection, "directProbeTimeout", "5000") }, { "value23", defaultText(connection, "probeMode", "STANDARD") }, { "value24", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(config.json_get_text("readInterval"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value25", defaultText(config, "storagePolicy", "report") }, { "value26", defaultText(config, "commandFastReadDuration", "60") }, { "value27", defaultText(config, "commandFastReadInterval", "1") }, { "value28", defaultText(packet, "mergeGap", "100") }, { "value29", defaultText(packet, "maxQuantity", "125") }, { "value30", (Model::column<"id">("p").to_expr()).cast(Type::text) }, { "value31", defaultText(config, "responseMode", "M1") }, { "debug_enabled", Device::column<"debug_enabled">("d").to_expr() }, { "value33", defaultText(connection, "frame", "3E") }, { "value34", defaultText(connection, "version", "2007") }, { "value35", defaultText(connection, "network", "0") }, { "value36", defaultText(connection, "station", "255") }, { "value37", defaultText(connection, "moduleIo", "1023") }, { "value38", defaultText(connection, "multidrop", "0") }, { "value39", defaultText(connection, "monitoringTimer", "16") }, { "value40", defaultText(connection, "destinationNetwork", "0") }, { "value41", defaultText(connection, "destinationNode", "0") }, { "value42", defaultText(connection, "destinationUnit", "0") }, { "value43", defaultText(connection, "sourceNetwork", "0") }, { "value44", defaultText(connection, "sourceNode", "0") }, { "value45", defaultText(connection, "sourceUnit", "0") }, { "value46", defaultText(connection, "wakeupBytes", "4") }, { "value47", defaultText(connection, "writePassword", "") }, { "value48", defaultText(connection, "operatorCode", "") }, { "value49", (config).cast(Type::text) }, { "value50", defaultText(parameters, "parameters", "{}") }, { "value51", (Link::column<"endpoint">("l").to_expr()).cast(Type::text) }, { "value52", Link::column<"name">("l").to_expr() }, { "status", Link::column<"status">("l").to_expr() }, { "value54", Link::column<"debug_enabled">("l").to_expr() }, { "value55", Device::column<"status">("d").to_expr() }, { "enabled", Model::column<"enabled">("p").to_expr() }, { "execution", Link::column<"execution">("l").to_expr() }, { "deleted_at", Link::column<"deleted_at">("l").is_null() && Model::column<"deleted_at">("p").is_null() } });
     deviceQueryBuilder.add_select({ { "storage_interval", defaultText(config, "storageIntervalSeconds", "0") } });
-    detail::joinDeviceModels(deviceQueryBuilder, deviceQuery);
+    deviceQueryBuilder.template join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l").to_expr() == Device::column<"link_id">("d").to_expr())
+        .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"device_id">("p").to_expr() == Device::column<"id">("d").to_expr())
+        .and_where(Device::column<"deleted_at">("d").is_null());
     deviceQueryBuilder.add_order_by(Device::column<"link_id">("d").to_expr()).add_order_by(Device::column<"id">("d").to_expr());
 
     return deviceQueryBuilder;
@@ -351,22 +339,22 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             throw std::invalid_argument("invalid external IO configuration");
         }
         const auto& io = parsedIo.value();
-        const auto ioPoints = io.get<ruvia::json_value>("points").value();
+        const auto ioPoints = io.get<ruvia::json_value>("points").take_value();
         if (!ioPoints) {
             throw std::runtime_error("external IO model has no points");
         }
         (void)ioPoints->for_each_element([&](const ruvia::json_value& point) {
-            const auto id = point.get<ruvia::string>("id").value();
+            const auto id = point.get<ruvia::string>("id").take_value();
             for (auto& bound : model.externalIo) {
                 if (id && bound.id == id->view()) {
-                    const auto name = point.get<ruvia::string>("name").value();
-                    const auto unit = point.get<ruvia::string>("unit").value();
+                    const auto name = point.get<ruvia::string>("name").take_value();
+                    const auto unit = point.get<ruvia::string>("unit").take_value();
                     bound.name = name ? std::string(name->view()) : bound.id;
                     bound.unit = bound.kind == "AI"
                         ? unit && !unit->view().empty() ? std::string(unit->view()) : "uA"
                         : unit ? std::string(unit->view())
                                : std::string{};
-                    bound.visible = static_cast<bool>(point.get<ruvia::bool_value>("visible").value().value_or(ruvia::bool_value{ true }));
+                    bound.visible = static_cast<bool>(point.get<ruvia::bool_value>("visible").take_value().value_or(ruvia::bool_value{ true }));
                     model.points.push_back({ bound.id, bound.name, bound.unit });
                 }
             }

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <deque>
 #include <event_loop.h>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <one_shot.h>
@@ -164,7 +163,7 @@ class GbProjectionRuntime final : public GbProjectionService {
 
     const common::WorkerIdentity identity_;
     std::optional<ruvia::stop_source> stop_;
-    std::future<void> stopped_;
+    std::optional<ruvia::root_task<void>> stopped_;
 };
 
 } // namespace service::gb28181
