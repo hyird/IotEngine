@@ -1,0 +1,292 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+
+ <Grid Padding="24,18,24,20" RowSpacing="12">
+  <Grid.RowDefinitions>
+   <RowDefinition Height="Auto"/>
+   <RowDefinition Height="*"/>
+  </Grid.RowDefinitions>
+
+  <Grid ColumnSpacing="12" MinHeight="44">
+   <Grid.ColumnDefinitions>
+    <ColumnDefinition Width="Auto"/>
+    <ColumnDefinition Width="*"/>
+    <ColumnDefinition Width="Auto"/>
+   </Grid.ColumnDefinitions>
+   <Border Width="40" Height="40" CornerRadius="8"
+           Background="{ThemeResource AccentFillColorDefaultBrush}">
+    <FontIcon Glyph="&#xE968;" FontSize="20" Foreground="White"
+              HorizontalAlignment="Center" VerticalAlignment="Center"/>
+   </Border>
+   <StackPanel Grid.Column="1" VerticalAlignment="Center">
+    <TextBlock Text="IotEngine Modbus Server" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+    <TextBlock x:Name="PlatformAddress" Style="{ThemeResource CaptionTextBlockStyle}"
+               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+   </StackPanel>
+   <StackPanel x:Name="HeaderActions" Grid.Column="2" Orientation="Horizontal" Spacing="8"
+               VerticalAlignment="Center" Visibility="Collapsed">
+    <Button x:Name="Save" Content="保存配置" Style="{ThemeResource AccentButtonStyle}"/>
+    <Button x:Name="Start" Content="启动网关"/>
+    <Button x:Name="Stop" Content="停止网关"/>
+    <Button x:Name="Refresh" Content="刷新状态"/>
+    <Button x:Name="Logout" Content="退出登录"/>
+   </StackPanel>
+  </Grid>
+
+  <ScrollViewer x:Name="LoginPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                HorizontalScrollBarVisibility="Disabled">
+   <Border x:Name="LoginCard" Style="{StaticResource LoginCardBorderStyle}">
+    <Grid x:Name="LoginColumns" ColumnSpacing="40">
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="260"/>
+      <ColumnDefinition Width="*"/>
+     </Grid.ColumnDefinitions>
+     <StackPanel x:Name="Introduction" Spacing="16" VerticalAlignment="Center">
+      <FontIcon Glyph="&#xE950;" FontSize="48" HorizontalAlignment="Left"
+                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+      <TextBlock Text="Modbus TCP 从站网关" Style="{ThemeResource TitleTextBlockStyle}" TextWrapping="Wrap"/>
+      <TextBlock Text="1. 登录平台账号，加载有权限访问的设备&#xA;2. 新建一个或多个 Modbus 从站并设置监听 IP、端口与站号&#xA;3. 在弹窗中选择设备点位加入寄存器表，拖动排序自动排址"
+                 Style="{StaticResource SecondaryTextStyle}"/>
+     </StackPanel>
+     <StackPanel Grid.Column="1" Spacing="14">
+      <TextBlock Text="登录平台" Style="{ThemeResource TitleTextBlockStyle}"/>
+      <TextBlock x:Name="LoginOriginHint" Style="{StaticResource SecondaryTextStyle}"/>
+      <TextBox x:Name="Username" Header="账号" PlaceholderText="请输入平台账号" MaxLength="255"/>
+      <PasswordBox x:Name="Password" Header="密码" PlaceholderText="请输入密码"
+                   MaxLength="511" PasswordRevealMode="Peek"/>
+      <Button x:Name="Login" Content="登录" Style="{ThemeResource AccentButtonStyle}"
+              HorizontalAlignment="Stretch"/>
+      <Button x:Name="RetryStatus" Content="重新连接后台服务" HorizontalAlignment="Stretch"
+              Visibility="Collapsed"/>
+      <TextBlock Text="会话令牌由本机 Windows 服务使用 DPAPI 加密保存"
+                 Style="{ThemeResource CaptionTextBlockStyle}"
+                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+      <InfoBar x:Name="LoginStatus" IsOpen="True" IsClosable="False"
+               Message="正在读取后台服务状态…"/>
+     </StackPanel>
+    </Grid>
+   </Border>
+  </ScrollViewer>
+
+  <Grid x:Name="WorkspacePanel" Grid.Row="1" Visibility="Collapsed" RowSpacing="12">
+   <Grid.RowDefinitions>
+    <RowDefinition Height="Auto"/>
+    <RowDefinition Height="*"/>
+   </Grid.RowDefinitions>
+
+   <InfoBar x:Name="WorkspaceStatus" IsOpen="True" IsClosable="False" Message="网关已停止"/>
+
+   <Grid Grid.Row="1" ColumnSpacing="12">
+    <Grid.ColumnDefinitions>
+     <ColumnDefinition Width="260"/>
+     <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
+
+    <Border Style="{StaticResource CardBorderStyle}" Padding="14">
+     <Grid RowSpacing="10">
+      <Grid.RowDefinitions>
+       <RowDefinition Height="Auto"/>
+       <RowDefinition Height="*"/>
+       <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <Grid ColumnSpacing="8">
+       <TextBlock Text="Modbus 从站" Style="{ThemeResource BodyStrongTextBlockStyle}"
+                  VerticalAlignment="Center"/>
+       <Button x:Name="AddSlave" Content="新建" HorizontalAlignment="Right"
+               Style="{ThemeResource AccentButtonStyle}"/>
+      </Grid>
+      <ListView x:Name="SlaveList" Grid.Row="1" SelectionMode="Single"/>
+      <Grid Grid.Row="2" ColumnSpacing="8">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="*"/>
+       </Grid.ColumnDefinitions>
+       <Button x:Name="EditSlave" Content="编辑从站" HorizontalAlignment="Stretch"/>
+       <Button x:Name="RemoveSlave" Grid.Column="1" Content="删除从站" HorizontalAlignment="Stretch"/>
+      </Grid>
+     </Grid>
+    </Border>
+
+    <Border Grid.Column="1" Style="{StaticResource CardBorderStyle}" Padding="16,14">
+     <Grid RowSpacing="10">
+      <Grid.RowDefinitions>
+       <RowDefinition Height="Auto"/>
+       <RowDefinition Height="Auto"/>
+       <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+
+      <Grid ColumnSpacing="8">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+       </Grid.ColumnDefinitions>
+       <StackPanel Spacing="2" VerticalAlignment="Center">
+        <TextBlock x:Name="MappingTitle" Text="寄存器映射表"
+                   Style="{ThemeResource BodyStrongTextBlockStyle}"
+                   TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="MappingSubtitle" Text="共 0 项 · 拖动行调整顺序，零基地址自动连续重排"
+                   Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                   TextTrimming="CharacterEllipsis"/>
+       </StackPanel>
+       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <Button x:Name="OpenAddPoint" Content="添加映射" Style="{ThemeResource AccentButtonStyle}"/>
+        <Button x:Name="OpenEditPoint" Content="编辑"/>
+        <Button x:Name="MoveUp" Content="上移"/>
+        <Button x:Name="MoveDown" Content="下移"/>
+        <Button x:Name="RemovePoint" Content="删除"/>
+       </StackPanel>
+      </Grid>
+
+      <Border Grid.Row="1" Padding="12,6" CornerRadius="4"
+              Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+       <Grid ColumnSpacing="10">
+        <Grid.ColumnDefinitions>
+         <ColumnDefinition Width="24"/>
+         <ColumnDefinition Width="125"/>
+         <ColumnDefinition Width="86"/>
+         <ColumnDefinition Width="82"/>
+         <ColumnDefinition Width="*"/>
+         <ColumnDefinition Width="56"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock Text="" Style="{ThemeResource CaptionTextBlockStyle}"/>
+        <TextBlock Grid.Column="1" Text="寄存器区" Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <TextBlock Grid.Column="2" Text="零基地址" Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <TextBlock Grid.Column="3" Text="数据类型" Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <TextBlock Grid.Column="4" Text="设备 / 点位" Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <TextBlock Grid.Column="5" Text="读写" Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+       </Grid>
+      </Border>
+
+      <Grid Grid.Row="2">
+       <ListView x:Name="Points" SelectionMode="Single"
+                 CanReorderItems="True" AllowDrop="True"/>
+       <TextBlock x:Name="MappingEmpty"
+                  Text="当前从站尚未添加寄存器映射&#xA;点击右上角「添加映射」选择设备点位并加入寄存器表"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                  TextAlignment="Center" TextWrapping="Wrap" Margin="20"
+                  Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+      </Grid>
+     </Grid>
+    </Border>
+   </Grid>
+  </Grid>
+ </Grid>
+
+ <Grid x:Name="SlaveDialogOverlay" Visibility="Collapsed" Background="#66000000">
+  <Border Width="440" Style="{StaticResource DialogCardBorderStyle}">
+   <StackPanel Spacing="14">
+    <TextBlock x:Name="SlaveDialogTitle" Text="新建 Modbus 从站"
+               Style="{ThemeResource SubtitleTextBlockStyle}"/>
+    <TextBox x:Name="SlaveName" Header="从站名称" PlaceholderText="例如：东区泵站" MaxLength="64"/>
+    <TextBox x:Name="TcpAddress" Header="监听 IP" PlaceholderText="127.0.0.1 或 0.0.0.0"/>
+    <Grid ColumnSpacing="10">
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="*"/>
+     </Grid.ColumnDefinitions>
+     <NumberBox x:Name="TcpPort" Header="端口" Minimum="1" Maximum="65535" Value="502"
+                SpinButtonPlacementMode="Compact"/>
+     <NumberBox x:Name="Unit" Grid.Column="1" Header="站号" Minimum="1" Maximum="247" Value="1"
+                SpinButtonPlacementMode="Compact"/>
+    </Grid>
+    <InfoBar x:Name="SlaveDialogError" IsOpen="False" IsClosable="False" Severity="Error"/>
+    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+     <Button x:Name="SlaveDialogCancel" Content="取消"/>
+     <Button x:Name="SlaveDialogConfirm" Content="确定" Style="{ThemeResource AccentButtonStyle}"/>
+    </StackPanel>
+   </StackPanel>
+  </Border>
+ </Grid>
+
+ <Grid x:Name="PointDialogOverlay" Visibility="Collapsed" Background="#66000000">
+  <Border Width="580" MaxHeight="660" Style="{StaticResource DialogCardBorderStyle}">
+   <Grid RowSpacing="12">
+    <Grid.RowDefinitions>
+     <RowDefinition Height="Auto"/>
+     <RowDefinition Height="*"/>
+     <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <TextBlock x:Name="PointDialogTitle" Text="添加寄存器映射"
+               Style="{ThemeResource SubtitleTextBlockStyle}"/>
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+     <StackPanel Spacing="12" Padding="0,0,8,0">
+      <Grid ColumnSpacing="8">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+       </Grid.ColumnDefinitions>
+       <TextBox x:Name="DeviceSearch" Header="选择平台设备" PlaceholderText="搜索设备名称或编号"/>
+       <Button x:Name="RefreshDevices" Grid.Column="1" Content="刷新设备"
+               VerticalAlignment="Bottom"/>
+      </Grid>
+      <Border Height="148" Style="{StaticResource CardBorderStyle}" CornerRadius="6">
+       <Grid>
+        <ListView x:Name="DeviceList" SelectionMode="Single"/>
+        <TextBlock x:Name="DeviceEmpty" Text="正在加载设备列表…"
+                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                   TextAlignment="Center" TextWrapping="Wrap" Margin="12"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+       </Grid>
+      </Border>
+
+      <ComboBox x:Name="DevicePoints" Header="设备点位" PlaceholderText="请先在上方选择设备"
+                HorizontalAlignment="Stretch"/>
+
+      <Grid ColumnSpacing="10">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="*"/>
+       </Grid.ColumnDefinitions>
+       <ComboBox x:Name="Area" Header="寄存器区" SelectedIndex="2" HorizontalAlignment="Stretch">
+        <x:String>0x 线圈</x:String>
+        <x:String>1x 离散输入</x:String>
+        <x:String>4x 保持寄存器</x:String>
+        <x:String>3x 输入寄存器</x:String>
+       </ComboBox>
+       <ComboBox x:Name="Type" Grid.Column="1" Header="数据类型" SelectedIndex="2"
+                 HorizontalAlignment="Stretch">
+        <x:String>BOOL</x:String>
+        <x:String>INT16</x:String>
+        <x:String>UINT16</x:String>
+        <x:String>INT32</x:String>
+        <x:String>UINT32</x:String>
+        <x:String>FLOAT32</x:String>
+        <x:String>INT64</x:String>
+        <x:String>UINT64</x:String>
+        <x:String>FLOAT64</x:String>
+       </ComboBox>
+      </Grid>
+
+      <TextBlock x:Name="RegisterPreview" Style="{ThemeResource CaptionTextBlockStyle}"
+                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+
+      <Grid ColumnSpacing="10">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+       </Grid.ColumnDefinitions>
+       <CheckBox x:Name="Writable" Content="允许 Modbus 写入设备" VerticalAlignment="Bottom"
+                 Margin="0,0,0,4"/>
+       <ComboBox x:Name="Operations" Grid.Column="1" Header="写入操作"
+                 PlaceholderText="无可用写入操作" HorizontalAlignment="Stretch"/>
+      </Grid>
+
+      <InfoBar x:Name="PointDialogError" IsOpen="False" IsClosable="False" Severity="Error"/>
+     </StackPanel>
+    </ScrollViewer>
+    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+     <Button x:Name="PointDialogCancel" Content="取消"/>
+     <Button x:Name="PointDialogConfirm" Content="添加到寄存器表"
+             Style="{ThemeResource AccentButtonStyle}"/>
+    </StackPanel>
+   </Grid>
+  </Border>
+ </Grid>
+</Grid>

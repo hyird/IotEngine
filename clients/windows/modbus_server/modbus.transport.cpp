@@ -38,6 +38,16 @@ struct Socket {
 
     Socket(Socket&& other) noexcept : value(std::exchange(other.value, INVALID_SOCKET)) {}
 
+    Socket& operator=(Socket&& other) noexcept {
+        if (this != &other) {
+            if (value != INVALID_SOCKET) {
+                closesocket(value);
+            }
+            value = std::exchange(other.value, INVALID_SOCKET);
+        }
+        return *this;
+    }
+
     ~Socket() {
         if (value != INVALID_SOCKET) {
             closesocket(value);
@@ -60,7 +70,8 @@ Socket listenTcp(const TcpSettings& settings) {
     if (setsockopt(listener.value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0 ||
         bind(listener.value, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) != 0 ||
         listen(listener.value, SOMAXCONN) != 0) {
-        win32Error("绑定 Modbus TCP 地址失败", WSAGetLastError());
+        const auto message = "绑定 Modbus TCP 地址失败 (" + settings.address + ":" + std::to_string(settings.port) + ")";
+        win32Error(message.c_str(), WSAGetLastError());
     }
     return listener;
 }
@@ -108,7 +119,7 @@ bool sendFrame(SOCKET socket, std::span<const unsigned char> bytes, std::stop_to
     return bytes.empty();
 }
 
-void serveTcp(SOCKET socket, unsigned char unit, const PduReceiver& receive, std::stop_token stop) {
+void serveTcp(SOCKET socket, const std::string& address, unsigned short port, const PduReceiver& receive, std::stop_token stop) {
     std::vector<unsigned char> pending;
     std::array<unsigned char, 1024> bytes{};
     auto deadline = std::chrono::steady_clock::time_point::max();
@@ -139,7 +150,7 @@ void serveTcp(SOCKET socket, unsigned char unit, const PduReceiver& receive, std
                 break;
             }
             const auto& frame = std::get<TcpFrame>(parsed);
-            const auto pdu = frame.unit == unit ? receive(frame.pdu, stop) : errorResponse(frame.pdu.front(), ModbusError::gatewayUnavailable);
+            const auto pdu = receive(address, port, frame.unit, frame.pdu, stop);
             if (!sendFrame(socket, encodeTcpFrame(frame.transaction, frame.unit, pdu), stop)) {
                 return;
             }
@@ -157,16 +168,28 @@ void serveTcp(SOCKET socket, unsigned char unit, const PduReceiver& receive, std
 } // namespace
 
 struct ModbusTransport::State {
+    struct Endpoint {
+        TcpSettings tcp;
+        Socket listener;
+        std::jthread thread;
+
+        explicit Endpoint(TcpSettings settings) : tcp(std::move(settings)), listener(listenTcp(tcp)) {}
+    };
+
     Winsock winsock;
-    Socket listener;
-    unsigned char unit;
-    std::vector<std::uint32_t> allowedClients;
-    std::jthread tcpThread;
+    std::vector<std::unique_ptr<Endpoint>> endpoints;
 
-    State(const TcpSettings& tcp, unsigned char id)
-        : listener(listenTcp(tcp)), unit(id), allowedClients(tcp.clients) {}
+    explicit State(const std::vector<TcpSettings>& list) {
+        if (list.empty()) {
+            throw std::invalid_argument("至少需要一个 Modbus TCP 监听端口");
+        }
+        endpoints.reserve(list.size());
+        for (const auto& item : list) {
+            endpoints.push_back(std::make_unique<Endpoint>(item));
+        }
+    }
 
-    void acceptClients(const PduReceiver& receive, const TransportFailure& failed, std::stop_token stop) {
+    static void acceptClients(Endpoint& endpoint, const PduReceiver& receive, const TransportFailure& failed, std::stop_token stop) {
         struct Client {
             std::shared_ptr<std::atomic<bool>> done;
             std::jthread worker;
@@ -174,13 +197,13 @@ struct ModbusTransport::State {
 
         std::vector<Client> clients;
         clients.reserve(8);
-        while (waitSocket(listener.value, false, stop, std::chrono::steady_clock::time_point::max())) {
+        while (waitSocket(endpoint.listener.value, false, stop, std::chrono::steady_clock::time_point::max())) {
             std::erase_if(clients, [](const Client& client) {
                 return client.done->load();
             });
             sockaddr_in peer{};
             int peerSize = sizeof(peer);
-            Socket client(accept(listener.value, reinterpret_cast<sockaddr*>(&peer), &peerSize));
+            Socket client(accept(endpoint.listener.value, reinterpret_cast<sockaddr*>(&peer), &peerSize));
             if (client.value == INVALID_SOCKET) {
                 const auto error = WSAGetLastError();
                 if (normalDisconnect(error) || error == WSAEWOULDBLOCK) {
@@ -188,10 +211,7 @@ struct ModbusTransport::State {
                 }
                 win32Error("接受 Modbus TCP 连接失败", error);
             }
-            const auto address = ntohl(peer.sin_addr.S_un.S_addr);
-            const bool allowed = allowedClients.empty() ? (address >> 24) == 127
-                                                        : std::ranges::find(allowedClients, address) != allowedClients.end();
-            if (!allowed || clients.size() == 8) {
+            if (clients.size() == 8) {
                 continue;
             }
             u_long nonblocking = 1;
@@ -200,9 +220,11 @@ struct ModbusTransport::State {
                 continue;
             }
             auto done = std::make_shared<std::atomic<bool>>(false);
-            clients.push_back({ done, std::jthread([socket = std::move(client), done, &receive, &failed, id = unit](std::stop_token cancel) {
+            const auto& listenAddress = endpoint.tcp.address;
+            const auto listenPort = endpoint.tcp.port;
+            clients.push_back({ done, std::jthread([socket = std::move(client), done, &receive, &failed, listenAddress, listenPort](std::stop_token cancel) {
                                     try {
-                                        serveTcp(socket.value, id, receive, cancel);
+                                        serveTcp(socket.value, listenAddress, listenPort, receive, cancel);
                                     } catch (const std::exception& error) {
                                         if (!cancel.stop_requested()) {
                                             failed(error.what());
@@ -217,30 +239,39 @@ struct ModbusTransport::State {
     }
 };
 
-ModbusTransport::ModbusTransport(const TcpSettings& tcp, unsigned char unit)
-    : state_(std::make_unique<State>(tcp, unit)) {}
+ModbusTransport::ModbusTransport(const std::vector<TcpSettings>& endpoints)
+    : state_(std::make_unique<State>(endpoints)) {}
 
 ModbusTransport::~ModbusTransport() {
     stop();
 }
 
 void ModbusTransport::start(PduReceiver receive, TransportFailure failed) {
-    auto* state = state_.get();
-    state->tcpThread = std::jthread([state, receive = std::move(receive), failed = std::move(failed)](std::stop_token stop) {
-        try {
-            state->acceptClients(receive, failed, stop);
-        } catch (const std::exception& error) {
-            if (!stop.stop_requested()) {
-                failed(error.what());
+    for (auto& endpoint : state_->endpoints) {
+        auto* target = endpoint.get();
+        target->thread = std::jthread([target, receive, failed](std::stop_token stop) {
+            try {
+                State::acceptClients(*target, receive, failed, stop);
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    failed(error.what());
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 void ModbusTransport::stop() noexcept {
-    state_->tcpThread.request_stop();
-    if (state_->tcpThread.joinable()) {
-        state_->tcpThread.join();
+    if (!state_) {
+        return;
+    }
+    for (auto& endpoint : state_->endpoints) {
+        endpoint->thread.request_stop();
+    }
+    for (auto& endpoint : state_->endpoints) {
+        if (endpoint->thread.joinable()) {
+            endpoint->thread.join();
+        }
     }
 }
 

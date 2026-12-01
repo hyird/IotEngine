@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "../common/json.h"
 #include "modbus.mapping.h"
@@ -15,12 +16,17 @@ struct PlatformAddress {
     bool tls;
 };
 
-struct Settings {
-    PlatformAddress platform;
+struct SlaveSettings {
+    std::string name;
     TcpSettings tcp;
     unsigned char unit;
-    unsigned int writeTimeout;
     std::vector<PointMapping> mappings;
+};
+
+struct Settings {
+    PlatformAddress platform;
+    unsigned int writeTimeout;
+    std::vector<SlaveSettings> slaves;
 };
 
 Settings parseSettings(const Json& source);

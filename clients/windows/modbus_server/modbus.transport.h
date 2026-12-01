@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <span>
@@ -13,15 +12,20 @@ namespace modbus_server {
 struct TcpSettings {
     std::string address;
     unsigned short port;
-    std::vector<std::uint32_t> clients;
 };
 
-using PduReceiver = std::function<std::vector<unsigned char>(std::span<const unsigned char>, std::stop_token)>;
+using PduReceiver = std::function<std::vector<unsigned char>(
+    const std::string&,
+    unsigned short,
+    unsigned char,
+    std::span<const unsigned char>,
+    std::stop_token
+)>;
 using TransportFailure = std::function<void(std::string)>;
 
 class ModbusTransport {
   public:
-    ModbusTransport(const TcpSettings& tcp, unsigned char unit);
+    explicit ModbusTransport(const std::vector<TcpSettings>& endpoints);
     ~ModbusTransport();
     void start(PduReceiver receive, TransportFailure failed);
     void stop() noexcept;

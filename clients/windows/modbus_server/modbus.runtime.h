@@ -36,13 +36,28 @@ class ModbusRuntime {
         std::map<std::string, std::string, std::less<>> values;
     };
 
+    struct SlaveKey {
+        std::string address;
+        unsigned short port;
+        unsigned char unit;
+
+        auto operator<=>(const SlaveKey&) const = default;
+    };
+
+    using RegisterTable = std::array<std::map<unsigned, const PointMapping*>, 4>;
     using Result = std::variant<std::vector<unsigned char>, ModbusError>;
     void subscribe(std::stop_token stop);
     void updateRealtime(std::string_view raw);
     void disconnect(std::string message);
-    std::vector<unsigned char> reply(std::span<const unsigned char> pdu, std::stop_token stop);
-    Result read(const ModbusRequest& request, RegisterArea area);
-    Result write(const ModbusRequest& request, RegisterArea area, std::stop_token stop);
+    std::vector<unsigned char> reply(
+        const std::string& address,
+        unsigned short port,
+        unsigned char unit,
+        std::span<const unsigned char> pdu,
+        std::stop_token stop
+    );
+    Result read(const RegisterTable& table, const ModbusRequest& request, RegisterArea area);
+    Result write(const RegisterTable& table, const ModbusRequest& request, RegisterArea area, std::stop_token stop);
     bool waitForExecution(const Json& commandIds, std::string_view device, std::string token, std::stop_token stop);
     Json request(std::string_view method, std::string_view path, std::string_view token, const Json& body, std::stop_token stop) const;
 
@@ -57,7 +72,7 @@ class ModbusRuntime {
     std::string writeError_;
     std::map<std::string, Device, std::less<>> devices_;
     std::map<std::string, std::set<std::string, std::less<>>, std::less<>> mappedElements_;
-    std::array<std::map<unsigned, const PointMapping*>, 4> registers_;
+    std::map<SlaveKey, RegisterTable> slaves_;
     ModbusTransport transport_;
     std::jthread subscription_;
 };

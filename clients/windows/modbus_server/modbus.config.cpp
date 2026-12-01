@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <windows.h>
 #include <ws2tcpip.h>
 
@@ -36,17 +38,89 @@ int integer(const Json& object, const char* key, int minimum, int maximum) {
     return value.get<int>();
 }
 
-std::uint32_t ipv4(const std::string& text) {
+void validateListenIpv4(const std::string& text) {
     in_addr address{};
     if (text.size() > 15 || text.find('\0') != text.npos ||
         InetPtonA(AF_INET, text.c_str(), &address) != 1) {
         throw std::invalid_argument("请输入有效的 IPv4 地址");
     }
     const auto bytes = ntohl(address.S_un.S_addr);
-    if ((bytes >> 24) == 0 || (bytes >> 24) >= 224) {
-        throw std::invalid_argument("只允许指定单播 IPv4 地址");
+    if (bytes == 0) {
+        return;
     }
-    return bytes;
+    if ((bytes >> 24) == 0 || (bytes >> 24) >= 224) {
+        throw std::invalid_argument("只允许指定单播 IPv4 地址或 0.0.0.0");
+    }
+}
+
+std::vector<PointMapping> parsePoints(const Json& points, std::set<std::string, std::less<>>& deviceIds, std::size_t& totalPoints) {
+    if (!points.is_array() || points.empty() || points.size() > 2048) {
+        throw std::invalid_argument("每个从站需配置 1 至 2048 个点位映射");
+    }
+    totalPoints += points.size();
+    if (totalPoints > 4096) {
+        throw std::invalid_argument("所有从站合计最多映射 4096 个点位");
+    }
+    std::vector<PointMapping> mappings;
+    mappings.reserve(points.size());
+    for (const auto& point : points) {
+        auto device = point.at("deviceId").get<std::string>();
+        auto element = point.at("elementId").get<std::string>();
+        if (!uuid(device) || element.empty() || element.size() > 128 || element.find('\0') != element.npos) {
+            throw std::invalid_argument("设备 UUID 或点位 ID 无效");
+        }
+        std::ranges::transform(device, device.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (deviceIds.insert(device).second && deviceIds.size() > 128) {
+            throw std::invalid_argument("最多映射 128 台设备");
+        }
+        std::string operation;
+        if (point.contains("mqttMessageId")) {
+            operation = point.at("mqttMessageId").get<std::string>();
+        }
+        const bool writable = point.at("writable").get<bool>();
+        if (!operation.empty() && (!writable || !uuid(operation))) {
+            throw std::invalid_argument("MQTT 控制消息 ID 无效");
+        }
+        mappings.push_back({ std::move(device), std::move(element), option<RegisterArea>(point, "area", areas), static_cast<std::uint16_t>(integer(point, "address", 0, 65535)), option<ValueType>(point, "type", types), writable, std::move(operation) });
+    }
+    validateMappings(mappings);
+    return mappings;
+}
+
+SlaveSettings parseSlave(const Json& source, std::size_t index, std::set<std::string, std::less<>>& deviceIds, std::size_t& totalPoints) {
+    if (!source.is_object() || source.size() != 5) {
+        throw std::invalid_argument("从站配置格式无效");
+    }
+    auto name = source.at("name").get<std::string>();
+    if (name.empty()) {
+        name = "从站 " + std::to_string(index + 1);
+    }
+    if (name.size() > 64 || name.find('\0') != name.npos) {
+        throw std::invalid_argument("从站名称无效");
+    }
+    auto address = source.at("address").get<std::string>();
+    validateListenIpv4(address);
+    const auto port = static_cast<unsigned short>(integer(source, "port", 1, 65535));
+    const auto unit = static_cast<unsigned char>(integer(source, "unit", 1, 247));
+    auto mappings = parsePoints(source.at("points"), deviceIds, totalPoints);
+    return SlaveSettings{ std::move(name), TcpSettings{ std::move(address), port }, unit, std::move(mappings) };
+}
+
+void validateSlaves(const std::vector<SlaveSettings>& slaves) {
+    std::set<std::tuple<std::string, unsigned short, unsigned char>> uniqueUnits;
+    std::map<unsigned short, std::set<std::string>> portAddresses;
+    for (const auto& slave : slaves) {
+        if (!uniqueUnits.emplace(slave.tcp.address, slave.tcp.port, slave.unit).second) {
+            throw std::invalid_argument("同一监听地址和端口下的站号不可重复");
+        }
+        auto& addresses = portAddresses[slave.tcp.port];
+        addresses.insert(slave.tcp.address);
+        if (addresses.size() > 1 && addresses.contains("0.0.0.0")) {
+            throw std::invalid_argument("同一端口不能同时监听 0.0.0.0 和指定 IP");
+        }
+    }
 }
 } // namespace
 
@@ -80,68 +154,36 @@ bool isPlatformOrigin(std::string_view origin) {
 
 Json defaultSettings() {
     return {
-        { "unit", 1 },
         { "writeTimeout", 30 },
-        { "tcp", { { "address", "127.0.0.1" }, { "port", 502 }, { "clients", Json::array() } } },
-        { "points", Json::array() },
+        { "slaves", Json::array({ {
+                        { "name", "从站 1" },
+                        { "address", "127.0.0.1" },
+                        { "port", 502 },
+                        { "unit", 1 },
+                        { "points", Json::array() },
+                    } }) },
     };
 }
 
 Settings parseSettings(const Json& source) {
-    if (!source.is_object() || source.size() != 4) {
+    if (!source.is_object() || source.size() != 2) {
         throw std::invalid_argument("网关配置格式无效");
     }
     Settings settings{};
     settings.platform = platformAddress();
-    settings.unit = static_cast<unsigned char>(integer(source, "unit", 1, 247));
     settings.writeTimeout = static_cast<unsigned int>(integer(source, "writeTimeout", 1, 120));
-    const auto& tcp = source.at("tcp");
-    if (!tcp.is_object() || tcp.size() != 3) {
-        throw std::invalid_argument("TCP 监听配置格式无效");
-    }
-    auto address = tcp.at("address").get<std::string>();
-    const bool loopback = (ipv4(address) >> 24) == 127;
-    const auto& clients = tcp.at("clients");
-    if (!clients.is_array() || clients.size() > 32 || (!loopback && clients.empty())) {
-        throw std::invalid_argument("绑定非回环地址时须填写 1 到 32 个允许连接的客户端 IPv4");
-    }
-    settings.tcp = TcpSettings{ std::move(address), static_cast<unsigned short>(integer(tcp, "port", 1, 65535)), {} };
-    std::set<std::uint32_t> seen;
-    for (const auto& client : clients) {
-        const auto allowed = ipv4(client.get_ref<const std::string&>());
-        if (!seen.insert(allowed).second) {
-            throw std::invalid_argument("客户端 IPv4 不可重复");
-        }
-        settings.tcp.clients.push_back(allowed);
-    }
-    const auto& points = source.at("points");
-    if (!points.is_array() || points.empty() || points.size() > 2048) {
-        throw std::invalid_argument("请配置 1 至 2048 个点位映射");
+
+    const auto& slaves = source.at("slaves");
+    if (!slaves.is_array() || slaves.empty() || slaves.size() > 64) {
+        throw std::invalid_argument("请配置 1 至 64 个 Modbus 从站");
     }
     std::set<std::string, std::less<>> deviceIds;
-    for (const auto& point : points) {
-        auto device = point.at("deviceId").get<std::string>();
-        auto element = point.at("elementId").get<std::string>();
-        if (!uuid(device) || element.empty() || element.size() > 128 || element.find('\0') != element.npos) {
-            throw std::invalid_argument("设备 UUID 或点位 ID 无效");
-        }
-        std::ranges::transform(device, device.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        if (deviceIds.insert(device).second && deviceIds.size() > 128) {
-            throw std::invalid_argument("最多映射 128 台设备");
-        }
-        std::string operation;
-        if (point.contains("mqttMessageId")) {
-            operation = point.at("mqttMessageId").get<std::string>();
-        }
-        const bool writable = point.at("writable").get<bool>();
-        if (!operation.empty() && (!writable || !uuid(operation))) {
-            throw std::invalid_argument("MQTT 控制消息 ID 无效");
-        }
-        settings.mappings.push_back({ std::move(device), std::move(element), option<RegisterArea>(point, "area", areas), static_cast<std::uint16_t>(integer(point, "address", 0, 65535)), option<ValueType>(point, "type", types), writable, std::move(operation) });
+    std::size_t totalPoints = 0;
+    settings.slaves.reserve(slaves.size());
+    for (std::size_t i = 0; i < slaves.size(); ++i) {
+        settings.slaves.push_back(parseSlave(slaves[i], i, deviceIds, totalPoints));
     }
-    validateMappings(settings.mappings);
+    validateSlaves(settings.slaves);
     return settings;
 }
 } // namespace modbus_server

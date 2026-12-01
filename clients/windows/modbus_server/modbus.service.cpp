@@ -123,8 +123,14 @@ class Service {
         startupError_.clear();
     }
 
+    static bool hasConfiguredPoints(const Json& config) {
+        return std::ranges::any_of(config.at("slaves"), [](const Json& slave) {
+            return !slave.at("points").empty();
+        });
+    }
+
     void stop() {
-        if (runtime_ || !configuration_.at("points").empty()) {
+        if (runtime_ || hasConfiguredPoints(configuration_)) {
             saveConfiguration({ { "settings", configuration_ }, { "enabled", false } });
         }
         if (runtime_) {

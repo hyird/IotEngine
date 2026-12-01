@@ -1,0 +1,109 @@
+#pragma once
+
+#include <array>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "../../../common/json.h"
+
+namespace modbus_server::gui {
+
+using iotvpn::Json;
+
+inline constexpr std::array<std::string_view, 4> kAreas{ "coil", "discreteInput", "holding", "input" };
+inline constexpr std::array<std::string_view, 4> kAreaLabels{ "0x 线圈", "1x 离散输入", "4x 保持寄存器", "3x 输入寄存器" };
+inline constexpr std::array<std::string_view, 9> kTypes{ "BOOL", "INT16", "UINT16", "INT32", "UINT32", "FLOAT32", "INT64", "UINT64", "FLOAT64" };
+
+int typeWidth(std::string_view type);
+bool isBitArea(int areaIndex);
+bool isWritableArea(int areaIndex);
+int areaIndexOf(std::string_view area);
+std::string areaLabel(std::string_view area);
+std::string formatAddressRange(int address, std::string_view type);
+std::string toLowerAscii(std::string_view text);
+std::optional<std::pair<int, int>> matchRegisterForSourceType(std::string_view rawType, bool hasOperations);
+void recalculateAddresses(Json& slavePoints);
+Json makeDefaultSlave(int index, std::string address = "127.0.0.1", int port = 502, int unit = 1);
+
+struct SlaveDraft {
+    std::string name;
+    std::string address;
+    int port = 502;
+    int unit = 1;
+};
+
+class ModbusViewModel {
+  public:
+    ModbusViewModel();
+
+    int writeTimeout() const { return writeTimeout_; }
+
+    const Json& slaves() const { return slaves_; }
+
+    int activeSlaveIndex() const { return activeSlave_; }
+
+    const Json& activeSlave() const { return slaves_.at(static_cast<std::size_t>(activeSlave_)); }
+
+    const Json& activePoints() const { return activeSlave().at("points"); }
+
+    const Json& devices() const { return devices_; }
+
+    const Json& devicePoints() const { return devicePoints_; }
+
+    const std::string& pointsDevice() const { return pointsDevice_; }
+
+    bool loggedIn() const { return loggedIn_; }
+
+    bool running() const { return running_; }
+
+    bool loaded() const { return loaded_; }
+
+    bool dirty() const { return dirty_; }
+
+    void setSessionState(bool loaded, bool loggedIn, bool running);
+
+    void markSaved() { dirty_ = false; }
+
+    Json settings() const;
+    void loadSettings(const Json& payload);
+
+    void setDevices(Json catalog);
+    void setDevicePoints(std::string deviceId, Json catalog);
+    void clearCatalog();
+
+    std::string displayDeviceName(const std::string& deviceId) const;
+    std::string displayPointName(const std::string& deviceId, const std::string& elementId) const;
+    std::vector<int> filterDevices(std::string_view keyword) const;
+    static int indexOf(const Json& entries, std::string_view id);
+
+    SlaveDraft suggestNewSlave() const;
+    void saveSlave(bool editing, SlaveDraft draft);
+    void removeActiveSlave();
+    bool switchSlave(int index);
+
+    int nextAutoAddress(std::string_view area, int ignoreIndex = -1) const;
+    int savePoint(int editIndex, int pointIndex, int areaIndex, int typeIndex, bool writable, int operationIndex);
+    void removePoint(int index);
+    int movePoint(int selectedIndex, int delta);
+    void reorderPoints(const std::vector<int>& order);
+
+  private:
+    int writeTimeout_ = 30;
+    Json slaves_;
+    int activeSlave_ = 0;
+    Json devices_ = Json::array();
+    Json devicePoints_ = Json::array();
+    std::map<std::string, std::string> deviceNames_;
+    std::map<std::string, std::string> pointNames_;
+    std::string pointsDevice_;
+    bool loggedIn_ = false;
+    bool running_ = false;
+    bool loaded_ = false;
+    bool dirty_ = false;
+};
+
+} // namespace modbus_server::gui

@@ -26,6 +26,9 @@ target_link_libraries(modbus_runtime PUBLIC modbus_protocol winhttp ws2_32 norma
 add_executable(modbus_service modbus.service.cpp modbus.store.cpp ../common/ipc.cpp)
 target_link_libraries(modbus_service PRIVATE modbus_runtime advapi32 crypt32)
 set_target_properties(modbus_service PROPERTIES OUTPUT_NAME IotEngine.Modbus.Service)
+add_executable(modbus_config_tests ../tests/modbus_config_tests.cpp)
+target_link_libraries(modbus_config_tests PRIVATE modbus_runtime)
+add_test(NAME modbus-config COMMAND modbus_config_tests)
 add_executable(modbus_runtime_probe ../tests/modbus_runtime_probe.cpp)
 target_link_libraries(modbus_runtime_probe PRIVATE modbus_runtime)
 add_executable(modbus_ipc_probe ../tests/modbus_ipc_probe.cpp ../common/ipc.cpp)
@@ -39,7 +42,7 @@ add_test(NAME modbus-platform-tcp COMMAND "${MODBUS_BUN}"
 set_tests_properties(modbus-platform-tcp PROPERTIES TIMEOUT 30)
 add_custom_target(windows-modbus-tests
   COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_BINARY_DIR}" -C "$<CONFIG>" --output-on-failure
-  DEPENDS modbus_protocol_tests modbus_mapping_tests modbus_runtime_probe
+  DEPENDS modbus_protocol_tests modbus_mapping_tests modbus_config_tests modbus_runtime_probe
   VERBATIM)
 set(modbus_gui "${modbus_build_root}/windows-modbus-winui/Release")
 set(modbus_gui_stamp "${CMAKE_BINARY_DIR}/gui-built.stamp")
@@ -50,13 +53,23 @@ add_custom_command(
     "-DBUILD_ROOT=${modbus_build_root}"
     "-DSOURCE_ROOT=${modbus_windows_root}"
     "-DLOCK_FILE=${modbus_windows_root}/winui/packages.lock.json"
-    "-DWINUI_PROJECT=${CMAKE_CURRENT_SOURCE_DIR}/modbus.ui.vcxproj"
+    "-DWINUI_PROJECT=${CMAKE_CURRENT_SOURCE_DIR}/winui/IotEngine.Modbus.vcxproj"
     "-DWINUI_TARGET=IotEngine.Modbus"
     "-DWINUI_TOOLSET=${CMAKE_VS_PLATFORM_TOOLSET}"
     "-DWINUI_OUTPUT=${modbus_gui}"
     -P "${modbus_windows_root}/cmake/BuildWinUI.cmake"
   COMMAND "${CMAKE_COMMAND}" -E touch "${modbus_gui_stamp}"
-  DEPENDS modbus.ui.cpp modbus.ui.vcxproj modbus.ipc.h
+  DEPENDS
+    winui/IotEngine.Modbus.vcxproj
+    winui/main.cpp
+    winui/resources.rc
+    winui/styles/app_styles.xaml
+    winui/views/main_window.xaml
+    winui/views/main_window.h
+    winui/views/main_window.cpp
+    winui/viewmodels/modbus_viewmodel.h
+    winui/viewmodels/modbus_viewmodel.cpp
+    modbus.ipc.h
     ../common/ipc.cpp ../common/ipc.h ../common/json.cpp ../common/json.h
     ../winui/app.manifest ../winui/packages.lock.json ../cmake/BuildWinUI.cmake
   VERBATIM)

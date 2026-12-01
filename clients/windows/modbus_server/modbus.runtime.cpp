@@ -56,6 +56,17 @@ bool retryDelay(std::stop_token stop, std::chrono::milliseconds delay) {
     return !stop.stop_requested();
 }
 
+std::vector<TcpSettings> collectEndpoints(const Settings& settings) {
+    std::vector<TcpSettings> endpoints;
+    std::set<std::pair<std::string, unsigned short>> seen;
+    for (const auto& slave : settings.slaves) {
+        if (seen.emplace(slave.tcp.address, slave.tcp.port).second) {
+            endpoints.push_back(slave.tcp);
+        }
+    }
+    return endpoints;
+}
+
 } // namespace
 
 Tokens login(const PlatformAddress& address, std::string_view user, std::string_view password, std::stop_token stop) {
@@ -98,12 +109,15 @@ Json platformPoints(const PlatformAddress& address, std::string_view access, std
 
 ModbusRuntime::ModbusRuntime(Settings settings, Tokens tokens, SaveRefresh saveRefresh)
     : settings_(std::move(settings)), saveRefresh_(std::move(saveRefresh)), tokens_(std::move(tokens)),
-      transport_(settings_.tcp, settings_.unit) {
-    for (const auto& point : settings_.mappings) {
-        mappedElements_[point.deviceId].insert(point.elementId);
-        auto& area = registers_[static_cast<std::size_t>(point.area)];
-        for (unsigned n = 0; n < valueWidth(point.type); ++n) {
-            area.emplace(point.address + n, &point);
+      transport_(collectEndpoints(settings_)) {
+    for (const auto& slave : settings_.slaves) {
+        auto& table = slaves_[SlaveKey{ slave.tcp.address, slave.tcp.port, slave.unit }];
+        for (const auto& point : slave.mappings) {
+            mappedElements_[point.deviceId].insert(point.elementId);
+            auto& area = table[static_cast<std::size_t>(point.area)];
+            for (unsigned n = 0; n < valueWidth(point.type); ++n) {
+                area.emplace(point.address + n, &point);
+            }
         }
     }
     if (tokens_.refresh.empty()) {
@@ -112,8 +126,8 @@ ModbusRuntime::ModbusRuntime(Settings settings, Tokens tokens, SaveRefresh saveR
     subscription_ = std::jthread([this](std::stop_token stop) {
         subscribe(stop);
     });
-    transport_.start([this](auto pdu, auto stop) {
-        return reply(pdu, stop);
+    transport_.start([this](const std::string& address, unsigned short port, unsigned char unit, auto pdu, auto stop) {
+        return reply(address, port, unit, pdu, stop);
     },
                      [this](std::string error) {
                          std::lock_guard lock(mutex_);
@@ -268,8 +282,8 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
     }
 }
 
-ModbusRuntime::Result ModbusRuntime::read(const ModbusRequest& request, RegisterArea area) {
-    const auto& registers = registers_[static_cast<std::size_t>(area)];
+ModbusRuntime::Result ModbusRuntime::read(const RegisterTable& table, const ModbusRequest& request, RegisterArea area) {
+    const auto& registers = table[static_cast<std::size_t>(area)];
     const bool bits = request.function <= 2;
     std::vector<unsigned char> bytes;
     bytes.reserve(request.quantity * (bits ? 1U : 2U));
@@ -311,8 +325,8 @@ ModbusRuntime::Result ModbusRuntime::read(const ModbusRequest& request, Register
     return readResponse(request, bytes);
 }
 
-ModbusRuntime::Result ModbusRuntime::write(const ModbusRequest& request, RegisterArea area, std::stop_token stop) {
-    const auto& registers = registers_[static_cast<std::size_t>(area)];
+ModbusRuntime::Result ModbusRuntime::write(const RegisterTable& table, const ModbusRequest& request, RegisterArea area, std::stop_token stop) {
+    const auto& registers = table[static_cast<std::size_t>(area)];
     const unsigned end = request.address + static_cast<unsigned>(request.quantity);
     const bool bits = area == RegisterArea::coil;
     std::string device, operation;
@@ -484,17 +498,28 @@ bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view de
     return false;
 }
 
-std::vector<unsigned char> ModbusRuntime::reply(std::span<const unsigned char> pdu, std::stop_token stop) {
+std::vector<unsigned char> ModbusRuntime::reply(
+    const std::string& address,
+    unsigned short port,
+    unsigned char unit,
+    std::span<const unsigned char> pdu,
+    std::stop_token stop
+) {
     if (pdu.empty()) {
         return errorResponse(0, ModbusError::illegalValue);
+    }
+    const auto slave = slaves_.find(SlaveKey{ address, port, unit });
+    if (slave == slaves_.end()) {
+        return errorResponse(pdu[0], ModbusError::gatewayUnavailable);
     }
     const auto decoded = decodeRequest(pdu);
     if (const auto* error = std::get_if<ModbusError>(&decoded)) {
         return errorResponse(pdu[0], *error);
     }
     const auto& request = std::get<ModbusRequest>(decoded);
-    auto result = request.function <= 4 ? read(request, kReadAreas[request.function - 1])
-                                        : write(request, request.function == 5 || request.function == 15 ? RegisterArea::coil : RegisterArea::holding, stop);
+    auto result = request.function <= 4
+        ? read(slave->second, request, kReadAreas[request.function - 1])
+        : write(slave->second, request, request.function == 5 || request.function == 15 ? RegisterArea::coil : RegisterArea::holding, stop);
     if (const auto* error = std::get_if<ModbusError>(&result)) {
         return errorResponse(pdu[0], *error);
     }

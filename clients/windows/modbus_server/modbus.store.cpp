@@ -88,28 +88,8 @@ Json loadConfiguration() {
         return nullptr;
     }
     auto config = iotvpn::parseJson({ reinterpret_cast<const char*>(bytes.data()), bytes.size() });
-    auto& settings = config.at("settings");
-    auto& tcp = settings.at("tcp");
-    bool migrated = settings.erase("rtu") != 0;
-    if (const auto enabled = tcp.find("enabled"); enabled != tcp.end()) {
-        // A 0.1.0 installation with TCP disabled must not start listening after upgrade.
-        if (!enabled->get<bool>()) {
-            config.at("enabled") = false;
-        }
-        tcp.erase(enabled);
-        migrated = true;
-    }
-    if (const auto origin = settings.find("origin"); origin != settings.end()) {
-        if (!isPlatformOrigin(origin->get_ref<const std::string&>())) {
-            // Point IDs from a different deployment must not be used on the fixed platform.
-            settings.at("points") = Json::array();
-            config.at("enabled") = false;
-        }
-        settings.erase(origin);
-        migrated = true;
-    }
-    if (migrated) {
-        saveConfiguration(config);
+    if (!config.is_object() || !config.contains("settings") || !config.at("settings").contains("slaves")) {
+        return nullptr;
     }
     return config;
 }

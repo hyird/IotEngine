@@ -58,7 +58,7 @@ const platform = Bun.serve({
             return Response.json({ code: 0, data: [{ id: device, name: 'Authorized device', device_code: 'fixture' }] });
         }
         if (url.pathname === '/v1/modbus-server/devices/' + device + '/points') {
-            return Response.json({ code: 0, data: [{ id: 'setpoint', name: 'Setpoint', unit: 'V', operations: [{ id: '', name: 'Write' }] }] });
+            return Response.json({ code: 0, data: [{ id: 'setpoint', name: 'Setpoint', unit: 'V', dataType: 'UINT16', operations: [{ id: '', name: 'Write' }] }] });
         }
         if (url.pathname === '/v1/modbus-server/devices/' + unsharedDevice + '/points') {
             return Response.json({ code: 18001 }, { status: 404 });
@@ -113,24 +113,54 @@ const platform = Bun.serve({
     },
 });
 
-const reservation = createServer();
-reservation.listen(0, '127.0.0.1');
-await once(reservation, 'listening');
-const address = reservation.address();
-assert.ok(address && typeof address !== 'string');
-const port = address.port;
-await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+async function reservePort() {
+    const reservation = createServer();
+    reservation.listen(0, '127.0.0.1');
+    await once(reservation, 'listening');
+    const address = reservation.address();
+    assert.ok(address && typeof address !== 'string');
+    const reserved = address.port;
+    await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+    return reserved;
+}
+const port = await reservePort();
+const secondPort = await reservePort();
 const process = Bun.spawn([probe], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });
 process.stdin.write(JSON.stringify({
     platformPort: platform.port,
     unsharedDevice,
     settings: {
-        unit: 1, writeTimeout: 2,
-        tcp: { address: '127.0.0.1', port, clients: ['127.0.0.1'] },
-        points: [
-            { deviceId: device, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: true },
-            { deviceId: device, elementId: 'setpoint', area: 'input', address: 0, type: 'UINT16', writable: false },
-            { deviceId: unsharedDevice, elementId: 'setpoint', area: 'holding', address: 2, type: 'UINT16', writable: true },
+        writeTimeout: 2,
+        slaves: [
+            {
+                name: '从站 1',
+                address: '127.0.0.1',
+                port,
+                unit: 1,
+                points: [
+                    { deviceId: device, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: true },
+                    { deviceId: device, elementId: 'setpoint', area: 'input', address: 0, type: 'UINT16', writable: false },
+                    { deviceId: unsharedDevice, elementId: 'setpoint', area: 'holding', address: 2, type: 'UINT16', writable: true },
+                ],
+            },
+            {
+                name: '从站 2',
+                address: '127.0.0.1',
+                port: secondPort,
+                unit: 2,
+                points: [
+                    { deviceId: device, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: false },
+                ],
+            },
+            {
+                name: '从站 3',
+                address: '127.0.0.1',
+                port,
+                unit: 3,
+                points: [
+                    { deviceId: device, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: false },
+                ],
+            },
         ],
     },
 }) + '\n');
@@ -146,6 +176,7 @@ async function until(check: () => boolean | Promise<boolean>) {
 const reader = process.stdout.getReader();
 let socket: ReturnType<typeof connect> | undefined;
 let observer: ReturnType<typeof connect> | undefined;
+let secondSocket: ReturnType<typeof connect> | undefined;
 try {
     const started = await Promise.race([reader.read(), Bun.sleep(10000).then(() => { throw new Error('gateway startup timed out'); })]);
     assert.match(new TextDecoder().decode(started.value), /listening/);
@@ -154,6 +185,8 @@ try {
     await once(socket, 'connect');
     observer = connect({ host: '127.0.0.1', port });
     await once(observer, 'connect');
+    secondSocket = connect({ host: '127.0.0.1', port: secondPort });
+    await once(secondSocket, 'connect');
     let transaction = 0;
     function exchange(pdu: number[], unit = 1) {
         assert.ok(socket);
@@ -198,6 +231,9 @@ try {
     await waitForRead([3, 2, 0, 12]);
     assert.deepEqual(await exchange([4, 0, 0, 0, 1]), [4, 2, 0, 12]);
     assert.deepEqual(await exchange(read, 2), [0x83, 10]);
+    assert.deepEqual(await exchange(read, 3), [3, 2, 0, 12], 'same port responds independently on unit 3');
+    assert.deepEqual(await exchangeTcp(secondSocket, read, 2), [3, 2, 0, 12], 'second port slave responds on its own unit');
+    assert.deepEqual(await exchangeTcp(secondSocket, read, 1), [0x83, 10], 'second port rejects unconfigured unit');
     assert.deepEqual(await exchange([3, 0, 1, 0, 1]), [0x83, 2]);
     assert.deepEqual(await exchange([3, 0, 2, 0, 1]), [0x83, 11], 'an unshared device cannot be read through a stale mapping');
     assert.deepEqual(await exchange([6, 0, 2, 0, 21]), [0x86, 11], 'an unshared device cannot be written through a stale mapping');
@@ -252,6 +288,7 @@ try {
 } finally {
     socket?.destroy();
     observer?.destroy();
+    secondSocket?.destroy();
     process.stdin.write('stop\n');
     process.stdin.end();
     platform.stop(true);

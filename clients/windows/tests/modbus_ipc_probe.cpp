@@ -50,10 +50,11 @@ int main() {
             throw std::runtime_error("Installation did not start in the disabled state");
         }
         auto settings = status.at("settings");
-        if (settings.size() != 4 || settings.contains("origin") || settings.at("tcp").size() != 3 || !settings.at("tcp").contains("clients")) {
+        if (settings.size() != 2 || !settings.contains("slaves") || !settings.at("slaves").is_array() || settings.at("slaves").empty()) {
             throw std::runtime_error("The service returned obsolete listener settings");
         }
-        settings["points"] = Json::array({ {
+        auto slave = settings.at("slaves").at(0);
+        slave["points"] = Json::array({ {
             { "deviceId", "10000000-0000-4000-8000-000000000001" },
             { "elementId", "read-only" },
             { "area", "input" },
@@ -61,16 +62,22 @@ int main() {
             { "type", "INT16" },
             { "writable", false },
         } });
-        settings["tcp"]["address"] = "0.0.0.0";
+        settings["slaves"] = Json::array({ slave });
+        settings["slaves"][0]["address"] = "224.0.0.1";
         if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
-            throw std::runtime_error("The service allowed a wildcard listener");
+            throw std::runtime_error("The service allowed a multicast listener");
         }
-        settings["tcp"]["address"] = "192.0.2.2";
-        settings["tcp"]["clients"] = Json::array();
+        settings["slaves"][0]["address"] = "127.0.0.1";
+        settings["slaves"].push_back(settings["slaves"][0]);
         if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
-            throw std::runtime_error("The service allowed a non-loopback listener without an allowlist");
+            throw std::runtime_error("The service allowed duplicate address/port/unit slaves");
         }
-        settings["tcp"]["address"] = "127.0.0.1";
+        settings["slaves"][1]["address"] = "0.0.0.0";
+        settings["slaves"][1]["unit"] = 2;
+        if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
+            throw std::runtime_error("The service allowed mixing wildcard and specific IP on the same port");
+        }
+        settings["slaves"].erase(settings["slaves"].begin() + 1);
         settings["origin"] = "https://other.example.test";
         if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
             throw std::runtime_error("The service allowed overriding the fixed platform");

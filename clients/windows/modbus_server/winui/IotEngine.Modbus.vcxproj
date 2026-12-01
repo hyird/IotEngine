@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <PackagesRoot>$(MSBuildThisFileDirectory)..\..\..\build\windows-winui-tools\packages</PackagesRoot>
+    <PackagesRoot>$(MSBuildThisFileDirectory)..\..\..\..\build\windows-winui-tools\packages</PackagesRoot>
   </PropertyGroup>
   <Import Project="$(PackagesRoot)\imports.props" />
   <PropertyGroup Label="Globals">
@@ -29,8 +29,8 @@
     <PropertyGroup><LibraryPath>@(_InstalledLibraryDirectory)</LibraryPath></PropertyGroup>
   </Target>
   <PropertyGroup>
-    <OutDir>$(MSBuildThisFileDirectory)..\..\..\build\windows-modbus-winui\Release\</OutDir>
-    <IntDir>$(MSBuildThisFileDirectory)..\..\..\build\windows-modbus-winui\obj\</IntDir>
+    <OutDir>$(MSBuildThisFileDirectory)..\..\..\..\build\windows-modbus-winui\Release\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)..\..\..\..\build\windows-modbus-winui\obj\</IntDir>
     <TargetName>IotEngine.Modbus</TargetName><GenerateManifest>true</GenerateManifest>
   </PropertyGroup>
   <ItemDefinitionGroup>
@@ -38,10 +38,17 @@
     <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;ws2_32.lib;normaliz.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="modbus.ui.cpp"/>
-    <ClCompile Include="..\common\json.cpp"/>
-    <ClCompile Include="..\common\ipc.cpp"/>
-    <Manifest Include="..\winui\app.manifest"/>
+    <ClCompile Include="main.cpp"/>
+    <ClCompile Include="views\main_window.cpp"/>
+    <ClCompile Include="viewmodels\modbus_viewmodel.cpp"/>
+    <ClCompile Include="..\..\common\json.cpp"/>
+    <ClCompile Include="..\..\common\ipc.cpp"/>
+    <ClInclude Include="views\main_window.h"/>
+    <ClInclude Include="viewmodels\modbus_viewmodel.h"/>
+    <ResourceCompile Include="resources.rc"/>
+    <None Include="styles\app_styles.xaml"/>
+    <None Include="views\main_window.xaml"/>
+    <Manifest Include="..\..\winui\app.manifest"/>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(PackagesRoot)\imports.targets" />
