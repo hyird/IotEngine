@@ -191,10 +191,10 @@ class TerminalService final {
         const auto dimensions = [&] {
             const auto& columns = input.get<"columns">();
             const auto& rows = input.get<"rows">();
-            if (!columns || !rows || columns->value_ < 1 || columns->value_ > 1000 || rows->value_ < 1 || rows->value_ > 1000) {
+            if (!columns || !rows || *columns < 1 || *columns > 1000 || *rows < 1 || *rows > 1000) {
                 service::common::fail(17018, "终端尺寸无效", 400);
             }
-            return std::pair(static_cast<unsigned>(columns->value_), static_cast<unsigned>(rows->value_));
+            return std::pair(static_cast<unsigned>(*columns), static_cast<unsigned>(*rows));
         };
         std::array<std::uint8_t, 16> bytes{};
         (void)service::common::uuidBytes(id, bytes.data());
@@ -263,7 +263,7 @@ class TerminalService final {
             const auto& after = input.get<"after">();
             const auto& ready = input.get<"ready">();
             const auto& closed = input.get<"closed">();
-            const auto cursor = after ? after->value_ : 0;
+            const auto cursor = after ? *after : 0;
             if (cursor < 0) {
                 service::common::fail(17018, "终端输出游标无效", 400);
             }
@@ -275,7 +275,7 @@ class TerminalService final {
                 if (!frame.ParseFromArray(wire.data(), static_cast<int>(wire.size()))) {
                     service::common::fail(17018, "终端输出格式无效", 502);
                 }
-                if ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready && ready->value_) || (frame.has_close() && closed && closed->value_)) {
+                if ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready && *ready) || (frame.has_close() && closed && *closed)) {
                     continue;
                 }
                 if (events.size() == 32) {
@@ -301,10 +301,10 @@ class TerminalService final {
         }
         if (operation == "terminal-input-status") {
             const auto& sequence = input.get<"sequence">();
-            if (!sequence || sequence->value_ <= 0) {
+            if (!sequence || *sequence <= 0) {
                 service::common::fail(17018, "终端确认序号无效", 400);
             }
-            const auto status = co_await inputAckStatus(c, node, id, binding->nodeSession, static_cast<std::uint64_t>(sequence->value_));
+            const auto status = co_await inputAckStatus(c, node, id, binding->nodeSession, static_cast<std::uint64_t>(*sequence));
             if (status == InputAckStatus::OwnershipLost) {
                 service::common::fail(17019, "终端连接已结束", 409);
             }
@@ -325,21 +325,21 @@ class TerminalService final {
                 service::common::fail(17018, "终端输入无效", 400);
             }
             const auto& sequence = input.get<"sequence">();
-            if (!sequence || sequence->value_ <= 0 || sequence->value_ > 9007199254740991LL) {
+            if (!sequence || *sequence <= 0 || *sequence > 9007199254740991LL) {
                 service::common::fail(17018, "终端输入无效", 400);
             }
             auto* data = command.mutable_terminal_data();
             data->set_terminal_id(terminalBytes);
             data->set_data(content);
-            data->set_sequence(static_cast<std::uint64_t>(sequence->value_));
+            data->set_sequence(static_cast<std::uint64_t>(*sequence));
         } else if (operation == "terminal-output-ack") {
             const auto& sequence = input.get<"sequence">();
-            if (!sequence || sequence->value_ <= 0 || sequence->value_ > 9007199254740991LL) {
+            if (!sequence || *sequence <= 0 || *sequence > 9007199254740991LL) {
                 service::common::fail(17018, "终端确认无效", 400);
             }
             auto* ack = command.mutable_terminal_data_ack();
             ack->set_terminal_id(terminalBytes);
-            ack->set_sequence(static_cast<std::uint64_t>(sequence->value_));
+            ack->set_sequence(static_cast<std::uint64_t>(*sequence));
         } else if (operation == "terminal-resize" || operation == "terminal-keepalive") {
             const auto [columns, rows] = dimensions();
             if (co_await refreshSession(c, node, id, binding->nodeSession) != 1) {

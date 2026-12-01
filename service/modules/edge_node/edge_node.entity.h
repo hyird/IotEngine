@@ -12,7 +12,7 @@ namespace service::edge_node::entities {
 
 // Redis ORM does not expose its encoded physical key for a fenced Lua write.
 // This fixed-key JSON mapping is used by GET and the atomic compare-and-publish.
-RUVIA_MODEL(IoStateEntity, RUVIA_OPTIONAL_FIELD(sequence, ruvia::string), RUVIA_REQUIRED_FIELD(node_id, ruvia::string), RUVIA_REQUIRED_FIELD(session, ruvia::string), RUVIA_REQUIRED_FIELD(observed_at_ms, ruvia::int64), RUVIA_REQUIRED_FIELD(snapshot, ruvia::string));
+RUVIA_MODEL(IoStateEntity, RUVIA_OPTIONAL_FIELD(sequence, ruvia::string), RUVIA_REQUIRED_FIELD(node_id, ruvia::string), RUVIA_REQUIRED_FIELD(session, ruvia::string), RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(snapshot, ruvia::string));
 
 // 固件上传暂存目录恢复的 Redis 认领键（SET NX）：每个进程实例只由认领的 Service Worker 恢复一次。
 inline std::string firmwareUploadRecoveryKey(std::string_view instanceId) {

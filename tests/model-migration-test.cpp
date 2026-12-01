@@ -16,7 +16,7 @@
 #include "service/modules/vpn/vpn.types.h"
 
 namespace {
-RUVIA_MODEL(PresenceBody, RUVIA_REQUIRED_FIELD(requiredText, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(enabled, ruvia::bool_value, RUVIA_DEFAULT(true)), RUVIA_OPTIONAL_FIELD(nullableDefault, ruvia::int64, RUVIA_NULLABLE, RUVIA_DEFAULT(7)));
+RUVIA_MODEL(PresenceBody, RUVIA_REQUIRED_FIELD(requiredText, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(enabled, bool, RUVIA_DEFAULT(true)), RUVIA_OPTIONAL_FIELD(nullableDefault, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT(7)));
 
 class ModelMigrationRoutes final {
   public:
@@ -39,12 +39,11 @@ class ModelMigrationRoutes final {
   private:
     ruvia::task<ruvia::http_response> accept(ruvia::context& c) { co_return c.text("accepted"); }
 
-    ruvia::task<ruvia::http_response> presence(ruvia::context& c) {
-        const auto& body = c.req().validated<PresenceBody>();
+    ruvia::task<ruvia::http_response> presence(ruvia::context& c, const PresenceBody& body) {
         if (!body.is_present<"requiredText">()) {
             throw std::runtime_error("required presence lost");
         }
-        if (!body.is_present<"enabled">() && (!body.get<"enabled">() || !body.get<"enabled">()->value_)) {
+        if (!body.is_present<"enabled">() && !body.get<"enabled">()) {
             throw std::runtime_error("missing default lost");
         }
         if (body.is_null<"nullableDefault">()) {
@@ -56,19 +55,18 @@ class ModelMigrationRoutes final {
         if (body.is_present<"nullableDefault">()) {
             co_return c.text("present");
         }
-        if (!body.get<"nullableDefault">() || body.get<"nullableDefault">()->value_ != 7) {
+        if (!body.get<"nullableDefault">() || *body.get<"nullableDefault">() != 7) {
             throw std::runtime_error("missing nullable default lost");
         }
         co_return c.text("default");
     }
 
-    ruvia::task<ruvia::http_response> createProtocol(ruvia::context& c) {
-        const auto& enabled = c.req().validated<service::protocol::CreateProtocolBody>().get<"enabled">();
-        co_return c.text(std::string_view(enabled ? (enabled->value_ ? "true" : "false") : "null"));
+    ruvia::task<ruvia::http_response> createProtocol(ruvia::context& c, const service::protocol::CreateProtocolBody& body) {
+        const auto& enabled = body.get<"enabled">();
+        co_return c.text(std::string_view(enabled ? (*enabled ? "true" : "false") : "null"));
     }
 
-    ruvia::task<ruvia::http_response> updateProtocol(ruvia::context& c) {
-        const auto& body = c.req().validated<service::protocol::UpdateProtocolBody>();
+    ruvia::task<ruvia::http_response> updateProtocol(ruvia::context& c, const service::protocol::UpdateProtocolBody& body) {
         const auto& config = body.get<"config">();
         if (config) {
             co_return c.text(config->view());
@@ -83,17 +81,15 @@ class ModelMigrationRoutes final {
         co_return c.text(remark ? remark->view() : "cleared");
     }
 
-    ruvia::task<ruvia::http_response> rule(ruvia::context& c) {
-        const auto& body = c.req().validated<service::alert::RuleInput>();
-        if (body.get<"silenceDuration">()->value_ != 300 || body.get<"recoveryWaitSeconds">()->value_ != 60 || body.is_present<"silenceDuration">()) {
+    ruvia::task<ruvia::http_response> rule(ruvia::context& c, const service::alert::RuleInput& body) {
+        if (body.get<"silenceDuration">() != 300 || body.get<"recoveryWaitSeconds">() != 60 || body.is_present<"silenceDuration">()) {
             throw std::runtime_error("alert defaults or input presence changed");
         }
         service::alert::alertRequest::validateConditions(body.get<"conditions">().view());
-        co_return c.text(body.get<"severity">()->view());
+        co_return c.text(body.get<"severity">().view());
     }
 
-    ruvia::task<ruvia::http_response> updateKey(ruvia::context& c) {
-        const auto& body = c.req().validated<service::open_access::UpdateAccessKeyBody>();
+    ruvia::task<ruvia::http_response> updateKey(ruvia::context& c, const service::open_access::UpdateAccessKeyBody& body) {
         if (!body.is_present<"remark">()) {
             co_return c.text("unchanged");
         }
@@ -104,9 +100,8 @@ class ModelMigrationRoutes final {
         co_return c.text(remark ? remark->view() : "cleared");
     }
 
-    ruvia::task<ruvia::http_response> webhook(ruvia::context& c) {
-        const auto& body = c.req().validated<service::open_access::CreateWebhookBody>();
-        if (body.get<"timeoutSeconds">()->value_ != 5 || body.get<"skipTlsVerify">()->value_) {
+    ruvia::task<ruvia::http_response> webhook(ruvia::context& c, const service::open_access::CreateWebhookBody& body) {
+        if (body.get<"timeoutSeconds">() != 5 || body.get<"skipTlsVerify">()) {
             throw std::runtime_error("webhook defaults changed");
         }
         const auto& headers = body.get<"headers">();
@@ -117,8 +112,7 @@ class ModelMigrationRoutes final {
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c) {
-        const auto& body = c.req().validated<service::open_access::UpdateWebhookBody>();
+    ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c, const service::open_access::UpdateWebhookBody& body) {
         const auto& headers = body.get<"headers">();
         const bool validHeaders = !headers || service::open_access::isWebhookHeaders(*headers);
         if (!validHeaders) {
@@ -127,14 +121,14 @@ class ModelMigrationRoutes final {
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> vpn(ruvia::context& c) {
-        const auto ids = service::vpn::normalizeVpnNodeIds(c.req().validated<service::vpn::VpnDesktopSelectionBody>().get<"edgeNodeIds">());
+    ruvia::task<ruvia::http_response> vpn(ruvia::context& c, const service::vpn::VpnDesktopSelectionBody& body) {
+        const auto ids = service::vpn::normalizeVpnNodeIds(body.get<"edgeNodeIds">());
         co_return c.text(ids.empty() ? std::string_view("empty") : std::string_view(ids.front()));
     }
 };
 
 void expect(ruvia::test_app& app, const ruvia::test_request& request, int status, std::string_view text = {}) {
-    const auto result = app.request(request);
+    const auto result = app.dispatch(request);
     if (result.status().value() != status || (!text.empty() && result.body() != text)) {
         throw std::runtime_error("model request: " + std::to_string(result.status().value()) + " " + std::string(result.body()));
     }
@@ -197,7 +191,7 @@ void testAccess(ruvia::test_app& app) {
     }
     const std::string fields = R"("accessKeyId":"00000000-0000-7000-8000-000000000001","name":"sink","url":"https://example.test/hook")";
     const std::string webhookWithoutHeaders = "{" + fields + "}";
-    const auto noHeadersResponse = app.request(ruvia::test_request::post("/model-migration/webhook").json(webhookWithoutHeaders));
+    const auto noHeadersResponse = app.dispatch(ruvia::test_request::post("/model-migration/webhook").json(webhookWithoutHeaders));
     const int noHeadersStatus = noHeadersResponse.status().value();
     if (noHeadersStatus != 200) {
         throw std::runtime_error("webhook without headers: expected status=200; actual status=" + std::to_string(noHeadersStatus) + " body=" + std::string(noHeadersResponse.body()));

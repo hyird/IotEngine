@@ -69,7 +69,7 @@ int main() {
     try {
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
-        pool.loop(0).start(verifyTransmissionReservation()).get();
+        pool.loop(0).submit(verifyTransmissionReservation()).take_value().take_value();
         pool.request_stop();
         pool.join();
         const service::message::StreamMessage event{

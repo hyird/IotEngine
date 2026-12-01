@@ -453,8 +453,8 @@ inline std::int64_t storageIntervalSeconds(std::string_view value) noexcept {
 }
 
 inline std::int64_t storageIntervalSeconds(const ruvia::json_value& config) {
-    const auto value = config.get<ruvia::int64>("storageIntervalSeconds").take_value();
-    return value ? std::clamp<std::int64_t>(value->value_, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
+    const auto value = config.get<std::int64_t>("storageIntervalSeconds").take_value();
+    return value ? std::clamp<std::int64_t>(*value, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
 }
 
 // Device metadata of every approved or pending node, or of one node when `nodeId` is set.
@@ -738,7 +738,7 @@ class ConfigService final {
         }
         Snapshot snapshot;
         snapshot.revision = revision;
-        snapshot.epoch = document.get<"epoch">().value_or(ruvia::int64{ -1 }).value_;
+        snapshot.epoch = document.get<"epoch">().value_or(std::int64_t{ -1 });
         snapshot.digest = digest;
         snapshot.itemCount = wires.size() - 2;
         std::vector<std::array<std::uint8_t, 32>> itemDigests;
@@ -1148,22 +1148,22 @@ class ConfigService final {
         std::vector<pb::ConfigItem> items;
         ruvia::db_query capability;
         auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
-        capabilityBuilder.select({ { "capability", ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"capability">().name()) } }).where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned()));
+        capabilityBuilder.select({ { "capability", ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"capability">().name()) } }).where((ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"id">().name()) == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid)));
         const auto supported = co_await capabilityBuilder.get_raw_many();
         const auto parsedCapability = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].value().value_or("{}"));
         if (!parsedCapability.has_value()) {
             throw std::runtime_error("invalid edge capability");
         }
         const auto& capabilityJson = parsedCapability.value();
-        const auto dtuSupported = capabilityJson.template get<ruvia::bool_value>("dtu").take_value();
+        const auto dtuSupported = capabilityJson.template get<bool>("dtu").take_value();
         const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(capabilityJson);
-        const bool derivedOutputTypes = static_cast<bool>(capabilityJson.template get<ruvia::bool_value>("derivedOutputTypes").take_value().value_or(ruvia::bool_value{ false }));
+        const bool derivedOutputTypes = static_cast<bool>(capabilityJson.template get<bool>("derivedOutputTypes").take_value().value_or(bool{ false }));
         const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").take_value();
-        const auto externalIoSupportedValue = externalIo ? externalIo->template get<ruvia::bool_value>("supported").take_value() : std::nullopt;
+        const auto externalIoSupportedValue = externalIo ? externalIo->template get<bool>("supported").take_value() : std::nullopt;
         const bool externalIoSupported = externalIoSupportedValue && static_cast<bool>(*externalIoSupportedValue);
         ruvia::db_query dtu;
         auto dtuBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeDtuEntity>().query_builder();
-        dtuBuilder.select({ { "wire_hex", ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"wire_hex">().name()) } }).where(ruvia::db_predicate((ruvia::db_expr::binary(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"node_id">().name()), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned())).order_by(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"channel_id">().name()));
+        dtuBuilder.select({ { "wire_hex", ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"wire_hex">().name()) } }).where((ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"node_id">().name()) == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).order_by(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"channel_id">().name()));
         const auto channels = co_await dtuBuilder.get_raw_many();
         if (!channels.empty() && (!dtuSupported || !static_cast<bool>(*dtuSupported))) {
             throw std::runtime_error("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
@@ -1190,10 +1190,10 @@ class ConfigService final {
         auto database = c.db("edge-configuration-read");
         ruvia::db_query selectionExpressions;
         auto selection = service::configuration::deviceModelsQuery(database);
-        selection.and_where(ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"execution">("l").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("edge"))).owned()))
-            .and_where(ruvia::db_predicate((ruvia::db_expr::binary(Link::column<"edge_node_id">("l").to_expr(), ruvia::db_binary_operator::equal, (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).owned()))
-            .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Link::column<"deleted_at">("l").to_expr())).owned()))
-            .and_where(ruvia::db_predicate((ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">("p").to_expr())).owned()));
+        selection.and_where((Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("edge")))
+            .and_where((Link::column<"edge_node_id">("l").to_expr() == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid)))
+            .and_where((Link::column<"deleted_at">("l").to_expr()).is_null())
+            .and_where((Model::column<"deleted_at">("p").to_expr()).is_null());
         const auto devices = co_await service::configuration::loadDeviceModels(database, selection);
         if (calculations) {
             for (const auto& model : devices) {
@@ -1531,7 +1531,7 @@ class EdgeControlService final {
             const auto& stored = parsedStored.value();
             const auto lease = co_await context.redis().get(service::message::edge::sessionKey(nodeId));
             const auto session = lease ? session_state::parse(*lease) : std::nullopt;
-            if (!session || *lease != stored.get<"session">().view() || stored.get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored.get<"startBeforeMs">().value_ || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored.get<"value">().value_ ? "1" : "0")) {
+            if (!session || *lease != stored.get<"session">().view() || stored.get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored.get<"startBeforeMs">() || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored.get<"value">() ? "1" : "0")) {
                 service::common::fail(10002, "Node IO task or session changed", 409);
             }
             envelope.set_session_epoch(session->epoch);

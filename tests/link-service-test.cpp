@@ -86,7 +86,7 @@ class Runner {
     // 返回 "code:message"；成功时为空。
     std::string run(ruvia::task<void> operation) {
         std::string error;
-        pool_.loop(0).start(capture(std::move(operation), error)).get();
+        pool_.loop(0).submit(capture(std::move(operation), error)).take_value().take_value();
         return error;
     }
 

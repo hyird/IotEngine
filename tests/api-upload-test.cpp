@@ -41,7 +41,8 @@ class Loop final {
   public:
     Loop() : pool_({ .loop_count_ = 1 }) {
         pool_.start();
-        worker_ = pool_.loop(0).worker();
+        const auto loop = pool_.loop(0);
+        worker_ = loop.worker();
     }
 
     ~Loop() {
@@ -51,7 +52,7 @@ class Loop final {
 
     template <typename Value>
     Value run(ruvia::task<Value> task) {
-        return pool_.loop(0).start(std::move(task)).get();
+        return pool_.loop(0).submit(std::move(task)).take_value().take_value();
     }
 
     const ruvia::worker_ref& worker() const { return worker_; }

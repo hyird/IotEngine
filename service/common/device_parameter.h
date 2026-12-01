@@ -30,8 +30,8 @@ inline void validateDeviceParameterDefinitions(const ruvia::array<DeviceParamete
 inline bool deviceParameterValueMatches(std::string_view type, const ruvia::json_value& value) {
     return value.is_null() || type == "JSON" ||
         (type == "STRING" && value.get<ruvia::string>().has_value()) ||
-        (type == "DOUBLE" && value.get<ruvia::double_value>().has_value()) ||
-        (type == "BOOL" && value.get<ruvia::bool_value>().has_value());
+        (type == "DOUBLE" && value.get<double>().has_value()) ||
+        (type == "BOOL" && value.get<bool>().has_value());
 }
 
 } // namespace service::common

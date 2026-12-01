@@ -61,7 +61,7 @@ class RequestContext {
 
     auto redis() const { return connection_.redis().with_options({ .stop_token_ = stop }); }
 
-    auto client(std::string_view alias) const { return connection_.client(alias).with_options({ .stop_token_ = stop }); }
+    auto client(std::string_view alias) const { return connection_.http_client(alias).with_options({ .stop_token_ = stop }); }
 
     // Borrow the connection's stable capability through this operation's awaits.
     const ruvia::worker_ref& worker() const& noexcept { return connection_.worker(); }

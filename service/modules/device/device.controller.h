@@ -54,20 +54,16 @@ class DeviceController final {
   private:
     friend class ModbusDeviceController;
 
-    ruvia::task<ruvia::http_response> setDebug(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> setDebug(ruvia::context& c, const DeviceIdParams& params, const DeviceDebugBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().setDebug(request, id(c), c.req().validated<DeviceDebugBody>().get<"enabled">());
+        co_await DeviceService::instance().setDebug(request, params.get<"id">().view(), body.get<"enabled">());
         co_return c.json(service::common::operation("调试设置已保存"));
     }
 
-    ruvia::task<ruvia::http_response> reorder(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> reorder(ruvia::context& c, const ReorderDevicesBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().reorder(request, c.req().validated<ReorderDevicesBody>());
+        co_await DeviceService::instance().reorder(request, body);
         co_return c.json(service::common::operation("设备排序已保存"));
-    }
-
-    static std::string_view id(ruvia::context& c) {
-        return c.req().validated<DeviceIdParams>().get<"id">().view();
     }
 
     // ---- 设备 ----
@@ -76,9 +72,8 @@ class DeviceController final {
         co_return c.json(service::common::ok<DevicePageResponse>(co_await DeviceService::instance().list(request)));
     }
 
-    ruvia::task<void> deviceEvents(ruvia::context& c) {
+    ruvia::task<void> deviceEvents(ruvia::context& c, const DeviceEventsQuery& events) {
         namespace topic = service::message::live::topic;
-        const auto& events = c.req().validated<DeviceEventsQuery>();
         std::vector<service::middleware::LiveChannel> channels;
         channels.push_back(deviceRows<DevicePageResponse>("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, [](service::middleware::RequestContext& request, const std::vector<std::string>* ids) {
             return DeviceService::instance().list(request, ids);
@@ -249,83 +244,83 @@ class DeviceController final {
         co_return c.json(service::common::ok<DeviceOptionsResponse>(co_await DeviceService::instance().options(request)));
     }
 
-    ruvia::task<ruvia::http_response> detail(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> detail(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<DeviceDetailResponse>(co_await DeviceService::instance().detail(request, id(c))));
+        co_return c.json(service::common::ok<DeviceDetailResponse>(co_await DeviceService::instance().detail(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> history(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> history(ruvia::context& c, const DeviceIdParams& params, const DeviceHistoryQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await DeviceService::instance().history(request, id(c), c.req().validated<DeviceHistoryQuery>())));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await DeviceService::instance().history(request, params.get<"id">().view(), query)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateDeviceBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().create(request, c.req().validated<CreateDeviceBody>());
+        co_await DeviceService::instance().create(request, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> update(ruvia::context& c, const DeviceIdParams& params, const UpdateDeviceBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().update(request, id(c), c.req().validated<UpdateDeviceBody>());
+        co_await DeviceService::instance().update(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().remove(request, id(c));
+        co_await DeviceService::instance().remove(request, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));
     }
 
-    ruvia::task<ruvia::http_response> shares(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> shares(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<DeviceSharesResponse>(co_await DeviceShareService::instance().list(request, id(c))));
+        co_return c.json(service::common::ok<DeviceSharesResponse>(co_await DeviceShareService::instance().list(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> shareTargets(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> shareTargets(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<DeviceShareTargetsResponse>(co_await DeviceShareService::instance().targets(request, id(c))));
+        co_return c.json(service::common::ok<DeviceShareTargetsResponse>(co_await DeviceShareService::instance().targets(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> replaceShares(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> replaceShares(ruvia::context& c, const DeviceIdParams& params, const ReplaceDeviceSharesBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceShareService::instance().replace(request, id(c), c.req().validated<ReplaceDeviceSharesBody>());
+        co_await DeviceShareService::instance().replace(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("设备分享已更新"));
     }
 
     // ---- 设备分组 ----
 
-    ruvia::task<ruvia::http_response> groupShares(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> groupShares(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<DeviceSharesResponse>(co_await DeviceShareService::instance().listGroup(request, id(c))));
+        co_return c.json(service::common::ok<DeviceSharesResponse>(co_await DeviceShareService::instance().listGroup(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> groupShareTargets(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> groupShareTargets(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<DeviceShareTargetsResponse>(co_await DeviceShareService::instance().groupTargets(request, id(c))));
+        co_return c.json(service::common::ok<DeviceShareTargetsResponse>(co_await DeviceShareService::instance().groupTargets(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> replaceGroupShares(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> replaceGroupShares(ruvia::context& c, const DeviceIdParams& params, const ReplaceDeviceSharesBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceShareService::instance().replaceGroup(request, id(c), c.req().validated<ReplaceDeviceSharesBody>());
+        co_await DeviceShareService::instance().replaceGroup(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("设备分组分享已更新"));
     }
 
-    ruvia::task<ruvia::http_response> groupCreate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> groupCreate(ruvia::context& c, const CreateDeviceGroupBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().createGroup(request, c.req().validated<CreateDeviceGroupBody>());
+        co_await DeviceService::instance().createGroup(request, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> groupUpdate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> groupUpdate(ruvia::context& c, const DeviceIdParams& params, const UpdateDeviceGroupBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().updateGroup(request, id(c), c.req().validated<UpdateDeviceGroupBody>());
+        co_await DeviceService::instance().updateGroup(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> groupRemove(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> groupRemove(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await DeviceService::instance().removeGroup(request, id(c));
+        co_await DeviceService::instance().removeGroup(request, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));
     }
 };
@@ -346,9 +341,9 @@ class ModbusDeviceController final {
         co_return c.json(service::common::ok<DeviceOptionsResponse>(co_await DeviceService::instance().options(request)));
     }
 
-    ruvia::task<ruvia::http_response> points(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> points(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<ModbusPointsResponse>(co_await DeviceService::instance().modbusPoints(request, DeviceController::id(c))));
+        co_return c.json(service::common::ok<ModbusPointsResponse>(co_await DeviceService::instance().modbusPoints(request, params.get<"id">().view())));
     }
 
     static std::vector<std::string> validatedIds(std::string_view input, std::size_t maximum) {
@@ -371,9 +366,9 @@ class ModbusDeviceController final {
         return { ids.begin(), ids.end() };
     }
 
-    ruvia::task<void> events(ruvia::context& c) {
+    ruvia::task<void> events(ruvia::context& c, const ModbusDevicesQuery& query) {
         namespace topic = service::message::live::topic;
-        auto ids = validatedIds(c.req().validated<ModbusDevicesQuery>().get<"deviceIds">().view(), 128);
+        auto ids = validatedIds(query.get<"deviceIds">().view(), 128);
         std::vector<service::middleware::LiveChannel> channels;
         const auto read = [](service::middleware::RequestContext& request, const std::vector<std::string>* scope) {
             return DeviceService::instance().realtime(request, scope, true);
@@ -384,8 +379,8 @@ class ModbusDeviceController final {
         co_await serve(c, std::move(channels));
     }
 
-    ruvia::task<void> commandEvents(ruvia::context& c) {
-        const auto ids = validatedIds(c.req().validated<ModbusCommandEventsQuery>().get<"commandIds">().view(), 256);
+    ruvia::task<void> commandEvents(ruvia::context& c, const ModbusCommandEventsQuery& query) {
+        const auto ids = validatedIds(query.get<"commandIds">().view(), 256);
         std::string scope;
         for (const auto& id : ids) {
             if (!scope.empty()) {

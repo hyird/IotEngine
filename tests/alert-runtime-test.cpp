@@ -55,7 +55,7 @@ int main() {
         requireAbsent(runtimeSource, "std::stoull(", "alert runtime uses unsafe/partial stoull parsing");
         const auto serviceSource = readSource("service/modules/alert/alert.types.h");
         require(serviceSource.find("RUVIA_OPTIONAL_FIELD(remark, ruvia::string") != std::string::npos, "alert remark must have a typed model field");
-        require(serviceSource.find("silenceDuration, ruvia::int64") != std::string::npos, "alert silence duration must have an integer model field");
+        require(serviceSource.find("silenceDuration, std::int64_t") != std::string::npos, "alert silence duration must have an integer model field");
 
         service::alert::alertRequest::validateConditions(
             R"([{"type":"threshold","elementKey":"temperature","operator":">","value":"12.5"}])"

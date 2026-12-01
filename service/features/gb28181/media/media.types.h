@@ -35,7 +35,7 @@ struct OpenRtpServerResult {
     PlayUrls playUrls;
 };
 
-RUVIA_MODEL(WebRtcResponseModel, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(type, ruvia::string), RUVIA_OPTIONAL_FIELD(sdp, ruvia::string), RUVIA_OPTIONAL_FIELD(msg, ruvia::string));
+RUVIA_MODEL(WebRtcResponseModel, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(type, ruvia::string), RUVIA_OPTIONAL_FIELD(sdp, ruvia::string), RUVIA_OPTIONAL_FIELD(msg, ruvia::string));
 
 struct MediaServerPorts {
     std::uint16_t http{ 0 };

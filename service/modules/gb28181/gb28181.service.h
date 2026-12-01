@@ -226,7 +226,7 @@ class MediaProxyService final {
     }
 
     static ruvia::task<void> forward(ruvia::context& context) {
-        const auto request = context.req();
+        const auto request = context.request();
         const auto path = request.path();
         if (!path.starts_with("/media")) {
             service::common::fail(10001, "媒体代理路径无效", 400);
@@ -241,7 +241,7 @@ class MediaProxyService final {
         if (!query.empty()) {
             target += '?' + query;
         }
-        auto upstreamRequest = context.client("gb-media").request(request.method(), target);
+        auto upstreamRequest = context.http_client("gb-media").request(request.method(), target);
         upstreamRequest.redirects(0);
         for (const auto name : { "Content-Type", "Accept", "Range" }) {
             if (const auto value = request.header(name)) {
@@ -277,7 +277,7 @@ class MediaProxyService final {
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
             }
-            co_await upstream.stream().pipe_to(writer);
+            co_await upstream.body().pipe_to(writer);
         }
         if (!writer.aborted()) {
             co_await writer.finish();

@@ -156,17 +156,17 @@ class CollectorWorkers final {
             std::vector<ruvia::root_task<std::unique_ptr<Owner>>> initializing;
             initializing.reserve(count);
             for (std::size_t index = 0; index < count; ++index) {
-                initializing.push_back(pool_->loop(index).start(create(
+                initializing.push_back(pool_->loop(index).submit(create(
                     pool_->loop(index),
                     redis,
                     gb28181,
                     service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } }
-                )));
+                )).take_value());
             }
             std::exception_ptr failure;
             for (std::size_t index = 0; index < count; ++index) {
                 try {
-                    owners_[index] = std::move(initializing[index]).get();
+                    owners_[index] = std::move(initializing[index]).take_value();
                 } catch (...) {
                     if (!failure) {
                         failure = std::current_exception();
@@ -189,12 +189,12 @@ class CollectorWorkers final {
         std::vector<ruvia::root_task<void>> stopping;
         for (std::size_t index = 0; index < owners_.size(); ++index) {
             if (owners_[index]) {
-                stopping.push_back(pool_->loop(index).start(shutdown(std::move(owners_[index]))));
+                stopping.push_back(pool_->loop(index).submit(shutdown(std::move(owners_[index]))).take_value());
             }
         }
         for (auto& task : stopping) {
             try {
-                std::move(task).get();
+                std::move(task).take_value();
             } catch (...) {
                 service::collector::logShutdownFailure("worker");
             }
@@ -475,7 +475,7 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
 
 auto makeApplicationStart(ruvia::application& app, ApplicationComponents& components, std::size_t collectors) {
     return [&app, &components, collectors] {
-        const auto workers = app.workers();
+        const auto workers = app.worker_refs();
         if (workers.empty() || workers.size() != components.workers.size()) {
             throw std::runtime_error("service worker ownership does not match configuration");
         }
@@ -639,7 +639,7 @@ void configureServer(
         .redis(ruvia::redis_registration_config{
             .config_ = std::move(components.serviceRedis),
         })
-        .client({ .alias_ = "link-public-ip", .base_url_ = "http://ip.sb", .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" })
+        .http_client({ .alias_ = "link-public-ip", .base_url_ = "http://ip.sb", .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" })
         .on_start(std::move(applicationStart))
         .on_stop([applicationLifecycle, observability] {
             // Keep runtime diagnostics alive until every component has stopped.
@@ -690,7 +690,7 @@ int main(int argc, char* argv[]) {
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
             const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
-            app.client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
+            app.http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,

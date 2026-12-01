@@ -237,10 +237,10 @@ ruvia::task<void> expireOnWorker(ruvia::event_loop loop, std::uint16_t port) {
 void expireFromTwoWorkers(std::uint16_t port) {
     ruvia::event_loop_pool workers({ .loop_count_ = 2 });
     workers.start();
-    auto first = workers.loop(0).start(expireOnWorker(workers.loop(0), port));
-    auto second = workers.loop(1).start(expireOnWorker(workers.loop(1), port));
-    std::move(first).get();
-    std::move(second).get();
+    auto first = workers.loop(0).submit(expireOnWorker(workers.loop(0), port)).take_value();
+    auto second = workers.loop(1).submit(expireOnWorker(workers.loop(1), port)).take_value();
+    std::move(first).take_value();
+    std::move(second).take_value();
     workers.request_stop();
     workers.join();
 }
@@ -692,7 +692,7 @@ int main() {
         test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
-        pool.loop(0).start(verifyRoutes(pool.loop(0), redis.port())).get();
+        pool.loop(0).submit(verifyRoutes(pool.loop(0), redis.port())).take_value().take_value();
         pool.request_stop();
         pool.join();
         std::cout << "collector connection lease Redis integration passed\n";

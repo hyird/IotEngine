@@ -173,7 +173,7 @@ ruvia::task<void> verifyHttpRequest(ruvia::event_loop loop, std::uint16_t port) 
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = std::chrono::seconds(5) });
     {
-        const auto http = client.client();
+        const auto http = client.ref();
         auto response = co_await http.get("/operation-memory").send();
         const auto body = co_await response.collect_body();
         check(response.status() == ruvia::http_status::ok && body.text() == R"({"value":"operation storage released"})", "serialized result did not survive operation storage release");
@@ -221,7 +221,7 @@ void requestStorageSurvives() {
         started.get();
         ruvia::event_loop_pool clients({ .loop_count_ = 1 });
         clients.start();
-        clients.loop(0).start(verifyHttpRequest(clients.loop(0), port)).get();
+        clients.loop(0).submit(verifyHttpRequest(clients.loop(0), port)).take_value().take_value();
         clients.request_stop();
         clients.join();
     } catch (...) {
@@ -244,7 +244,7 @@ int main() {
         test::PostgreSqlReplyServer database;
         test::RedisReplyServer redis("+PONG\r\n");
         pool.start();
-        pool.loop(0).start(coldOperationsUseClientStorage(pool.loop(0), database.port(), redis.port())).get();
+        pool.loop(0).submit(coldOperationsUseClientStorage(pool.loop(0), database.port(), redis.port())).take_value().take_value();
         pool.request_stop();
         pool.join();
         resultsRetainOwnedInputs();

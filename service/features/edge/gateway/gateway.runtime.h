@@ -348,7 +348,7 @@ class GatewayRuntime final {
     ) {
         const ruvia::stop_group probeStop{ live->scope->token(), stop->token() };
         const auto result = co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(8), probeStop.token());
-        if (result == ruvia::timer_sleep_result::elapsed && live->active &&
+        if (result == ruvia::sleep_status::elapsed && live->active &&
             live->commandProbeNonce == nonce) {
             live->active = false;
             live->socket->abort();

@@ -14,13 +14,13 @@ void require(bool value, const char* reason) {
 std::int64_t validate(std::string_view raw) {
     const auto body = ruvia::parse_json<service::protocol::ExpressionValidateBody>(raw).take_value();
     const auto result = service::protocol::ProtocolService::validateExpression(body);
-    return result.get<"requiredFunctionLevel">().value_;
+    return result.get<"requiredFunctionLevel">();
 }
 
 std::int64_t testedLevel(std::string_view raw) {
     const auto body = ruvia::parse_json<service::protocol::ExpressionTestBody>(raw).take_value();
     const auto result = service::protocol::ProtocolService::testExpression(body);
-    return result.get<"requiredFunctionLevel">().value_;
+    return result.get<"requiredFunctionLevel">();
 }
 
 std::string rejection(std::string_view raw) {

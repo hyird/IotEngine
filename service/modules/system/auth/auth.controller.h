@@ -48,12 +48,12 @@ class AuthController final {
         co_return ruvia::to_json(response);
     }
 
-    ruvia::task<ruvia::http_response> login(ruvia::context& c) {
-        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::instance().login(c, c.req().validated<LoginBody>())));
+    ruvia::task<ruvia::http_response> login(ruvia::context& c, const LoginBody& body) {
+        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::instance().login(c, body)));
     }
 
-    ruvia::task<ruvia::http_response> refresh(ruvia::context& c) {
-        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::instance().refresh(c, c.req().validated<RefreshBody>())));
+    ruvia::task<ruvia::http_response> refresh(ruvia::context& c, const RefreshBody& body) {
+        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::instance().refresh(c, body)));
     }
 
     ruvia::task<ruvia::http_response> logout(ruvia::context& c) {

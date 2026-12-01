@@ -7,10 +7,9 @@
 #include "service/modules/command/command.types.h"
 
 namespace service::command {
-inline ruvia::task<ruvia::http_response> submitDeviceCommand(ruvia::context& c) {
+inline ruvia::task<ruvia::http_response> submitDeviceCommand(ruvia::context& c, const CommandStatusQuery& params, const SubmitCommandBody& body) {
     service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-    const auto& id = c.req().validated<CommandStatusQuery>().get<"id">();
-    co_return c.json(service::common::ok<service::device::DeviceCommandCreateResponse>(co_await CommandService::instance().create(request, id.view(), c.req().validated<SubmitCommandBody>())));
+    co_return c.json(service::common::ok<service::device::DeviceCommandCreateResponse>(co_await CommandService::instance().create(request, params.get<"id">().view(), body)));
 }
 
 class CommandController final {
@@ -21,7 +20,7 @@ class CommandController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> create(ruvia::context& c) { return submitDeviceCommand(c); }
+    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CommandStatusQuery& params, const SubmitCommandBody& body) { return submitDeviceCommand(c, params, body); }
 };
 
 class ModbusCommandController final {
@@ -32,6 +31,6 @@ class ModbusCommandController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> create(ruvia::context& c) { return submitDeviceCommand(c); }
+    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CommandStatusQuery& params, const SubmitCommandBody& body) { return submitDeviceCommand(c, params, body); }
 };
 } // namespace service::command

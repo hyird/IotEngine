@@ -60,10 +60,10 @@ inline std::string mqttPropertyTopic(std::string_view topic, const ruvia::json_v
             if (value) {
                 if (const auto text = value->get<ruvia::string>()) {
                     scalar = std::string(text->view());
-                } else if (const auto number = value->get<ruvia::double_value>()) {
-                    scalar = number->value_;
-                } else if (const auto flag = value->get<ruvia::bool_value>()) {
-                    scalar = flag->value_;
+                } else if (const auto number = value->get<double>()) {
+                    scalar = *number;
+                } else if (const auto flag = value->get<bool>()) {
+                    scalar = *flag;
                 }
             }
             if (!scalar) {
@@ -117,7 +117,7 @@ inline bool mqttReportTopicsOverlap(std::string_view left, std::string_view righ
 }
 
 RUVIA_MODEL(MqttReportField, RUVIA_REQUIRED_FIELD(pointId, ruvia::string), RUVIA_REQUIRED_FIELD(field, ruvia::string));
-RUVIA_MODEL(MqttReport, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(topic, ruvia::string), RUVIA_REQUIRED_FIELD(reportTemplate, ruvia::string), RUVIA_REQUIRED_FIELD(pointFields, ruvia::array<MqttReportField>), RUVIA_OPTIONAL_FIELD(qos, ruvia::int64), RUVIA_OPTIONAL_FIELD(recordsPath, ruvia::string), RUVIA_OPTIONAL_FIELD(deviceCodeField, ruvia::string), RUVIA_OPTIONAL_FIELD(identitySource, ruvia::string), RUVIA_OPTIONAL_FIELD(topicDeviceSegment, ruvia::int64), RUVIA_OPTIONAL_FIELD(timeField, ruvia::string), RUVIA_OPTIONAL_FIELD(timeSource, ruvia::string), RUVIA_OPTIONAL_FIELD(timeFormat, ruvia::string));
+RUVIA_MODEL(MqttReport, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(topic, ruvia::string), RUVIA_REQUIRED_FIELD(reportTemplate, ruvia::string), RUVIA_REQUIRED_FIELD(pointFields, ruvia::array<MqttReportField>), RUVIA_OPTIONAL_FIELD(qos, std::int64_t), RUVIA_OPTIONAL_FIELD(recordsPath, ruvia::string), RUVIA_OPTIONAL_FIELD(deviceCodeField, ruvia::string), RUVIA_OPTIONAL_FIELD(identitySource, ruvia::string), RUVIA_OPTIONAL_FIELD(topicDeviceSegment, std::int64_t), RUVIA_OPTIONAL_FIELD(timeField, ruvia::string), RUVIA_OPTIONAL_FIELD(timeSource, ruvia::string), RUVIA_OPTIONAL_FIELD(timeFormat, ruvia::string));
 
 // 将每条上报配置投影到同一解码契约。旧单消息配置同样只经过这一入口。
 inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value& config) {
@@ -171,7 +171,7 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
             throw std::invalid_argument("每条上报消息至少绑定一个属性");
         }
         auto projected = baseProjected;
-        const auto parsedReport = ruvia::to_json_value(report);
+        const auto parsedReport = ruvia::json_value(report);
         (void)parsedReport.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
             if (name != "id" && name != "name" && name != "pointFields") {
                 projected[std::string(name)] = value.view();
@@ -331,8 +331,8 @@ MqttReportLayout mqttReportLayout(const Config& config) {
     layout.identitySource = option(config.template get<"identitySource">(), layout.deviceCodeField.empty() ? "bound" : "payload");
     layout.timeField = mqttReportTimeField(config);
     layout.timeFormat = option(config.template get<"timeFormat">(), "unix_ms");
-    layout.topicDeviceSegment = static_cast<std::size_t>(config.template get<"topicDeviceSegment">().value_or(ruvia::int64{ 1 }).value_);
-    layout.recordLength = static_cast<std::size_t>(config.template get<"recordLength">().value_or(ruvia::int64{ 0 }).value_);
+    layout.topicDeviceSegment = static_cast<std::size_t>(config.template get<"topicDeviceSegment">().value_or(std::int64_t{ 1 }));
+    layout.recordLength = static_cast<std::size_t>(config.template get<"recordLength">().value_or(std::int64_t{ 0 }));
     appendMqttReportPoints(layout.points, config.template get<"points">());
     return layout;
 }

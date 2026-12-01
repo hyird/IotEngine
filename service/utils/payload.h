@@ -213,7 +213,7 @@ class PayloadRecord {
             if (!parsed.has_value()) {
                 throw std::invalid_argument("JSON 无效");
             }
-            json_.emplace(std::move(parsed).take_value().into_owned());
+            json_.emplace(std::move(parsed).take_value().take_owned());
         }
         if (format == "text") {
             columns_ = splitPayload(input, delimiter);
@@ -230,10 +230,10 @@ class PayloadRecord {
                 return PayloadScalar{ std::string(value->get<ruvia::string>()->view()) };
             }
             if (value->is_boolean()) {
-                return PayloadScalar{ value->get<ruvia::bool_value>()->value_ };
+                return PayloadScalar{ *value->get<bool>() };
             }
             if (value->is_number()) {
-                return PayloadScalar{ value->get<ruvia::double_value>()->value_ };
+                return PayloadScalar{ *value->get<double>() };
             }
             return std::nullopt;
         }

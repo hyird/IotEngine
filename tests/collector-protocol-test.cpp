@@ -64,13 +64,13 @@ template <typename Result>
 Result runTask(ruvia::task<Result> task) {
     ruvia::event_loop_pool pool({ .loop_count_ = 1 });
     pool.start();
-    auto completion = pool.loop(0).start(std::move(task));
+    auto completion = pool.loop(0).submit(std::move(task)).take_value();
     if constexpr (std::is_void_v<Result>) {
-        std::move(completion).get();
+        std::move(completion).take_value();
         pool.request_stop();
         pool.join();
     } else {
-        auto result = std::move(completion).get();
+        auto result = std::move(completion).take_value();
         pool.request_stop();
         pool.join();
         return result;
@@ -222,9 +222,9 @@ void runRedisTest(Test test) {
     test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
     ruvia::event_loop_pool pool({ .loop_count_ = 1 });
     pool.start();
-    auto completion = pool.loop(0).start(runRedisTask(pool.loop(0), redis.port(), std::move(test)));
+    auto completion = pool.loop(0).submit(runRedisTask(pool.loop(0), redis.port(), std::move(test))).take_value();
     try {
-        std::move(completion).get();
+        std::move(completion).take_value();
     } catch (...) {
         pool.request_stop();
         pool.join();

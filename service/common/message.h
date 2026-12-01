@@ -136,9 +136,9 @@ inline std::string ioStateKey(std::string_view nodeId) {
     return std::string(kIoStatePrefix) + std::string(nodeId);
 }
 
-RUVIA_MODEL(IoChannelState, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD(available, ruvia::bool_value), RUVIA_REQUIRED_FIELD(controllable, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(value, ruvia::string));
+RUVIA_MODEL(IoChannelState, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD(available, bool), RUVIA_REQUIRED_FIELD(controllable, bool), RUVIA_OPTIONAL_FIELD(value, ruvia::string));
 RUVIA_MODEL(IoSnapshot, RUVIA_REQUIRED_FIELD(channels, ruvia::array<IoChannelState>));
-RUVIA_MODEL(IoTaskRequest, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_REQUIRED_FIELD(value, ruvia::bool_value), RUVIA_REQUIRED_FIELD(startBeforeMs, ruvia::int64), RUVIA_REQUIRED_FIELD(session, ruvia::string));
+RUVIA_MODEL(IoTaskRequest, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_REQUIRED_FIELD(value, bool), RUVIA_REQUIRED_FIELD(startBeforeMs, std::int64_t), RUVIA_REQUIRED_FIELD(session, ruvia::string));
 inline constexpr std::uint32_t kProtocolVersion = 6;
 
 inline constexpr std::string_view kDefaultPlatformId{
@@ -1565,87 +1565,87 @@ inline constexpr std::string_view kStateMediaCapabilitiesField{ "media_capabilit
 
 // The GB28181 module sends ControlRequest; the feature forwards it unchanged to the
 // owning Collector. Replies carry code, message and an operation-specific data model.
-RUVIA_MODEL(ControlRequest, RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(speed, ruvia::int64), RUVIA_OPTIONAL_FIELD(pan, ruvia::double_value), RUVIA_OPTIONAL_FIELD(tilt, ruvia::double_value), RUVIA_OPTIONAL_FIELD(zoom, ruvia::double_value));
+RUVIA_MODEL(ControlRequest, RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(speed, std::int64_t), RUVIA_OPTIONAL_FIELD(pan, double), RUVIA_OPTIONAL_FIELD(tilt, double), RUVIA_OPTIONAL_FIELD(zoom, double));
 
-RUVIA_MODEL(MediaPorts, RUVIA_OPTIONAL_FIELD(http, ruvia::int64), RUVIA_OPTIONAL_FIELD(https, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtsp, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtsps, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtmp, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtmps, ruvia::int64), RUVIA_OPTIONAL_FIELD(rtc, ruvia::int64), RUVIA_OPTIONAL_FIELD(srt, ruvia::int64));
+RUVIA_MODEL(MediaPorts, RUVIA_OPTIONAL_FIELD(http, std::int64_t), RUVIA_OPTIONAL_FIELD(https, std::int64_t), RUVIA_OPTIONAL_FIELD(rtsp, std::int64_t), RUVIA_OPTIONAL_FIELD(rtsps, std::int64_t), RUVIA_OPTIONAL_FIELD(rtmp, std::int64_t), RUVIA_OPTIONAL_FIELD(rtmps, std::int64_t), RUVIA_OPTIONAL_FIELD(rtc, std::int64_t), RUVIA_OPTIONAL_FIELD(srt, std::int64_t));
 
-RUVIA_MODEL(MediaCapabilities, RUVIA_OPTIONAL_FIELD(faac, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(ffmpeg, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(hls, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(mp4, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("rtp_proxy", rtpProxy, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(srt, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(sctp, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("web_rtc", webRtc, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(x264, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("video_stack", videoStack, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(tls, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(recording, ruvia::bool_value));
+RUVIA_MODEL(MediaCapabilities, RUVIA_OPTIONAL_FIELD(faac, bool), RUVIA_OPTIONAL_FIELD(ffmpeg, bool), RUVIA_OPTIONAL_FIELD(hls, bool), RUVIA_OPTIONAL_FIELD(mp4, bool), RUVIA_OPTIONAL_FIELD_NAME("rtp_proxy", rtpProxy, bool), RUVIA_OPTIONAL_FIELD(srt, bool), RUVIA_OPTIONAL_FIELD(sctp, bool), RUVIA_OPTIONAL_FIELD_NAME("web_rtc", webRtc, bool), RUVIA_OPTIONAL_FIELD(x264, bool), RUVIA_OPTIONAL_FIELD_NAME("video_stack", videoStack, bool), RUVIA_OPTIONAL_FIELD(tls, bool), RUVIA_OPTIONAL_FIELD(recording, bool));
 
-RUVIA_MODEL(Health, RUVIA_OPTIONAL_FIELD(status, ruvia::string), RUVIA_OPTIONAL_FIELD(service, ruvia::string), RUVIA_OPTIONAL_FIELD(enabled, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(started, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(error, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("media_ports", mediaPorts, MediaPorts), RUVIA_OPTIONAL_FIELD_NAME("media_capabilities", mediaCapabilities, MediaCapabilities));
+RUVIA_MODEL(Health, RUVIA_OPTIONAL_FIELD(status, ruvia::string), RUVIA_OPTIONAL_FIELD(service, ruvia::string), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(started, bool), RUVIA_OPTIONAL_FIELD(error, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("media_ports", mediaPorts, MediaPorts), RUVIA_OPTIONAL_FIELD_NAME("media_capabilities", mediaCapabilities, MediaCapabilities));
 
-RUVIA_MODEL(Channel, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("reported_name", reportedName, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("custom_name", customName, ruvia::string), RUVIA_OPTIONAL_FIELD(manufacturer, ruvia::string), RUVIA_OPTIONAL_FIELD(online, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("ptz_type", ptzType, ruvia::int64), RUVIA_OPTIONAL_FIELD_NAME("ptz_capable", ptzCapable, ruvia::bool_value));
+RUVIA_MODEL(Channel, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("reported_name", reportedName, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("custom_name", customName, ruvia::string), RUVIA_OPTIONAL_FIELD(manufacturer, ruvia::string), RUVIA_OPTIONAL_FIELD(online, bool), RUVIA_OPTIONAL_FIELD_NAME("ptz_type", ptzType, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("ptz_capable", ptzCapable, bool));
 
-RUVIA_MODEL(Device, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("reported_name", reportedName, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("custom_name", customName, ruvia::string), RUVIA_OPTIONAL_FIELD(manufacturer, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("remote_address", remoteAddress, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("remote_ip", remoteIp, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("remote_port", remotePort, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("registration_source", registrationSource, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_seen_at", lastSeenAt, ruvia::string), RUVIA_OPTIONAL_FIELD(online, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(channels, ruvia::boxed_array<Channel>));
+RUVIA_MODEL(Device, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("reported_name", reportedName, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("custom_name", customName, ruvia::string), RUVIA_OPTIONAL_FIELD(manufacturer, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("remote_address", remoteAddress, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("remote_ip", remoteIp, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("remote_port", remotePort, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("registration_source", registrationSource, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_seen_at", lastSeenAt, ruvia::string), RUVIA_OPTIONAL_FIELD(online, bool), RUVIA_OPTIONAL_FIELD(channels, ruvia::boxed_array<Channel>));
 
 RUVIA_MODEL(DeviceList, RUVIA_OPTIONAL_FIELD(items, ruvia::boxed_array<Device>));
 
 RUVIA_MODEL(PlayUrls, RUVIA_OPTIONAL_FIELD_NAME("http_flv", httpFlv, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("ws_flv", wsFlv, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("http_ts", httpTs, ruvia::string), RUVIA_OPTIONAL_FIELD(hls, ruvia::string), RUVIA_OPTIONAL_FIELD(webrtc, ruvia::string), RUVIA_OPTIONAL_FIELD(rtsp, ruvia::string), RUVIA_OPTIONAL_FIELD(rtmp, ruvia::string));
 
-RUVIA_MODEL(PreviewStart, RUVIA_OPTIONAL_FIELD(sent, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string), RUVIA_OPTIONAL_FIELD(ssrc, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("rtp_port", rtpPort, ruvia::int64), RUVIA_OPTIONAL_FIELD_NAME("lease_timeout_seconds", leaseTimeoutSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD_NAME("play_urls", playUrls, PlayUrls));
+RUVIA_MODEL(PreviewStart, RUVIA_OPTIONAL_FIELD(sent, bool), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string), RUVIA_OPTIONAL_FIELD(ssrc, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("rtp_port", rtpPort, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("lease_timeout_seconds", leaseTimeoutSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("play_urls", playUrls, PlayUrls));
 
-RUVIA_MODEL(PreviewStop, RUVIA_OPTIONAL_FIELD(stopped, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("bye_sent", byeSent, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("rtp_server_closed", rtpServerClosed, ruvia::bool_value));
+RUVIA_MODEL(PreviewStop, RUVIA_OPTIONAL_FIELD(stopped, bool), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("bye_sent", byeSent, bool), RUVIA_OPTIONAL_FIELD_NAME("rtp_server_closed", rtpServerClosed, bool));
 
-RUVIA_MODEL(Action, RUVIA_OPTIONAL_FIELD(sent, ruvia::bool_value), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD(recording, ruvia::bool_value));
+RUVIA_MODEL(Action, RUVIA_OPTIONAL_FIELD(sent, bool), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::string), RUVIA_OPTIONAL_FIELD(recording, bool));
 
-RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
+RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
 
-RUVIA_MODEL(HealthResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, Health));
+RUVIA_MODEL(HealthResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, Health));
 
-RUVIA_MODEL(DeviceListResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, DeviceList));
+RUVIA_MODEL(DeviceListResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, DeviceList));
 
-RUVIA_MODEL(PreviewStartResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, PreviewStart));
+RUVIA_MODEL(PreviewStartResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, PreviewStart));
 
-RUVIA_MODEL(PreviewStopResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, PreviewStop));
+RUVIA_MODEL(PreviewStopResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, PreviewStop));
 
-RUVIA_MODEL(ActionResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, Action));
+RUVIA_MODEL(ActionResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, Action));
 
 } // namespace service::message::gb28181
 
 namespace service::message::access {
 
 // access.audit: open-access request audit forwarded by the module to the feature.
-RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string), RUVIA_OPTIONAL_FIELD(method, ruvia::string), RUVIA_OPTIONAL_FIELD(target, ruvia::string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::string), RUVIA_OPTIONAL_FIELD(httpStatus, ruvia::int64), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));
+RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string), RUVIA_OPTIONAL_FIELD(method, ruvia::string), RUVIA_OPTIONAL_FIELD(target, ruvia::string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));
 
 } // namespace service::message::access
 
 namespace service::message::serial_debug {
 
 // edge-serial: browser serial debug operations relayed by the edge node module.
-RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD(path, ruvia::string), RUVIA_OPTIONAL_FIELD(after, ruvia::int64), RUVIA_OPTIONAL_FIELD(command, ruvia::json_value));
+RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD(path, ruvia::string), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(command, ruvia::json_value));
 
 // The browser command carried in Request.command.
-RUVIA_MODEL(Command, RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(requestId, ruvia::int64), RUVIA_OPTIONAL_FIELD(baudRate, ruvia::int64), RUVIA_OPTIONAL_FIELD(dataBits, ruvia::int64), RUVIA_OPTIONAL_FIELD(stopBits, ruvia::int64), RUVIA_OPTIONAL_FIELD(parity, ruvia::string), RUVIA_OPTIONAL_FIELD(rs485, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(hex, ruvia::string));
+RUVIA_MODEL(Command, RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(requestId, std::int64_t), RUVIA_OPTIONAL_FIELD(baudRate, std::int64_t), RUVIA_OPTIONAL_FIELD(dataBits, std::int64_t), RUVIA_OPTIONAL_FIELD(stopBits, std::int64_t), RUVIA_OPTIONAL_FIELD(parity, ruvia::string), RUVIA_OPTIONAL_FIELD(rs485, bool), RUVIA_OPTIONAL_FIELD(hex, ruvia::string));
 
 RUVIA_MODEL(OpenReply, RUVIA_REQUIRED_FIELD(id, ruvia::string));
 
-RUVIA_MODEL(Settings, RUVIA_REQUIRED_FIELD(path, ruvia::string), RUVIA_REQUIRED_FIELD(baudRate, ruvia::int64), RUVIA_REQUIRED_FIELD(dataBits, ruvia::int64), RUVIA_REQUIRED_FIELD(stopBits, ruvia::int64), RUVIA_REQUIRED_FIELD(parity, ruvia::string), RUVIA_REQUIRED_FIELD(rs485, ruvia::bool_value));
+RUVIA_MODEL(Settings, RUVIA_REQUIRED_FIELD(path, ruvia::string), RUVIA_REQUIRED_FIELD(baudRate, std::int64_t), RUVIA_REQUIRED_FIELD(dataBits, std::int64_t), RUVIA_REQUIRED_FIELD(stopBits, std::int64_t), RUVIA_REQUIRED_FIELD(parity, ruvia::string), RUVIA_REQUIRED_FIELD(rs485, bool));
 
 // One event stored in outputKey() and returned to the browser.
-RUVIA_MODEL(Event, RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD(requestId, ruvia::int64), RUVIA_REQUIRED_FIELD(manual, ruvia::bool_value), RUVIA_REQUIRED_FIELD(direction, ruvia::string), RUVIA_REQUIRED_FIELD(hex, ruvia::string), RUVIA_REQUIRED_FIELD(timestamp, ruvia::int64), RUVIA_REQUIRED_FIELD(sequence, ruvia::int64), RUVIA_REQUIRED_FIELD(droppedBytes, ruvia::int64), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(settings, Settings));
+RUVIA_MODEL(Event, RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD(requestId, std::int64_t), RUVIA_REQUIRED_FIELD(manual, bool), RUVIA_REQUIRED_FIELD(direction, ruvia::string), RUVIA_REQUIRED_FIELD(hex, ruvia::string), RUVIA_REQUIRED_FIELD(timestamp, std::int64_t), RUVIA_REQUIRED_FIELD(sequence, std::int64_t), RUVIA_REQUIRED_FIELD(droppedBytes, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(settings, Settings));
 
-RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::boxed_array<Event>), RUVIA_REQUIRED_FIELD(cursor, ruvia::int64));
+RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::boxed_array<Event>), RUVIA_REQUIRED_FIELD(cursor, std::int64_t));
 
 } // namespace service::message::serial_debug
 
 namespace service::message::terminal {
 
 // edge-terminal: browser terminal operations relayed by the edge node module.
-RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_OPTIONAL_FIELD(columns, ruvia::int64), RUVIA_OPTIONAL_FIELD(rows, ruvia::int64), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, ruvia::int64), RUVIA_OPTIONAL_FIELD(after, ruvia::int64), RUVIA_OPTIONAL_FIELD(ready, ruvia::bool_value), RUVIA_OPTIONAL_FIELD(closed, ruvia::bool_value));
+RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_OPTIONAL_FIELD(columns, std::int64_t), RUVIA_OPTIONAL_FIELD(rows, std::int64_t), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, std::int64_t), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(ready, bool), RUVIA_OPTIONAL_FIELD(closed, bool));
 
 RUVIA_MODEL(OpenReply, RUVIA_REQUIRED_FIELD(id, ruvia::string));
 
-RUVIA_MODEL(Event, RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(reason, ruvia::string), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, ruvia::int64));
+RUVIA_MODEL(Event, RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(reason, ruvia::string), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, std::int64_t));
 
-RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::boxed_array<Event>), RUVIA_REQUIRED_FIELD(more, ruvia::bool_value));
+RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::boxed_array<Event>), RUVIA_REQUIRED_FIELD(more, bool));
 
-RUVIA_MODEL(InputStatusReply, RUVIA_REQUIRED_FIELD(acknowledged, ruvia::bool_value));
+RUVIA_MODEL(InputStatusReply, RUVIA_REQUIRED_FIELD(acknowledged, bool));
 
 } // namespace service::message::terminal
 
 namespace service::message::vpn {
 
 // vpn.reconcile reply.
-RUVIA_MODEL(RuntimeStatus, RUVIA_REQUIRED_FIELD(platformSupported, ruvia::bool_value), RUVIA_REQUIRED_FIELD(configured, ruvia::bool_value), RUVIA_REQUIRED_FIELD(code, ruvia::string), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(runtimePeerCount, ruvia::int64));
+RUVIA_MODEL(RuntimeStatus, RUVIA_REQUIRED_FIELD(platformSupported, bool), RUVIA_REQUIRED_FIELD(configured, bool), RUVIA_REQUIRED_FIELD(code, ruvia::string), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(runtimePeerCount, std::int64_t));
 
 inline constexpr std::string_view kRpcComponent{ "vpn" };
 inline constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
@@ -1684,6 +1684,6 @@ RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_R
 // already been transitioned by the Edge projector (a retried projection resends
 // the event for the persisted terminal state); the VPN feature projects the
 // result onto vpn_route when configVersion still equals vpn_peer.config_revision.
-RUVIA_MODEL(EdgeConfigResult, RUVIA_REQUIRED_FIELD(peerId, ruvia::string), RUVIA_REQUIRED_FIELD(configVersion, ruvia::int64), RUVIA_REQUIRED_FIELD(enabled, ruvia::bool_value), RUVIA_REQUIRED_FIELD(applied, ruvia::bool_value), RUVIA_REQUIRED_FIELD(errorMessage, ruvia::string));
+RUVIA_MODEL(EdgeConfigResult, RUVIA_REQUIRED_FIELD(peerId, ruvia::string), RUVIA_REQUIRED_FIELD(configVersion, std::int64_t), RUVIA_REQUIRED_FIELD(enabled, bool), RUVIA_REQUIRED_FIELD(applied, bool), RUVIA_REQUIRED_FIELD(errorMessage, ruvia::string));
 
 } // namespace service::message::vpn

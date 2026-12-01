@@ -261,7 +261,7 @@ inline void decodeModelElements(DeviceModel& model) {
             element.unit = configText(point.get<"unit">());
             element.dataType = point.get<"dataType">().view();
             element.mqttField = point.get<"field">().view();
-            element.writable = point.get<"writable">().value_or(ruvia::bool_value{ false }).value_;
+            element.writable = point.get<"writable">().value_or(false);
             element.size = 65535;
             model.points.push_back({ element.id, element.name, element.unit });
             device.elements.push_back(std::move(element));

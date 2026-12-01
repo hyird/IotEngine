@@ -32,32 +32,28 @@ class LinkController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> setDebug(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> setDebug(ruvia::context& c, const LinkIdParams& params, const LinkDebugBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await LinkService::instance().setDebug(request, id(c), c.req().validated<LinkDebugBody>().get<"enabled">());
+        co_await LinkService::instance().setDebug(request, params.get<"id">().view(), body.get<"enabled">());
         co_return c.json(service::common::operation("调试设置已保存"));
-    }
-
-    static std::string_view id(ruvia::context& c) {
-        return c.req().validated<LinkIdParams>().get<"id">().view();
     }
 
     static std::optional<std::string> text(const std::optional<ruvia::string>& value) {
         return value ? std::optional<std::string>(std::string(value->view())) : std::nullopt;
     }
 
-    ruvia::task<ruvia::http_response> list(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> list(ruvia::context& c, const LinkListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<LinkPageResponse>(co_await queryPage(c, request)));
+        co_return c.json(service::common::ok<LinkPageResponse>(co_await queryPage(query, request)));
     }
 
-    ruvia::task<void> linkEvents(ruvia::context& c) {
+    ruvia::task<void> linkEvents(ruvia::context& c, const LinkListQuery& query, const LinkEventsQuery& eventsQuery) {
         namespace topic = service::message::live::topic;
         service::middleware::RequestContext access(c, service::middleware::requireAuth(c).userId);
         auto visible = std::make_shared<service::middleware::LiveCollection>(true);
-        auto linksSnapshot = [&c, visible](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+        auto linksSnapshot = [&query, visible](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
             co_await service::middleware::requirePermission(request, "iot:link:query");
-            auto page = co_await queryPage(c, request);
+            auto page = co_await queryPage(query, request);
             if (const auto& list = page.get<"list">()) {
                 visible->assign(rows(*list));
             } else {
@@ -66,7 +62,7 @@ class LinkController final {
             co_return service::middleware::modelJson(service::common::ok<LinkPageResponse>(std::move(page)));
         };
         // 边缘链路仅在有设备使用时列出，设备增删改换链路会改变其可见性。
-        auto linksUpdate = [&c, visible, linksSnapshot](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+        auto linksUpdate = [&query, visible, linksSnapshot](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
             co_await service::middleware::requirePermission(request, "iot:link:query");
             service::message::live::ChangeSet::Ids requested;
             std::vector<std::string> devices;
@@ -83,7 +79,6 @@ class LinkController final {
             for (auto& id : co_await LinkService::instance().linksOfDevices(request, devices)) {
                 requested.insert(std::move(id));
             }
-            const auto& query = c.req().validated<LinkListQuery>();
             const auto links = co_await LinkService::instance().listByIds(request, std::vector<std::string>(requested.begin(), requested.end()), text(query.get<"keyword">()), text(query.get<"mode">()), text(query.get<"protocol">()), text(query.get<"status">()));
             auto answer = visible->answer(requested, rows(links));
             if (answer.outcome == service::middleware::LiveCollection::Outcome::Snapshot) {
@@ -98,7 +93,7 @@ class LinkController final {
         channels.push_back({ "links", { std::string(topic::kLink), std::string(topic::kDevice) }, linksSnapshot, linksUpdate });
         std::string debugId;
         bool debugAuthorized = false;
-        if (const auto& value = c.req().validated<LinkEventsQuery>().get<"debugLinkId">()) {
+        if (const auto& value = eventsQuery.get<"debugLinkId">()) {
             debugId = std::string(value->view());
             auto snapshot = [&debugAuthorized, linkId = debugId](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                 debugAuthorized = false;
@@ -142,9 +137,8 @@ class LinkController final {
         return result;
     }
 
-    static ruvia::task<LinkPageDataDto> queryPage(ruvia::context& c, service::middleware::RequestContext& request) {
-        const auto& query = c.req().validated<LinkListQuery>();
-        co_return co_await LinkService::instance().list(request, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), text(query.get<"keyword">()), text(query.get<"mode">()), text(query.get<"protocol">()), text(query.get<"status">()));
+    static ruvia::task<LinkPageDataDto> queryPage(const LinkListQuery& query, service::middleware::RequestContext& request) {
+        co_return co_await LinkService::instance().list(request, query.get<"page">(), query.get<"pageSize">(), text(query.get<"keyword">()), text(query.get<"mode">()), text(query.get<"protocol">()), text(query.get<"status">()));
     }
 
     ruvia::task<ruvia::http_response> enums(ruvia::context& c) {
@@ -159,21 +153,21 @@ class LinkController final {
         co_return c.json(service::common::ok<PublicIpResponse>(std::move(result)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> create(ruvia::context& c, const SaveLinkBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await LinkService::instance().create(request, c.req().validated<SaveLinkBody>());
+        co_await LinkService::instance().create(request, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> update(ruvia::context& c, const LinkIdParams& params, const SaveLinkBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await LinkService::instance().update(request, id(c), c.req().validated<SaveLinkBody>());
+        co_await LinkService::instance().update(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const LinkIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await LinkService::instance().remove(request, id(c));
+        co_await LinkService::instance().remove(request, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));
     }
 };

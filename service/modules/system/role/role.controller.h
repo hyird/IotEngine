@@ -24,37 +24,32 @@ class RoleController final {
     RUVIA_ROUTES_END
 
   private:
-    static std::string_view id(ruvia::context& c) {
-        return c.req().validated<RoleIdParams>().get<"id">().view();
-    }
-
-    ruvia::task<ruvia::http_response> list(ruvia::context& c) {
-        const auto& query = c.req().validated<RoleListQuery>();
+    ruvia::task<ruvia::http_response> list(ruvia::context& c, const RoleListQuery& query) {
         const auto keyword = query.get<"keyword">()
             ? std::optional<std::string_view>(query.get<"keyword">()->view())
             : std::nullopt;
         const auto status = query.get<"status">()
             ? std::optional<std::string_view>(query.get<"status">()->view())
             : std::nullopt;
-        co_return c.json(service::common::ok<RolePageResponse>(co_await RoleService::instance().list(c, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), keyword, status)));
+        co_return c.json(service::common::ok<RolePageResponse>(co_await RoleService::instance().list(c, query.get<"page">(), query.get<"pageSize">(), keyword, status)));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c) {
         co_return c.json(service::common::ok<RoleOptionsResponse>(co_await RoleService::instance().options(c)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c) {
-        co_await RoleService::instance().create(c, c.req().validated<CreateRoleBody>());
+    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateRoleBody& body) {
+        co_await RoleService::instance().create(c, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c) {
-        co_await RoleService::instance().update(c, id(c), c.req().validated<UpdateRoleBody>());
+    ruvia::task<ruvia::http_response> update(ruvia::context& c, const RoleIdParams& params, const UpdateRoleBody& body) {
+        co_await RoleService::instance().update(c, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
-        co_await RoleService::instance().remove(c, id(c));
+    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const RoleIdParams& params) {
+        co_await RoleService::instance().remove(c, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));
     }
 };

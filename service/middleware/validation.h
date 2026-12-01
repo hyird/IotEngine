@@ -20,8 +20,10 @@ struct RequestValidationErrorCodes final {
 
 inline std::int64_t requestErrorCode(const ruvia::context& context, const ruvia::http_error_info& error) {
     if (error.code() == "validation_failed") {
-        const auto* codes = context.try_request_state<RequestValidationErrorCodes>();
-        if (codes == nullptr) {
+        const RequestValidationErrorCodes* codes = nullptr;
+        try {
+            codes = &context.request_state<RequestValidationErrorCodes>();
+        } catch (const std::logic_error&) {
             return service::common::kValidationErrorCode;
         }
         const auto issues = error.validation_issues();

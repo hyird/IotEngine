@@ -455,14 +455,14 @@ inline std::string requiredText(const std::optional<ruvia::string>& value, std::
     return std::string(value->view());
 }
 
-inline std::int64_t requiredInteger(const std::optional<ruvia::int64>& value, std::string_view message) {
+inline std::int64_t requiredInteger(const std::optional<std::int64_t>& value, std::string_view message) {
     if (!value) {
         service::common::fail(10001, std::string(message), 400);
     }
     return static_cast<std::int64_t>(*value);
 }
 
-inline double requiredFinite(const std::optional<ruvia::double_value>& value, std::string_view name, double minimum, double maximum) {
+inline double requiredFinite(const std::optional<double>& value, std::string_view name, double minimum, double maximum) {
     if (!value || !std::isfinite(static_cast<double>(*value)) ||
         static_cast<double>(*value) < minimum ||
         static_cast<double>(*value) > maximum) {

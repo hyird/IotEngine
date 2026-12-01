@@ -67,30 +67,30 @@ struct StateRecord final {
     static Sample sample(const ruvia::json_value& value, std::int64_t timestamp) {
         Sample result;
         result.at = timestamp;
-        if (const auto at = value.get<ruvia::int64>("sample_time_ms").take_value()) {
-            result.at = at->value_;
+        if (const auto at = value.get<std::int64_t>("sample_time_ms").take_value()) {
+            result.at = *at;
         }
-        if (const auto number = value.get<ruvia::double_value>("value").take_value(); number && std::isfinite(number->value_)) {
-            result.value = number->value_;
-        } else if (const auto boolean = value.get<ruvia::bool_value>("value").take_value()) {
+        if (const auto number = value.get<double>("value").take_value(); number && std::isfinite(*number)) {
+            result.value = *number;
+        } else if (const auto boolean = value.get<bool>("value").take_value()) {
             result.value = static_cast<bool>(*boolean) ? 1 : 0;
         }
         // 保留整数的精确 JSON 表示；链式公式仍按既有 double 精度计算。
-        if (const auto signedValue = value.get<ruvia::int64>("value").take_value()) {
-            result.scalar = signedValue->value_;
-        } else if (const auto unsignedValue = value.get<ruvia::uint64>("value").take_value()) {
-            result.scalar = unsignedValue->value_;
-        } else if (const auto boolean = value.get<ruvia::bool_value>("value").take_value()) {
+        if (const auto signedValue = value.get<std::int64_t>("value").take_value()) {
+            result.scalar = *signedValue;
+        } else if (const auto unsignedValue = value.get<std::uint64_t>("value").take_value()) {
+            result.scalar = *unsignedValue;
+        } else if (const auto boolean = value.get<bool>("value").take_value()) {
             result.scalar = static_cast<bool>(*boolean);
         } else if (result.value) {
             result.scalar = *result.value;
         }
-        if (const auto type = value.get<ruvia::int64>("scalarType").take_value(); type && result.value) {
-            if (type->value_ == 2) {
-                if (const auto integer = value.get<ruvia::uint64>("value").take_value()) {
-                    result.scalar = integer->value_;
+        if (const auto type = value.get<std::int64_t>("scalarType").take_value(); type && result.value) {
+            if (*type == 2) {
+                if (const auto integer = value.get<std::uint64_t>("value").take_value()) {
+                    result.scalar = *integer;
                 }
-            } else if (type->value_ == 3) {
+            } else if (*type == 3) {
                 result.scalar = *result.value;
             }
         }
@@ -127,8 +127,8 @@ struct StateRecord final {
                 if (const auto unit = item.get<ruvia::string>("unit").take_value()) {
                     window.unit = unit->view();
                 }
-                if (const auto overflow = item.get<ruvia::int64>("overflowUntil").take_value()) {
-                    window.overflowUntil = overflow->value_;
+                if (const auto overflow = item.get<std::int64_t>("overflowUntil").take_value()) {
+                    window.overflowUntil = *overflow;
                 }
                 if (const auto samples = item.get<ruvia::json_value>("samples").take_value()) {
                     (void)samples->for_each_element([&](const ruvia::json_value& point) {

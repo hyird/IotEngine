@@ -154,7 +154,7 @@ ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Ori
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s });
     {
-        const auto http = client.client();
+        const auto http = client.ref();
         for (int scenario = 0; scenario != 8; ++scenario) {
             origin.scenario = scenario;
             const auto before = origin.requests.load();
@@ -183,7 +183,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }).on_start([&] {
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }).on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -201,7 +201,7 @@ int main() {
         started.get();
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
-        pool.loop(0).start(verifyPublicIp(pool.loop(0), port, origin)).get();
+        pool.loop(0).submit(verifyPublicIp(pool.loop(0), port, origin)).take_value().take_value();
         pool.request_stop();
         pool.join();
         require(!origin.failed.load(), "local HTTP origin failed");

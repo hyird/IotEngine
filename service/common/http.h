@@ -16,7 +16,7 @@
 
 namespace service::common {
 
-RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
+RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
 
 inline constexpr std::int64_t kValidationErrorCode{ 10001 };
 inline constexpr std::int64_t kBadRequestErrorCode{ 10002 };
@@ -27,7 +27,7 @@ inline constexpr std::int64_t kTokenExpiredErrorCode{ 11005 };
 inline constexpr std::int64_t kTokenInvalidErrorCode{ 11006 };
 inline constexpr std::int64_t kPermissionDeniedErrorCode{ 11007 };
 
-RUVIA_MODEL(ErrorResponse, RUVIA_OPTIONAL_FIELD(code, ruvia::int64), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
+RUVIA_MODEL(ErrorResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
 
 struct Page final {
     std::int64_t page{ 1 };
@@ -112,13 +112,13 @@ inline void requireUuid(std::int64_t code, std::string_view value, std::string_v
 }
 
 inline std::string clientIp(const ruvia::context& context) {
-    if (const auto value = context.req().header("X-Real-IP")) {
+    if (const auto value = context.request().header("X-Real-IP")) {
         const auto resolved = service::utils::trim(*value);
         if (!resolved.empty()) {
             return resolved;
         }
     }
-    return context.conn().remote().address().to_string();
+    return context.connection().remote().address().to_string();
 }
 
 } // namespace service::common

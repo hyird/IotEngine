@@ -81,7 +81,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
         connection_ = std::move(connection).take_value();
         const auto clientId = connection_.get<"clientId">().view();
-        keepAlive_ = connection_.get<"keepAliveSeconds">().value_or(ruvia::int64{ 60 }).value_;
+        keepAlive_ = connection_.get<"keepAliveSeconds">().value_or(std::int64_t{ 60 });
         if (clientId.empty() || !validText(clientId) || keepAlive_ < 1 || keepAlive_ > 65535) {
             throw std::invalid_argument("invalid MQTT client ID or keep alive");
         }
@@ -98,7 +98,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 throw std::invalid_argument("invalid MQTT report configuration");
             }
             const auto& config = parsed.value();
-            const auto qos = config.get<"qos">().value_or(ruvia::int64{ 1 }).value_;
+            const auto qos = config.get<"qos">().value_or(std::int64_t{ 1 });
             if (qos < 0 || qos > 2) {
                 throw std::invalid_argument("invalid MQTT QoS");
             }
@@ -123,14 +123,14 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 subscription.parameters.emplace("$param:" + std::string(name), value.view());
                 return true;
             });
-            subscription.recordLength = static_cast<std::size_t>(config.get<"recordLength">().value_or(ruvia::int64{ 0 }).value_);
+            subscription.recordLength = static_cast<std::size_t>(config.get<"recordLength">().value_or(std::int64_t{ 0 }));
             if (const auto& topic = config.get<"commandTopic">(); topic && !topic->view().empty()) {
                 subscription.commandTopic = deviceTopic(topic->view(), parameters);
             }
             std::map<std::string, bool, std::less<>> templatePoints;
             for (const auto& point : config.get<"points">()) {
                 const auto& unit = point.get<"unit">();
-                if (!templatePoints.emplace(std::string(point.get<"name">().view()), point.get<"writable">().value_or(ruvia::bool_value{ false }).value_).second) {
+                if (!templatePoints.emplace(std::string(point.get<"name">().view()), point.get<"writable">().value_or(false)).second) {
                     throw std::invalid_argument("MQTT 点位名称重复");
                 }
                 subscription.points.push_back({ std::string(point.get<"id">().view()), std::string(point.get<"name">().view()), std::string(point.get<"field">().view()), std::string(point.get<"dataType">().view()), unit ? std::string(unit->view()) : "" });
@@ -221,8 +221,8 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                         response = Response{};
                         response->topic = deviceTopic(configured->get<"topic">().view(), parameters);
                         response->codeField = configured->get<"codeField">().view();
-                        response->successCode = configured->get<"successCode">().value_;
-                        response->timeoutMs = configured->get<"timeoutMs">().value_or(ruvia::int64{ 10000 }).value_;
+                        response->successCode = configured->get<"successCode">();
+                        response->timeoutMs = configured->get<"timeoutMs">().value_or(std::int64_t{ 10000 });
                         for (const auto& field : configured->get<"matchFields">()) {
                             response->matchFields.emplace_back(field.view());
                         }
@@ -698,7 +698,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     };
 
     static Report reportFor(const Config& config, const DeviceDefinition* device, const ruvia::json_value& properties) {
-        const auto qos = config.get<"qos">().value_or(ruvia::int64{ 1 }).value_;
+        const auto qos = config.get<"qos">().value_or(std::int64_t{ 1 });
         if (!config.get<"topic">() || qos < 0 || qos > 2) {
             throw std::invalid_argument("invalid MQTT report Topic or QoS");
         }

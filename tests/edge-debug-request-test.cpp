@@ -12,7 +12,7 @@ void require(bool condition, const char* reason) {
     }
 }
 
-RUVIA_MODEL(EchoBody, RUVIA_REQUIRED_FIELD(value, ruvia::string, RUVIA_MIN(2, "short")));
+RUVIA_MODEL(EchoBody, RUVIA_REQUIRED_FIELD(value, ruvia::string, RUVIA_MIN_BYTES(2, "short")));
 
 class EventProbe final {
   public:
@@ -39,7 +39,7 @@ class EventProbe final {
     }
 
     ruvia::task<ruvia::http_response> probe(ruvia::context& c) {
-        const auto wire = co_await c.req().body_text();
+        const auto wire = co_await c.request().body_text();
         auto request = service::edge_node::debug::Request::parse(wire);
         service::edge_node::debug::SessionIdentity identity{
             service::utils::nextUuid(c.worker_state<service::common::UuidV7State>())
@@ -113,10 +113,10 @@ int main() {
                 return service::common::UuidV7State{};
             }
         );
-        const auto good = app.request(ruvia::test_request::post("/probe").json(wire));
+        const auto good = app.dispatch(ruvia::test_request::post("/probe").json(wire));
         require(good.status().value() == 200 && good.body() == "\"typed\"", "typed event invocation failed");
         const auto invalid = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"x\"}}";
-        require(app.request(ruvia::test_request::post("/probe").json(invalid)).status().value() == 400, "validator did not run");
+        require(app.dispatch(ruvia::test_request::post("/probe").json(invalid)).status().value() == 400, "validator did not run");
         std::cout << "Debug request parsing, typed dispatch, validation and worker ownership passed\n";
         return 0;
     } catch (const std::exception& error) {

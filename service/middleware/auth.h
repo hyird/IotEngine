@@ -46,7 +46,7 @@ const AuthPort& authPort(Context& c) {
 }
 
 inline AuthenticatedUser requireAuth(ruvia::context& c) {
-    const auto token = ruvia::jwt_bearer_token(c.req().header("Authorization").value_or(""));
+    const auto token = ruvia::extract_bearer_token(c.request().header("Authorization").value_or(""));
     if (!token) {
         service::common::fail(service::common::kUnauthorizedErrorCode, "未登录", 401);
     }
@@ -67,7 +67,7 @@ class AuthMiddleware final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         (void)requireAuth(c);
         const AuthenticatedUserSnapshot snapshot{
-            c.req().header("X-SSE-User").value_or("") == "1" ? authPort(c).currentUserSnapshot : nullptr
+            c.request().header("X-SSE-User").value_or("") == "1" ? authPort(c).currentUserSnapshot : nullptr
         };
         const auto binding = c.bind_request_state(snapshot);
         co_await next();

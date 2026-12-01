@@ -49,7 +49,7 @@ RUVIA_MODEL(DerivedPointInputConfig, RUVIA_OPTIONAL_FIELD(alias, ruvia::string),
 
 RUVIA_MODEL(DerivedPointUnitRuleConfig, RUVIA_OPTIONAL_FIELD(condition, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string));
 
-RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::string), RUVIA_OPTIONAL_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(expression, ruvia::string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, ruvia::int64), RUVIA_OPTIONAL_FIELD(visible, ruvia::bool_value));
+RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::string), RUVIA_OPTIONAL_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(expression, ruvia::string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(visible, bool));
 
 using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;
 
@@ -192,9 +192,9 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
         if (point.kind != "expression") {
             point.sourceAlias = text(item.get<"sourceAlias">());
         }
-        point.windowSeconds = item.get<"windowSeconds">().value_or(ruvia::int64{ 0 }).value_;
-        point.maxAgeSeconds = item.get<"maxAgeSeconds">().value_or(ruvia::int64{ 300 }).value_;
-        point.visible = static_cast<bool>(item.get<"visible">().value_or(ruvia::bool_value{ true }));
+        point.windowSeconds = item.get<"windowSeconds">().value_or(std::int64_t{ 0 });
+        point.maxAgeSeconds = item.get<"maxAgeSeconds">().value_or(std::int64_t{ 300 });
+        point.visible = static_cast<bool>(item.get<"visible">().value_or(bool{ true }));
         if (const auto& inputs = item.get<"inputs">()) {
             for (const auto& input : *inputs) {
                 point.inputs.emplace_back(text(input.get<"alias">()), text(input.get<"pointId">()));
@@ -213,10 +213,10 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
 // EdgeNode 计算派生点的公式函数级别：能力上报写入 edge_node.capability.derivedFunctionLevel；
 // 该键缺失的历史记录按 derivedPoints=true 视为级别 1。0 表示固件不支持派生点。
 inline unsigned derivedFunctionLevel(const ruvia::json_value& capability) {
-    if (const auto level = capability.get<ruvia::int64>("derivedFunctionLevel").take_value()) {
-        return level->value_ > 0 ? static_cast<unsigned>((std::min)(level->value_, std::int64_t{ 1024 })) : 0U;
+    if (const auto level = capability.get<std::int64_t>("derivedFunctionLevel").take_value()) {
+        return *level > 0 ? static_cast<unsigned>((std::min)(*level, std::int64_t{ 1024 })) : 0U;
     }
-    const auto supported = capability.get<ruvia::bool_value>("derivedPoints").take_value();
+    const auto supported = capability.get<bool>("derivedPoints").take_value();
     return supported && static_cast<bool>(*supported) ? service::utils::Expression::kBasicFunctionLevel : 0U;
 }
 

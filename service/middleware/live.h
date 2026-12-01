@@ -378,10 +378,15 @@ inline service::message::live::ChangeSet relevant(const service::message::live::
 template <typename CheckToken, typename OnKeepalive>
 ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken, OnKeepalive onKeepalive) {
     using namespace std::chrono_literals;
-    if (context.req().header("Accept").value_or("").find("text/event-stream") == std::string_view::npos) {
+    if (context.request().header("Accept").value_or("").find("text/event-stream") == std::string_view::npos) {
         service::common::fail(10002, "此接口需要 text/event-stream", 406);
     }
-    if (const auto* user = context.try_request_state<AuthenticatedUserSnapshot>(); user != nullptr && user->query != nullptr) {
+    const AuthenticatedUserSnapshot* user = nullptr;
+    try {
+        user = &context.request_state<AuthenticatedUserSnapshot>();
+    } catch (const std::logic_error&) {
+    }
+    if (user != nullptr && user->query != nullptr) {
         channels.push_back({ "user", {}, user->query, {} });
     }
     std::vector<std::string> topics{ std::string(service::message::live::topic::kAuth) };

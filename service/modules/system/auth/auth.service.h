@@ -75,7 +75,7 @@ class AuthTokenService final {
         } };
         options.claims_ = claims;
 
-        const auto token = ruvia::jwt_sign(options);
+        const auto token = ruvia::sign_jwt(options);
         return token;
     }
 
@@ -90,7 +90,7 @@ class AuthTokenService final {
             options.audience_ = "iot-engine-web";
             options.leeway_ = std::chrono::seconds(15);
 
-            const auto verified = ruvia::jwt_verify(options);
+            const auto verified = ruvia::verify_jwt(options);
             if (!verified.has_value()) {
                 if (verified.error() == ruvia::jwt_error_code::expired) {
                     throw JwtExpiredError("token expired");
@@ -193,8 +193,8 @@ class AuthService {
         auto granted = [&c, userId, permission]() -> ruvia::task<bool> {
             auto query = enabledRoles(c, userId);
             query.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", service::user::entities::UserEntity::column<"id">().with_alias("u").to_expr() == service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr())
-                .and_where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::binary(service::user::entities::UserEntity::column<"status">().with_alias("u").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_binary_operator::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").to_expr())).owned()))
-                .and_where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"code">().with_alias("r").to_expr(), ruvia::db_binary_operator::equal, ruvia::db_expr::value("superadmin")), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value("*")), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value(permission)))).owned()));
+                .and_where(((service::user::entities::UserEntity::column<"status">().with_alias("u").to_expr() == ruvia::db_expr::value("enabled")) && (service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").to_expr()).is_null()))
+                .and_where(((service::role::entities::RoleEntity::column<"code">().with_alias("r").to_expr() == ruvia::db_expr::value("superadmin")) || ((ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value("*"))).is_true() || (ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value(permission))).is_true())));
             co_return co_await query.get_exists();
         };
         bool allowed = false;

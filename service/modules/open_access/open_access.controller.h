@@ -42,10 +42,6 @@ class AccessAdminController final {
     RUVIA_DELETE("/open-mqtt/:id", removeMqtt, service::middleware::PermissionMiddleware<"iot:open-access:delete">, ruvia::path_model<AccessIdParams>);
     RUVIA_ROUTES_END
   private:
-    static std::string_view id(ruvia::context& c) {
-        return c.req().validated<AccessIdParams>().get<"id">().view();
-    }
-
     ruvia::task<ruvia::http_response> devices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().deviceOptions(request)));
@@ -56,78 +52,76 @@ class AccessAdminController final {
         co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listKeys(request)));
     }
 
-    ruvia::task<ruvia::http_response> webhooks(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> webhooks(ruvia::context& c, const WebhookQueryParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listWebhooks(request, c.req().validated<WebhookQueryParams>())));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listWebhooks(request, query)));
     }
 
-    ruvia::task<ruvia::http_response> logs(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> logs(ruvia::context& c, const AccessLogParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listLogs(request, c.req().validated<AccessLogParams>())));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listLogs(request, query)));
     }
 
-    ruvia::task<ruvia::http_response> createKey(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createKey(ruvia::context& c, const CreateAccessKeyBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto& body = c.req().validated<CreateAccessKeyBody>();
         co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().createKey(request, body)));
     }
 
-    ruvia::task<ruvia::http_response> updateKey(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> updateKey(ruvia::context& c, const AccessIdParams& params, const UpdateAccessKeyBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().updateKey(request, id(c), c.req().validated<UpdateAccessKeyBody>());
+        co_await AccessService::instance().updateKey(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> rotateKey(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> rotateKey(ruvia::context& c, const AccessIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().rotateKey(request, id(c))));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().rotateKey(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> removeKey(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> removeKey(ruvia::context& c, const AccessIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().removeKey(request, id(c));
+        co_await AccessService::instance().removeKey(request, params.get<"id">().view());
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> createWebhook(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createWebhook(ruvia::context& c, const CreateWebhookBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto& body = c.req().validated<CreateWebhookBody>();
         co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().createWebhook(request, body)));
     }
 
-    ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c, const AccessIdParams& params, const UpdateWebhookBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().updateWebhook(request, id(c), c.req().validated<UpdateWebhookBody>());
+        co_await AccessService::instance().updateWebhook(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> mqtt(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> mqtt(ruvia::context& c, const WebhookQueryParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto data = co_await AccessService::instance().listMqtt(request, c.req().validated<WebhookQueryParams>());
+        auto data = co_await AccessService::instance().listMqtt(request, query);
         co_return c.json(service::common::ok<MqttListResponse>(std::move(data)));
     }
 
-    ruvia::task<ruvia::http_response> createMqtt(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createMqtt(ruvia::context& c, const MqttSaveBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().saveMqtt(request, std::nullopt, c.req().validated<MqttSaveBody>());
+        co_await AccessService::instance().saveMqtt(request, std::nullopt, body);
         co_return c.json(service::common::operation("MQTT 配置已创建"));
     }
 
-    ruvia::task<ruvia::http_response> updateMqtt(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> updateMqtt(ruvia::context& c, const AccessIdParams& params, const MqttSaveBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().saveMqtt(request, id(c), c.req().validated<MqttSaveBody>());
+        co_await AccessService::instance().saveMqtt(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("MQTT 配置已更新"));
     }
 
-    ruvia::task<ruvia::http_response> removeMqtt(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> removeMqtt(ruvia::context& c, const AccessIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().removeMqtt(request, id(c));
+        co_await AccessService::instance().removeMqtt(request, params.get<"id">().view());
         co_return c.json(service::common::operation("MQTT 配置已删除"));
     }
 
-    ruvia::task<ruvia::http_response> removeWebhook(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> removeWebhook(ruvia::context& c, const AccessIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AccessService::instance().removeWebhook(request, id(c));
+        co_await AccessService::instance().removeWebhook(request, params.get<"id">().view());
         co_return c.json(service::common::operation("操作成功"));
     }
 };
@@ -179,7 +173,7 @@ class AccessController final {
     template <typename Query, typename Relevant>
     static ruvia::task<void> servePublicQuery(ruvia::context& context, std::vector<std::string> topics, Query query, Relevant relevant, std::function<ruvia::task<std::int64_t>()> authorize, std::chrono::milliseconds coalesceDelay = {}) {
         using namespace std::chrono_literals;
-        if (context.req().header("Accept").value_or("").find("application/json") != std::string_view::npos) {
+        if (context.request().header("Accept").value_or("").find("application/json") != std::string_view::npos) {
             co_await authorize();
             auto snapshot = co_await query();
             const auto coalesceMs = std::to_string(coalesceDelay.count());
@@ -187,7 +181,7 @@ class AccessController final {
             context.respond(context.body(std::move(snapshot), { .headers_ = responseHeaders226 }));
             co_return;
         }
-        if (context.req().header("Accept").value_or("").find("text/event-stream") ==
+        if (context.request().header("Accept").value_or("").find("text/event-stream") ==
             std::string_view::npos) {
             service::common::fail(10002, "This query requires text/event-stream", 406);
         }
@@ -302,7 +296,7 @@ class AccessController final {
     }
 
     static auto requestedDevice(ruvia::context& c) {
-        return [id = std::string(service::utils::trim(c.req().query("deviceId").value_or("")))](const std::string& changed) {
+        return [id = std::string(service::utils::trim(c.request().query("deviceId").value_or("")))](const std::string& changed) {
             return changed == id;
         };
     }
@@ -349,7 +343,7 @@ class AccessController final {
     }
 
     ruvia::task<std::string> realtimeSnapshot(ruvia::context& c, bool& audited, const AccessSession& session) {
-        const auto id = service::utils::trim(c.req().query("deviceId").value_or(""));
+        const auto id = service::utils::trim(c.request().query("deviceId").value_or(""));
         const auto data = co_await AccessService::instance().publicRealtime(c, session, id);
         if (!audited) {
             co_await AccessService::instance().audit(c, "realtime", session, id, "{}", data);
@@ -374,7 +368,7 @@ class AccessController final {
     }
 
     ruvia::task<std::string> historySnapshot(ruvia::context& c, bool& audited, const AccessSession& session) {
-        const auto id = service::utils::trim(c.req().query("deviceId").value_or(""));
+        const auto id = service::utils::trim(c.request().query("deviceId").value_or(""));
         const auto data = co_await AccessService::instance().publicHistory(c, session, id);
         if (!audited) {
             co_await AccessService::instance().audit(c, "history", session, id, "{}", data);
@@ -385,7 +379,7 @@ class AccessController final {
 
     ruvia::task<ruvia::http_response> command(ruvia::context& c) {
         const auto session = co_await AccessService::instance().authenticate(c, kScopeCommand);
-        const auto parsedBody = co_await c.req().json_if<service::device::DeviceCommandBody>();
+        const auto parsedBody = co_await c.request().json_if<service::device::DeviceCommandBody>();
         if (!parsedBody) {
             throw ruvia::http_error({ .status_ = ruvia::http_status::unsupported_media_type, .code_ = "unsupported_media_type", .message_ = "request body must be application/json" });
         }

@@ -183,10 +183,10 @@ struct LatestValuesRecord final {
                 if (const auto value = parsed.get<ruvia::string>("encode").take_value()) {
                     point.encode.assign(value->view());
                 }
-                if (const auto value = parsed.get<ruvia::int64>("sort").take_value()) {
+                if (const auto value = parsed.get<std::int64_t>("sort").take_value()) {
                     point.sort = static_cast<std::int64_t>(*value);
                 }
-                if (const auto value = parsed.get<ruvia::int64>("observedAt").take_value()) {
+                if (const auto value = parsed.get<std::int64_t>("observedAt").take_value()) {
                     point.observedAt = static_cast<std::int64_t>(*value);
                 }
                 if (const auto value = parsed.get<ruvia::json_value>("value").take_value()) {

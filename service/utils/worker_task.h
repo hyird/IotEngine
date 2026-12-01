@@ -42,7 +42,7 @@ void startWorkerTask(const ruvia::web_worker_ref& worker, ruvia::stop_token stop
     }
     std::promise<void> ready;
     auto startup = ready.get_future();
-    auto started = worker.try_start([ready = std::move(ready), ownerStop = std::move(stop), run = std::move(run)](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
+    auto started = worker.submit([ready = std::move(ready), ownerStop = std::move(stop), run = std::move(run)](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
         WorkerReady signal(ready);
         const ruvia::stop_group combined({ context.stop_token(), std::move(ownerStop) });
         const auto cancellation = combined.token();
@@ -76,7 +76,7 @@ void startWorkerTask(const ruvia::web_worker_ref& worker, ruvia::stop_token stop
     } catch (const std::future_error&) {
         // Destroying the unsignalled callback wakes startup even if the job
         // never ran. Join and propagate the original failure or cancellation.
-        std::move(root).get();
+        std::move(root).take_value();
         throw std::system_error(std::make_error_code(std::errc::operation_canceled), "Worker task stopped before becoming ready");
     }
     completion.emplace(std::move(root));

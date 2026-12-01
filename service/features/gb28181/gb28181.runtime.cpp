@@ -630,7 +630,7 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
             std::chrono::seconds(5),
             scope_.token()
         );
-        if (sleep == ruvia::timer_sleep_result::stop_requested ||
+        if (sleep == ruvia::sleep_status::stop_requested ||
             scope_.stop_requested()) {
             break;
         }

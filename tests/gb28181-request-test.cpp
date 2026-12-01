@@ -22,24 +22,23 @@ class GbRequestRoutes final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> name(ruvia::context& c) {
-        const auto name = service::utils::trim(c.req().validated<GbNameBody>().get<"name">().view());
+    ruvia::task<ruvia::http_response> name(ruvia::context& c, const GbNameBody& body) {
+        const auto name = service::utils::trim(body.get<"name">().view());
         co_return c.text(std::string_view(name));
     }
 
-    ruvia::task<ruvia::http_response> channelName(ruvia::context& c) {
-        const auto name = service::utils::trim(c.req().validated<GbNameBody>().get<"name">().view());
+    ruvia::task<ruvia::http_response> channelName(ruvia::context& c, const GbNameBody& body) {
+        const auto name = service::utils::trim(body.get<"name">().view());
         co_return c.text(std::string_view(name));
     }
 
-    ruvia::task<ruvia::http_response> ptz(ruvia::context& c) {
-        const auto speed = std::to_string(c.req().validated<GbPtzBody>().get<"speed">().value_or(ruvia::int64{ 80 }).value_);
+    ruvia::task<ruvia::http_response> ptz(ruvia::context& c, const GbPtzParams&, const GbPtzBody& body) {
+        const auto speed = std::to_string(body.get<"speed">().value_or(std::int64_t{ 80 }));
         co_return c.text(std::string_view(speed));
     }
 
-    ruvia::task<ruvia::http_response> position(ruvia::context& c) {
-        const auto& input = c.req().validated<GbPositionBody>();
-        if (input.get<"pan">().value_ < 0 || input.get<"tilt">().value_ < -30 || input.get<"zoom">().value_ < 1) {
+    ruvia::task<ruvia::http_response> position(ruvia::context& c, const GbPositionBody& input) {
+        if (input.get<"pan">() < 0 || input.get<"tilt">() < -30 || input.get<"zoom">() < 1) {
             throw std::runtime_error("invalid position reached handler");
         }
         co_return c.text("accepted");
@@ -47,7 +46,7 @@ class GbRequestRoutes final {
 };
 
 void expect(ruvia::test_app& app, const ruvia::test_request& request, int status, std::string_view body = {}) {
-    const auto response = app.request(request);
+    const auto response = app.dispatch(request);
     if (response.status().value() != status || (!body.empty() && response.body() != body)) {
         throw std::runtime_error("unexpected GB request result: " + std::to_string(response.status().value()) + " " + std::string(response.body()));
     }

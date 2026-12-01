@@ -14,7 +14,7 @@
 
 namespace {
 static_assert(std::is_same_v<ruvia::task<ruvia::http_response>::value_type, ruvia::http_response>);
-RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, ruvia::bool_value), RUVIA_REQUIRED_FIELD(name, ruvia::string));
+RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, bool), RUVIA_REQUIRED_FIELD(name, ruvia::string));
 
 class ValidationRoutes final {
   public:
@@ -58,8 +58,8 @@ class ValidationRoutes final {
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> gateway(ruvia::context& c) {
-        co_return c.json(c.req().validated<service::edge_node::ModbusGatewayBody>());
+    ruvia::task<ruvia::http_response> gateway(ruvia::context& c, const service::edge_node::ModbusGatewayBody& body) {
+        co_return c.json(body);
     }
 
     ruvia::task<ruvia::http_response> createUser(ruvia::context& c) {
@@ -77,20 +77,19 @@ class ValidationRoutes final {
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> debug(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> debug(ruvia::context& c, const service::device::DeviceDebugBody& body) {
 
-        co_return c.text(std::string_view(c.req().validated<service::device::DeviceDebugBody>().get<"enabled">() ? "on" : "off"));
+        co_return c.text(std::string_view(body.get<"enabled">() ? "on" : "off"));
     }
 
-    ruvia::task<ruvia::http_response> query(ruvia::context& c) {
-        const auto& body = c.req().validated<service::user::UserListQuery>();
-        const auto page = std::to_string(body.get<"page">()->value_);
+    ruvia::task<ruvia::http_response> query(ruvia::context& c, const service::user::UserListQuery& body) {
+        const auto page = std::to_string(body.get<"page">());
         co_return c.text(std::string_view(page));
     }
 };
 
 void expect(ruvia::test_app& app, const ruvia::test_request& request, int status, std::string_view message = {}) {
-    const auto response = app.request(request);
+    const auto response = app.dispatch(request);
     if (response.status().value() != status ||
         (!message.empty() && response.body().find(message) == std::string_view::npos)) {
         throw std::runtime_error("请求校验结果不符: " + std::to_string(response.status().value()) + " " + std::string(response.body()));
@@ -102,7 +101,7 @@ int main() {
     try {
         ruvia::test_app app;
         app.controllers<ValidationRoutes>();
-        const auto typed = app.request(ruvia::test_request::post("/validation/typed-response"));
+        const auto typed = app.dispatch(ruvia::test_request::post("/validation/typed-response"));
         if (typed.status().value() != 201 ||
             !typed.header("Content-Type").value_or("").starts_with("application/json") ||
             typed.body() != std::string(R"({"created":true,"name":")") + std::string(8192, 'x') + R"(设备\"一"})") {

@@ -177,7 +177,7 @@ int main() {
         test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
-        pool.loop(0).start(run(pool.loop(0), redis.port())).get();
+        pool.loop(0).submit(run(pool.loop(0), redis.port())).take_value().take_value();
         pool.request_stop();
         pool.join();
         std::cout << "telemetry latest tests passed\n";

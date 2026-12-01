@@ -119,7 +119,7 @@ inline std::optional<SourceValue> sourceValue(std::string_view valuesJson, std::
             return std::nullopt;
         }
         if (value->is_boolean()) {
-            const bool flag = static_cast<bool>(*holder.get<ruvia::bool_value>(field).take_value());
+            const bool flag = static_cast<bool>(*holder.get<bool>(field).take_value());
             return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
         }
         if (value->is_number()) {

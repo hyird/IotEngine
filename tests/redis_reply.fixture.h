@@ -110,7 +110,7 @@ inline ruvia::redis_value redisReply(std::string encoded) {
     RedisReplyServer server(std::move(encoded));
     ruvia::event_loop_pool pool({ .loop_count_ = 1 });
     pool.start();
-    auto result = pool.loop(0).start(readRedisReply(pool.loop(0), server.port())).get();
+    auto result = pool.loop(0).submit(readRedisReply(pool.loop(0), server.port())).take_value().take_value();
     pool.request_stop();
     pool.join();
     return result;

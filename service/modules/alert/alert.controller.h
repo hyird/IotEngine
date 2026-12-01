@@ -35,24 +35,22 @@ class AlertController final {
     RUVIA_ROUTES_END
 
   private:
-    static std::string_view id(ruvia::context& c) { return c.req().validated<AlertIdParams>().get<"id">().view(); }
-
-    ruvia::task<ruvia::http_response> rules(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> rules(ruvia::context& c, const AlertListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listRules(request, c.req().validated<AlertListQuery>())));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listRules(request, query)));
     }
 
-    ruvia::task<ruvia::http_response> templates(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> templates(ruvia::context& c, const AlertListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, c.req().validated<AlertListQuery>())));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, query)));
     }
 
-    ruvia::task<ruvia::http_response> templateDetail(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> templateDetail(ruvia::context& c, const AlertIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, id(c))));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, params.get<"id">().view())));
     }
 
-    ruvia::task<void> alertEvents(ruvia::context& c) {
+    ruvia::task<void> alertEvents(ruvia::context& c, const AlertListQuery& query) {
         namespace topic = service::message::live::topic;
 
         // 分页记录：成员关系由 LiveCollection 判定；visible 保存本页记录，用于把规则、设备变化映射到本页行。
@@ -62,9 +60,9 @@ class AlertController final {
         };
 
         auto records = std::make_shared<RecordsState>();
-        auto recordsSnapshot = [&c, records](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+        auto recordsSnapshot = [&query, records](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
             co_await service::middleware::requirePermission(request, "iot:alert:query");
-            auto page = co_await AlertService::instance().recordPage(request, c.req().validated<AlertListQuery>());
+            auto page = co_await AlertService::instance().recordPage(request, query);
             std::vector<service::middleware::LiveCollection::Row> rows;
             records->visible.clear();
             for (auto& row : page.rows) {
@@ -74,7 +72,7 @@ class AlertController final {
             records->collection.assign(rows);
             co_return service::middleware::dataJson(page.json);
         };
-        auto recordsUpdate = [&c, records, recordsSnapshot](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+        auto recordsUpdate = [&query, records, recordsSnapshot](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
             co_await service::middleware::requirePermission(request, "iot:alert:query");
             std::vector<std::string> recordIds;
             std::vector<std::string> ruleIds;
@@ -87,7 +85,7 @@ class AlertController final {
                                                                                              : deviceIds;
                 target.insert(target.end(), ids->begin(), ids->end());
             }
-            auto rows = co_await AlertService::instance().recordRows(request, c.req().validated<AlertListQuery>(), recordIds, ruleIds, deviceIds, records->visible);
+            auto rows = co_await AlertService::instance().recordRows(request, query, recordIds, ruleIds, deviceIds, records->visible);
             service::message::live::ChangeSet::Ids requested(recordIds.begin(), recordIds.end());
             std::vector<service::middleware::LiveCollection::Row> changed;
             changed.reserve(rows.size());
@@ -117,62 +115,62 @@ class AlertController final {
         });
     }
 
-    ruvia::task<ruvia::http_response> createRule(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createRule(ruvia::context& c, const RuleInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().createRule(request, c.req().validated<RuleInput>());
+        co_await AlertService::instance().createRule(request, body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> updateRule(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> updateRule(ruvia::context& c, const AlertIdParams& params, const RuleInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().updateRule(request, id(c), c.req().validated<RuleInput>());
+        co_await AlertService::instance().updateRule(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> removeRule(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> removeRule(ruvia::context& c, const AlertIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().removeRule(request, id(c));
+        co_await AlertService::instance().removeRule(request, params.get<"id">().view());
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> batchRemoveRules(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> batchRemoveRules(ruvia::context& c, const AlertBatchBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().batchRemoveRules(request, uniqueAlertIds(c.req().validated<AlertBatchBody>().get<"ids">()));
+        co_await AlertService::instance().batchRemoveRules(request, uniqueAlertIds(body.get<"ids">()));
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> applyTemplate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> applyTemplate(ruvia::context& c, const ApplyTemplateInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, c.req().validated<ApplyTemplateInput>())));
+        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, body)));
     }
 
-    ruvia::task<ruvia::http_response> createTemplate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createTemplate(ruvia::context& c, const TemplateInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().createTemplate(request, c.req().validated<TemplateInput>());
+        co_await AlertService::instance().createTemplate(request, body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> updateTemplate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> updateTemplate(ruvia::context& c, const AlertIdParams& params, const TemplateInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().updateTemplate(request, id(c), c.req().validated<TemplateInput>());
+        co_await AlertService::instance().updateTemplate(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> removeTemplate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> removeTemplate(ruvia::context& c, const AlertIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().removeTemplate(request, id(c));
+        co_await AlertService::instance().removeTemplate(request, params.get<"id">().view());
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> acknowledge(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> acknowledge(ruvia::context& c, const AlertIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().acknowledge(request, id(c));
+        co_await AlertService::instance().acknowledge(request, params.get<"id">().view());
         co_return c.json(service::common::operation("操作成功"));
     }
 
-    ruvia::task<ruvia::http_response> batchAcknowledge(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> batchAcknowledge(ruvia::context& c, const AlertBatchBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await AlertService::instance().batchAcknowledge(request, uniqueAlertIds(c.req().validated<AlertBatchBody>().get<"ids">()));
+        co_await AlertService::instance().batchAcknowledge(request, uniqueAlertIds(body.get<"ids">()));
         co_return c.json(service::common::operation("操作成功"));
     }
 };

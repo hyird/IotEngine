@@ -139,7 +139,7 @@ class Service final {
         const auto& ticket = binding->ticket;
         if (operation == "serial-events") {
             const auto& after = input.get<"after">();
-            if (!after || after->value_ < 0) {
+            if (!after || *after < 0) {
                 service::common::fail(17021, "串口事件游标无效", 400);
             }
             const auto current = co_await c.redis().get(service::message::edge::sessionKey(node));
@@ -148,17 +148,17 @@ class Service final {
             }
             const auto items = co_await c.redis().lrange(service::message::serial_debug::outputKey(node, id), 0, -1);
             ruvia::boxed_array<service::message::serial_debug::Event> events;
-            auto cursor = after->value_;
+            auto cursor = *after;
             for (const auto& item : items) {
                 auto parsedEvent = ruvia::parse_json<service::message::serial_debug::Event>(item);
                 if (!parsedEvent.has_value()) {
                     throw std::runtime_error("invalid stored serial debug event");
                 }
                 auto event = std::move(parsedEvent).take_value();
-                if (event.get<"sequence">().value_ <= cursor) {
+                if (event.get<"sequence">() <= cursor) {
                     continue;
                 }
-                const auto sequence = event.get<"sequence">().value_;
+                const auto sequence = event.get<"sequence">();
                 if (sequence != cursor + 1) {
                     service::common::fail(17021, "串口接收缓冲区已溢出，请重新打开调试", 409);
                 }

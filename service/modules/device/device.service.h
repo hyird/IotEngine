@@ -99,7 +99,7 @@ class DeviceAccessService {
             return ruvia::db_expr::coalesce({ ruvia::db_expr::aggregate("bool_or", { expression }), db::boolean(false) });
         };
         auto queryBuilder = c.db().template repository<service::user::entities::UserEntity>().query_builder("actor");
-        queryBuilder.select({ { "id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department")), ruvia::db_expr::value("") }) }, { "value1", boolOr(isSuperadmin) }, { "value2", boolOr(capability("iot:device:edit")) }, { "value3", boolOr(capability("iot:device:delete")) }, { "value4", boolOr(capability("iot:device:share")) }, { "value5", boolOr(capability("iot:device:command")) }, { "value6", boolOr(capability("iot:device-group:share")) } }).template join<service::dept::entities::DeptEntity>(ruvia::db_join_type::left, "department", ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"department_id">(), "actor")), ruvia::db_expr::binary(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">(), "department"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department"))).owned())).template join<service::user::entities::UserRoleEntity>(ruvia::db_join_type::left, "user_role", ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"user_id">(), "user_role") == ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "actor")).template join<service::role::entities::RoleEntity>(ruvia::db_join_type::left, "role", ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">(), "role"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"role_id">(), "user_role")), ruvia::db_expr::binary(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"status">(), "role"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"deleted_at">(), "role"))).owned())).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "actor"), ruvia::db_binary_operator::equal, db::uuid(userId)), ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">(), "actor"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">(), "actor"))).owned())).group_by({ ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "actor"), ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department") });
+        queryBuilder.select({ { "id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department")), ruvia::db_expr::value("") }) }, { "value1", boolOr(isSuperadmin) }, { "value2", boolOr(capability("iot:device:edit")) }, { "value3", boolOr(capability("iot:device:delete")) }, { "value4", boolOr(capability("iot:device:share")) }, { "value5", boolOr(capability("iot:device:command")) }, { "value6", boolOr(capability("iot:device-group:share")) } }).template join<service::dept::entities::DeptEntity>(ruvia::db_join_type::left, "department", ((ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department") == ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"department_id">(), "actor")) && (ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">(), "department") == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department")).is_null())).template join<service::user::entities::UserRoleEntity>(ruvia::db_join_type::left, "user_role", ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"user_id">(), "user_role") == ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "actor")).template join<service::role::entities::RoleEntity>(ruvia::db_join_type::left, "role", ((ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">(), "role") == ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"role_id">(), "user_role")) && (ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"status">(), "role") == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"deleted_at">(), "role")).is_null())).where(((ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "actor") == db::uuid(userId)) && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">(), "actor") == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">(), "actor")).is_null())).group_by({ ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "actor"), ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department") });
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(service::common::kTokenInvalidErrorCode, "用户状态无效", 401);
@@ -121,7 +121,7 @@ class DeviceAccessService {
     ruvia::task<DeviceActor> requireGroupOwner(Context& c, std::string_view groupId, std::string_view userId) const {
         auto currentActor = co_await actor(c, userId);
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceGroupEntity>().query_builder();
-        queryBuilder.select({ { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">())) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(groupId)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned())).limit(1);
+        queryBuilder.select({ { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">())) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(groupId)) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null())).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(17001, "设备分组不存在", 404);
@@ -138,7 +138,7 @@ class DeviceAccessService {
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("device");
         addScopedDevicesCtes(queryBuilder, currentActor);
 
-        queryBuilder.select({ { "value0", ruvia::db_expr::column(kAccessRankColumn, "device") } }).from_cte("scoped_device").where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device"), ruvia::db_binary_operator::equal, db::uuid(deviceId)).owned())).limit(1);
+        queryBuilder.select({ { "value0", ruvia::db_expr::column(kAccessRankColumn, "device") } }).from_cte("scoped_device").where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device") == db::uuid(deviceId))).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(18001, "设备不存在", 404);
@@ -161,7 +161,7 @@ class DeviceAccessService {
         shared.select({ ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant"), accessLevelRank(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"access_level">(), "access_grant")) })
             .from(service::device::entities::DeviceGroupAccessGrantEntity::table_name(), "access_grant")
             .join(ruvia::db_join_type::inner, service::device::entities::DeviceGroupEntity::table_name(), db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "granted_group"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "granted_group"))), "granted_group")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::uuid(actor.userId)), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::nullableUuid(actor.departmentId))), ruvia::db_expr::unary(ruvia::db_unary_operator::not_, db::boolean(actor.superadmin))).owned()));
+            .where((((ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant") == db::uuid(actor.userId)) || (ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant") == db::nullableUuid(actor.departmentId))) && !((db::boolean(actor.superadmin)).is_true())));
         sharedRecursive.select({ ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "child"), ruvia::db_expr::column(kAccessRankColumn, "shared") })
             .from(service::device::entities::DeviceGroupEntity::table_name(), "child")
             .join(ruvia::db_join_type::inner, "shared_group_access", ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "shared"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "child")), "shared")
@@ -181,7 +181,7 @@ class DeviceAccessService {
         deviceAccess
             .select({ ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"device_id">()), ruvia::db_expr::aggregate("max", { accessLevelRank(ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"access_level">(), "access_grant")) }).as("access_rank") })
             .from(service::device::entities::DeviceAccessGrantEntity::table_name(), "access_grant")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"user_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::uuid(actor.userId)), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"department_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::nullableUuid(actor.departmentId))), ruvia::db_expr::unary(ruvia::db_unary_operator::not_, db::boolean(actor.superadmin))).owned()))
+            .where((((ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"user_id">(), "access_grant") == db::uuid(actor.userId)) || (ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"department_id">(), "access_grant") == db::nullableUuid(actor.departmentId))) && !((db::boolean(actor.superadmin)).is_true())))
             .group_by({ ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"device_id">()) });
         target.with("device_access", deviceAccess);
 
@@ -204,7 +204,7 @@ class DeviceAccessService {
         ruvia::db_query sharedRecursive;
         shared.select(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant"))
             .from(service::device::entities::DeviceGroupAccessGrantEntity::table_name(), "access_grant")
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::uuid(actor.userId)), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::nullableUuid(actor.departmentId))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant") == db::uuid(actor.userId)) || (ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant") == db::nullableUuid(actor.departmentId))));
         sharedRecursive.select(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "child"))
             .from(service::device::entities::DeviceGroupEntity::table_name(), "child")
             .join(ruvia::db_join_type::inner, "shared_group_tree", ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "parent"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "child")), "parent")
@@ -217,11 +217,11 @@ class DeviceAccessService {
         ruvia::db_query scopedGroups;
         scopedGroups.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "scoped"))
             .from("scoped_device", "scoped")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn, "scoped"), ruvia::db_binary_operator::greater, db::integer(0)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "scoped"))).owned()));
+            .where(((ruvia::db_expr::column(kAccessRankColumn, "scoped") > db::integer(0)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "scoped")).is_not_null()));
         ruvia::db_query ownedGroups;
         ownedGroups.select(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "owned"))
             .from(service::device::entities::DeviceGroupEntity::table_name(), "owned")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "owned")), ruvia::db_expr::binary(ruvia::db_expr::binary(db::boolean(actor.superadmin), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">(), "owned"), ruvia::db_binary_operator::equal, db::uuid(actor.userId))), ruvia::db_binary_operator::equal, db::boolean(true))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "owned")).is_null() && (ruvia::db_expr::binary(db::boolean(actor.superadmin), ruvia::db_binary_operator::or_, ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">(), "owned"), ruvia::db_binary_operator::equal, db::uuid(actor.userId))) == db::boolean(true))));
         ruvia::db_query sharedGroups;
         sharedGroups.select(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "shared"))
             .from("shared_group_tree", "shared");
@@ -232,7 +232,7 @@ class DeviceAccessService {
         parents.select(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "parent"))
             .from(service::device::entities::DeviceGroupEntity::table_name(), "parent")
             .join(ruvia::db_join_type::inner, "visible_group", ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "visible"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "parent")), "visible")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "parent")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "parent"))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "parent")).is_not_null() && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "parent")).is_null()));
         scopedGroups.combine(ruvia::db_set_operation::union_, parents);
 
         const std::array<ruvia::borrowed_text, 1> sourceColumns4{ { "id" } };
@@ -349,7 +349,7 @@ class DeviceService {
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
         selectItemColumns(queryBuilder);
 
-        queryBuilder.from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">(), "en") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn, "d"), ruvia::db_binary_operator::greater, db::integer(0)).owned())).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "d"), ruvia::order_direction::asc, ruvia::db_nulls_order::last).add_order_by(sortOrderExpression(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d"))).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_at">(), "d")).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
+        queryBuilder.from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">(), "en") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")).where((ruvia::db_expr::column(kAccessRankColumn, "d") > db::integer(0))).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "d"), ruvia::order_direction::asc, ruvia::db_nulls_order::last).add_order_by(sortOrderExpression(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d"))).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_at">(), "d")).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
         if (onlyIds) {
             restrictIds(queryBuilder, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ids);
         }
@@ -379,13 +379,13 @@ class DeviceService {
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
         const auto executionIsEdge = ruvia::db_expr::binary(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("edge"));
 
-        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")) }, { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d").json_get_text("device_code") }, { "value2", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d")) }, { "value3", ruvia::db_expr::column(kAccessRankColumn, "d") }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")) } }) }, { "endpoint", ruvia::db_expr::case_when({ { executionIsEdge, ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"endpoint">(), "l").json_get_text("transport") } }) } }).from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn, "d"), ruvia::db_binary_operator::greater, db::integer(0)).owned())).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
+        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")) }, { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d").json_get_text("device_code") }, { "value2", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d")) }, { "value3", ruvia::db_expr::column(kAccessRankColumn, "d") }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")) } }) }, { "endpoint", ruvia::db_expr::case_when({ { executionIsEdge, ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"endpoint">(), "l").json_get_text("transport") } }) } }).from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where((ruvia::db_expr::column(kAccessRankColumn, "d") > db::integer(0))).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"));
         if (onlyIds) {
             restrictIds(queryBuilder, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ids);
         }
         if (onlyEnabled) {
             const auto status = ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">(), "d");
-            queryBuilder.and_where(ruvia::db_predicate(ruvia::db_expr::binary(status, ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")).owned()));
+            queryBuilder.and_where((status == ruvia::db_expr::value("enabled")));
         }
         const auto rows = co_await queryBuilder.get_raw_many();
         ruvia::boxed_array<DeviceRealtimeDto> items{};
@@ -452,7 +452,7 @@ class DeviceService {
             ruvia::db_query roots;
             roots.select(ruvia::db_expr::column(Group::column_name<"id">(), "root"))
                 .from(Group::table_name(), "root")
-                .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(Group::column_name<"id">(), "root"), ruvia::db_binary_operator::in, uuidList(groups)).owned()));
+                .where((ruvia::db_expr::binary(ruvia::db_expr::column(Group::column_name<"id">(), "root"), ruvia::db_binary_operator::in, uuidList(groups))).is_true());
             ruvia::db_query children;
             children.select(ruvia::db_expr::column(Group::column_name<"id">(), "child"))
                 .from(Group::table_name(), "child")
@@ -469,7 +469,7 @@ class DeviceService {
         for (std::size_t index = 1; index < conditions.size(); ++index) {
             matches = ruvia::db_expr::binary(matches, ruvia::db_binary_operator::or_, conditions[index]);
         }
-        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(Device::column_name<"id">(), "d")) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(Device::column_name<"link_id">(), "d")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(Device::column_name<"deleted_at">(), "d")), matches).owned()));
+        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(Device::column_name<"id">(), "d")) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(Device::column_name<"link_id">(), "d")).where(((ruvia::db_expr::column(Device::column_name<"deleted_at">(), "d")).is_null() && (matches).is_true()));
         const auto rows = co_await queryBuilder.get_raw_many();
         result.reserve(rows.size());
         for (const auto& row : rows) {
@@ -485,7 +485,7 @@ class DeviceService {
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
         selectItemColumns(queryBuilder);
 
-        queryBuilder.from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">(), "en") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn, "d"), ruvia::db_binary_operator::greater, db::integer(0))).owned())).limit(1);
+        queryBuilder.from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">(), "en") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::device::entities::DeviceModelEntity::column_name<"device_id">(), "p") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d")).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d") == db::uuid(id)) && (ruvia::db_expr::column(kAccessRankColumn, "d") > db::integer(0)))).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(18001, "设备不存在", 404);
@@ -508,6 +508,7 @@ class DeviceService {
         }
         using Operation = std::pair<std::string, std::string>;
         std::map<std::string, std::vector<Operation>, std::less<>> operationsByPoint;
+        std::map<std::string, std::string, std::less<>> operationTypeByPoint;
         if (const auto& operations = device.get<"commandOperations">(); device.get<"canCommand">().value_or(false) && operations) {
             for (const auto& operation : *operations) {
                 if (const auto& elements = operation.get<"elements">()) {
@@ -517,6 +518,9 @@ class DeviceService {
                             auto& entries = operationsByPoint[std::string(elementId->view())];
                             if (std::ranges::find(entries, item) == entries.end()) {
                                 entries.push_back(item);
+                            }
+                            if (const auto dataType = str(element.get<"dataType">()); !dataType.empty()) {
+                                operationTypeByPoint.try_emplace(std::string(elementId->view()), dataType);
                             }
                         }
                     }
@@ -536,7 +540,18 @@ class DeviceService {
                         operations.emplace_back().set<"id">(operationId).set<"name">(name);
                     }
                 }
-                result.emplace_back().set<"id">(pointId).set<"name">(str(element.get<"name">())).set<"unit">(str(element.get<"unit">())).set<"operations">(std::move(operations));
+                auto dataType = str(element.get<"dataType">());
+                if (dataType.empty()) {
+                    if (const auto found = operationTypeByPoint.find(pointId); found != operationTypeByPoint.end()) {
+                        dataType = found->second;
+                    }
+                }
+                result.emplace_back()
+                    .set<"id">(pointId)
+                    .set<"name">(str(element.get<"name">()))
+                    .set<"unit">(str(element.get<"unit">()))
+                    .set<"dataType">(std::move(dataType))
+                    .set<"operations">(std::move(operations));
             }
         }
         co_return result;
@@ -578,7 +593,7 @@ class DeviceService {
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("scoped_device");
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
 
-        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">())) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()) }, { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">()).json_get_text("device_code") }, { "value3", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">())) }, { "value4", ruvia::db_expr::column(kAccessRankColumn) } }).from_cte("scoped_device").where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn), ruvia::db_binary_operator::greater, db::integer(0)), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">()), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled"))).owned())).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()));
+        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">())) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()) }, { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">()).json_get_text("device_code") }, { "value3", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">())) }, { "value4", ruvia::db_expr::column(kAccessRankColumn) } }).from_cte("scoped_device").where(((ruvia::db_expr::column(kAccessRankColumn) > db::integer(0)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">()) == ruvia::db_expr::value("enabled")))).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()));
         const auto rows = co_await queryBuilder.get_raw_many();
         ruvia::boxed_array<DeviceOptionDto> result{};
         for (const auto& row : rows) {
@@ -622,7 +637,7 @@ class DeviceService {
         const std::string deviceCode(body.template get<"deviceCode">().view());
         const std::string linkId = resolvedLinkId;
         auto channelQueryBuilder = transaction.template repository<service::link::entities::LinkEntity>().query_builder();
-        channelQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">())), ruvia::db_expr::value("") }) }, { "protocol", service::link::entities::LinkEntity::column<"protocol">().to_expr() } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(linkId)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">()))).owned()));
+        channelQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">())), ruvia::db_expr::value("") }) }, { "protocol", service::link::entities::LinkEntity::column<"protocol">().to_expr() } }).where(((ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">()) == db::uuid(linkId)) && (ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">())).is_null()));
         const auto channel = co_await channelQueryBuilder.get_raw_many();
         if (channel.empty()) {
             service::common::fail(18003, "通道不存在", 400);
@@ -742,7 +757,7 @@ class DeviceService {
             !body.template get<"groupId">()->view().empty()) {
             auto groupBuilder = transaction.template repository<service::device::entities::DeviceGroupEntity>().query_builder();
             groupBuilder.select({ { "value0", db::integer(1) } })
-                .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(body.template get<"groupId">()->view())), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned()));
+                .where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(body.template get<"groupId">()->view())) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null()));
             if ((co_await groupBuilder.get_raw_many()).empty()) {
                 service::common::fail(18003, "设备分组不存在", 400);
             }
@@ -760,7 +775,7 @@ class DeviceService {
             if (updateGroup) {
                 updateBuilder.set({ service::device::entities::DeviceEntity::column_name<"group_id">(), db::nullableUuid(groupId) });
             }
-            updateBuilder.where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(ids[index])), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()))).owned()));
+            updateBuilder.where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(ids[index])) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())).is_null()));
             (void)co_await updateBuilder.execute();
         }
         co_await transaction.commit();
@@ -772,7 +787,7 @@ class DeviceService {
             co_return;
         }
         auto lookupBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("d");
-        lookupBuilder.select({ { "debug_enabled", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"debug_enabled">(), "d") }, { "created_by", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_by">(), "d") }, { "edge_node_id", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d"))).owned()));
+        lookupBuilder.select({ { "debug_enabled", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"debug_enabled">(), "d") }, { "created_by", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_by">(), "d") }, { "edge_node_id", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d") == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d")).is_null()));
         const auto rows = co_await lookupBuilder.get_raw_many();
         if (rows.empty() || rows.front()[0].value().value_or("") != "t") {
             co_return;
@@ -797,7 +812,7 @@ class DeviceService {
         std::string resolvedLinkId = str(body.template get<"linkId">());
         (void)co_await DeviceAccessService::instance().require(c, id, DeviceAccessLevel::owner, c.userId);
         auto currentQueryBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("d");
-        currentQueryBuilder.select({ { "link_id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")) }, { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")), ruvia::db_expr::value("") }) }, { "protocol_config_id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d")) }, { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d").json_get_text("device_code") }, { "execution", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") }, { "status", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">(), "d")) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d"))).owned()));
+        currentQueryBuilder.select({ { "link_id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")) }, { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")), ruvia::db_expr::value("") }) }, { "protocol_config_id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d")) }, { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d").json_get_text("device_code") }, { "execution", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") }, { "status", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">(), "d")) } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d") == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d")).is_null()));
         const auto rows = co_await currentQueryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(18001, "设备不存在", 404);
@@ -832,7 +847,7 @@ class DeviceService {
         const std::string targetLinkId = requestedLinkId.empty() ? currentLinkId : requestedLinkId;
         const std::string targetProtocolConfigId = body.template get<"protocolConfigId">() ? str(body.template get<"protocolConfigId">()) : currentProtocolConfigId;
         auto targetQueryBuilder = transaction.template repository<service::link::entities::LinkEntity>().query_builder("l");
-        targetQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")), ruvia::db_expr::value("") }) }, { "protocol", service::link::entities::LinkEntity::column<"protocol">().with_alias("l").to_expr() } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "p") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"protocol">(), "l")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l"), ruvia::db_binary_operator::equal, db::uuid(targetLinkId)), ruvia::db_expr::binary(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "p"), ruvia::db_binary_operator::equal, db::uuid(targetProtocolConfigId)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "p"))).owned()));
+        targetQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")), ruvia::db_expr::value("") }) }, { "protocol", service::link::entities::LinkEntity::column<"protocol">().with_alias("l").to_expr() } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "p") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"protocol">(), "l")).where(((ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == db::uuid(targetLinkId)) && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "p") == db::uuid(targetProtocolConfigId)) && (ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l")).is_null() && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "p")).is_null()));
         const auto target = co_await targetQueryBuilder.get_raw_many();
         if (target.empty()) {
             service::common::fail(18003, "通道或设备类型不存在，或协议不一致", 400);
@@ -945,7 +960,7 @@ class DeviceService {
         {
             if (changed) {
                 assign("updated_at", ruvia::db_expr::call("now"));
-                updateBuilder.where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(id)).owned()));
+                updateBuilder.where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(id)));
                 (void)co_await updateBuilder.execute();
             }
             if (ioConfiguration && ioChanged) {
@@ -985,7 +1000,7 @@ class DeviceService {
     ruvia::task<void> remove(Context& c, std::string_view id) {
         (void)co_await DeviceAccessService::instance().require(c, id, DeviceAccessLevel::owner, c.userId);
         auto currentQueryBuilder = c.db().template repository<service::device::entities::DeviceEntity>().query_builder("d");
-        currentQueryBuilder.select({ { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d").json_get_text("device_code") }, { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")), ruvia::db_expr::value("") }) }, { "link_id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")) }, { "execution", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d"), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d"))).owned()));
+        currentQueryBuilder.select({ { "protocol_params", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "d").json_get_text("device_code") }, { "edge_node_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l")), ruvia::db_expr::value("") }) }, { "link_id", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")) }, { "execution", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "d") == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d")).is_null()));
         const auto rows = co_await currentQueryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(18001, "设备不存在", 404);
@@ -994,7 +1009,7 @@ class DeviceService {
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         co_await lockConnectionNodes(c, transaction, rows.front()[1].value().value_or(""), {});
         auto removeQueryBuilder = transaction.template repository<service::device::entities::DeviceEntity>().update_builder();
-        removeQueryBuilder.set({ service::device::entities::DeviceEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::device::entities::DeviceEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(id)).owned()));
+        removeQueryBuilder.set({ service::device::entities::DeviceEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::device::entities::DeviceEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(id)));
         (void)co_await removeQueryBuilder.execute();
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         if (!rows.front()[1].value().value_or("").empty()) {
@@ -1027,9 +1042,9 @@ class DeviceService {
         ruvia::db_query count;
         count.select(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }))
             .from("scoped_device", "scoped")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "scoped"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g")), ruvia::db_expr::binary(ruvia::db_expr::column(kAccessRankColumn, "scoped"), ruvia::db_binary_operator::greater, db::integer(0))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">(), "scoped") == ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g")) && (ruvia::db_expr::column(kAccessRankColumn, "scoped") > db::integer(0))));
 
-        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g")) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"name">(), "g") }, { "parent_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "g")), ruvia::db_expr::value("") }) }, { "status", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"status">(), "g") }, { "sort_order", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"sort_order">(), "g") }, { "remark", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"remark">(), "g"), ruvia::db_expr::value("") }) }, { "value6", ruvia::db_expr::subquery(count) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_at">(), "g") }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), "g") }) }, { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">(), "g")) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "g")), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g"), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(visible))).owned())).order_by(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"sort_order">(), "g")).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g"));
+        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g")) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"name">(), "g") }, { "parent_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "g")), ruvia::db_expr::value("") }) }, { "status", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"status">(), "g") }, { "sort_order", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"sort_order">(), "g") }, { "remark", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"remark">(), "g"), ruvia::db_expr::value("") }) }, { "value6", ruvia::db_expr::subquery(count) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_at">(), "g") }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), "g") }) }, { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">(), "g")) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), "g")).is_null() && (ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g"), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(visible))).is_true())).order_by(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"sort_order">(), "g")).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "g"));
         const auto rows = co_await queryBuilder.get_raw_many();
         ruvia::boxed_array<DeviceGroupItemDto> result{};
         for (const auto& row : rows) {
@@ -1059,7 +1074,7 @@ class DeviceService {
     template <typename Context>
     ruvia::task<void> updateGroup(Context& c, std::string_view id, const UpdateDeviceGroupBody& body) {
         auto currentQueryBuilder = c.db().template repository<service::device::entities::DeviceGroupEntity>().query_builder();
-        currentQueryBuilder.select({ { "created_by", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">()) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned()));
+        currentQueryBuilder.select({ { "created_by", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">()) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null()));
         const auto rows = co_await currentQueryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(17001, "设备分组不存在", 404);
@@ -1092,14 +1107,14 @@ class DeviceService {
         if (!changed) {
             co_return;
         }
-        updateBuilder.set({ service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(id)).owned()));
+        updateBuilder.set({ service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(id)));
         (void)co_await updateBuilder.execute();
     }
 
     template <typename Context>
     ruvia::task<void> removeGroup(Context& c, std::string_view id) {
         auto currentQueryBuilder = c.db().template repository<service::device::entities::DeviceGroupEntity>().query_builder();
-        currentQueryBuilder.select({ { "created_by", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">()) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned()));
+        currentQueryBuilder.select({ { "created_by", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">()) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null()));
         const auto rows = co_await currentQueryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(17001, "设备分组不存在", 404);
@@ -1108,11 +1123,11 @@ class DeviceService {
         ruvia::db_query childGroups;
         childGroups.select(db::integer(1))
             .from(service::device::entities::DeviceGroupEntity::table_name())
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">()), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">()) == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null()));
         ruvia::db_query childDevices;
         childDevices.select(db::integer(1))
             .from(service::device::entities::DeviceEntity::table_name())
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">()), ruvia::db_binary_operator::equal, db::uuid(id)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">()) == db::uuid(id)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())).is_null()));
         auto usedBuilder = c.db().template repository<entities::DeviceGroupEntity>().query_builder();
         usedBuilder.from_nothing().select({ { "used", ruvia::db_expr::binary(ruvia::db_predicate::exists(childGroups), ruvia::db_binary_operator::or_, ruvia::db_predicate::exists(childDevices)) } });
         const auto usedRows = co_await usedBuilder.get_raw_many();
@@ -1120,7 +1135,7 @@ class DeviceService {
             service::common::fail(17004, "请先移除子分组和设备", 409);
         }
         auto removeQueryBuilder = c.db().template repository<service::device::entities::DeviceGroupEntity>().update_builder();
-        removeQueryBuilder.set({ service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(id)).owned()));
+        removeQueryBuilder.set({ service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(id)));
         (void)co_await removeQueryBuilder.execute();
     }
 
@@ -1160,10 +1175,10 @@ class DeviceService {
 
         ruvia::db_query counted;
         if (page) {
-            counted.select(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() })).from(DeviceData::table_name(), "record").where(ruvia::db_predicate(inRange().owned()));
+            counted.select(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() })).from(DeviceData::table_name(), "record").where((inRange()).is_true());
         } else {
             ruvia::db_query bounded;
-            bounded.select(db::integer(1)).from(DeviceData::table_name(), "record").where(ruvia::db_predicate(inRange().owned())).limit(static_cast<std::uint64_t>(kHistoryRangeRecordLimit + 1));
+            bounded.select(db::integer(1)).from(DeviceData::table_name(), "record").where((inRange()).is_true()).limit(static_cast<std::uint64_t>(kHistoryRangeRecordLimit + 1));
             counted.select(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() })).from(bounded, "bounded");
         }
 
@@ -1171,13 +1186,13 @@ class DeviceService {
         filtered
             .select({ ruvia::db_expr::column(DeviceData::column_name<"id">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"protocol">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"report_time">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"source">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"raw_payload_hex">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"data">(), "record") })
             .from(DeviceData::table_name(), "record")
-            .where(ruvia::db_predicate(inRange().owned()))
+            .where((inRange()).is_true())
             .order_by(ruvia::db_expr::column(DeviceData::column_name<"report_time">(), "record"), direction)
             .add_order_by(ruvia::db_expr::column(DeviceData::column_name<"id">(), "record"), direction);
         if (page) {
             filtered.limit(static_cast<std::uint64_t>(page->pageSize)).offset(static_cast<std::uint64_t>((page->page - 1) * page->pageSize));
         } else {
-            filtered.and_where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::subquery(counted), ruvia::db_binary_operator::less_equal, db::integer(kHistoryRangeRecordLimit)).owned()));
+            filtered.and_where((ruvia::db_expr::subquery(counted) <= db::integer(kHistoryRangeRecordLimit)));
         }
 
         ruvia::db_query normalized;
@@ -1275,11 +1290,11 @@ class DeviceService {
         }
         const auto visible = [&](const DeviceCardPoint& point) {
             if (const auto& visibility = config.get<"pointVisibility">(); visibility) {
-                if (const auto overrideValue = visibility->get<ruvia::bool_value>(point.get<"id">().view()).take_value()) {
+                if (const auto overrideValue = visibility->get<bool>(point.get<"id">().view()).take_value()) {
                     return static_cast<bool>(*overrideValue);
                 }
             }
-            return static_cast<bool>(point.get<"visible">().value_or(ruvia::bool_value{ true }));
+            return static_cast<bool>(point.get<"visible">().value_or(bool{ true }));
         };
         std::vector<std::string> result;
         for (const auto& point : config.get<"points">()) {
@@ -1528,7 +1543,7 @@ class DeviceService {
     }
 
     static std::int64_t jsonInt(const ruvia::json_value& object, std::string_view field, std::int64_t fallback) {
-        if (const auto value = object.template get<ruvia::int64>(field).take_value()) {
+        if (const auto value = object.template get<std::int64_t>(field).take_value()) {
             return static_cast<std::int64_t>(*value);
         }
         const auto raw = object.get<ruvia::json_value>(field).take_value();
@@ -1692,7 +1707,7 @@ class DeviceService {
                 element.dataType
             );
             element.unit = jsonString(parsed, "unit").value_or("");
-            if (const auto visible = parsed.template get<ruvia::bool_value>("visible").take_value()) {
+            if (const auto visible = parsed.template get<bool>("visible").take_value()) {
                 element.visible = static_cast<bool>(*visible);
             }
             element.quality = jsonString(parsed, "quality").value_or("missing");
@@ -1732,6 +1747,9 @@ class DeviceService {
                 .template set<"quality">(element.quality)
                 .template set<"scale">(element.scale)
                 .template set<"decimals">(element.decimals);
+            if (!element.dataType.empty()) {
+                dto.template set<"dataType">(element.dataType);
+            }
             if (!element.group.empty()) {
                 dto.template set<"group">(element.group);
             }
@@ -1783,7 +1801,7 @@ class DeviceService {
                 service::common::fail(18002, "边缘节点 ID 无效", 400);
             }
             auto queryBuilder = transaction.template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-            queryBuilder.select({ { "id", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">()) } }).where(service::edge_node::entities::EdgeNodeEntity::column<"id">() == id).set_lock(ruvia::db_lock_options{});
+            queryBuilder.select({ { "id", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">()) } }).where(service::edge_node::entities::EdgeNodeEntity::column<"id">() == id).lock(ruvia::db_lock_options{});
             (void)co_await queryBuilder.get_raw_many();
         }
     }
@@ -1841,8 +1859,8 @@ class DeviceService {
         auto builder = transaction.template repository<Link>().query_builder("l");
         builder.select({ { "node", db::text(Link::column<"edge_node_id">().with_alias("l").to_expr()) }, { "capability", Node::column<"capability">().with_alias("n").to_expr() }, { "model", Node::column<"model">().with_alias("n").to_expr() } })
             .template join<Node>(ruvia::db_join_type::inner, "n", Node::column<"id">().with_alias("n").to_expr() == Link::column<"edge_node_id">().with_alias("l").to_expr())
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(Link::column<"id">().with_alias("l").to_expr(), Op::equal, db::uuid(linkId)), ruvia::db_expr::binary(Link::column<"execution">().with_alias("l").to_expr(), Op::equal, ruvia::db_expr::value("edge")), ruvia::db_expr::binary(Node::column<"enrollment_status">().with_alias("n").to_expr(), Op::equal, ruvia::db_expr::value("approved"))).owned()))
-            .set_lock(ruvia::db_lock_options{});
+            .where(((Link::column<"id">().with_alias("l").to_expr() == db::uuid(linkId)) && (Link::column<"execution">().with_alias("l").to_expr() == ruvia::db_expr::value("edge")) && (Node::column<"enrollment_status">().with_alias("n").to_expr() == ruvia::db_expr::value("approved"))))
+            .lock(ruvia::db_lock_options{});
         const auto nodes = co_await builder.get_raw_many();
         if (nodes.empty()) {
             service::common::fail(18002, "外部 IO 必须与设备采集链路属于同一边缘节点", 400);
@@ -1850,14 +1868,14 @@ class DeviceService {
         const std::string nodeId(nodes.front()[0].value().value_or(""));
         const auto capability = std::move(ruvia::json_value::parse(nodes.front()[1].value().value_or("{}"))).take_value();
         const auto ioCapability = capability.template get<ruvia::json_value>("externalIo").take_value();
-        if (!ioCapability || !static_cast<bool>(ioCapability->template get<ruvia::bool_value>("supported").take_value().value_or(ruvia::bool_value{ false }))) {
+        if (!ioCapability || !static_cast<bool>(ioCapability->template get<bool>("supported").take_value().value_or(bool{ false }))) {
             service::common::fail(18002, "该边缘节点固件未声明外部 IO 能力，请先升级固件", 400);
         }
         auto modelsBuilder = transaction.template repository<Model>().query_builder();
         const std::string ioModelId(input.template get<"protocolConfigId">().view());
         modelsBuilder.select({ { "id", db::text(Model::column<"id">().to_expr()) }, { "protocol", Model::column<"protocol">().to_expr() }, { "config", Model::column<"config">().to_expr() } })
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary((Model::column<"id">() == primaryModelId), Op::or_, (Model::column<"id">() == std::string_view(ioModelId))), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, Model::column<"deleted_at">().to_expr()), (Model::column<"enabled">() == true)).owned()))
-            .set_lock(ruvia::db_lock_options{});
+            .where(((Model::column<"id">() == primaryModelId || Model::column<"id">() == std::string_view(ioModelId)) && Model::column<"deleted_at">().is_null() && Model::column<"enabled">() == true))
+            .lock(ruvia::db_lock_options{});
         const auto models = co_await modelsBuilder.get_raw_many();
         std::string primaryConfig = primaryModelId == ioModelId ? "{}" : "", ioConfig;
         for (const auto& row : models) {
@@ -1885,7 +1903,7 @@ class DeviceService {
         if (input.template get<"derivedPoints">()) {
             derived.template set<"derivedPoints">(*input.template get<"derivedPoints">());
         }
-        const auto derivedValue = ruvia::to_json_value(derived);
+        const auto derivedValue = ruvia::json_value(derived);
         const std::array sources{ std::move(ruvia::json_value::parse(primaryConfig)).take_value(), std::move(ruvia::json_value::parse(ioConfig)).take_value() };
         (void)service::protocol::ProtocolService::validateDerivedPoints(derivedValue, sources);
         Source source;
@@ -1942,7 +1960,7 @@ class DeviceService {
         }
         if (body.template get<"groupId">() && !body.template get<"groupId">()->view().empty()) {
             auto groupQueryBuilder = transaction.template repository<service::device::entities::DeviceGroupEntity>().query_builder();
-            groupQueryBuilder.select({ { "value0", db::integer(1) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(body.template get<"groupId">()->view())), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned()));
+            groupQueryBuilder.select({ { "value0", db::integer(1) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(body.template get<"groupId">()->view())) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null()));
             const auto group = co_await groupQueryBuilder.get_raw_many();
             if (group.empty()) {
                 service::common::fail(18003, "设备分组不存在", 400);
@@ -1953,7 +1971,7 @@ class DeviceService {
         }
 
         auto relationQueryBuilder = transaction.template repository<service::link::entities::LinkEntity>().query_builder("l");
-        relationQueryBuilder.select({ { "protocol", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"protocol">(), "l") }, { "config", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"config">(), "p") } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "p") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"protocol">(), "l")).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l"), ruvia::db_binary_operator::equal, db::uuid(linkId)), ruvia::db_expr::binary(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "p"), ruvia::db_binary_operator::equal, db::uuid(configId)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "p"))).owned()));
+        relationQueryBuilder.select({ { "protocol", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"protocol">(), "l") }, { "config", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"config">(), "p") } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "p") == ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"protocol">(), "l")).where(((ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == db::uuid(linkId)) && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "p") == db::uuid(configId)) && (ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l")).is_null() && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "p")).is_null()));
         const auto relation = co_await relationQueryBuilder.get_raw_many();
         if (relation.empty()) {
             service::common::fail(18003, "通道或设备类型不存在，或协议不一致", 400);
@@ -2024,7 +2042,7 @@ class DeviceService {
         ruvia::db_query currentDevice;
         currentDevice.select({ ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">()), ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">()), ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">()) })
             .from(service::device::entities::DeviceEntity::table_name())
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(excluded)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()))).owned()));
+            .where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(excluded)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())).is_null()));
         const auto currentParams = ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">(), "current");
         const auto candidateLink = ruvia::db_expr::coalesce({ db::nullableUuid(inLinkId), ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "current") });
         const auto candidateTarget = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(db::text(ruvia::db_expr::value(inTargetId)), ruvia::db_expr::value("")), currentParams.json_get_text("target_id"), ruvia::db_expr::value("") });
@@ -2047,9 +2065,9 @@ class DeviceService {
         candidateBuilder
             .select({ { "link_id", candidateLink }, { "mode", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"endpoint">(), "link").json_get_text("mode") }, { "protocol", ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "protocol") }, { "target", candidateTarget }, { "slave", candidateSlave }, { "registration_mode", registrationModeExpr }, { "registration_key", registrationKeyExpr }, { "heartbeat_mode", heartbeatModeExpr } })
             .from_function(ruvia::db_expr::call("generate_series", { db::integer(1), db::integer(1) }), "base")
-            .join_cte(ruvia::db_join_type::left, "current_device", "current", ruvia::db_predicate(db::boolean(true).owned()))
-            .template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "link", ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "link"), ruvia::db_binary_operator::equal, candidateLink), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "link"))).owned()))
-            .template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "protocol", ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "protocol"), ruvia::db_binary_operator::equal, candidateConfig), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "protocol"))).owned()))
+            .join_cte(ruvia::db_join_type::left, "current_device", "current", (db::boolean(true)).is_true())
+            .template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "link", ((ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "link") == candidateLink) && (ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "link")).is_null()))
+            .template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "protocol", ((ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "protocol") == candidateConfig) && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "protocol")).is_null()))
             .limit(1);
         const auto candidate = co_await candidateBuilder.get_raw_many();
         if (candidate.empty()) {
@@ -2082,7 +2100,7 @@ class DeviceService {
         const auto siblingContent = ruvia::db_expr::coalesce({ siblingRegistration.json_get_text("content"), ruvia::db_expr::value("") });
         const auto siblingKey = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(siblingMode, ruvia::db_binary_operator::equal, ruvia::db_expr::value("OFF")), ruvia::db_expr::value("OFF:") }, { ruvia::db_expr::binary(siblingMode, ruvia::db_binary_operator::equal, ruvia::db_expr::value("HEX")), ruvia::db_expr::binary(db::text("HEX:"), ruvia::db_binary_operator::concat, ruvia::db_expr::call("upper", { ruvia::db_expr::call("regexp_replace", { siblingContent, ruvia::db_expr::value("\\s"), ruvia::db_expr::value(""), ruvia::db_expr::value("g") }) })) } }, ruvia::db_expr::binary(db::text("ASCII:"), ruvia::db_binary_operator::concat, siblingContent));
         auto siblingsQueryBuilder = transaction.template repository<service::device::entities::DeviceEntity>().query_builder("device");
-        siblingsQueryBuilder.select({ { "name", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">(), "device") }, { "value1", siblingSlave }, { "value2", ruvia::db_expr::coalesce({ siblingParams.json_get_text("target_id"), ruvia::db_expr::value("") }) }, { "value3", siblingMode }, { "value4", siblingKey } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "config", ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "config"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "device")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "config"))).owned())).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "device"), ruvia::db_binary_operator::equal, db::uuid(linkId)), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device"), ruvia::db_binary_operator::not_equal, db::uuid(excluded)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "device")), ruvia::db_expr::binary(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "config"), ruvia::db_binary_operator::equal, ruvia::db_expr::value(protocol))).owned())).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device"));
+        siblingsQueryBuilder.select({ { "name", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">(), "device") }, { "value1", siblingSlave }, { "value2", ruvia::db_expr::coalesce({ siblingParams.json_get_text("target_id"), ruvia::db_expr::value("") }) }, { "value3", siblingMode }, { "value4", siblingKey } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "config", ((ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "config") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "device")) && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">(), "config")).is_null())).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "device") == db::uuid(linkId)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device") != db::uuid(excluded)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "device")).is_null() && (ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "config") == ruvia::db_expr::value(protocol)))).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device"));
         const auto siblings = co_await siblingsQueryBuilder.get_raw_many();
 
         if (linkMode == "TCP Client") {
@@ -2164,7 +2182,7 @@ class DeviceService {
         ruvia::db_query currentLink;
         currentLink.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">()))
             .from(service::device::entities::DeviceEntity::table_name())
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(excluded)).owned()))
+            .where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(excluded)))
             .limit(1);
         const auto nameMatch = db::andAll(
             ruvia::db_expr::binary(db::text(nameValue), ruvia::db_binary_operator::not_equal, db::text("")),
@@ -2176,7 +2194,7 @@ class DeviceService {
             ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">()), ruvia::db_binary_operator::equal, ruvia::db_expr::coalesce({ db::nullableUuid(linkValue), ruvia::db_expr::subquery(currentLink) }))
         );
         auto queryBuilder = transaction.template repository<service::device::entities::DeviceEntity>().query_builder();
-        queryBuilder.select({ { "value0", db::integer(1) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::not_equal, db::uuid(excluded)), ruvia::db_expr::binary(nameMatch, ruvia::db_binary_operator::or_, codeMatch)).owned())).limit(1);
+        queryBuilder.select({ { "value0", db::integer(1) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())).is_null() && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) != db::uuid(excluded)) && ((nameMatch).is_true() || (codeMatch).is_true()))).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (!rows.empty()) {
             service::common::fail(18004, "设备名称已存在或同一链路的设备编码重复", 409);
@@ -2216,7 +2234,7 @@ class DeviceService {
             service::common::fail(17003, "上级分组不能是自身", 409);
         }
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceGroupEntity>().query_builder();
-        queryBuilder.select({ { "value0", db::integer(1) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(parent->view())), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned())).limit(1);
+        queryBuilder.select({ { "value0", db::integer(1) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(parent->view())) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null())).limit(1);
         const auto exists = co_await queryBuilder.get_raw_many();
         if (exists.empty()) {
             service::common::fail(17003, "上级分组不存在", 400);
@@ -2232,7 +2250,7 @@ class DeviceService {
         roles.select(db::integer(1))
             .from(service::user::entities::UserRoleEntity::table_name(), "ur")
             .join(ruvia::db_join_type::inner, service::role::entities::RoleEntity::table_name(), db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">(), "r"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"role_id">(), "ur")), ruvia::db_expr::binary(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"code">(), "r"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("superadmin")), ruvia::db_expr::binary(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"status">(), "r"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"deleted_at">(), "r"))), "r")
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"user_id">(), "ur"), ruvia::db_binary_operator::equal, db::uuid(c.userId)).owned()))
+            .where((ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"user_id">(), "ur") == db::uuid(c.userId)))
             .limit(1);
         auto superadminBuilder = c.db().template repository<service::user::entities::UserRoleEntity>().query_builder();
         superadminBuilder.from_nothing().select({ { "exists", ruvia::db_predicate::exists(roles) } });
@@ -2264,7 +2282,7 @@ class DeviceService {
     }
 
     static void restrictIds(auto& target, const ruvia::db_expr& column, const std::vector<std::string>& ids) {
-        target.and_where(ruvia::db_predicate(ruvia::db_expr::binary(column, ruvia::db_binary_operator::in, uuidList(ids)).owned()));
+        target.and_where((ruvia::db_expr::binary(column, ruvia::db_binary_operator::in, uuidList(ids))).is_true());
     }
 
     static constexpr std::string_view kNilUuid = "00000000-0000-0000-0000-000000000000";
@@ -2283,7 +2301,7 @@ class DeviceShareService {
         ruvia::db_query currentDevice;
         currentDevice.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">()))
             .from(service::device::entities::DeviceEntity::table_name())
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(deviceId)).owned()));
+            .where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(deviceId)));
         ruvia::db_query ancestor;
         ruvia::db_query ancestorRecursive;
         ancestor.select({ ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "device_group"), ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"parent_id">(), "device_group"), ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"name">(), "device_group") })
@@ -2306,7 +2324,7 @@ class DeviceShareService {
             .from(service::device::entities::DeviceAccessGrantEntity::table_name(), "access_grant")
             .join(ruvia::db_join_type::left, service::user::entities::UserEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "target_user"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"user_id">(), "access_grant")), "target_user")
             .join(ruvia::db_join_type::left, service::dept::entities::DeptEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "target_department"), ruvia::db_binary_operator::equal, ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"department_id">(), "access_grant")), "target_department")
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"device_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::uuid(deviceId)).owned()));
+            .where((ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"device_id">(), "access_grant") == db::uuid(deviceId)));
 
         ruvia::db_query inherited;
         const auto inheritedUser = ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "group_access"));
@@ -2350,7 +2368,7 @@ class DeviceShareService {
         ruvia::db_query owner;
         owner.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_by">()))
             .from(service::device::entities::DeviceEntity::table_name())
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(deviceId)).owned()))
+            .where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(deviceId)))
             .limit(1);
         co_return co_await loadShareTargets(c, owner);
     }
@@ -2364,7 +2382,7 @@ class DeviceShareService {
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto deviceQueryBuilder = transaction.template repository<service::device::entities::DeviceEntity>().query_builder();
-        deviceQueryBuilder.select({ { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_by">())) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(deviceId)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()))).owned())).set_lock({ .mode_ = ruvia::db_row_lock::update });
+        deviceQueryBuilder.select({ { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_by">())) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == db::uuid(deviceId)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">())).is_null())).lock({ .mode_ = ruvia::db_row_lock::update });
         const auto deviceRows = co_await deviceQueryBuilder.get_raw_many();
         if (deviceRows.empty()) {
             service::common::fail(18001, "设备不存在", 404);
@@ -2374,7 +2392,7 @@ class DeviceShareService {
         co_await validateTargets(transaction, shares, ownerId);
 
         auto removeBuilder = transaction.template repository<service::device::entities::DeviceAccessGrantEntity>().delete_builder();
-        removeBuilder.where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"device_id">()), ruvia::db_binary_operator::equal, db::uuid(deviceId)).owned()));
+        removeBuilder.where((ruvia::db_expr::column(service::device::entities::DeviceAccessGrantEntity::column_name<"device_id">()) == db::uuid(deviceId)));
         (void)co_await removeBuilder.execute();
         for (const auto& share : shares) {
             const std::string userId = share.subjectType == "user" ? share.subjectId : "";
@@ -2406,7 +2424,7 @@ class DeviceShareService {
         const auto subjectType = ruvia::db_expr::case_when({ { isUser, db::text("user") } }, db::text("department"));
         const auto subjectName = ruvia::db_expr::case_when({ { isUser, ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"nickname">(), "target_user"), ruvia::db_expr::value("")), ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"username">(), "target_user"), ruvia::db_expr::value("已删除用户") }) } }, ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"name">(), "target_department"), ruvia::db_expr::value("已删除部门") }));
         auto queryBuilder = c.db().template repository<service::device::entities::DeviceGroupAccessGrantEntity>().query_builder("access_grant");
-        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"id">(), "access_grant")) }, { "value1", subjectType }, { "user_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant")), db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant")) }) }, { "value3", subjectName }, { "access_level", ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"access_level">(), "access_grant") }, { "value5", db::text("group") }, { "value6", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "target_group")) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"name">(), "target_group") }, { "value8", db::boolean(false) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"created_at">(), "access_grant") }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"updated_at">(), "access_grant") }) } }).template join<service::device::entities::DeviceGroupEntity>(ruvia::db_join_type::inner, "target_group", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "target_group") == ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant")).template join<service::user::entities::UserEntity>(ruvia::db_join_type::left, "target_user", ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "target_user") == ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant")).template join<service::dept::entities::DeptEntity>(ruvia::db_join_type::left, "target_department", ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "target_department") == ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant")).where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant"), ruvia::db_binary_operator::equal, db::uuid(groupId)).owned())).order_by(subjectType).add_order_by(subjectName).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"id">(), "access_grant"));
+        queryBuilder.select({ { "id", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"id">(), "access_grant")) }, { "value1", subjectType }, { "user_id", ruvia::db_expr::coalesce({ db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant")), db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant")) }) }, { "value3", subjectName }, { "access_level", ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"access_level">(), "access_grant") }, { "value5", db::text("group") }, { "value6", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "target_group")) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"name">(), "target_group") }, { "value8", db::boolean(false) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"created_at">(), "access_grant") }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"updated_at">(), "access_grant") }) } }).template join<service::device::entities::DeviceGroupEntity>(ruvia::db_join_type::inner, "target_group", ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">(), "target_group") == ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant")).template join<service::user::entities::UserEntity>(ruvia::db_join_type::left, "target_user", ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "target_user") == ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"user_id">(), "access_grant")).template join<service::dept::entities::DeptEntity>(ruvia::db_join_type::left, "target_department", ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "target_department") == ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"department_id">(), "access_grant")).where((ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">(), "access_grant") == db::uuid(groupId))).order_by(subjectType).add_order_by(subjectName).add_order_by(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"id">(), "access_grant"));
         const auto rows = co_await queryBuilder.get_raw_many();
         ruvia::boxed_array<DeviceShareItemDto> result{};
         for (const auto& row : rows) {
@@ -2432,7 +2450,7 @@ class DeviceShareService {
         ruvia::db_query owner;
         owner.select(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">()))
             .from(service::device::entities::DeviceGroupEntity::table_name())
-            .where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(groupId)).owned()))
+            .where((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(groupId)))
             .limit(1);
         co_return co_await loadShareTargets(c, owner);
     }
@@ -2444,7 +2462,7 @@ class DeviceShareService {
         auto transaction = co_await c.db().begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto groupQueryBuilder = transaction.template repository<service::device::entities::DeviceGroupEntity>().query_builder();
-        groupQueryBuilder.select({ { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">())) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(groupId)), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">()))).owned())).set_lock({ .mode_ = ruvia::db_row_lock::update });
+        groupQueryBuilder.select({ { "created_by", db::text(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">())) } }).where(((ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == db::uuid(groupId)) && (ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"deleted_at">())).is_null())).lock({ .mode_ = ruvia::db_row_lock::update });
         const auto groupRows = co_await groupQueryBuilder.get_raw_many();
         if (groupRows.empty()) {
             service::common::fail(17001, "设备分组不存在", 404);
@@ -2452,7 +2470,7 @@ class DeviceShareService {
         co_await validateTargets(transaction, shares, groupRows.front()[0].value().value_or(std::string_view{}));
 
         auto removeBuilder = transaction.template repository<service::device::entities::DeviceGroupAccessGrantEntity>().delete_builder();
-        removeBuilder.where(ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">()), ruvia::db_binary_operator::equal, db::uuid(groupId)).owned()));
+        removeBuilder.where((ruvia::db_expr::column(service::device::entities::DeviceGroupAccessGrantEntity::column_name<"group_id">()) == db::uuid(groupId)));
         (void)co_await removeBuilder.execute();
         for (const auto& share : shares) {
             const std::string userId = share.subjectType == "user" ? share.subjectId : "";
@@ -2483,11 +2501,11 @@ class DeviceShareService {
         ruvia::db_query users;
         users.select({ db::text("user"), db::text(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "target")), ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"nickname">(), "target"), ruvia::db_expr::value("")), ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"username">(), "target") }) })
             .from(service::user::entities::UserEntity::table_name(), "target")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">(), "target"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">(), "target")), ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "target"), ruvia::db_binary_operator::not_equal, ruvia::db_expr::subquery(owner))).owned()));
+            .where(((ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">(), "target") == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">(), "target")).is_null() && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">(), "target") != ruvia::db_expr::subquery(owner))));
         ruvia::db_query departments;
         departments.select({ db::text("department"), db::text(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">(), "department")), ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"name">(), "department") })
             .from(service::dept::entities::DeptEntity::table_name(), "department")
-            .where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">(), "department"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department"))).owned()));
+            .where(((ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">(), "department") == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">(), "department")).is_null()));
         users.combine(ruvia::db_set_operation::union_all, departments);
         const std::array<ruvia::borrowed_text, 3> sourceColumns{ { "subject_type", "subject_id", "subject_name" } };
         auto queryBuilder = c.db().template repository<service::user::entities::UserEntity>().query_builder("share_target");
@@ -2547,14 +2565,14 @@ class DeviceShareService {
                     service::common::fail(18010, "不能向资源所有者重复授权", 400);
                 }
                 auto targetQueryBuilder = transaction.template repository<service::user::entities::UserEntity>().query_builder();
-                targetQueryBuilder.select({ { "value0", db::integer(1) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(share.subjectId)), ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">()), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">()))).owned())).limit(1);
+                targetQueryBuilder.select({ { "value0", db::integer(1) } }).where(((ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">()) == db::uuid(share.subjectId)) && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">()) == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">())).is_null())).limit(1);
                 const auto target = co_await targetQueryBuilder.get_raw_many();
                 if (target.empty()) {
                     service::common::fail(18010, "包含不存在或已禁用的用户", 400);
                 }
             } else {
                 auto targetQueryBuilder = transaction.template repository<service::dept::entities::DeptEntity>().query_builder();
-                targetQueryBuilder.select({ { "value0", db::integer(1) } }).where(ruvia::db_predicate(db::andAll(ruvia::db_expr::binary(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">()), ruvia::db_binary_operator::equal, db::uuid(share.subjectId)), ruvia::db_expr::binary(ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">()), ruvia::db_binary_operator::equal, ruvia::db_expr::value("enabled")), ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">()))).owned())).limit(1);
+                targetQueryBuilder.select({ { "value0", db::integer(1) } }).where(((ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">()) == db::uuid(share.subjectId)) && (ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">()) == ruvia::db_expr::value("enabled")) && (ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">())).is_null())).limit(1);
                 const auto target = co_await targetQueryBuilder.get_raw_many();
                 if (target.empty()) {
                     service::common::fail(18010, "包含不存在或已禁用的部门", 400);

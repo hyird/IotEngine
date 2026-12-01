@@ -24,12 +24,7 @@ class DeptController final {
     RUVIA_ROUTES_END
 
   private:
-    static std::string_view id(ruvia::context& c) {
-        return c.req().validated<DeptIdParams>().get<"id">().view();
-    }
-
-    ruvia::task<ruvia::http_response> list(ruvia::context& c) {
-        const auto& query = c.req().validated<DeptListQuery>();
+    ruvia::task<ruvia::http_response> list(ruvia::context& c, const DeptListQuery& query) {
         const auto keyword = query.get<"keyword">()
             ? std::optional<std::string_view>(query.get<"keyword">()->view())
             : std::nullopt;
@@ -39,25 +34,25 @@ class DeptController final {
         const auto parentId =
             query.get<"parentId">() ? std::optional<std::string_view>(query.get<"parentId">()->view())
                                     : std::nullopt;
-        co_return c.json(service::common::ok<DeptPageResponse>(co_await DeptService::instance().list(c, static_cast<std::int64_t>(*query.get<"page">()), static_cast<std::int64_t>(*query.get<"pageSize">()), keyword, status, parentId)));
+        co_return c.json(service::common::ok<DeptPageResponse>(co_await DeptService::instance().list(c, query.get<"page">(), query.get<"pageSize">(), keyword, status, parentId)));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c) {
         co_return c.json(service::common::ok<DeptOptionsResponse>(co_await DeptService::instance().options(c)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c) {
-        co_await DeptService::instance().create(c, c.req().validated<CreateDeptBody>());
+    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateDeptBody& body) {
+        co_await DeptService::instance().create(c, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c) {
-        co_await DeptService::instance().update(c, id(c), c.req().validated<UpdateDeptBody>());
+    ruvia::task<ruvia::http_response> update(ruvia::context& c, const DeptIdParams& params, const UpdateDeptBody& body) {
+        co_await DeptService::instance().update(c, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c) {
-        co_await DeptService::instance().remove(c, id(c));
+    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const DeptIdParams& params) {
+        co_await DeptService::instance().remove(c, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));
     }
 };

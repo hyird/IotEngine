@@ -110,7 +110,7 @@ void verifySdkCallbackOwners(const MediaConfig& config) {
         }
         std::array<OpenRtpServerResult, 2> opened;
         for (std::size_t index = 0; index < 2; ++index) {
-            opened[index] = pool.loop(index).start(openOwnedRtp(handles[index], index)).get();
+            opened[index] = pool.loop(index).submit(openOwnedRtp(handles[index], index)).take_value().take_value();
             expected[index] = opened[index].streamId;
         }
         std::vector<MediaHandle> sources;
@@ -125,7 +125,7 @@ void verifySdkCallbackOwners(const MediaConfig& config) {
         require(crossed.load() == 0, "SDK callback crossed Collector ownership or delivered an unowned stream");
         sources.clear();
         for (std::size_t index = 0; index < 2; ++index) {
-            pool.loop(index).start(closeOwnedRtp(handles[index], index, opened[index].streamId)).get();
+            pool.loop(index).submit(closeOwnedRtp(handles[index], index, opened[index].streamId)).take_value().take_value();
         }
         sdkSupervisor().stop();
         require(!handles[0]->started(), "SDK handle still reports started after supervisor stop");

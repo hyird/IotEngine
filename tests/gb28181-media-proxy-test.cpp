@@ -209,7 +209,7 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s, .max_response_bytes_ = 4U * 1024U * 1024U });
     {
-        const auto http = client.client();
+        const auto http = client.ref();
         {
             auto response = co_await http.get("/media/rtp/playlist.m3u8?token=test").send();
             require(response.status().value() == 200, "HLS proxy status failed");
@@ -244,7 +244,7 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
         }
         {
             auto response = co_await http.get("/media/rtp/cancel.live.flv").send();
-            require((co_await response.stream().read()).has_value(), "cancellable media stream did not start");
+            require((co_await response.body().read()).has_value(), "cancellable media stream did not start");
         }
     }
     co_await client.shutdown();
@@ -265,7 +265,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).on_start([&] {
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -283,7 +283,7 @@ int main() {
         started.get();
         ruvia::event_loop_pool clientPool({ .loop_count_ = 1 });
         clientPool.start();
-        clientPool.loop(0).start(verifyProxy(clientPool.loop(0), port, origin)).get();
+        clientPool.loop(0).submit(verifyProxy(clientPool.loop(0), port, origin)).take_value().take_value();
         clientPool.request_stop();
         clientPool.join();
         const auto deadline = std::chrono::steady_clock::now() + 5s;
