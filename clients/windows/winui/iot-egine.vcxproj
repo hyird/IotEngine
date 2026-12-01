@@ -38,9 +38,12 @@
     <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;ws2_32.lib;normaliz.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="main.cpp"/><ClCompile Include="service_repair.cpp"/><ClCompile Include="..\common\text.cpp"/><ClCompile Include="..\common\files.cpp"/><ClCompile Include="..\common\json.cpp"/><ClCompile Include="..\common\data_protection.cpp"/><ClCompile Include="..\common\ipc.cpp"/>
-    <ClInclude Include="connection_controller.h"/><ClInclude Include="credentials.h"/>
+    <ClCompile Include="main.cpp"/><ClCompile Include="views\main_window.cpp"/><ClCompile Include="viewmodels\client_viewmodel.cpp"/><ClCompile Include="services\service_repair.cpp"/><ClCompile Include="..\common\text.cpp"/><ClCompile Include="..\common\files.cpp"/><ClCompile Include="..\common\json.cpp"/><ClCompile Include="..\common\data_protection.cpp"/><ClCompile Include="..\common\ipc.cpp"/>
+    <ClInclude Include="viewmodels\client_viewmodel.h"/><ClInclude Include="services\connection_controller.h"/><ClInclude Include="services\credentials.h"/><ClInclude Include="views\main_window.h"/><ClInclude Include="services\service_repair.h"/>
     <ResourceCompile Include="..\assets\product.rc"/>
+    <ResourceCompile Include="resources.rc"/>
+    <None Include="styles\app_styles.xaml"/>
+    <None Include="views\main_window.xaml"/>
     <Manifest Include="app.manifest"/>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

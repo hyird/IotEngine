@@ -70,7 +70,10 @@ set_tests_properties(vpn-sse-retry PROPERTIES TIMEOUT 210)
 add_executable(vpn_common_tests tests/common_tests.cpp)
 target_link_libraries(vpn_common_tests PRIVATE vpn_service_runtime)
 add_test(NAME vpn-common COMMAND vpn_common_tests)
-add_executable(vpn_gui_tests tests/gui_controller_tests.cpp)
+add_executable(vpn_gui_tests
+  tests/gui_controller_tests.cpp
+  winui/viewmodels/client_viewmodel.cpp
+  winui/services/service_repair.cpp)
 target_link_libraries(vpn_gui_tests PRIVATE vpn_common)
 add_test(NAME vpn-gui COMMAND vpn_gui_tests)
 add_executable(vpn_platform_http_probe tests/platform_http_probe.cpp)
@@ -106,9 +109,17 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/iot-egine.vcxproj"
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/app.manifest"
     "${CMAKE_CURRENT_SOURCE_DIR}/winui/main.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/winui/service_repair.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/winui/service_repair.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/winui/connection_controller.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/resources.rc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/styles/app_styles.xaml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/views/main_window.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/views/main_window.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/views/main_window.xaml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/viewmodels/client_viewmodel.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/viewmodels/client_viewmodel.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/services/service_repair.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/services/service_repair.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/services/connection_controller.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/winui/services/credentials.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/text.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/text.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/files.cpp"
@@ -120,8 +131,6 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/common/ipc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/ipc.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/common/product.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/winui/connection_controller.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/winui/credentials.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/product.rc"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/product.ico"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/product.svg"

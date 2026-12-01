@@ -1,6 +1,6 @@
 #include "service_repair.h"
-#include "../common/files.h"
-#include "../common/win32.h"
+#include "../../common/files.h"
+#include "../../common/win32.h"
 #include <shellapi.h>
 
 namespace iotvpn {

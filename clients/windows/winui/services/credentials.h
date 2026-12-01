@@ -1,6 +1,6 @@
 #pragma once
-#include "../common/text.h"
-#include "../common/win32.h"
+#include "../../common/text.h"
+#include "../../common/win32.h"
 #include <wincred.h>
 
 namespace iotvpn::gui {

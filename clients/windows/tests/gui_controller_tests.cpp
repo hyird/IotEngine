@@ -1,4 +1,5 @@
-#include "../winui/connection_controller.h"
+#include "../winui/viewmodels/client_viewmodel.h"
+#include "../winui/services/connection_controller.h"
 
 #include <atomic>
 #include <chrono>
@@ -291,6 +292,134 @@ void testVpnIntentAndSavedSelection() {
     recovery.request("status");
     require(recovery.connected && recovery.message.empty(),"connected status did not clear previous retry warning");
 }
+
+void testViewModelLoginAndCredentials() {
+    using iotvpn::gui::ClientDependencies;
+    using iotvpn::gui::ClientViewModel;
+    using iotvpn::gui::SavedCredentials;
+
+    std::string savedUser, savedPass;
+    int clearCalls = 0;
+    bool failSave = false;
+
+    ClientDependencies deps;
+    deps.synchronous = true;
+    deps.enableCredentials = true;
+    deps.enableServiceRepair = false;
+    deps.credentials = {
+        .load = [&](std::string& user, std::string& pass) {
+            if (savedUser.empty()) return false;
+            user = savedUser;
+            pass = savedPass;
+            return true;
+        },
+        .save = [&](const std::string& user, const std::string& pass) {
+            if (failSave) throw std::runtime_error("cred write failed");
+            savedUser = user;
+            savedPass = pass;
+        },
+        .clear = [&] {
+            ++clearCalls;
+            savedUser.clear();
+            savedPass.clear();
+        },
+    };
+    deps.transport = [](const Json& request, std::stop_token) {
+        if (request["command"] == "login") {
+            require(request.contains("serverUrl") && !request["serverUrl"].get<std::string>().empty(),
+                    "login payload missing serverUrl");
+            return success({{"status", status("Connected", request["username"], {"a"})}});
+        }
+        return success({{"devices", devices({"a"})}});
+    };
+
+    ClientViewModel vm(std::move(deps));
+    require(!vm.login("", "secret", true), "empty username should fail validation");
+    require(vm.viewState().message == "请输入用户名和密码。", "validation error missing");
+
+    require(vm.login("alice", "pw-123", true), "valid login should dispatch");
+    require(savedUser == "alice" && savedPass == "pw-123", "remembered credentials were not saved");
+
+    SavedCredentials loaded;
+    require(vm.loadSavedCredentials(loaded) && loaded.username == "alice" && loaded.password == "pw-123",
+            "saved credentials could not be reloaded");
+
+    vm.clearSavedCredentials();
+    require(clearCalls == 1 && savedUser.empty(), "clearSavedCredentials did not clear store");
+
+    require(vm.login("bob", "pw-456", false), "unremembered login should dispatch");
+    require(clearCalls == 2 && savedUser.empty(), "unremembered login did not clear stored credentials");
+
+    failSave = true;
+    require(vm.login("carol", "pw-789", true), "login with credential save failure should still dispatch");
+    require(vm.viewState().message == "登录成功，但保存账号失败，请重试。", "credential save failure message missing");
+}
+
+void testViewModelStateProjectionAndRepair() {
+    using iotvpn::gui::ClientDependencies;
+    using iotvpn::gui::ClientViewModel;
+
+    int statusCalls = 0;
+    bool repairSuccess = false;
+    ClientDependencies deps;
+    deps.synchronous = true;
+    deps.enableCredentials = false;
+    deps.enableServiceRepair = true;
+    deps.repairService = [&] {
+        if (repairSuccess) return iotvpn::ServiceRepairResult{true, false, "本机服务已修复。"};
+        return iotvpn::ServiceRepairResult{false, false, "服务修复失败，请稍后重试。"};
+    };
+    deps.transport = [&](const Json& request, std::stop_token) {
+        if (request["command"] == "status") {
+            ++statusCalls;
+            auto snap = status("Disconnected", "alice", {});
+            snap["tunnelRunning"] = false;
+            snap["vpnEnabled"] = false;
+            snap["assignedIpv4"] = "";
+            return success({{"status", snap}});
+        }
+        if (request["command"] == "devices") {
+            return success({{"devices", devices({"a", "b"})}});
+        }
+        return success();
+    };
+
+    ClientViewModel vm(std::move(deps));
+    vm.setMessage("初始提示");
+    require(vm.viewState().hasMessage && vm.viewState().message == "初始提示", "setMessage did not update viewState");
+
+    vm.repairService();
+    auto failedState = vm.viewState();
+    require(failedState.showRepairService && !failedState.repairing, "failed repair should keep repair button visible");
+    require(failedState.message == "服务修复失败，请稍后重试。", "failed repair message mismatch");
+
+    repairSuccess = true;
+    vm.repairService();
+    vm.tick(true);
+    auto state = vm.viewState();
+    require(!state.showRepairService && statusCalls == 1, "successful repair did not trigger status refresh");
+    require(state.loggedIn && state.networkStateText == "已断开", "network state label mismatch");
+    require(state.assignedAddressText == "本机地址  尚未分配", "empty assigned address fallback mismatch");
+    require(state.syncTimeText == "同步  尚未同步", "empty sync timestamp fallback mismatch");
+    require(!state.canToggleVpn, "VPN toggle should be disabled when off and no device selected");
+    require(state.devices.size() == 2 && !state.showEmpty, "devices view items missing");
+
+    vm.setDeviceSelected("a", true);
+    auto afterSelect = vm.viewState();
+    require(afterSelect.canToggleVpn, "VPN toggle should be enabled after selecting a device");
+    require(afterSelect.selectionText == "已选择 1 台 · 待应用", "pending selection indicator missing");
+    require(afterSelect.deviceSignature != state.deviceSignature, "device signature did not change on selection");
+
+    vm.setSearchQuery("Device b");
+    auto filtered = vm.viewState();
+    require(filtered.devices.size() == 1 && filtered.devices[0].id == "b", "search query did not filter view devices");
+
+    vm.setSearchQuery("non-existent");
+    auto emptyFiltered = vm.viewState();
+    require(emptyFiltered.showEmpty && emptyFiltered.emptyText == "没有匹配的设备", "filtered empty message mismatch");
+    require(iotvpn::gui::formatLocalTimestamp({{"lastSyncAt", "invalid"}}) == "时间不可用",
+            "invalid timestamp fallback mismatch");
+}
 } // namespace
 
 int main() {
@@ -303,6 +432,8 @@ int main() {
         {"service repair needed", testServiceRepairNeeded},
         {"device refresh on request", testDeviceRefreshOnRequest},
         {"VPN intent and saved selection", testVpnIntentAndSavedSelection},
+        {"viewmodel login and credentials", testViewModelLoginAndCredentials},
+        {"viewmodel state projection and repair", testViewModelStateProjectionAndRepair},
     };
     int passed = 0;
     for (const auto& [name, test] : tests) {

@@ -1,4 +1,4 @@
-#include "../winui/credentials.h"
+#include "../winui/services/credentials.h"
 #include <iostream>
 int main() {
     using iotvpn::gui::Credentials;
