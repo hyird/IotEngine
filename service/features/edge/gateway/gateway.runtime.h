@@ -43,6 +43,8 @@ class GatewayRuntime final {
         bool commandProbeReady{};
         std::chrono::steady_clock::time_point commandProbeConfirmedAt{};
         std::shared_ptr<ruvia::stop_source> commandProbeStop;
+        std::string inFlightCommandId;
+        std::shared_ptr<ruvia::stop_source> inFlightCommandStop;
     };
 
     static constexpr auto kProtocolError = ruvia::websocket_close_code(1002);
@@ -229,6 +231,9 @@ class GatewayRuntime final {
                         live->commandProbeStop.reset();
                     }
                 }
+                if (live->active && GatewayProtocol::completesInFlightCommand(input, live->inFlightCommandId)) {
+                    clearInFlightCommand(live);
+                }
                 if (telemetry.acknowledge) {
                     co_await handle(c, session, input);
                 }
@@ -341,6 +346,71 @@ class GatewayRuntime final {
         }
     }
 
+    static void clearInFlightCommand(const std::shared_ptr<LiveSession>& live) {
+        live->inFlightCommandId.clear();
+        if (live->inFlightCommandStop) {
+            live->inFlightCommandStop->request_stop();
+            live->inFlightCommandStop.reset();
+        }
+    }
+
+    static ruvia::task<void> expireInFlightCommand(
+        std::shared_ptr<LiveSession> live,
+        std::string commandId,
+        std::chrono::milliseconds timeout,
+        std::shared_ptr<ruvia::stop_source> stop
+    ) {
+        const ruvia::stop_group waitStop{ live->scope->token(), stop->token() };
+        const auto result = co_await ruvia::sleep_for(live->context->worker(), timeout, waitStop.token());
+        if (result == ruvia::sleep_status::elapsed && live->active &&
+            live->inFlightCommandId == commandId) {
+            live->inFlightCommandId.clear();
+            live->inFlightCommandStop.reset();
+            requestFlush(live);
+        }
+    }
+
+    static void trackInFlightCommand(const std::shared_ptr<LiveSession>& live, const pb::CommandRequest& command) {
+        if (command.command_id().empty()) {
+            return;
+        }
+        clearInFlightCommand(live);
+        auto stop = std::make_shared<ruvia::stop_source>();
+        live->inFlightCommandId = command.command_id();
+        live->inFlightCommandStop = stop;
+        live->scope->spawn(expireInFlightCommand(
+            live,
+            live->inFlightCommandId,
+            GatewayProtocol::commandInFlightTimeout(command.timeout_ms()),
+            std::move(stop)
+        ));
+    }
+
+    static ruvia::task<int> drainCommandQueue(const std::shared_ptr<LiveSession>& live, std::string_view key) {
+        auto& c = *live->context;
+        auto& socket = *live->socket;
+        auto& session = *live->session;
+        for (int scanned = 0; scanned < 64; ++scanned) {
+            auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
+                c,
+                connectionIdentity(session),
+                key
+            );
+            if (!item) {
+                co_return 0;
+            }
+            if (!item->deliver) {
+                continue;
+            }
+            co_await deliverQueuedItem(c, socket, session, key, *item);
+            if (item->envelope.has_command_request()) {
+                trackInFlightCommand(live, item->envelope.command_request());
+            }
+            co_return 1;
+        }
+        co_return 0;
+    }
+
     static ruvia::task<void> expireCommandProbe(
         std::shared_ptr<LiveSession> live,
         std::uint64_t nonce,
@@ -410,18 +480,22 @@ class GatewayRuntime final {
                         std::chrono::steady_clock::now() - live->commandProbeConfirmedAt >= std::chrono::seconds(2)) {
                         live->commandProbeReady = false;
                     }
-                    if (live->commandProbeReady && live->active && !live->scope->stop_requested()) {
-                        live->commandProbeReady = false;
-                        attemptedCommand = true;
-                        commands = co_await drainQueue(c, socket, session, queues.command, 1);
-                    } else if (live->commandProbeNonce == 0) {
-                        const auto pending = co_await c.redis().lrange(queues.command, 0, 0);
-                        if (!pending.empty() && live->active && !live->scope->stop_requested()) {
-                            // Do not claim a physical command until this connection has
-                            // completed an on-demand round trip. The queue survives an
-                            // unresponsive connection and wakes the next owner.
-                            startCommandProbe(live);
-                            continue;
+                    // Keep at most one command in flight per edge session so bulk writes
+                    // never overflow the node's bounded per-device write queue.
+                    if (live->inFlightCommandId.empty()) {
+                        if (live->commandProbeReady && live->active && !live->scope->stop_requested()) {
+                            live->commandProbeReady = false;
+                            attemptedCommand = true;
+                            commands = co_await drainCommandQueue(live, queues.command);
+                        } else if (live->commandProbeNonce == 0) {
+                            const auto pending = co_await c.redis().lrange(queues.command, 0, 0);
+                            if (!pending.empty() && live->active && !live->scope->stop_requested()) {
+                                // Do not claim a physical command until this connection has
+                                // completed an on-demand round trip. The queue survives an
+                                // unresponsive connection and wakes the next owner.
+                                startCommandProbe(live);
+                                continue;
+                            }
                         }
                     }
                     const auto tasks =

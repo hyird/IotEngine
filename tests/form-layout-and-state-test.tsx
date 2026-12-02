@@ -8,6 +8,7 @@ import { LiveQueryError } from '../web/components/live_query_error';
 import { PageContainer } from '../web/components/page_container';
 import { PointAccessFields } from '../web/components/point_access_fields';
 import { APP_PALETTE, appTheme } from '../web/config/theme';
+import { snapshotCacheObserver } from '../web/hooks/use_snapshot_query';
 
 test('PointAccessFields places visible switch in the first column when writable is hidden', () => {
     const readOnlyMarkup = renderToStaticMarkup(
@@ -115,4 +116,29 @@ test('HelpTip renders an accessible question-circle button with tooltip label', 
     const markup = renderToStaticMarkup(<HelpTip title="选择节点筛选直属部门" />);
     expect(markup).toContain('aria-label="选择节点筛选直属部门"');
     expect(markup).toContain('anticon-question-circle');
+});
+
+test('snapshotCacheObserver keeps latest realtime value across streamKey re-subscriptions on one cache key', () => {
+    const queryClient = new QueryClient();
+    const stableKey = ['devices', 'realtime'] as const;
+    const status = { received: () => {}, error: () => {} };
+    const beforeCommand = snapshotCacheObserver<{ list: { id: string; value: number }[] }>(
+        queryClient,
+        stableKey,
+        status
+    );
+    beforeCommand.next({ list: [{ id: 'dev-1', value: 0 }] });
+    expect(queryClient.getQueryData(stableKey)).toEqual({ list: [{ id: 'dev-1', value: 0 }] });
+
+    // Simulate commandIds stream pushing updated value 1 into the same stable cache key.
+    const duringCommand = snapshotCacheObserver<{ list: { id: string; value: number }[] }>(
+        queryClient,
+        stableKey,
+        status
+    );
+    duringCommand.next({ list: [{ id: 'dev-1', value: 1 }] });
+
+    // After command completes and commandIds resets to [], reading the stable key stays at 1 (no 1->0->1 bounce).
+    expect(queryClient.getQueryData(stableKey)).toEqual({ list: [{ id: 'dev-1', value: 1 }] });
+    queryClient.clear();
 });

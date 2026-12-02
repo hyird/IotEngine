@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -262,6 +264,20 @@ class GatewayProtocol final {
             default:
                 return false;
         }
+    }
+
+    static std::chrono::milliseconds commandInFlightTimeout(std::uint32_t timeoutMs) noexcept {
+        const auto clamped = std::clamp<std::uint32_t>(timeoutMs == 0 ? 5000U : timeoutMs, 1000U, 15000U);
+        return std::chrono::milliseconds(clamped + 2000U);
+    }
+
+    static bool completesInFlightCommand(const pb::Envelope& input, std::string_view inFlightCommandId) noexcept {
+        return !inFlightCommandId.empty() && input.has_command_result() &&
+            input.command_result().command_id() == inFlightCommandId &&
+            protocol::persistableCommandResult(
+                input.command_result().state(),
+                input.command_result().write_ack_missing()
+            );
     }
 };
 

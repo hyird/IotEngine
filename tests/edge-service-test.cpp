@@ -213,6 +213,28 @@ int main() {
                 throw std::runtime_error("explicit LogsQuery limit was ignored");
             }
         }
+        {
+            using service::edge::gateway::GatewayProtocol;
+            if (GatewayProtocol::commandInFlightTimeout(0) != std::chrono::milliseconds(7000) ||
+                GatewayProtocol::commandInFlightTimeout(500) != std::chrono::milliseconds(3000) ||
+                GatewayProtocol::commandInFlightTimeout(5000) != std::chrono::milliseconds(7000) ||
+                GatewayProtocol::commandInFlightTimeout(60000) != std::chrono::milliseconds(17000)) {
+                throw std::runtime_error("edge in-flight command timeout clamping changed");
+            }
+            const std::string commandId(16, '\x09');
+            service::edge::pb::Envelope resultEnvelope;
+            auto* result = resultEnvelope.mutable_command_result();
+            result->set_command_id(commandId);
+            result->set_state(service::edge::pb::COMMAND_STATE_RUNNING);
+            if (GatewayProtocol::completesInFlightCommand(resultEnvelope, commandId)) {
+                throw std::runtime_error("non-terminal command result released the in-flight command slot");
+            }
+            result->set_state(service::edge::pb::COMMAND_STATE_SUCCEEDED);
+            if (!GatewayProtocol::completesInFlightCommand(resultEnvelope, commandId) ||
+                GatewayProtocol::completesInFlightCommand(resultEnvelope, std::string(16, '\x0a'))) {
+                throw std::runtime_error("terminal command result failed to match its in-flight command id");
+            }
+        }
         std::cout << "edge service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

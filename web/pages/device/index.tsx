@@ -322,25 +322,63 @@ const CommandPopover = ({
         },
         [checkOnline, pending, onSubmit, device.id, elements, isSl651CompleteCommand, isMqttCommand]
     );
-    if (!elements.length) return <div className="p-3">暂无可下发要素</div>;
+    if (!elements.length) return <div className="p-2 text-xs text-slate-500">暂无可下发要素</div>;
+    const selectable = !isMqttCommand && !isSl651CompleteCommand;
+    const allSelected = selectable && selectedKeys.length === elements.length;
+    const someSelected = selectable && selectedKeys.length > 0 && !allSelected;
+    const hasAnyOptions = elements.some((element) => Boolean(element.options?.length));
+    const useTwoColumns = elements.length >= 6 && !hasAnyOptions;
     return (
-        <div className="max-w-[360px]">
-            <div className="mb-2">
-                <div>
-                    设备：{device.name}（{device.device_code}）
+        <div
+            className={
+                useTwoColumns
+                    ? 'w-[440px] max-w-[calc(100vw-32px)]'
+                    : 'w-[320px] max-w-[calc(100vw-32px)]'
+            }
+        >
+            <Flex
+                align="center"
+                justify="space-between"
+                gap={8}
+                className="mb-1.5 border-b border-slate-100 pb-1.5"
+            >
+                <div className="min-w-0 truncate text-xs text-slate-700">
+                    <span className="font-medium text-slate-900">{device.name}</span>
+                    <span className="mx-1 text-slate-300">/</span>
+                    <span className="text-slate-500">{func.name}</span>
                 </div>
-                <div className="text-xs text-gray-400">指令：{func.name}</div>
-            </div>
-            <div className="mb-2 max-h-[260px] overflow-y-auto pr-1">
+                {selectable && elements.length > 1 && (
+                    <Checkbox
+                        className="shrink-0 text-xs"
+                        checked={allSelected}
+                        indeterminate={someSelected}
+                        onChange={(event) =>
+                            setSelectedKeys(
+                                event.target.checked ? elements.map((item) => item._key) : []
+                            )
+                        }
+                    >
+                        全选
+                    </Checkbox>
+                )}
+            </Flex>
+            <div
+                className={`mb-2 max-h-[320px] overflow-y-auto pr-0.5 ${
+                    useTwoColumns ? 'grid grid-cols-1 gap-x-3 gap-y-1 sm:grid-cols-2' : 'space-y-1'
+                }`}
+            >
                 {elements.map((element) => {
                     const checked = selectedKeys.includes(element._key);
                     const hasOptions = !!element.options?.length;
+                    const labelText = `${element.name}${element.unit ? `(${element.unit})` : ''}`;
                     return (
                         <div
                             key={element._key}
-                            className={`mb-2 pb-2 ${hasOptions ? 'border-b border-gray-100' : ''}`}
+                            className={`rounded px-1 py-0.5 transition-colors hover:bg-slate-50 ${
+                                hasOptions ? 'border-b border-slate-100 pb-1.5' : ''
+                            }`}
                         >
-                            <Flex align="center" className={hasOptions ? 'mb-1.5' : ''}>
+                            <Flex align="center" gap={6}>
                                 {!isMqttCommand && (
                                     <Checkbox
                                         checked={checked}
@@ -354,52 +392,66 @@ const CommandPopover = ({
                                         }
                                     />
                                 )}
-                                <span className="mx-1.5 flex-1">
-                                    {element.name}
-                                    {isMqttCommand && (
-                                        <span
-                                            className={
-                                                element.required
-                                                    ? 'ml-1 text-red-500'
-                                                    : 'ml-1 text-gray-400'
-                                            }
-                                        >
-                                            {element.required ? '必填' : '选填'}
-                                        </span>
-                                    )}
-                                    {element.unit ? `（${element.unit}）` : ''}
-                                </span>
+                                <Tooltip title={labelText}>
+                                    <span className="min-w-0 flex-1 truncate text-xs text-slate-700">
+                                        {element.name}
+                                        {isMqttCommand && (
+                                            <span
+                                                className={
+                                                    element.required
+                                                        ? 'ml-1 text-[11px] text-red-500'
+                                                        : 'ml-1 text-[11px] text-slate-400'
+                                                }
+                                            >
+                                                {element.required ? '*' : '选'}
+                                            </span>
+                                        )}
+                                        {element.unit ? (
+                                            <span className="ml-0.5 text-[11px] text-slate-400">
+                                                ({element.unit})
+                                            </span>
+                                        ) : null}
+                                    </span>
+                                </Tooltip>
                                 <Input
                                     size="small"
-                                    className="!w-[120px]"
+                                    className={`${useTwoColumns ? '!w-[78px]' : '!w-[96px]'} shrink-0 tabular-nums`}
                                     value={element.value}
                                     placeholder={
                                         isMqttCommand && !element.required
-                                            ? '留空不发送'
+                                            ? '选填'
                                             : hasOptions
-                                              ? '或手动输入'
+                                              ? '输入'
                                               : ''
                                     }
-                                    onChange={(event) =>
+                                    onChange={(event) => {
+                                        const nextValue = event.target.value;
                                         setElements((current) =>
                                             current.map((item) =>
                                                 item._key === element._key
-                                                    ? { ...item, value: event.target.value }
+                                                    ? { ...item, value: nextValue }
                                                     : item
                                             )
-                                        )
-                                    }
+                                        );
+                                        if (selectable && nextValue.trim().length > 0) {
+                                            setSelectedKeys((current) =>
+                                                current.includes(element._key)
+                                                    ? current
+                                                    : [...current, element._key]
+                                            );
+                                        }
+                                    }}
                                 />
                             </Flex>
                             {hasOptions && (
-                                <Flex wrap gap={6} className="ml-[26px]">
-                                    <span className="mr-1 text-xs text-gray-400">预设值：</span>
+                                <Flex wrap gap={4} className="ml-[22px] mt-1">
                                     {element.options?.map((option) => (
                                         <Button
                                             key={option.value}
                                             size="small"
                                             type="primary"
                                             ghost
+                                            className="!h-5 !px-1.5 !text-xs"
                                             loading={pending}
                                             onClick={() => handlePresetClick(element, option.value)}
                                         >
@@ -412,19 +464,29 @@ const CommandPopover = ({
                     );
                 })}
             </div>
-            <Flex justify="flex-end" gap={8}>
-                <Button size="small" onClick={onClose}>
-                    取消
-                </Button>
-                <Button
-                    size="small"
-                    type="primary"
-                    loading={pending}
-                    disabled={!isMqttCommand && !selectedKeys.length}
-                    onClick={handleSend}
-                >
-                    下发
-                </Button>
+            <Flex
+                justify="space-between"
+                align="center"
+                gap={8}
+                className="border-t border-slate-100 pt-1.5"
+            >
+                <span className="text-xs text-slate-400">
+                    {selectable ? `已选 ${selectedKeys.length}/${elements.length}` : ''}
+                </span>
+                <Space size={6}>
+                    <Button size="small" onClick={onClose}>
+                        取消
+                    </Button>
+                    <Button
+                        size="small"
+                        type="primary"
+                        loading={pending}
+                        disabled={!isMqttCommand && !selectedKeys.length}
+                        onClick={handleSend}
+                    >
+                        下发
+                    </Button>
+                </Space>
             </Flex>
         </div>
     );

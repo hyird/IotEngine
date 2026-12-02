@@ -21,7 +21,7 @@ const keys = createQueryKeys('links');
 /** `list` 与 `debug` 是 SSE 快照缓存，只随推送更新；写入后只失效 HTTP 查询。 */
 const linkQueryKeys = {
     list: (params?: Link.Query) => [...keys.lists(), params] as const,
-    debug: (id: string, params?: Link.Query) => [...keys.all, 'debug', id, params] as const,
+    debug: (id: string) => [...keys.all, 'debug', id] as const,
     enums: [...keys.all, 'enums'] as const,
     publicIp: [...keys.all, 'public-ip'] as const,
     options: keys.options(),
@@ -34,7 +34,8 @@ export function useLinkList(
     debugLinkId?: string
 ) {
     return useSnapshotQuery({
-        queryKey: [...linkQueryKeys.list(params), debugLinkId],
+        queryKey: linkQueryKeys.list(params),
+        streamKey: debugLinkId ?? null,
         queryFn: () => getList(params, debugLinkId),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
@@ -96,7 +97,8 @@ export function useLinkDelete() {
 
 export function useLinkDebug(id: string, open: boolean, params?: Link.Query) {
     const packets = useSnapshotQuery({
-        queryKey: linkQueryKeys.debug(id, params),
+        queryKey: linkQueryKeys.debug(id),
+        streamKey: params ?? null,
         queryFn: () => getDebugPackets(id, params),
         structuralSharing: retainNewerRecords,
         enabled: open,

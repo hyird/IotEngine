@@ -378,7 +378,8 @@ export function useDeviceList(options?: {
     commandIds?: string[];
 }) {
     return useSnapshotQuery({
-        queryKey: [...deviceKeys.lists(), options?.debugDeviceId, options?.commandIds],
+        queryKey: deviceKeys.lists(),
+        streamKey: [options?.debugDeviceId ?? null, options?.commandIds ?? []],
         queryFn: () => api.getDeviceList(options?.debugDeviceId, options?.commandIds),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
@@ -421,7 +422,8 @@ export function useDeviceRealtimeSnapshot(options?: {
     commandIds?: string[];
 }) {
     return useSnapshotQuery({
-        queryKey: [...deviceRealtimeSnapshotKey, options?.debugDeviceId, options?.commandIds],
+        queryKey: deviceRealtimeSnapshotKey,
+        streamKey: [options?.debugDeviceId ?? null, options?.commandIds ?? []],
         queryFn: () => api.getDeviceRealtimeSnapshot(options?.debugDeviceId, options?.commandIds),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
@@ -500,7 +502,8 @@ export function useDeviceCommandResults(
     debugDeviceId?: string
 ) {
     return useSnapshotQuery({
-        queryKey: [...deviceKeys.all, 'command-results', commandIds, debugDeviceId],
+        queryKey: [...deviceKeys.all, 'command-results', commandIds],
+        streamKey: [debugDeviceId ?? null, commandIds],
         queryFn: () => api.getDeviceCommandStatuses(commandIds, debugDeviceId),
         enabled: enabled && commandIds.length > 0,
     });
@@ -614,7 +617,8 @@ export function useDeviceGroupTreeWithCount(
     commandIds?: string[]
 ) {
     return useSnapshotQuery({
-        queryKey: [...groupKeys.all, 'tree-count', debugDeviceId, commandIds],
+        queryKey: [...groupKeys.all, 'tree-count'],
+        streamKey: [debugDeviceId ?? null, commandIds ?? []],
         queryFn: () =>
             api.getDeviceGroupsWithCount(debugDeviceId, commandIds).map(buildDeviceGroupTree),
         placeholderData: keepPreviousData,
@@ -647,7 +651,8 @@ export function useDeviceGroupDelete() {
 
 export function useDeviceDebug(id: string, open: boolean, commandIds?: string[]) {
     const packets = useSnapshotQuery({
-        queryKey: ['device-debug-packets', id, commandIds],
+        queryKey: ['device-debug-packets', id],
+        streamKey: [id, commandIds ?? []],
         queryFn: () => getDebugPackets(id, commandIds),
         structuralSharing: retainNewerRecords,
         enabled: open,
