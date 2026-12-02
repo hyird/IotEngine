@@ -294,7 +294,15 @@ std::vector<std::filesystem::path> serviceSourceFiles() {
     return result;
 }
 
-std::optional<std::string> includeTarget(std::string_view line) {
+// 引号形式先搜索所在目录，尖括号形式只搜索包含路径；保留形式以免同名第三方头被解析为自身。
+struct IncludeDirective {
+    std::string target;
+    bool angled{ false };
+
+    bool operator==(const IncludeDirective&) const = default;
+};
+
+std::optional<IncludeDirective> includeTarget(std::string_view line) {
     auto cursor = line.find_first_not_of(" \t\r");
     if (cursor == std::string_view::npos || line[cursor] != '#') {
         return std::nullopt;
@@ -326,11 +334,11 @@ std::optional<std::string> includeTarget(std::string_view line) {
     if (end == std::string_view::npos) {
         return std::nullopt;
     }
-    return std::string(line.substr(cursor, end - cursor));
+    return IncludeDirective{ std::string(line.substr(cursor, end - cursor)), closing == '>' };
 }
 
 struct SourceStructure {
-    std::vector<std::string> includes;
+    std::vector<IncludeDirective> includes;
     bool includeAfterDeclaration{ false };
     bool declaresRoutes{ false };
 };
@@ -478,7 +486,8 @@ void testSourceStructureDetection() {
         "constexpr auto letter = L'\\'';\nconstexpr auto count = 1'000;\n"
         "// RUVIA_GET(\"/ignored\", ignored)\n"
     );
-    require(header.includes == std::vector<std::string>{ "first.h", "second.h" }, "include lexer reads comments or raw string contents");
+    require(header.includes == std::vector<IncludeDirective>{ { "first.h" }, { "second.h" } }, "include lexer reads comments or raw string contents");
+    require(sourceStructure("#include <crypto.h>\n").includes == std::vector<IncludeDirective>{ { "crypto.h", true } }, "include lexer lost the angle-bracket form");
     require(!header.includeAfterDeclaration, "mutually exclusive preprocessor branches reject header includes");
     require(!header.declaresRoutes, "route lexer reads comments or string literals");
     for (const auto* code : {
@@ -502,10 +511,10 @@ void testSourceStructureDetection() {
 
 std::optional<std::string> resolveInclude(
     const std::filesystem::path& including,
-    std::string_view spelling,
+    const IncludeDirective& include,
     const std::unordered_map<std::string, std::filesystem::path>& known
 ) {
-    std::string normalized(spelling);
+    std::string normalized(include.target);
     for (auto& character : normalized) {
         if (character == '\\') {
             character = '/';
@@ -517,7 +526,9 @@ std::optional<std::string> resolveInclude(
     if (normalized.starts_with("service/")) {
         candidates.push_back(repositoryRoot() / target);
     } else {
-        candidates.push_back(including.parent_path() / target);
+        if (!include.angled) {
+            candidates.push_back(including.parent_path() / target);
+        }
         candidates.push_back(repositoryRoot() / "service" / target);
         candidates.push_back(repositoryRoot() / target);
     }
@@ -545,6 +556,13 @@ std::optional<std::string> resolveInclude(
         }
     }
     return std::nullopt;
+}
+
+void testIncludeResolution() {
+    const auto including = repositoryRoot() / "service" / "utils" / "crypto.h";
+    const std::unordered_map<std::string, std::filesystem::path> known{ { pathKey(including), including } };
+    require(!resolveInclude(including, { "crypto.h", true }, known), "angle-bracket include resolved against the including directory");
+    require(resolveInclude(including, { "crypto.h" }, known) == pathKey(including), "quoted include skipped the including directory");
 }
 
 bool isLayerReference(std::string_view spelling) {
@@ -584,7 +602,7 @@ IncludeGraph buildIncludeGraph() {
         for (const auto& target : structure.includes) {
             const auto resolved = resolveInclude(path, target, graph.paths);
             if (!resolved) {
-                requireFeatureRule(!isLayerReference(target), path, "service layer include target does not exist");
+                requireFeatureRule(!isLayerReference(target.target), path, "service layer include target does not exist");
                 continue;
             }
             auto& edges = graph.includes.at(from);
@@ -951,6 +969,7 @@ int main() {
         testFeatureFileLayout();
         testCommonFileLayout();
         testSourceStructureDetection();
+        testIncludeResolution();
         testDirectIncludeBoundaryDetection();
         testIncludeGraphBoundaries();
         testFeatureDomainBoundaries();
