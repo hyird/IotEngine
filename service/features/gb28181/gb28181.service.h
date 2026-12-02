@@ -1191,9 +1191,7 @@ class GbControlService final {
             if (operation == control_protocol::kPtzOperation) {
                 const auto action = control_protocol::requiredText(input.get<"action">(), "云台动作不能为空");
                 control_protocol::requireAction(action);
-                const auto speedValue = input.get<"speed">();
-                const auto speed = speedValue ? control_protocol::requiredInteger(speedValue, "speed 无效")
-                                              : 80;
+                const auto speed = input.get<"speed">().value_or(80);
                 if (speed < 0 || speed > 255) {
                     service::common::fail(10001, "speed 必须是 0 - 255 的整数", 400);
                 }

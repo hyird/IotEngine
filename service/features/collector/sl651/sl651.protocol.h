@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <binary_text_encoding.h>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -56,45 +57,8 @@ inline std::optional<std::string> bcd(std::span<const std::uint8_t> bytes) {
 }
 
 inline std::string hexByte(std::uint8_t byte) {
-    static constexpr std::array<char, 16> digits{'0', '1', '2', '3', '4', '5', '6', '7',
-                                                 '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
-    return {digits[byte >> 4U], digits[byte & 0x0FU]};
+    return {ruvia::upper_hex_digit(byte >> 4U), ruvia::upper_hex_digit(byte)};
 }
-
-inline std::string base64(std::span<const std::uint8_t> bytes) {
-    static constexpr std::string_view alphabet =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string result;
-    result.reserve(((bytes.size() + 2) / 3) * 4);
-    std::size_t offset = 0;
-    while (offset + 3 <= bytes.size()) {
-        const auto value = (static_cast<std::uint32_t>(bytes[offset]) << 16U) |
-                           (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
-                           bytes[offset + 2];
-        result.push_back(alphabet[(value >> 18U) & 0x3FU]);
-        result.push_back(alphabet[(value >> 12U) & 0x3FU]);
-        result.push_back(alphabet[(value >> 6U) & 0x3FU]);
-        result.push_back(alphabet[value & 0x3FU]);
-        offset += 3;
-    }
-    const auto remaining = bytes.size() - offset;
-    if (remaining == 1) {
-        const auto value = static_cast<std::uint32_t>(bytes[offset]) << 16U;
-        result.push_back(alphabet[(value >> 18U) & 0x3FU]);
-        result.push_back(alphabet[(value >> 12U) & 0x3FU]);
-        result += "==";
-    } else if (remaining == 2) {
-        const auto value = (static_cast<std::uint32_t>(bytes[offset]) << 16U) |
-                           (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U);
-        result.push_back(alphabet[(value >> 18U) & 0x3FU]);
-        result.push_back(alphabet[(value >> 12U) & 0x3FU]);
-        result.push_back(alphabet[(value >> 6U) & 0x3FU]);
-        result.push_back('=');
-    }
-    return result;
-}
-
-inline std::vector<std::uint8_t> hexBytes(std::string_view value) { return message::fromHex(value); }
 
 inline std::uint8_t bcdByte(unsigned value) {
     return static_cast<std::uint8_t>(((value / 10U) << 4U) | (value % 10U));
@@ -195,9 +159,9 @@ inline std::string elementValue(std::span<const std::uint8_t> bytes,
     if (element.encoding == "JPEG") {
         if (bytes.size() <= 2 || bytes[0] != 0xFF || bytes[1] != 0xD8)
             return "INVALID_JPEG";
-        return "data:image/jpeg;base64," + base64(bytes);
+        return "data:image/jpeg;base64," + ruvia::base64_encode(std::as_bytes(bytes));
     }
-    return message::toHex(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+    return ruvia::encode_upper_hex(std::as_bytes(bytes));
 }
 
 inline std::optional<std::int64_t> reportTimeMilliseconds(std::span<const std::uint8_t> body,
@@ -635,7 +599,7 @@ class Session final : public ProtocolSession,
         auto action = parsedAction(input, device, frame);
         action.publicationToken = nextPublicationToken_++;
         const auto identity = detail::hexByte(frame.functionCode) + ':' +
-            message::toHex(std::vector<std::uint8_t>(frame.body.begin(), frame.body.begin() + 8));
+            ruvia::encode_upper_hex(std::as_bytes(std::span(frame.body).first(8)));
         const auto& recent = recentResponses_[frame.deviceCode];
         const auto pending = pendingCommands_.find(frame.deviceCode);
         const bool matchesCommand = pending != pendingCommands_.end() &&
@@ -703,7 +667,7 @@ class Session final : public ProtocolSession,
 
     void compileElementCommand(const DeviceDefinition& device, ProtocolCommand& command) {
         const auto resolved = command::resolve(device, command.elements);
-        const auto function = detail::hexBytes(resolved.functionCode);
+        const auto function = message::fromHex(resolved.functionCode);
         if (function.size() != 1)
             throw std::invalid_argument("command_invalid: SL651 function code is invalid");
 
@@ -731,7 +695,7 @@ class Session final : public ProtocolSession,
         }
         for (const auto& input : resolved.elements) {
             if (input.definition->positionMode == "OFFSET") continue;
-            const auto guide = detail::hexBytes(input.definition->guideHex);
+            const auto guide = message::fromHex(input.definition->guideHex);
             if (guide.size() != 2 && guide.size() != 3)
                 throw std::invalid_argument("command_invalid: SL651 guide is invalid");
             if ((guide.front() == 0xFF) != (guide.size() == 3) ||
@@ -809,7 +773,7 @@ class Session final : public ProtocolSession,
             return actions;
         }
         auto reportIdentity = detail::hexByte(parsed->functionCode) + ':' +
-            message::toHex(std::vector<std::uint8_t>(parsed->body.begin(), parsed->body.begin() + 8));
+            ruvia::encode_upper_hex(std::as_bytes(std::span(parsed->body).first(8)));
         // 补发保留流水号和观测正文，但可更新发报时间。身份独立于连接与接收时间，
         // 同一设备重连后也必须落入同一条历史记录；正文变化则保留为不同记录。
         if ((query == pendingCommands_.end() || query->second.functionCode != parsed->functionCode) && detail::observationTimeMilliseconds(
@@ -817,7 +781,7 @@ class Session final : public ProtocolSession,
             auto canonical = parsed->body;
             std::fill(canonical.begin() + 2, canonical.begin() + 8, 0);
             reportIdentity = "sl651:observation:v1:" + link_.id + ':' + device->second->id + ':' +
-                detail::hexByte(parsed->functionCode) + ':' + message::toHex(canonical);
+                detail::hexByte(parsed->functionCode) + ':' + ruvia::encode_upper_hex(std::as_bytes(std::span(canonical)));
             parsed->acquisitionId = acquisitionIdentity(reportIdentity, 0);
         }
         auto& acquisitions = reportAcquisitions_[parsed->deviceCode];
@@ -1088,14 +1052,14 @@ class Session final : public ProtocolSession,
                         [&](const auto& element) {
                             return element.functionCode == functionCode &&
                                 element.responseElement == useResponseElements &&
-                                detail::hexBytes(element.guideHex) == std::vector<std::uint8_t>(guide.begin(), guide.end());
+                                message::fromHex(element.guideHex) == std::vector<std::uint8_t>(guide.begin(), guide.end());
                         });
                     if (configured == device.elements.end() || configured->length <= 0) break;
                     length = static_cast<std::size_t>(configured->length);
                 }
             }
             if (length == 0 || length > frame.body.size() - offset - guideLength) break;
-            fields.emplace(message::toHex(std::vector<std::uint8_t>(guide.begin(), guide.end())),
+            fields.emplace(ruvia::encode_upper_hex(std::as_bytes(guide)),
                            std::pair{offset + guideLength, length});
             offset += guideLength + length;
         }
@@ -1112,9 +1076,9 @@ class Session final : public ProtocolSession,
                 length = static_cast<std::size_t>(element.length);
                 if (valueOffset > frame.body.size() || length > frame.body.size() - valueOffset) continue;
             } else {
-                const auto guide = detail::hexBytes(element.guideHex);
+                const auto guide = message::fromHex(element.guideHex);
                 if (guide.empty()) continue;
-                const auto field = fields.find(message::toHex(guide));
+                const auto field = fields.find(ruvia::encode_upper_hex(std::as_bytes(std::span(guide))));
                 if (field == fields.end()) continue;
                 valueOffset = field->second.first;
                 length = field->second.second;

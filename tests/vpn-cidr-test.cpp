@@ -62,7 +62,7 @@ int main() {
     constexpr std::string_view key = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopo=";
     require(wg::validKey(key) && wg::validManagedKey(key), "canonical WireGuard key accepted");
     const auto decoded = wg::decodeKey(key);
-    require(decoded && wg::encodeKey(*decoded) == key, "WireGuard key round trip");
+    require(decoded && ruvia::base64_encode(std::as_bytes(std::span(*decoded))) == key, "WireGuard key round trip");
     require(!wg::validKey("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq="), "non-zero padding bits rejected");
     require(!wg::validKey("invalid") && !wg::validKey(std::string(44, '=')), "malformed key rejected");
     require(!wg::validKey("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij=lmnopo="), "inner padding rejected");
@@ -72,7 +72,7 @@ int main() {
     for (std::size_t index = 0; index < bytes.size(); ++index) {
         bytes[index] = static_cast<std::uint8_t>(index * 7 + 1);
     }
-    require(wg::decodeKey(wg::encodeKey(bytes)) == bytes, "arbitrary key bytes round trip");
+    require(wg::decodeKey(ruvia::base64_encode(std::as_bytes(std::span(bytes)))) == bytes, "arbitrary key bytes round trip");
 
     std::string privateKey;
     std::string publicKey;

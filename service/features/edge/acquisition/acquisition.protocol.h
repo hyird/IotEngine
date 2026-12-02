@@ -1,5 +1,7 @@
 #pragma once
 
+#include <binary_text_encoding.h>
+
 #include "service/common/uuid.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/fins/fins.protocol.h"
@@ -94,7 +96,7 @@ class RawAcquisition final {
                 element.encoding = config.encoding();
                 element.length = config.length();
                 element.digits = config.digits();
-                element.guideHex = utils::hexEncode(reinterpret_cast<const unsigned char*>(config.guide().data()), config.guide().size());
+                element.guideHex = ruvia::encode_lower_hex(config.guide());
                 element.responseElement = config.response_element();
                 element.positionMode = config.fixed_position() ? "OFFSET" : "GUIDE";
                 element.byteOffset = config.byte_offset();

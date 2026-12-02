@@ -9,23 +9,13 @@
 #include <env.h>
 
 #include "service/common/message.h"
-#include "service/common/uuid.h"
+#include <model_value.h>
 
 namespace service::edge::config {
 
 inline bool validPlatformId(std::string_view platformId) {
-    std::uint8_t value[16]{};
-    if (!service::common::uuidBytes(platformId, value)) {
-        return false;
-    }
-    bool nonzero = false;
-    for (const auto byte : value) {
-        nonzero = nonzero || byte != 0;
-    }
-    if (!nonzero) {
-        return false;
-    }
-    return true;
+    const auto id = ruvia::uuid::try_parse(platformId);
+    return id && !id->is_nil();
 }
 
 struct PlatformIdentity final {

@@ -24,9 +24,9 @@ async function request(method: string, path: string, data?: unknown, code = 0, a
     assert.equal(response.ok,code === 0);
     return reply.data;
 }
-async function publicList(accessKey: string, status = 200) {
+async function publicList(accessKey: string, status = 200, accept = 'application/json') {
     const response = await fetch(`${apiBase}/open-api/device/list`, {
-        headers: {'X-Access-Key':accessKey, Accept:'application/json'},
+        headers: {'X-Access-Key':accessKey, Accept:accept},
         signal: AbortSignal.timeout(10000),
     });
     assert.equal(response.status, status);
@@ -40,13 +40,13 @@ async function publicSseError(path: string, accessKey: string | undefined, statu
     assert(response.headers.get('content-type')?.includes('application/json'),'initial denial must be a JSON HTTP response, not an SSE frame');
     assert.equal((await response.json()).code,code);
 }
-async function publicStream(accessKey: string) {
+async function publicStream(accessKey: string, accept = 'text/event-stream') {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(),10000);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
         const response = await fetch(`${apiBase}/open-api/device/list`, {
-            headers:{'X-Access-Key':accessKey,Accept:'text/event-stream'},signal:controller.signal,
+            headers:{'X-Access-Key':accessKey,Accept:accept},signal:controller.signal,
         });
         assert.equal(response.status,200);
         assert(response.headers.get('content-type')?.includes('text/event-stream'));
@@ -154,6 +154,10 @@ try {
     await publicList(created.accessKey, 401);
     assert.equal((await publicList(rotated.accessKey)).data.list[0].id, device);
     assert.equal((await publicStream(rotated.accessKey)).data.list[0].id, device);
+    assert.equal((await publicList(rotated.accessKey, 200, '*/*')).data.list[0].id, device);
+    assert.equal((await publicList(rotated.accessKey, 200, 'text/event-stream, application/json')).data.list[0].id, device);
+    assert.equal((await publicStream(rotated.accessKey, 'application/json;q=0.2, text/event-stream;q=0.9')).data.list[0].id, device);
+    assert.equal((await publicList(rotated.accessKey, 406, 'text/event-stream;q=0, application/json;q=0')).code, 10002);
     await publicSseError(`/open-api/device/history?deviceId=${device}`,rotated.accessKey,403,19011);
     await publicSseError(`/open-api/device/realtime?deviceId=${crypto.randomUUID()}`,rotated.accessKey,403,19011);
     const revoking = await publicFrames('/open-api/device/list',rotated.accessKey);

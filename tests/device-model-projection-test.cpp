@@ -810,7 +810,7 @@ void testRepeatedSl651Projection() {
             require(elementIndex < elements.size(), "wire added an SL651 occurrence");
             const auto& source = elements[elementIndex++];
             const auto& target = item.sl651_element();
-            const auto guide = service::collector::sl651::detail::hexBytes(source.guideHex);
+            const auto guide = service::message::fromHex(source.guideHex);
             const std::string guideBytes(guide.begin(), guide.end());
             require(target.element_id() == source.id && target.function_code() == source.functionCode && target.name() == source.name && target.unit() == source.unit && target.encoding() == source.encoding && target.length() == source.length && target.digits() == source.digits && target.guide() == guideBytes && target.fixed_position() == (source.positionMode == "OFFSET") && target.byte_offset() == source.byteOffset && target.response_element() == source.responseElement && target.writable() == source.writable && target.device_id() == uuidBytes(6), "wire collapsed repeated SL651 IDs or mixed per-function occurrence metadata");
         }

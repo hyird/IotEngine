@@ -2,13 +2,14 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <map>
 #include <model.h>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace service::utils {
@@ -139,81 +140,75 @@ inline std::string sanitizeJsonUtf8(std::string_view json) {
     return output;
 }
 
-// 裸字段名表示顶层键；以 / 开始时使用 RFC 6901 JSON Pointer。
-inline std::vector<std::string> jsonFieldSegments(std::string_view path) {
-    if (path.empty()) {
-        return {};
+// 传入 segments 时在校验的同时收集解码后的键，供写路径和配置比较使用。
+inline void parseJsonFieldPath(std::string_view path, std::vector<std::string>* segments) {
+    if (!path.empty() && path.front() != '/') {
+        if (segments) {
+            segments->emplace_back(path);
+        }
+        return;
     }
-    if (path.front() != '/') {
-        return { std::string(path) };
-    }
-    std::vector<std::string> result;
-    path.remove_prefix(1);
-    for (;;) {
+    unsigned depth = 0;
+    while (!path.empty()) {
+        path.remove_prefix(1);
         const auto end = path.find('/');
-        const auto part = path.substr(0, end);
-        std::string key;
-        for (std::size_t i = 0; i < part.size(); ++i) {
-            if (part[i] != '~') {
-                key += part[i];
-                continue;
-            }
-            if (++i == part.size() || (part[i] != '0' && part[i] != '1')) {
+        auto part = path.substr(0, end);
+        auto* key = segments ? &segments->emplace_back() : nullptr;
+        for (auto escape = part.find('~'); escape != std::string_view::npos; escape = part.find('~')) {
+            if (escape + 1 == part.size() || (part[escape + 1] != '0' && part[escape + 1] != '1')) {
                 throw std::invalid_argument("invalid JSON Pointer escape");
             }
-            key += part[i] == '0' ? '~' : '/';
+            if (key) {
+                key->append(part.substr(0, escape));
+                key->push_back(part[escape + 1] == '0' ? '~' : '/');
+            }
+            part.remove_prefix(escape + 2);
         }
-        result.push_back(std::move(key));
-        if (result.size() > 32) {
+        if (key) {
+            key->append(part);
+        }
+        if (++depth > 32) {
             throw std::invalid_argument("JSON Pointer exceeds 32 levels");
         }
-        if (end == std::string_view::npos) {
-            return result;
-        }
-        path.remove_prefix(end + 1);
+        path = end == std::string_view::npos ? std::string_view{} : path.substr(end);
     }
 }
 
-inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root, std::string_view path) {
-    std::optional<ruvia::json_value> step;
-    const ruvia::json_value* current = &root;
-    for (const auto& key : jsonFieldSegments(path)) {
-        if (current->is_object()) {
-            auto member = current->get<ruvia::json_value>(key).take_value();
-            if (!member) {
-                return std::nullopt;
-            }
-            step.emplace(std::move(*member));
-            current = &*step;
-        } else if (current->is_array()) {
-            std::size_t index = 0;
-            const auto number = std::from_chars(key.data(), key.data() + key.size(), index);
-            if (key.empty() || (key.size() > 1 && key.front() == '0') || number.ec != std::errc{} || number.ptr != key.data() + key.size()) {
-                return std::nullopt;
-            }
-            std::optional<std::string_view> element;
-            std::size_t position = 0;
-            (void)current->for_each_element([&](const ruvia::json_value& item) {
-                if (position++ == index) {
-                    element = item.view();
-                    return false;
-                }
-                return true;
-            });
-            if (!element) {
-                return std::nullopt;
-            }
-            auto parsed = ruvia::json_value::parse(*element);
-            if (!parsed.has_value()) {
-                return std::nullopt;
-            }
-            step.emplace(std::move(parsed).take_value());
-            current = &*step;
+inline std::vector<std::string> jsonFieldSegments(std::string_view path) {
+    std::vector<std::string> result;
+    parseJsonFieldPath(path, &result);
+    return result;
+}
+
+template <typename Visitor>
+inline bool visitJsonField(const ruvia::json_value& root, std::string_view path, Visitor&& visitor) {
+    if (path.empty() || path.front() == '/') {
+        if (std::count(path.begin(), path.end(), '/') <= 32 && root.visit_pointer(path, std::forward<Visitor>(visitor))) {
+            return true;
+        }
+        // visit_pointer 对缺失和非法转义均返回 false，且可能未访问路径后半段。
+        parseJsonFieldPath(path, nullptr);
+        return false;
+    }
+    // 裸字段是一个未转义的键，而不是指针片段。
+    std::string pointer;
+    pointer.reserve(1 + path.size() + std::count_if(path.begin(), path.end(), [](char ch) { return ch == '~' || ch == '/'; }));
+    pointer.push_back('/');
+    for (char ch : path) {
+        if (ch == '~' || ch == '/') {
+            pointer.push_back('~');
+            pointer.push_back(ch == '~' ? '0' : '1');
         } else {
-            return std::nullopt;
+            pointer.push_back(ch);
         }
     }
-    return current->clone();
+    return root.visit_pointer(pointer, std::forward<Visitor>(visitor));
+}
+
+inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root, std::string_view path) {
+    std::optional<ruvia::json_value> result;
+    visitJsonField(root, path, [&](const ruvia::json_value& value) { result.emplace(value.clone()); });
+    return result;
 }
 
 // Compile JSON value placeholders without interpreting their domain-specific meaning.

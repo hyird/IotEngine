@@ -14,6 +14,7 @@
 #include "service/modules/system/auth/auth.service.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
+#include "service/utils/password.h"
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -23,12 +24,17 @@ void require(bool condition, const char* message) {
 
 int main() {
     try {
+        // PBKDF2-HMAC-SHA256("password", "salt", 1, 32); legacy rows may use mixed-case hex.
+        constexpr std::string_view legacy = "pbkdf2_sha256$1$73616C74$120FB6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b";
+        require(service::utils::comparePassword("password", legacy), "legacy PBKDF2 digest was rejected");
+        require(!service::utils::comparePassword("wrong", legacy), "incorrect password was accepted");
+        require(!service::utils::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
         using WebhookDelivery = service::access::delivery::DeliveryService;
         require(WebhookDelivery::mergeEventData(R"({"id":"trusted"})", R"({"device":{"id":"spoofed"},"status":"online"})") == R"({"device":{"id":"trusted"},"status":"online"})", "webhook event data must preserve the catalog device identity");
         require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})", "1970-01-01T00:00:00Z") == R"({"device":{"id":"device-1"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
         require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", "invalid", "unused") == R"({"device":{"id":"device-1"}})", "malformed image event fallback changed");
-        require(service::utils::sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 contract changed");
-        require(service::utils::hmacSha256("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "HMAC-SHA256 contract changed");
+        require(service::utils::sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 contract changed");
+        require(service::utils::hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "HMAC-SHA256 contract changed");
         require(service::utils::jsonQuoted("a\n\"b") == "\"a\\n\\\"b\"", "JSON escaping contract changed");
         require(service::message::webhookEnvelope("device.data.reported", "1970-01-01T00:00:00Z", "delivery-1", R"({"device":{"id":"device-1"},"points":[]})") == R"({"event":"device.data.reported","time":"1970-01-01T00:00:00Z","deliveryId":"delivery-1","data":{"device":{"id":"device-1"},"points":[]}})", "Webhook envelope contract changed");
         require(service::common::utcTimestampFromMilliseconds(0) == "1970-01-01T00:00:00Z", "UTC timestamp contract changed");

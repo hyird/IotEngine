@@ -29,7 +29,7 @@ RUVIA_MODEL(GbSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::string, RUVI
 RUVIA_MODEL(GbPtzParams, RUVIA_REQUIRED_FIELD(deviceId, ruvia::string, RUVIA_MAX_BYTES(128, "deviceId 长度超出限制"), RUVIA_CUSTOM(isGbIdentifier, "deviceId 不能为空白")), RUVIA_REQUIRED_FIELD(channelId, ruvia::string, RUVIA_MAX_BYTES(128, "channelId 长度超出限制"), RUVIA_CUSTOM(isGbIdentifier, "channelId 不能为空白")), RUVIA_REQUIRED_FIELD(action, ruvia::string, RUVIA_MAX_BYTES(128, "action 长度超出限制"), RUVIA_CUSTOM(isGbIdentifier, "action 不能为空白"), RUVIA_ONE_OF("不支持的云台动作", "left", "right", "up", "down", "zoomin", "zoomout", "stop")));
 
 inline bool isGbFiniteNumber(const double& value) {
-    return std::isfinite(static_cast<double>(value));
+    return std::isfinite(value);
 }
 
 RUVIA_MODEL(GbNameBody, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MAX_BYTES(255, "name 长度超出限制"), RUVIA_CUSTOM(isGbIdentifier, "name 不能为空白")));

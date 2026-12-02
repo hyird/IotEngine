@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <binary_text_encoding.h>
 #include <edge.pb.h>
 #include <model.h>
 #include <optional>
@@ -19,40 +20,13 @@ inline bool validSettings(const wire::SerialSettings& settings) {
         (settings.parity() == "none" || settings.parity() == "even" || settings.parity() == "odd");
 }
 
-inline std::string hexBytes(std::string_view bytes) {
-    constexpr char digits[] = "0123456789ABCDEF";
-    std::string result;
-    result.reserve(bytes.size() * 2);
-    for (const unsigned char byte : bytes) {
-        result.push_back(digits[byte >> 4]);
-        result.push_back(digits[byte & 15]);
-    }
-    return result;
-}
-
 inline std::optional<std::string> decodeHex(std::string_view hex) {
     if (hex.empty() || hex.size() > 2048 || hex.size() % 2) {
         return std::nullopt;
     }
-    const auto digit = [](char c) -> int {
-        if (c >= '0' && c <= '9') {
-            return c - '0';
-        }
-        if (c >= 'a' && c <= 'f') {
-            return c - 'a' + 10;
-        }
-        if (c >= 'A' && c <= 'F') {
-            return c - 'A' + 10;
-        }
-        return -1;
-    };
-    std::string result;
-    for (std::size_t i = 0; i < hex.size(); i += 2) {
-        const int high = digit(hex[i]), low = digit(hex[i + 1]);
-        if (high < 0 || low < 0) {
-            return std::nullopt;
-        }
-        result.push_back(static_cast<char>((high << 4) | low));
+    std::string result(hex.size() / 2, '\0');
+    if (!ruvia::decode_hex(hex, std::as_writable_bytes(std::span(result)))) {
+        return std::nullopt;
     }
     return result;
 }
@@ -65,7 +39,7 @@ inline std::optional<wire::SerialDebugRequest> decodeRequest(
     if (json.size() > 4096) {
         return std::nullopt;
     }
-    const auto parsed = ruvia::parse_json<service::message::serial_debug::Command>(json);
+    const auto parsed = ruvia::parse_json_borrowed<service::message::serial_debug::Command>(json);
     if (!parsed.has_value()) {
         return std::nullopt;
     }
@@ -127,7 +101,7 @@ inline std::string eventJson(const wire::SerialDebugEvent& event) {
         .set<"requestId">(static_cast<std::int64_t>(event.request_sequence()))
         .set<"manual">(event.manual())
         .set<"direction">(event.direction())
-        .set<"hex">(hexBytes(event.data()))
+        .set<"hex">(ruvia::encode_upper_hex(event.data()))
         .set<"timestamp">(static_cast<std::int64_t>(event.occurred_at_ms()))
         .set<"sequence">(static_cast<std::int64_t>(event.sequence()))
         .set<"droppedBytes">(static_cast<std::int64_t>(event.dropped_bytes()))

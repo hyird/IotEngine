@@ -1,5 +1,6 @@
 #pragma once
 
+#include <binary_text_encoding.h>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -159,24 +160,21 @@ inline std::vector<std::string> payloadRecords(std::string_view input, std::stri
         if (!parsed.has_value()) {
             throw std::invalid_argument("JSON 无效或记录路径不存在");
         }
-        std::optional<ruvia::json_value> nested;
-        if (!recordsPath.empty()) {
-            nested = jsonField(parsed.value(), recordsPath);
-            if (!nested) {
-                throw std::invalid_argument("JSON 无效或记录路径不存在");
+        const bool found = visitJsonField(parsed.value(), recordsPath, [&](const ruvia::json_value& records) {
+            if (records.is_array()) {
+                (void)records.for_each_element([&](const auto& record) {
+                    if (result.size() >= 256) {
+                        throw std::invalid_argument("单条消息最多 256 条设备记录");
+                    }
+                    result.emplace_back(record.view());
+                    return true;
+                });
+            } else {
+                result.emplace_back(records.view());
             }
-        }
-        const auto& records = nested ? *nested : parsed.value();
-        if (records.is_array()) {
-            (void)records.for_each_element([&](const auto& record) {
-                if (result.size() >= 256) {
-                    throw std::invalid_argument("单条消息最多 256 条设备记录");
-                }
-                result.emplace_back(record.view());
-                return true;
-            });
-        } else {
-            result.emplace_back(records.view());
+        });
+        if (!found) {
+            throw std::invalid_argument("JSON 无效或记录路径不存在");
         }
     } else if (format == "text") {
         for (const auto record : splitPayload(input, recordDelimiter)) {
@@ -222,20 +220,20 @@ class PayloadRecord {
 
     std::optional<PayloadScalar> field(std::string_view selector) const {
         if (format_ == "json") {
-            const auto value = json_ ? jsonField(*json_, selector) : std::nullopt;
-            if (!value) {
+            if (!json_) {
                 return std::nullopt;
             }
-            if (value->is_string()) {
-                return PayloadScalar{ std::string(value->get<ruvia::string>()->view()) };
-            }
-            if (value->is_boolean()) {
-                return PayloadScalar{ *value->get<bool>() };
-            }
-            if (value->is_number()) {
-                return PayloadScalar{ *value->get<double>() };
-            }
-            return std::nullopt;
+            std::optional<PayloadScalar> result;
+            visitJsonField(*json_, selector, [&](const ruvia::json_value& value) {
+                if (value.is_string()) {
+                    result.emplace((*value.get<ruvia::string>()).take_string());
+                } else if (value.is_boolean()) {
+                    result.emplace(*value.get<bool>());
+                } else if (value.is_number()) {
+                    result.emplace(*value.get<double>());
+                }
+            });
+            return result;
         }
         if (format_ == "text") {
             const auto index = payloadIndex(selector);
@@ -251,10 +249,7 @@ class PayloadRecord {
         }
         if (field.encoding == "HEX") {
             std::string result;
-            for (const unsigned char byte : bytes) {
-                result += "0123456789ABCDEF"[byte >> 4];
-                result += "0123456789ABCDEF"[byte & 15];
-            }
+            ruvia::append_upper_hex(result, bytes);
             return PayloadScalar{ std::move(result) };
         }
         std::uint64_t value = 0;
@@ -300,13 +295,9 @@ inline void writeBinaryPayloadField(std::string& output, std::vector<bool>& occu
         if (text.size() != field.length * 2) {
             throw std::invalid_argument("指令 HEX 长度不匹配");
         }
-        for (std::size_t i = 0; i < field.length; ++i) {
-            unsigned value = 0;
-            const auto parsed = std::from_chars(text.data() + i * 2, text.data() + i * 2 + 2, value, 16);
-            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + i * 2 + 2) {
-                throw std::invalid_argument("指令 HEX 无效");
-            }
-            output[field.offset + i] = static_cast<char>(value);
+        auto destination = std::as_writable_bytes(std::span(output).subspan(field.offset, field.length));
+        if (!ruvia::decode_hex(text, destination)) {
+            throw std::invalid_argument("指令 HEX 无效");
         }
         return;
     }

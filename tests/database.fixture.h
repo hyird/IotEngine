@@ -148,11 +148,11 @@ ruvia::task<CompiledDatabaseStatement> compileOnLoop(ruvia::event_loop loop, std
         co_await database.connect();
         auto handle = database.db();
         const auto query = makeQuery(handle);
-        const auto statement = parameterMode == ruvia::db_parameter_mode::literal
+        auto statement = parameterMode == ruvia::db_parameter_mode::literal
             ? query.query().compile(ruvia::db_driver::postgresql, parameterMode)
             : query.compile();
-        result.sql = statement.sql();
         result.parameterCount = statement.params().size();
+        result.sql = std::move(statement).take_sql();
     } catch (...) {
         failure = std::current_exception();
     }

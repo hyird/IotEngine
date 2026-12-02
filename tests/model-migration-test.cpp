@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -53,9 +54,9 @@ class ModelMigrationRoutes final {
             co_return c.text("null");
         }
         if (body.is_present<"nullableDefault">()) {
-            co_return c.text("present");
+            co_return c.text(std::to_string(body.get<"nullableDefault">().value()));
         }
-        if (!body.get<"nullableDefault">() || *body.get<"nullableDefault">() != 7) {
+        if (body.get<"nullableDefault">() != 7) {
             throw std::runtime_error("missing nullable default lost");
         }
         co_return c.text("default");
@@ -147,7 +148,7 @@ void testPresence(ruvia::test_app& app) {
     expect(app, ruvia::test_request::post("/model-migration/presence").json("{}"), 400);
     expect(app, ruvia::test_request::post("/model-migration/presence").json(R"({"requiredText":null})"), 200, "default");
     expect(app, ruvia::test_request::post("/model-migration/presence").json(R"({"requiredText":"ok","nullableDefault":null})"), 200, "null");
-    expect(app, ruvia::test_request::post("/model-migration/presence").json(R"({"requiredText":"ok","nullableDefault":3})"), 200, "present");
+    expect(app, ruvia::test_request::post("/model-migration/presence").json(R"({"requiredText":"ok","nullableDefault":3})"), 200, "3");
     expect(app, ruvia::test_request::post("/model-migration/presence").json(R"({"requiredText":"ok","enabled":null})"), 400);
     expect(app, ruvia::test_request::post("/model-migration/presence").json(R"({"requiredText":42})"), 400);
 }

@@ -153,7 +153,7 @@ class RoleService {
         if (!changed) {
             co_return;
         }
-        changes.push_back({ entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") });
+        changes.push_back({ entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
         (void)co_await c.db().template repository<entities::RoleEntity>().update(entities::RoleEntity::column<"id">() == id, changes);
     }
 
@@ -177,8 +177,8 @@ class RoleService {
             service::common::fail(13004, "角色仍有用户使用，不能删除", 409);
         }
         const ruvia::db_assignment deletionChanges[]{
-            { entities::RoleEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") },
-            { entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }
+            { entities::RoleEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
+            { entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
         };
         (void)co_await c.db().template repository<entities::RoleEntity>().update(
             entities::RoleEntity::column<"id">() == id,

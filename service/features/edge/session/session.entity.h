@@ -8,7 +8,7 @@
 #include <string_view>
 
 #include "service/common/message.h"
-#include "service/common/uuid.h"
+#include <model_value.h>
 
 namespace service::edge::session_state {
 
@@ -47,7 +47,7 @@ inline std::optional<State> parse(std::string_view state) {
     }
     State result;
     result.instanceId = state.substr(secondSeparator + 1);
-    if (!service::common::isUuid(result.instanceId)) {
+    if (!ruvia::uuid::try_parse(result.instanceId)) {
         return std::nullopt;
     }
     if (!parseInteger(state.substr(0, firstSeparator), result.epoch) ||

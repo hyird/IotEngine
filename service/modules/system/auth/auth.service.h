@@ -107,7 +107,7 @@ class AuthTokenService final {
             JwtPayload result;
             result.userId = std::string(*id);
             result.username = std::string(*username);
-            if (!service::common::isUuid(result.userId) || result.username.empty()) {
+            if (!ruvia::uuid::try_parse(result.userId) || result.username.empty()) {
                 throw JwtInvalidError("invalid token payload");
             }
             return result;
@@ -193,8 +193,10 @@ class AuthService {
         auto granted = [&c, userId, permission]() -> ruvia::task<bool> {
             auto query = enabledRoles(c, userId);
             query.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", service::user::entities::UserEntity::column<"id">().with_alias("u").to_expr() == service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr())
-                .and_where(((service::user::entities::UserEntity::column<"status">().with_alias("u").to_expr() == ruvia::db_expr::value("enabled")) && (service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").to_expr()).is_null()))
-                .and_where(((service::role::entities::RoleEntity::column<"code">().with_alias("r").to_expr() == ruvia::db_expr::value("superadmin")) || ((ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value("*"))).is_true() || (ruvia::db_expr::binary(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), ruvia::db_binary_operator::json_has_key, ruvia::db_expr::value(permission))).is_true())));
+                .and_where(service::user::entities::UserEntity::column<"status">().with_alias("u") == "enabled" && service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").is_null())
+                .and_where(service::role::entities::RoleEntity::column<"code">().with_alias("r") == "superadmin" ||
+                    service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key("*") ||
+                    service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key(permission));
             co_return co_await query.get_exists();
         };
         bool allowed = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <binary_text_encoding.h>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -165,14 +166,9 @@ class FrameCodec final {
         if (text.size() % 2 != 0) {
             throw std::invalid_argument("dlt645_hex_invalid");
         }
-        std::vector<std::uint8_t> result;
-        for (std::size_t i = 0; i < text.size(); i += 2) {
-            unsigned value = 0;
-            const auto parsed = std::from_chars(text.data() + i, text.data() + i + 2, value, 16);
-            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + i + 2) {
-                throw std::invalid_argument("dlt645_hex_invalid");
-            }
-            result.push_back(static_cast<std::uint8_t>(value));
+        std::vector<std::uint8_t> result(text.size() / 2);
+        if (!ruvia::decode_hex(text, std::as_writable_bytes(std::span(result)))) {
+            throw std::invalid_argument("dlt645_hex_invalid");
         }
         return result;
     }
@@ -286,13 +282,7 @@ class Exchange final {
 
     std::string decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
         if (element.dataType == "HEX") {
-            constexpr char hex[] = "0123456789ABCDEF";
-            std::string value;
-            for (auto byte : data) {
-                value += hex[byte >> 4];
-                value += hex[byte & 15];
-            }
-            return service::utils::jsonQuoted(value);
+            return service::utils::jsonQuoted(ruvia::encode_upper_hex(std::as_bytes(data)));
         }
         return FrameCodec::bcdValue(data, static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED");
     }

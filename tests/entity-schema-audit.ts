@@ -100,7 +100,7 @@ try {
                 if ((actual.is_nullable === 'YES') !== /\.nullable_\s*=\s*true/.test(options))
                     issue(`nullable differs: database=${actual.is_nullable}`);
                 if (actual.column_default !== null && !/\.default_expression_\s*=/.test(options)
-                    && !/\.generated_\s*=\s*true/.test(options))
+                    && !/\.identity_\s*=\s*true/.test(options))
                     issue(`missing default metadata: ${actual.column_default}`);
                 const declaredDefault = /\.default_expression_\s*=\s*ruvia::fixed_string\{\s*("(?:\\.|[^"\\])*")\s*\}/.exec(options);
                 if (declaredDefault) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <binary_text_encoding.h>
 #include <cctype>
 #include <context.h>
 #include <cstdint>
@@ -40,14 +41,14 @@ class Gb28181Service final {
     [[nodiscard]] ruvia::task<GbHealthDto> health(Context& c) const {
         const auto raw = co_await call(c, "health", "{}");
         auto response = detail::parseResponse<service::message::gb28181::HealthResponse>(raw);
-        co_return std::move(response.template ensure<"data">());
+        co_return *std::move(response).template take<"data">();
     }
 
     template <typename Context>
     [[nodiscard]] ruvia::task<GbDeviceListDto> devices(Context& c) const {
         const auto raw = co_await call(c, "devices", "{}");
         auto response = detail::parseResponse<service::message::gb28181::DeviceListResponse>(raw);
-        auto result = std::move(response.template ensure<"data">());
+        auto result = *std::move(response).template take<"data">();
         if (!result.template get<"items">()) {
             result.template set<"items">(ruvia::boxed_array<GbDeviceDto>{});
         }
@@ -106,7 +107,7 @@ class Gb28181Service final {
         payload.template set<"channelId">(channelId);
         const auto raw = co_await call(c, "preview.start", service::message::rpc::encode(payload));
         auto response = detail::parseResponse<service::message::gb28181::PreviewStartResponse>(raw);
-        co_return std::move(response.template ensure<"data">());
+        co_return *std::move(response).template take<"data">();
     }
 
     template <typename Context>
@@ -115,7 +116,7 @@ class Gb28181Service final {
         payload.template set<"sessionId">(sessionId);
         const auto raw = co_await call(c, "preview.stop", service::message::rpc::encode(payload));
         auto response = detail::parseResponse<service::message::gb28181::PreviewStopResponse>(raw);
-        co_return std::move(response.template ensure<"data">());
+        co_return *std::move(response).template take<"data">();
     }
 
     template <typename Context>
@@ -268,11 +269,11 @@ class MediaProxyService final {
         auto& writer = context.stream({ .status_ = upstream.status(), .headers_ = headers });
         if (upstream.ok() && upstreamPath.ends_with(".m3u8")) {
             const auto playlist = co_await upstream.collect_body(2U * 1024U * 1024U);
-            const auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
+            auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
             }
-            co_await writer.write(rewritten);
+            co_await writer.write(std::move(rewritten));
         } else {
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
@@ -300,7 +301,6 @@ class MediaProxyService final {
     }
 
     static std::string percentEncode(std::string_view value) {
-        static constexpr char digits[] = "0123456789ABCDEF";
         std::string result;
         result.reserve(value.size());
         for (const auto ch : value) {
@@ -310,8 +310,8 @@ class MediaProxyService final {
                 result.push_back(ch);
             } else {
                 result.push_back('%');
-                result.push_back(digits[byte >> 4U]);
-                result.push_back(digits[byte & 0x0FU]);
+                result.push_back(ruvia::upper_hex_digit(byte >> 4U));
+                result.push_back(ruvia::upper_hex_digit(byte));
             }
         }
         return result;

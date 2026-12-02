@@ -335,7 +335,7 @@ endif()
 enable_testing()
 iot_engine_add_test(base64
     SOURCES tests/base64-test.cpp
-    LIBRARIES OpenSSL::Crypto)
+    LIBRARIES ruvia::http)
 
 iot_engine_add_test(expression
     SOURCES tests/expression-test.cpp)

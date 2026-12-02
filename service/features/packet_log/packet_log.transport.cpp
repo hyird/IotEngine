@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <binary_text_encoding.h>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -117,7 +118,6 @@ void appendInteger(std::string& output, std::string_view name, std::uint64_t val
 }
 
 [[nodiscard]] std::string hex(std::span<const std::uint8_t> bytes, std::size_t limit) {
-    static constexpr char digits[] = "0123456789ABCDEF";
     const auto count = std::min(bytes.size(), limit);
     std::string result;
     result.reserve(count == 0 ? 0 : count * 3 - 1);
@@ -125,8 +125,8 @@ void appendInteger(std::string& output, std::string_view name, std::uint64_t val
         if (index != 0) {
             result.push_back(' ');
         }
-        result.push_back(digits[bytes[index] >> 4U]);
-        result.push_back(digits[bytes[index] & 0x0FU]);
+        result.push_back(ruvia::upper_hex_digit(bytes[index] >> 4U));
+        result.push_back(ruvia::upper_hex_digit(bytes[index]));
     }
     return result;
 }

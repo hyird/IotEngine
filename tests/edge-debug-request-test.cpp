@@ -78,6 +78,20 @@ class EventProbe final {
 int main() {
     service::common::UuidV7State uuidState;
     try {
+        service::common::UuidV7State future{ .timestamp = 0xabcdef012345ULL };
+        future.sequence.back() = 0xff;
+        require(service::utils::nextUuid(future) == "abcdef01-2345-7000-8000-000000000100", "clock rollback did not preserve UUIDv7 timestamp and carry");
+        future.sequence.fill(0xff);
+        future.sequence[0] = 0x0f;
+        future.sequence[2] = 0x3f;
+        const auto rollover = service::utils::nextUuid(future);
+        require(rollover.starts_with("abcdef01-2346-7") && rollover.find_first_of("89ab", 19) == 19, "UUIDv7 sequence exhaustion did not advance timestamp with RFC variant");
+
+        std::array<std::uint8_t, 16> octets{};
+        require(service::common::uuidBytes("ABCDEF01-2345-6789-ABCD-EF0123456789", octets), "uppercase UUID did not decode");
+        const auto wireId = ruvia::as_chars(std::as_bytes(std::span{ octets }));
+        require(service::common::uuidText(wireId) == "abcdef01-2345-6789-abcd-ef0123456789", "wire UUID did not format canonically");
+        require(!service::common::uuidBytes("abcdef01_2345-6789-abcd-ef0123456789", octets) && service::common::uuidText(wireId.substr(1)).empty(), "invalid UUID accepted at wire boundary");
         const auto id = service::utils::nextUuid(uuidState);
         const auto wire = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"typed\"}}";
         const auto parsed = service::edge_node::debug::Request::parse(wire);
@@ -115,6 +129,9 @@ int main() {
         );
         const auto good = app.dispatch(ruvia::test_request::post("/probe").json(wire));
         require(good.status().value() == 200 && good.body() == "\"typed\"", "typed event invocation failed");
+        const auto multibyte = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"é\"}}";
+        const auto boundary = app.dispatch(ruvia::test_request::post("/probe").json(multibyte));
+        require(boundary.status().value() == 200 && boundary.body() == "\"é\"", "minimum length must count UTF-8 bytes");
         const auto invalid = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"x\"}}";
         require(app.dispatch(ruvia::test_request::post("/probe").json(invalid)).status().value() == 400, "validator did not run");
         std::cout << "Debug request parsing, typed dispatch, validation and worker ownership passed\n";

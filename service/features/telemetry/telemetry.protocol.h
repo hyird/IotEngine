@@ -95,14 +95,12 @@ inline void normalize(message::ParsedDeviceMessage& input) {
                 const auto text = field.get<ruvia::string>();
                 image = text && text->view() == "JPEG";
             } else if (key == "derived") {
-                const auto flag = field.get<bool>();
-                derived = flag ? std::optional<bool>(static_cast<bool>(*flag)) : std::nullopt;
+                derived = field.get<bool>();
             } else if (key == "quality") {
                 const auto text = field.get<ruvia::string>();
                 reportedQuality = text ? std::optional<std::string>(text->view()) : std::nullopt;
             } else if (key == "sample_time_ms") {
-                const auto time = field.get<std::int64_t>();
-                reportedSampleTime = time ? std::optional<std::int64_t>(*time) : std::nullopt;
+                reportedSampleTime = field.get<std::int64_t>();
             }
             if (key != "value_type" && key != "quality" && key != "sample_time_ms" && key != "received_time_ms") {
                 body += service::utils::jsonQuoted(key);

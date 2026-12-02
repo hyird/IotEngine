@@ -32,10 +32,10 @@ async function request(method: string, path: string, payload?: unknown, bearer =
     assert.equal(response.ok, result.code === 0, `${method} ${path}: ${JSON.stringify(result)}`);
     return result.code ? {error:{code:result.code,message:result.message}} : {data:result.data};
 }
-async function openStream(path: string, bearer = token, expectedCode = 0) {
+async function openStream(path: string, bearer = token, expectedCode = 0, accept = 'text/event-stream') {
     const controller = new AbortController();
     const response = await fetch(api + path, {
-        headers: {Accept:'text/event-stream', ...(bearer ? {Authorization:`Bearer ${bearer}`} : {})}, signal:controller.signal,
+        headers: {Accept:accept, ...(bearer ? {Authorization:`Bearer ${bearer}`} : {})}, signal:controller.signal,
     });
     if (expectedCode) {
         const error = await response.json() as {code:number};
@@ -220,7 +220,12 @@ try {
     assert.equal((await db`SELECT virtual_cidr::text AS cidr FROM vpn_route WHERE id=${routeA}`)[0].cidr,'172.31.10.0/24');
     assert.equal((await db`SELECT status FROM vpn_route WHERE id=${routeA}`)[0].status,'active','a successful tunnel stop must retain allocated route availability');
     assert.deepEqual(check(await request('GET','/v1/vpn/desktop/devices')).find((d:any)=>d.id===edgeA).virtualCidrs,['172.31.10.0/24']);
-    const demandA=await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`); await demandA.next();
+    const eventsPath=`/v1/vpn/desktop/peers/${peer}/config/events`;
+    const excluded=await fetch(api+eventsPath,{headers:{Authorization:`Bearer ${token}`,Accept:'*/*;q=1, text/event-stream;q=0'},signal:AbortSignal.timeout(5000)});
+    assert.equal(excluded.status,406);
+    assert.equal((await excluded.json()).code,10002);
+    assert.equal(Number(await presence.send('ZCARD',[`iot:vpn:desktop:sessions:${peer}`])),0,'an unacceptable stream must not acquire a VPN lease');
+    const demandA=await openStream(eventsPath,token,0,'text/*'); await demandA.next();
     await requestedState(true);
     const demandB=await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`); await demandB.next();
     demandA.close();

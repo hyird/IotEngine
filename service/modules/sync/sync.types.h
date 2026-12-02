@@ -11,7 +11,6 @@
 
 #include "service/common/derived_point.h"
 #include "service/common/http.h"
-#include "service/common/uuid.h"
 #include "service/utils/text.h"
 
 namespace service::sync {
@@ -40,13 +39,13 @@ inline bool isSyncPointId(const ruvia::string& value) {
 
 // 创建与更新（PUT 完整替换）使用同一模型；lower_limit/upper_limit 缺省或 null 均表示不限。
 // 跨字段（含上下限有限且 lower<=upper）、点位目录、权限与成环约束由 Service 校验。
-RUVIA_MODEL(SyncRuleInput, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isSyncRuleName, "规则名称长度必须在 1 - 128 之间")), RUVIA_REQUIRED_FIELD_NAME("source_device_id", sourceDeviceId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "请选择源设备")), RUVIA_REQUIRED_FIELD_NAME("source_point_id", sourcePointId, ruvia::string, RUVIA_CUSTOM(isSyncPointId, "请选择源点位")), RUVIA_REQUIRED_FIELD_NAME("target_device_id", targetDeviceId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "请选择目标设备")), RUVIA_REQUIRED_FIELD_NAME("target_point_id", targetPointId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "请选择目标点位")), RUVIA_OPTIONAL_FIELD(expression, ruvia::string, decltype(kDefaultSyncExpression), RUVIA_MAX_BYTES(512, "公式长度不能超过 512")), RUVIA_OPTIONAL_FIELD(deadband, double), RUVIA_OPTIONAL_FIELD_NAME("lower_limit", lowerLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD_NAME("upper_limit", upperLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultSyncStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")));
+RUVIA_MODEL(SyncRuleInput, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isSyncRuleName, "规则名称长度必须在 1 - 128 之间")), RUVIA_REQUIRED_FIELD_NAME("source_device_id", sourceDeviceId, ruvia::string, RUVIA_UUID("请选择源设备")), RUVIA_REQUIRED_FIELD_NAME("source_point_id", sourcePointId, ruvia::string, RUVIA_CUSTOM(isSyncPointId, "请选择源点位")), RUVIA_REQUIRED_FIELD_NAME("target_device_id", targetDeviceId, ruvia::string, RUVIA_UUID("请选择目标设备")), RUVIA_REQUIRED_FIELD_NAME("target_point_id", targetPointId, ruvia::string, RUVIA_UUID("请选择目标点位")), RUVIA_OPTIONAL_FIELD(expression, ruvia::string, decltype(kDefaultSyncExpression), RUVIA_MAX_BYTES(512, "公式长度不能超过 512")), RUVIA_OPTIONAL_FIELD(deadband, double), RUVIA_OPTIONAL_FIELD_NAME("lower_limit", lowerLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD_NAME("upper_limit", upperLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultSyncStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")));
 
-RUVIA_MODEL(SyncIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "id 必须是 UUID")));
+RUVIA_MODEL(SyncIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_UUID("id 必须是 UUID")));
 
 RUVIA_MODEL(SyncListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultSyncPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultSyncPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string, RUVIA_MAX_BYTES(128, "关键字过长")));
 
-RUVIA_MODEL(SyncPointQuery, RUVIA_REQUIRED_FIELD_NAME("device_id", deviceId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "device_id 必须是 UUID")));
+RUVIA_MODEL(SyncPointQuery, RUVIA_REQUIRED_FIELD_NAME("device_id", deviceId, ruvia::string, RUVIA_UUID("device_id 必须是 UUID")));
 
 RUVIA_MODEL(SyncPointDto, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("data_type", dataType, ruvia::string), RUVIA_REQUIRED_FIELD(unit, ruvia::string), RUVIA_REQUIRED_FIELD(writable, bool));
 

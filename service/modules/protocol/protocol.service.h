@@ -438,7 +438,7 @@ class ProtocolService {
         const auto io = capability.get<ruvia::json_value>("externalIo").take_value();
         const auto channels = io ? io->get<ruvia::json_value>("channels").take_value() : std::nullopt;
         const auto& points = model.get<"points">();
-        if (!io || !static_cast<bool>(io->get<bool>("supported").take_value().value_or(bool{ false })) || !channels || !points || points->empty()) {
+        if (!io || !static_cast<bool>(io->get<bool>("supported").take_value().value_or(false)) || !channels || !points || points->empty()) {
             service::common::fail(16009, "节点不支持该外部 IO 方案，请检查固件能力和方案点位", 400);
         }
         for (const auto& point : *points) {
@@ -447,7 +447,7 @@ class ProtocolService {
                 const auto name = channel.get<ruvia::string>("channel").take_value();
                 const auto kind = channel.get<ruvia::string>("kind").take_value();
                 if (name && kind && name->view() == point.get<"channel">().view() && kind->view() == point.get<"kind">().view()) {
-                    supported = kind->view() != "DO" || static_cast<bool>(channel.get<bool>("controllable").take_value().value_or(bool{ false }));
+                    supported = kind->view() != "DO" || static_cast<bool>(channel.get<bool>("controllable").take_value().value_or(false));
                 }
                 return true;
             });
@@ -556,7 +556,7 @@ class ProtocolService {
         if (identity == "bound" && topic->view().find_first_of("+#") != std::string_view::npos) {
             service::common::fail(16004, "通配 Topic 需要从 Topic 或负载识别设备", 400);
         }
-        const auto recordLength = typed.get<"recordLength">().value_or(std::int64_t{ 0 });
+        const auto recordLength = typed.get<"recordLength">().value_or(0);
         const auto validateSelector = [&](std::string_view selector) {
             if (selector.size() > 256) {
                 throw std::invalid_argument("字段路径过长");
@@ -1049,7 +1049,7 @@ class ProtocolService {
         if (formula && (!expression || expression->view().empty())) {
             service::common::fail(16004, "派生点字段无效: expression", 400);
         }
-        if (!formula && (point.get<"windowSeconds">().value_or(std::int64_t{ 0 }) == 0 || valueType->view() != "number")) {
+        if (!formula && (point.get<"windowSeconds">().value_or(0) == 0 || valueType->view() != "number")) {
             service::common::fail(16004, "窗口派生点需要时间窗口和数值结果类型", 400);
         }
         const auto& inputs = point.get<"inputs">();
@@ -1497,7 +1497,7 @@ class ProtocolService {
         const auto& config = body.get<"config">();
         const auto& enabled = body.get<"enabled">();
         ruvia::db_query expressions;
-        std::vector<ruvia::db_assignment> changes{ { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") } };
+        std::vector<ruvia::db_assignment> changes{ { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() } };
         if (name) {
             changes.push_back({ entities::ProtocolConfigEntity::column_name<"name">(), ruvia::db_expr::value(name->view()) });
         }
@@ -1622,7 +1622,7 @@ class ProtocolService {
         ruvia::db_query expressions;
         const ruvia::db_assignment configurationChanges[]{
             { entities::ProtocolConfigEntity::column_name<"config">(), ruvia::db_expr::value(merged).cast(ruvia::db_data_type::jsonb) },
-            { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }
+            { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
         };
         (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
             service::common::database::activeId<entities::ProtocolConfigEntity>(id),
@@ -1663,8 +1663,8 @@ class ProtocolService {
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         ruvia::db_query expressions;
         const ruvia::db_assignment deletionChanges[]{
-            { entities::ProtocolConfigEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") },
-            { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }
+            { entities::ProtocolConfigEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
+            { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
         };
         (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
             service::common::database::activeId<entities::ProtocolConfigEntity>(id),
@@ -1677,7 +1677,6 @@ class ProtocolService {
   private:
     static ruvia::task<void> validateMqttDeviceProperties(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& config) {
         using Device = service::device::entities::DeviceEntity;
-        ruvia::db_query query;
         auto builder = transaction.template repository<Device>().query_builder();
         builder.select({ { "parameters", ruvia::db_expr::column(Device::column_name<"protocol_params">()) } })
             .where(ruvia::db_expr::column(Device::column_name<"protocol_config_id">()) == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))
@@ -1701,14 +1700,12 @@ class ProtocolService {
         using Device = service::device::entities::DeviceEntity;
         using Source = service::device::entities::ExternalIoSourceEntity;
         using Model = entities::ProtocolConfigEntity;
-        using Op = ruvia::db_binary_operator;
-        ruvia::db_query query;
         auto builder = transaction.template repository<Device>().query_builder("d");
         builder.select({ { "primary_id", Device::column<"protocol_config_id">().with_alias("d").to_expr().cast(ruvia::db_data_type::text) }, { "primary_config", Model::column<"config">().with_alias("p").to_expr() }, { "io_config", Model::column<"config">().with_alias("i").to_expr() }, { "derived", Source::column<"derived_config">().with_alias("s").to_expr() }, { "device", Device::column<"id">().with_alias("d").to_expr().cast(ruvia::db_data_type::text) }, { "node", Source::column<"node_id">().with_alias("s").to_expr().cast(ruvia::db_data_type::text) }, { "io_id", Source::column<"protocol_config_id">().with_alias("s").to_expr().cast(ruvia::db_data_type::text) } })
             .template join<Source>(ruvia::db_join_type::inner, "s", Source::column<"device_id">().with_alias("s").to_expr() == Device::column<"id">().with_alias("d").to_expr())
             .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">().with_alias("p").to_expr() == Device::column<"protocol_config_id">().with_alias("d").to_expr())
             .template join<Model>(ruvia::db_join_type::inner, "i", Model::column<"id">().with_alias("i").to_expr() == Source::column<"protocol_config_id">().with_alias("s").to_expr())
-            .where(((Device::column<"protocol_config_id">().with_alias("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (Source::column<"protocol_config_id">().with_alias("s").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))))
+            .where((Device::column<"protocol_config_id">().with_alias("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (Source::column<"protocol_config_id">().with_alias("s").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)))
             .and_where(Device::column<"deleted_at">().with_alias("d").to_expr().is_null());
         for (const auto& row : co_await builder.get_raw_many()) {
             const bool primary = row[0].value().value_or("") == configId;
@@ -1731,7 +1728,7 @@ class ProtocolService {
         const auto edgeNodeId =
             ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").cast(ruvia::db_data_type::text);
         auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
-        queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::device::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::device::entities::ExternalIoSourceEntity::column<"device_id">().with_alias("io").to_expr() == service::device::entities::DeviceEntity::column<"id">().with_alias("d").to_expr()).where(((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d") == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::device::entities::ExternalIoSourceEntity::column<"protocol_config_id">().with_alias("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)))).and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d").is_null()).and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") == "edge").and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l").is_null()).and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").is_not_null()).distinct().order_by(edgeNodeId);
+        queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::device::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::device::entities::ExternalIoSourceEntity::column<"device_id">().with_alias("io").to_expr() == service::device::entities::DeviceEntity::column<"id">().with_alias("d").to_expr()).where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d") == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::device::entities::ExternalIoSourceEntity::column<"protocol_config_id">().with_alias("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d").is_null()).and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") == "edge").and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l").is_null()).and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").is_not_null()).distinct().order_by(edgeNodeId);
         return queryBuilder;
     }
 
@@ -1743,8 +1740,6 @@ class ProtocolService {
         using Link = service::link::entities::LinkEntity;
         using Node = service::edge_node::entities::EdgeNodeEntity;
         using Model = entities::ProtocolConfigEntity;
-        using Op = ruvia::db_binary_operator;
-        ruvia::db_query query;
         const auto text = [&](const ruvia::db_expr& value) {
             return ruvia::db_expr(value).cast(ruvia::db_data_type::text);
         };
@@ -1761,14 +1756,14 @@ class ProtocolService {
             .where(Device::column<"deleted_at">().with_alias("d").to_expr().is_null())
             .and_where(Link::column<"execution">().with_alias("l").to_expr() == "edge")
             .and_where(Link::column<"deleted_at">().with_alias("l").to_expr().is_null())
-            .and_where((deviceId.empty() ? ruvia::db_expr::binary(ruvia::db_expr::binary(Device::column<"protocol_config_id">().with_alias("d").to_expr(), Op::equal, uuid(configId)), Op::or_, ruvia::db_expr::binary(Source::column<"protocol_config_id">().with_alias("s").to_expr(), Op::equal, uuid(configId))) : ruvia::db_expr::binary(Device::column<"id">().with_alias("d").to_expr(), Op::equal, uuid(deviceId))).is_true());
+            .and_where(deviceId.empty() ? ((Device::column<"protocol_config_id">().with_alias("d").to_expr() == uuid(configId)) || (Source::column<"protocol_config_id">().with_alias("s").to_expr() == uuid(configId))) : (Device::column<"id">().with_alias("d").to_expr() == uuid(deviceId)));
         co_return co_await builder.get_raw_many();
     }
 
     static std::optional<EdgeDerivedGap> edgeDerivedGap(const ruvia::db_row& row, const std::vector<service::common::DerivedPoint>& points) {
         const auto capability = std::move(ruvia::json_value::parse(row[2].value().value_or("{}"))).take_value();
         const auto level = service::common::derivedFunctionLevel(capability);
-        const bool outputTypes = static_cast<bool>(capability.get<bool>("derivedOutputTypes").take_value().value_or(bool{ false }));
+        const bool outputTypes = static_cast<bool>(capability.get<bool>("derivedOutputTypes").take_value().value_or(false));
         for (const auto& point : points) {
             if (const auto gap = service::common::derivedOutputGap(point, outputTypes)) {
                 return EdgeDerivedGap{ level, "设备「" + std::string(row[0].value().value_or("")) + "」所在边缘节点「" + std::string(row[1].value().value_or("")) + "」" + *gap };
@@ -1864,7 +1859,6 @@ class ProtocolService {
         if (c.userId == ownerId) {
             co_return;
         }
-        ruvia::db_query query;
         auto queryBuilder = c.db().template repository<service::user::entities::UserRoleEntity>().query_builder("ur");
         queryBuilder.select({ { "value0", ruvia::db_expr::value(1).cast(ruvia::db_data_type::integer) } }).template join<service::role::entities::RoleEntity>(ruvia::db_join_type::inner, "r", ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"role_id">(), "ur") == ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">(), "r")).where(ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"user_id">(), "ur") == ruvia::db_expr::value(c.userId)).and_where(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"code">(), "r") == "superadmin").and_where(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"status">(), "r") == "enabled").and_where(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"deleted_at">(), "r").is_null()).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();

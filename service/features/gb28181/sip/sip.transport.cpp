@@ -9,7 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <future>
-#include <iomanip>
+#include <binary_text_encoding.h>
 #include <iostream>
 #include <locale>
 #include <pugixml.hpp>
@@ -377,12 +377,7 @@ std::string ptzCommand(const std::string& action, uint8_t speed) {
     }
     bytes.back() = static_cast<uint8_t>(checksum & 0xFF);
 
-    std::ostringstream output;
-    output << std::uppercase << std::hex << std::setfill('0');
-    for (const auto byte : bytes) {
-        output << std::setw(2) << static_cast<unsigned int>(byte);
-    }
-    return output.str();
+    return ruvia::encode_upper_hex(std::as_bytes(std::span(bytes)));
 }
 
 void runOnLoopAndWait(const ruvia::event_loop& loop, std::function<void()> work) {

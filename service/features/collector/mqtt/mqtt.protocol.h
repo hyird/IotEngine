@@ -81,7 +81,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
         connection_ = std::move(connection).take_value();
         const auto clientId = connection_.get<"clientId">().view();
-        keepAlive_ = connection_.get<"keepAliveSeconds">().value_or(std::int64_t{ 60 });
+        keepAlive_ = connection_.get<"keepAliveSeconds">().value_or(60);
         if (clientId.empty() || !validText(clientId) || keepAlive_ < 1 || keepAlive_ > 65535) {
             throw std::invalid_argument("invalid MQTT client ID or keep alive");
         }
@@ -93,12 +93,12 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             const auto& configuration = parsedConfiguration.value();
 
             const auto reports = service::common::mqttReportConfigurations(configuration);
-            const auto parsed = ruvia::parse_json<Config>(reports.front());
+            const auto parsed = ruvia::parse_json_borrowed<Config>(reports.front());
             if (!parsed.has_value()) {
                 throw std::invalid_argument("invalid MQTT report configuration");
             }
             const auto& config = parsed.value();
-            const auto qos = config.get<"qos">().value_or(std::int64_t{ 1 });
+            const auto qos = config.get<"qos">().value_or(1);
             if (qos < 0 || qos > 2) {
                 throw std::invalid_argument("invalid MQTT QoS");
             }
@@ -123,7 +123,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 subscription.parameters.emplace("$param:" + std::string(name), value.view());
                 return true;
             });
-            subscription.recordLength = static_cast<std::size_t>(config.get<"recordLength">().value_or(std::int64_t{ 0 }));
+            subscription.recordLength = static_cast<std::size_t>(config.get<"recordLength">().value_or(0));
             if (const auto& topic = config.get<"commandTopic">(); topic && !topic->view().empty()) {
                 subscription.commandTopic = deviceTopic(topic->view(), parameters);
             }
@@ -222,7 +222,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                         response->topic = deviceTopic(configured->get<"topic">().view(), parameters);
                         response->codeField = configured->get<"codeField">().view();
                         response->successCode = configured->get<"successCode">();
-                        response->timeoutMs = configured->get<"timeoutMs">().value_or(std::int64_t{ 10000 });
+                        response->timeoutMs = configured->get<"timeoutMs">().value_or(10000);
                         for (const auto& field : configured->get<"matchFields">()) {
                             response->matchFields.emplace_back(field.view());
                         }
@@ -240,7 +240,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 (void)compileTemplate(value->view(), true);
             }
             for (const auto& wire : reports) {
-                const auto parsedReportConfig = ruvia::parse_json<Config>(wire);
+                const auto parsedReportConfig = ruvia::parse_json_borrowed<Config>(wire);
                 if (!parsedReportConfig.has_value()) {
                     throw std::invalid_argument("invalid MQTT report configuration");
                 }
@@ -698,7 +698,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     };
 
     static Report reportFor(const Config& config, const DeviceDefinition* device, const ruvia::json_value& properties) {
-        const auto qos = config.get<"qos">().value_or(std::int64_t{ 1 });
+        const auto qos = config.get<"qos">().value_or(1);
         if (!config.get<"topic">() || qos < 0 || qos > 2) {
             throw std::invalid_argument("invalid MQTT report Topic or QoS");
         }

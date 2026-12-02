@@ -23,7 +23,7 @@ struct StateRecord final {
         if (!snapshotDigest.empty()) {
             identity += ":snapshot:" + std::string(snapshotDigest);
         }
-        return "iot:derived:state:" + std::string(deviceId) + ':' + utils::sha256(identity);
+        return "iot:derived:state:" + std::string(deviceId) + ':' + utils::sha256Hex(identity);
     }
 
     static std::string encode(const State& state) {
@@ -73,7 +73,7 @@ struct StateRecord final {
         if (const auto number = value.get<double>("value").take_value(); number && std::isfinite(*number)) {
             result.value = *number;
         } else if (const auto boolean = value.get<bool>("value").take_value()) {
-            result.value = static_cast<bool>(*boolean) ? 1 : 0;
+            result.value = *boolean ? 1 : 0;
         }
         // 保留整数的精确 JSON 表示；链式公式仍按既有 double 精度计算。
         if (const auto signedValue = value.get<std::int64_t>("value").take_value()) {
@@ -81,7 +81,7 @@ struct StateRecord final {
         } else if (const auto unsignedValue = value.get<std::uint64_t>("value").take_value()) {
             result.scalar = *unsignedValue;
         } else if (const auto boolean = value.get<bool>("value").take_value()) {
-            result.scalar = static_cast<bool>(*boolean);
+            result.scalar = *boolean;
         } else if (result.value) {
             result.scalar = *result.value;
         }

@@ -4,6 +4,7 @@
 #include <string>
 #include <test_app.h>
 #include <type_traits>
+#include <utility>
 
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.types.h"
@@ -113,7 +114,15 @@ int main() {
         expect(app, ruvia::test_request::put("/validation/devices").json(R"({"protocol_config_id":""})"), 200);
         expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":""})"), 400);
         expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":"01994172-9ad0-7000-8000-000000000001"})"), 200);
-        expect(app, ruvia::test_request::post("/validation/debug").json(R"({"enabled":false})"), 200, "off");
+        expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":"01994172-9AD0-7000-8000-000000000001"})"), 200);
+        expect(app, ruvia::test_request::put("/validation/devices").json(R"({"protocol_config_id":"01994172-9ad0-7000-8000-00000000000g"})"), 400);
+        std::string debugBody = R"({"enabled":false})";
+        const auto disabled = ruvia::test_request::post("/validation/debug").json(debugBody);
+        debugBody = R"({"enabled":true})";
+        const auto enabled = ruvia::test_request::post("/validation/debug").json(std::move(debugBody));
+        expect(app, disabled, 200, "off");
+        expect(app, enabled, 200, "on");
+        expect(app, disabled, 200, "off");
         for (const auto body : { "{}", R"({"enabled":null})", R"({"enabled":"false"})", R"({"enabled":true,"enabled":false})", "{" }) {
             expect(app, ruvia::test_request::post("/validation/debug").json(body), 400);
         }

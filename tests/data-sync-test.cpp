@@ -261,7 +261,7 @@ void testExtendedFunctions() {
 void testIdentity() {
     using service::sync::idempotencyKey;
     const auto key = idempotencyKey("rule", "1", "message");
-    require(service::common::isUuid(key), "idempotency key is not a UUID");
+    require(ruvia::uuid::try_parse(key).has_value(), "idempotency key is not a UUID");
     require(key == idempotencyKey("rule", "1", "message"), "idempotency key is not deterministic");
     require(key != idempotencyKey("rule", "2", "message"), "rule revision did not change the key");
     require(key != idempotencyKey("rule", "1", "other"), "source message did not change the key");

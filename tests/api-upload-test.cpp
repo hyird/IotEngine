@@ -326,6 +326,16 @@ int main(int argc, char** argv) {
         }
         require(!std::filesystem::exists(directory / "partial.upload"), "abandoned staged file remains");
         {
+            // NIST SHA-256 million-'a' vector; both the framework's inline buffer
+            // and the upload chunk boundary are crossed before finalization.
+            FirmwareUpload file("streamed", directory, 1000000);
+            const std::string chunk(FirmwareUpload::kChunkBytes, 'a');
+            while (file.received < file.size) {
+                file.appendBytes(std::string_view(chunk).substr(0, std::min<std::uint64_t>(chunk.size(), file.size - file.received)));
+            }
+            require(file.finish() == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "streaming SHA-256 vector differs");
+        }
+        {
             FirmwareUpload file("registered", directory, 1);
             file.appendBytes("a");
             file.finish();

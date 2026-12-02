@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <binary_text_encoding.h>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -17,7 +18,6 @@
 #include <string_view>
 #include <vector>
 
-#include "service/common/uuid.h"
 #include "service/utils/json.h"
 #include "service/utils/network.h"
 
@@ -371,42 +371,13 @@ inline std::int64_t effectiveObservedAt(std::int64_t observedAtMs, std::int64_t 
     return observedAtMs;
 }
 
-inline std::string toHex(std::span<const std::uint8_t> bytes) {
-    static constexpr std::array<char, 16> digits{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
-    std::string result;
-    result.reserve(bytes.size() * 2);
-    for (const auto byte : bytes) {
-        result.push_back(digits[(byte >> 4U) & 0x0FU]);
-        result.push_back(digits[byte & 0x0FU]);
-    }
-    return result;
-}
-
 inline std::vector<std::uint8_t> fromHex(std::string_view value) {
-    auto nibble = [](char character) -> int {
-        if (character >= '0' && character <= '9') {
-            return character - '0';
-        }
-        if (character >= 'a' && character <= 'f') {
-            return character - 'a' + 10;
-        }
-        if (character >= 'A' && character <= 'F') {
-            return character - 'A' + 10;
-        }
-        return -1;
-    };
     if (value.size() % 2 != 0) {
         return {};
     }
-    std::vector<std::uint8_t> result;
-    result.reserve(value.size() / 2);
-    for (std::size_t index = 0; index < value.size(); index += 2) {
-        const auto high = nibble(value[index]);
-        const auto low = nibble(value[index + 1]);
-        if (high < 0 || low < 0) {
-            return {};
-        }
-        result.push_back(static_cast<std::uint8_t>((high << 4) | low));
+    std::vector<std::uint8_t> result(value.size() / 2);
+    if (!ruvia::decode_hex(value, std::as_writable_bytes(std::span(result)))) {
+        return {};
     }
     return result;
 }
@@ -418,7 +389,7 @@ inline std::string rawPayloadsJson(const std::vector<std::vector<std::uint8_t>>&
             result.push_back(',');
         }
         result.push_back('"');
-        result += toHex(payloads[index]);
+        ruvia::append_upper_hex(result, std::as_bytes(std::span(payloads[index])));
         result.push_back('"');
     }
     result.push_back(']');
@@ -487,7 +458,7 @@ inline std::vector<StreamField> egressFields(const EgressPacket& packet) {
              { "connection_id", packet.connectionId },
              { "session_epoch", std::to_string(packet.sessionEpoch) },
              { "created_at_ms", std::to_string(packet.createdAtMs) },
-             { "payload_hex", toHex(packet.payload) } };
+             { "payload_hex", ruvia::encode_upper_hex(std::as_bytes(std::span(packet.payload))) } };
 }
 
 inline EgressPacket egressFrom(const StreamMessage& message) {
@@ -611,7 +582,7 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     }
     parsed.historyOnly = historyOnly == "1";
     parsed.modelId = std::string(message.get("model_id"));
-    if (!parsed.modelId.empty() && !service::common::isUuid(parsed.modelId)) {
+    if (!parsed.modelId.empty() && !ruvia::uuid::try_parse(parsed.modelId)) {
         throw std::runtime_error("Invalid telemetry model UUID");
     }
     parsed.messageId = std::string(require("message_id"));

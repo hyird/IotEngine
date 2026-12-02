@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 #include <string_view>
 
@@ -36,7 +37,7 @@ RUVIA_MODEL(UserListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDe
 
 RUVIA_MODEL(UserOptionsQuery, RUVIA_OPTIONAL_FIELD(keyword, ruvia::string, RUVIA_MAX_BYTES(100, "搜索关键字过长")));
 
-RUVIA_MODEL(UserIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "id 必须是 UUID")));
+RUVIA_MODEL(UserIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_UUID("id 必须是 UUID")));
 
 RUVIA_MODEL(UserOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(username, ruvia::string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::string, RUVIA_OMIT_EMPTY));
 

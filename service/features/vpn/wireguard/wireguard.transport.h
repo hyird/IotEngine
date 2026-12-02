@@ -682,9 +682,7 @@ inline void parsePeer(const std::uint8_t* data, std::size_t length, Device& devi
     NetlinkClient::forEachAttribute(data, length, [&](const NetlinkClient::nlattr& attribute, const std::uint8_t* value, std::size_t valueLength) {
         const auto type = attribute.nla_type & NLA_TYPE_MASK;
         if (type == kWgPeerPublicKey && valueLength == service::common::wireguard::kKeySize) {
-            service::common::wireguard::Key key{};
-            std::memcpy(key.data(), value, key.size());
-            publicKey = service::common::wireguard::encodeKey(key);
+            publicKey = ruvia::base64_encode(std::as_bytes(std::span(value, valueLength)));
         } else if (type == kWgPeerLastHandshake && valueLength >= sizeof(std::uint64_t)) {
             std::memcpy(&handshake, value, sizeof(handshake));
         }

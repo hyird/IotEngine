@@ -37,17 +37,17 @@ class AlertController final {
   private:
     ruvia::task<ruvia::http_response> rules(ruvia::context& c, const AlertListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listRules(request, query)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AlertService::instance().listRules(request, query)));
     }
 
     ruvia::task<ruvia::http_response> templates(ruvia::context& c, const AlertListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, query)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AlertService::instance().listTemplates(request, query)));
     }
 
     ruvia::task<ruvia::http_response> templateDetail(ruvia::context& c, const AlertIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, params.get<"id">().view())));
+        co_return c.json_raw(service::middleware::dataJson(co_await AlertService::instance().templateDetail(request, params.get<"id">().view())));
     }
 
     ruvia::task<void> alertEvents(ruvia::context& c, const AlertListQuery& query) {
@@ -110,7 +110,7 @@ class AlertController final {
                                 co_return service::middleware::dataJson(co_await AlertService::instance().stats(request));
                             },
                              {} });
-        co_await service::middleware::serveLive(c, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
             (void)service::middleware::requireAuth(c);
         });
     }
@@ -141,7 +141,7 @@ class AlertController final {
 
     ruvia::task<ruvia::http_response> applyTemplate(ruvia::context& c, const ApplyTemplateInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, body)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AlertService::instance().applyTemplate(request, body)));
     }
 
     ruvia::task<ruvia::http_response> createTemplate(ruvia::context& c, const TemplateInput& body) {

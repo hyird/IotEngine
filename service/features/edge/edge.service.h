@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <binary_text_encoding.h>
 #include <charconv>
 #include <cstdint>
+#include <crypto.h>
 #include <db_query.h>
 #include <db_repository.h>
 #include <functional>
@@ -12,7 +14,6 @@
 #include <iostream>
 #include <limits>
 #include <map>
-#include <openssl/evp.h>
 #include <optional>
 #include <redis_executor.h>
 #include <set>
@@ -42,7 +43,6 @@
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.service.h"
 #include "service/utils/base64.h"
-#include "service/utils/crypto.h"
 #include "service/utils/uuid.h"
 
 namespace service::edge {
@@ -633,7 +633,7 @@ class ConfigService final {
             service::common::fail(17012, "节点配置无法下发，请查看配置状态中的原因", 409);
         }
 
-        if (!service::common::isUuid(actorId)) {
+        if (!ruvia::uuid::try_parse(actorId)) {
             service::common::fail(10002, "invalid edge snapshot actor", 400);
         }
         snapshot = co_await storeSnapshot(c, nodeId, std::move(*snapshot));
@@ -697,37 +697,31 @@ class ConfigService final {
   private:
     using Snapshot = AcquisitionSnapshot;
 
-    static std::string snapshotDocument(const Snapshot& snapshot) {
-        std::string json = "{\"epoch\":" + std::to_string(snapshot.epoch) + ",\"wires\":[";
-        for (std::size_t index = 0; index < snapshot.wires.size(); ++index) {
-            if (index) {
-                json += ',';
-            }
-            json += service::utils::jsonQuoted(service::utils::encode_base64(snapshot.wires[index]));
+    static std::string snapshotDocument(Snapshot snapshot) {
+        SnapshotDocument document;
+        document.set<"epoch">(snapshot.epoch);
+        auto& wires = document.ensure<"wires">();
+        wires.reserve(snapshot.wires.size());
+        for (const auto& wire : snapshot.wires) {
+            wires.emplace_back(ruvia::base64_encode(wire));
         }
-        json += "],\"calculations\":[";
-        bool first = true;
-        for (const auto& [deviceId, calculation] : snapshot.calculations) {
-            if (!first) {
-                json += ',';
+        auto& calculations = document.ensure<"calculations">();
+        calculations.reserve(snapshot.calculations.size());
+        while (!snapshot.calculations.empty()) {
+            auto node = snapshot.calculations.extract(snapshot.calculations.begin());
+            auto& calculation = calculations.emplace_back();
+            calculation.set<"deviceId">(std::move(node.key())).set<"config">(std::move(node.mapped().config));
+            auto& sources = calculation.ensure<"sources">();
+            sources.reserve(node.mapped().sources.size());
+            for (auto& source : node.mapped().sources) {
+                sources.emplace_back(std::move(source));
             }
-            first = false;
-            json += "{\"deviceId\":" + service::utils::jsonQuoted(deviceId) +
-                ",\"config\":" + service::utils::jsonQuoted(calculation.config) + ",\"sources\":[";
-            for (std::size_t index = 0; index < calculation.sources.size(); ++index) {
-                if (index) {
-                    json += ',';
-                }
-                json += service::utils::jsonQuoted(calculation.sources[index]);
-            }
-            json += "]}";
         }
-        json += "]}";
-        return json;
+        return ruvia::to_json(document);
     }
 
     static Snapshot decodeSnapshot(std::string_view nodeId, std::uint64_t revision, std::string_view digest, std::string_view payload) {
-        const auto parsedDocument = ruvia::parse_json<SnapshotDocument>(payload);
+        const auto parsedDocument = ruvia::parse_json_borrowed<SnapshotDocument>(payload);
         if (!parsedDocument.has_value()) {
             throw std::runtime_error("invalid persisted edge acquisition snapshot");
         }
@@ -738,10 +732,13 @@ class ConfigService final {
         }
         Snapshot snapshot;
         snapshot.revision = revision;
-        snapshot.epoch = document.get<"epoch">().value_or(std::int64_t{ -1 });
+        snapshot.epoch = document.get<"epoch">().value_or(-1);
         snapshot.digest = digest;
         snapshot.itemCount = wires.size() - 2;
-        std::vector<std::array<std::uint8_t, 32>> itemDigests;
+        ruvia::sha256 itemDigests;
+        std::array<char, 2 * ruvia::sha256_digest_size> hex;
+        snapshot.wires.reserve(wires.size());
+        snapshot.items.reserve(snapshot.itemCount);
         for (std::size_t index = 0; index < wires.size(); ++index) {
             auto wire = service::utils::decode_base64(wires[index].view(), service::message::edge::kMaxMessageSize);
             pb::Envelope envelope;
@@ -750,36 +747,36 @@ class ConfigService final {
             }
             if (index == 0) {
                 if (!envelope.has_config_begin() || envelope.config_begin().revision() != revision || envelope.config_begin().item_count() != snapshot.itemCount ||
-                    envelope.config_begin().sha256().size() != 32 || service::utils::hexEncode(reinterpret_cast<const unsigned char*>(envelope.config_begin().sha256().data()), 32) != digest) {
+                    envelope.config_begin().sha256().size() != ruvia::sha256_digest_size || ruvia::encode_lower_hex(hex, envelope.config_begin().sha256()) != digest) {
                     throw std::runtime_error("invalid persisted edge snapshot begin");
                 }
             } else if (index + 1 == wires.size()) {
-                if (!envelope.has_config_commit() || envelope.config_commit().revision() != revision || envelope.config_commit().sha256().size() != 32 ||
-                    service::utils::hexEncode(reinterpret_cast<const unsigned char*>(envelope.config_commit().sha256().data()), 32) != digest) {
+                if (!envelope.has_config_commit() || envelope.config_commit().revision() != revision || envelope.config_commit().sha256().size() != ruvia::sha256_digest_size ||
+                    ruvia::encode_lower_hex(hex, envelope.config_commit().sha256()) != digest) {
                     throw std::runtime_error("invalid persisted edge snapshot commit");
                 }
             } else {
                 if (!envelope.has_config_item() || envelope.config_item().revision() != revision || envelope.config_item().index() != index - 1 || envelope.config_item().sha256().size() != 32) {
                     throw std::runtime_error("invalid persisted edge snapshot item");
                 }
-                auto item = envelope.config_item();
-                const auto expected = item.sha256();
+                auto& item = *envelope.mutable_config_item();
+                auto expected = std::move(*item.mutable_sha256());
                 item.clear_sha256();
                 std::string canonical;
                 if (!encodeItem(item, canonical)) {
                     throw std::runtime_error("invalid persisted edge snapshot encoding");
                 }
-                const auto actual = sha256(canonical);
-                if (expected != protocol::bytes(actual.data(), actual.size())) {
+                const auto actual = itemDigest(canonical);
+                if (expected != ruvia::as_chars(actual)) {
                     throw std::runtime_error("edge snapshot item digest mismatch");
                 }
-                itemDigests.push_back(actual);
-                snapshot.items.push_back(envelope.config_item());
+                itemDigests.update(actual);
+                item.set_sha256(std::move(expected));
+                snapshot.items.push_back(std::move(item));
             }
             snapshot.wires.push_back(std::move(wire));
         }
-        const auto listDigest = digestList(itemDigests);
-        if (service::utils::hexEncode(listDigest.data(), listDigest.size()) != digest) {
+        if (ruvia::encode_lower_hex(hex, itemDigests.finish()) != digest) {
             throw std::runtime_error("edge snapshot digest mismatch");
         }
         for (const auto& calculation : document.get<"calculations">()) {
@@ -815,11 +812,12 @@ class ConfigService final {
             co_return snapshot;
         }
         using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-        const auto payload = snapshotDocument(snapshot);
         Entity row;
-        row.template set<"node_id">(nodeId).template set<"digest">(snapshot.digest).template set<"revision">(static_cast<std::int64_t>(snapshot.revision)).template set<"payload">(payload);
+        const auto revision = snapshot.revision;
+        row.template set<"node_id">(nodeId).template set<"revision">(static_cast<std::int64_t>(revision)).template set<"digest">(std::move(snapshot.digest));
+        row.template set<"payload">(snapshotDocument(std::move(snapshot)));
         (void)co_await c.db().template repository<Entity>().upsert(row, { .do_nothing_ = true });
-        auto stored = co_await loadSnapshotByRevision(c, nodeId, snapshot.revision);
+        auto stored = co_await loadSnapshotByRevision(c, nodeId, revision);
         if (!stored) {
             throw std::runtime_error("edge acquisition snapshot was not persisted");
         }
@@ -882,11 +880,11 @@ class ConfigService final {
     }
 
     static bool setUuid(std::string* field, std::string_view text) {
-        std::uint8_t value[16]{};
-        if (!service::common::uuidBytes(text, value)) {
+        const auto uuid = ruvia::uuid::try_parse(text);
+        if (!uuid) {
             return false;
         }
-        field->assign(protocol::bytes(value, sizeof(value)));
+        field->assign(ruvia::as_chars(uuid->bytes()));
         return true;
     }
 
@@ -902,37 +900,14 @@ class ConfigService final {
         return item.SerializeToCodedStream(&coded) && !coded.HadError();
     }
 
-    static std::array<std::uint8_t, 32> sha256(std::string_view value) {
-        std::array<std::uint8_t, 32> output{};
-        unsigned size{};
-        if (EVP_Digest(value.data(), value.size(), output.data(), &size, EVP_sha256(), nullptr) !=
-                1 ||
-            size != output.size()) {
+    static ruvia::sha256_digest itemDigest(std::string_view canonical) {
+        ruvia::sha256_digest digest;
+        if (!ruvia::compute_sha256(ruvia::as_bytes(canonical), digest)) {
             throw std::runtime_error("SHA-256 failed");
         }
-        return output;
+        return digest;
     }
 
-    static std::array<std::uint8_t, 32>
-    digestList(const std::vector<std::array<std::uint8_t, 32>>& values) {
-        EVP_MD_CTX* context = EVP_MD_CTX_new();
-        if (context == nullptr) {
-            throw std::runtime_error("SHA-256 context allocation failed");
-        }
-        std::array<std::uint8_t, 32> output{};
-        unsigned size{};
-        bool ok = EVP_DigestInit_ex(context, EVP_sha256(), nullptr) == 1;
-        for (const auto& value : values) {
-            ok = ok && EVP_DigestUpdate(context, value.data(), value.size()) == 1;
-        }
-        ok = ok && EVP_DigestFinal_ex(context, output.data(), &size) == 1 &&
-            size == output.size();
-        EVP_MD_CTX_free(context);
-        if (!ok) {
-            throw std::runtime_error("configuration SHA-256 failed");
-        }
-        return output;
-    }
 
     static void appendWire(std::vector<std::string>& output, const pb::Envelope& envelope) {
         auto wire = protocol::encode(envelope);
@@ -999,8 +974,7 @@ class ConfigService final {
             co_return std::nullopt;
         }
 
-        std::vector<std::array<std::uint8_t, 32>> itemDigests;
-        itemDigests.reserve(items.size());
+        ruvia::sha256 itemDigests;
         for (std::size_t index = 0; index < items.size(); ++index) {
             auto& item = items[index];
             item.set_revision(revision);
@@ -1009,17 +983,16 @@ class ConfigService final {
             if (!encodeItem(item, canonical)) {
                 throw std::runtime_error("cannot encode edge config item");
             }
-            auto digest = sha256(canonical);
-            item.set_sha256(protocol::bytes(digest.data(), digest.size()));
-            itemDigests.push_back(digest);
+            const auto digest = itemDigest(canonical);
+            item.set_sha256(ruvia::as_chars(digest));
+            itemDigests.update(digest);
         }
-        const auto snapshotDigest = digestList(itemDigests);
+        const auto snapshotDigest = itemDigests.finish();
         Snapshot snapshot;
         snapshot.revision = revision;
         snapshot.epoch = epoch;
-        snapshot.digest = service::utils::hexEncode(snapshotDigest.data(), snapshotDigest.size());
+        snapshot.digest = ruvia::encode_lower_hex(snapshotDigest);
         snapshot.itemCount = items.size();
-        snapshot.items = items;
         snapshot.calculations = std::move(calculations);
         snapshot.wires.reserve(items.size() + 2);
 
@@ -1027,9 +1000,7 @@ class ConfigService final {
         auto* configBegin = begin.mutable_config_begin();
         configBegin->set_revision(revision);
         configBegin->set_item_count(static_cast<std::uint32_t>(items.size()));
-        configBegin->set_sha256(
-            protocol::bytes(snapshotDigest.data(), snapshotDigest.size())
-        );
+        configBegin->set_sha256(ruvia::as_chars(snapshotDigest));
         appendWire(snapshot.wires, begin);
         for (const auto& item : items) {
             auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
@@ -1039,10 +1010,9 @@ class ConfigService final {
         auto commit = service::edge::protocol::outbound(service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
         auto* configCommit = commit.mutable_config_commit();
         configCommit->set_revision(revision);
-        configCommit->set_sha256(
-            protocol::bytes(snapshotDigest.data(), snapshotDigest.size())
-        );
+        configCommit->set_sha256(ruvia::as_chars(snapshotDigest));
         appendWire(snapshot.wires, commit);
+        snapshot.items = std::move(items);
         co_await fence.commit();
         co_return snapshot;
     }
@@ -1148,7 +1118,7 @@ class ConfigService final {
         std::vector<pb::ConfigItem> items;
         ruvia::db_query capability;
         auto capabilityBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeNodeEntity>().query_builder();
-        capabilityBuilder.select({ { "capability", ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"capability">().name()) } }).where((ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"id">().name()) == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid)));
+        capabilityBuilder.select({ { "capability", ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"capability">().name()) } }).where(ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
         const auto supported = co_await capabilityBuilder.get_raw_many();
         const auto parsedCapability = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].value().value_or("{}"));
         if (!parsedCapability.has_value()) {
@@ -1157,26 +1127,24 @@ class ConfigService final {
         const auto& capabilityJson = parsedCapability.value();
         const auto dtuSupported = capabilityJson.template get<bool>("dtu").take_value();
         const unsigned derivedFunctionLevel = supported.empty() ? 0U : service::common::derivedFunctionLevel(capabilityJson);
-        const bool derivedOutputTypes = static_cast<bool>(capabilityJson.template get<bool>("derivedOutputTypes").take_value().value_or(bool{ false }));
+        const bool derivedOutputTypes = capabilityJson.template get<bool>("derivedOutputTypes").take_value().value_or(false);
         const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").take_value();
         const auto externalIoSupportedValue = externalIo ? externalIo->template get<bool>("supported").take_value() : std::nullopt;
-        const bool externalIoSupported = externalIoSupportedValue && static_cast<bool>(*externalIoSupportedValue);
+        const bool externalIoSupported = externalIoSupportedValue.value_or(false);
         ruvia::db_query dtu;
         auto dtuBuilder = c.db("edge-configuration-read").template repository<persistence::EdgeDtuEntity>().query_builder();
-        dtuBuilder.select({ { "wire_hex", ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"wire_hex">().name()) } }).where((ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"node_id">().name()) == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))).order_by(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"channel_id">().name()));
+        dtuBuilder.select({ { "wire_hex", ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"wire_hex">().name()) } }).where(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).order_by(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"channel_id">().name()));
         const auto channels = co_await dtuBuilder.get_raw_many();
-        if (!channels.empty() && (!dtuSupported || !static_cast<bool>(*dtuSupported))) {
+        if (!channels.empty() && !dtuSupported.value_or(false)) {
             throw std::runtime_error("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
         }
         for (const auto& row : channels) {
-            const auto encoded = row[0].value().value_or("");
-            std::string wire;
-            for (std::size_t i = 0; i + 1 < encoded.size(); i += 2) {
-                const int high = service::common::hexDigit(encoded[i]), low = service::common::hexDigit(encoded[i + 1]);
-                if (high < 0 || low < 0) {
-                    throw std::runtime_error("invalid DTU configuration encoding");
-                }
-                wire.push_back(static_cast<char>((high << 4) | low));
+            auto encoded = row[0].value().value_or("");
+            // 历史 DTU 记录只消费完整字节，末尾孤立的半字节不参与解码。
+            encoded.remove_suffix(encoded.size() % 2);
+            std::string wire(encoded.size() / 2, '\0');
+            if (!ruvia::decode_hex(encoded, ruvia::as_mutable_bytes(std::span(wire)))) {
+                throw std::runtime_error("invalid DTU configuration encoding");
             }
             pb::ConfigItem item;
             item.set_kind(pb::CONFIG_ITEM_DTU);
@@ -1190,10 +1158,10 @@ class ConfigService final {
         auto database = c.db("edge-configuration-read");
         ruvia::db_query selectionExpressions;
         auto selection = service::configuration::deviceModelsQuery(database);
-        selection.and_where((Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("edge")))
-            .and_where((Link::column<"edge_node_id">("l").to_expr() == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid)))
-            .and_where((Link::column<"deleted_at">("l").to_expr()).is_null())
-            .and_where((Model::column<"deleted_at">("p").to_expr()).is_null());
+        selection.and_where(Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("edge"))
+            .and_where(Link::column<"edge_node_id">("l").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
+            .and_where(Link::column<"deleted_at">("l").to_expr().is_null())
+            .and_where(Model::column<"deleted_at">("p").to_expr().is_null());
         const auto devices = co_await service::configuration::loadDeviceModels(database, selection);
         if (calculations) {
             for (const auto& model : devices) {
@@ -1484,7 +1452,7 @@ class EdgeControlService final {
             }
             const auto nodeId = request->first;
             const auto actorId = request->second;
-            if (!service::common::isUuid(nodeId) || !service::common::isUuid(actorId)) {
+            if (!ruvia::uuid::try_parse(nodeId) || !ruvia::uuid::try_parse(actorId)) {
                 service::common::fail(10002, "Invalid edge snapshot identifiers", 400);
             }
             const auto revision = co_await ConfigService::queueSnapshot(
@@ -1496,7 +1464,7 @@ class EdgeControlService final {
         }
 
         const auto request = service::message::rpc::decodeLinePair(payload);
-        if (!request || !service::common::isUuid(request->first)) {
+        if (!request || !ruvia::uuid::try_parse(request->first)) {
             service::common::fail(10002, "Invalid edge control payload", 400);
         }
         const auto nodeId = request->first;

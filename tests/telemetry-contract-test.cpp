@@ -66,7 +66,7 @@ int main() {
         input.valuesJson = R"({"values":{"flow":{"value":1}}})";
         service::telemetry::contract::normalize(input);
         const auto report = input;
-        require(service::common::isUuid(report.messageId), "report identity is not a UUID");
+        require(ruvia::uuid::try_parse(report.messageId).has_value(), "report identity is not a UUID");
         input.messageId = service::utils::nextUuid(uuidState);
         input.connectionId = service::utils::nextUuid(uuidState);
         input.causationId = service::utils::nextUuid(uuidState);

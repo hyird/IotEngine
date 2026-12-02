@@ -12,7 +12,6 @@
 
 #include "service/common/http.h"
 #include "service/common/message.h"
-#include "service/common/uuid.h"
 #include "service/utils/network.h"
 
 namespace service::vpn {
@@ -23,7 +22,7 @@ inline constexpr auto kDefaultPageSize = RUVIA_DEFAULT(20){};
 inline bool validVpnNodeSelection(const ruvia::array<ruvia::string>& values) {
     std::unordered_set<std::string> unique;
     for (const auto& value : values) {
-        if (!service::common::isUuid(value.view())) {
+        if (!ruvia::uuid::try_parse(value.view())) {
             return false;
         }
         std::string id(value.view());
@@ -37,10 +36,10 @@ inline bool validVpnNodeSelection(const ruvia::array<ruvia::string>& values) {
     return true;
 }
 
-RUVIA_MODEL(VpnIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "VPN ID 必须是 UUID")));
+RUVIA_MODEL(VpnIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_UUID("VPN ID 必须是 UUID")));
 RUVIA_MODEL(VpnListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("VPN 状态无效", "enabled", "disabled")));
 RUVIA_MODEL(VpnRoutePatchBody, RUVIA_OPTIONAL_FIELD(targetCidr, ruvia::string, RUVIA_MAX_BYTES(18, "targetCidr 长度超出限制")), RUVIA_OPTIONAL_FIELD(lanInterface, ruvia::string, RUVIA_MAX_BYTES(64, "lanInterface 长度超出限制")), RUVIA_OPTIONAL_FIELD(mode, ruvia::string, RUVIA_MAX_BYTES(32, "mode 长度超出限制")), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(virtualCidr, ruvia::string, RUVIA_MAX_BYTES(18, "virtualCidr 长度超出限制")));
-RUVIA_MODEL(VpnPeerBody, RUVIA_OPTIONAL_FIELD(networkId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "networkId 必须是 UUID")), RUVIA_REQUIRED_FIELD(peerType, ruvia::string, RUVIA_MIN_BYTES(1, "peerType 不能为空"), RUVIA_MAX_BYTES(16, "peerType 长度超出限制")), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(1, "name 不能为空"), RUVIA_MAX_BYTES(100, "name 长度超出限制")), RUVIA_OPTIONAL_FIELD(publicKey, ruvia::string, RUVIA_MAX_BYTES(64, "publicKey 长度超出限制")), RUVIA_OPTIONAL_FIELD(edgeNodeId, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "edgeNodeId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(allowedRoutes, ruvia::array<ruvia::string>, RUVIA_MAX(10000, "allowedRoutes 数量超出限制")));
+RUVIA_MODEL(VpnPeerBody, RUVIA_OPTIONAL_FIELD(networkId, ruvia::string, RUVIA_UUID("networkId 必须是 UUID")), RUVIA_REQUIRED_FIELD(peerType, ruvia::string, RUVIA_MIN_BYTES(1, "peerType 不能为空"), RUVIA_MAX_BYTES(16, "peerType 长度超出限制")), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(1, "name 不能为空"), RUVIA_MAX_BYTES(100, "name 长度超出限制")), RUVIA_OPTIONAL_FIELD(publicKey, ruvia::string, RUVIA_MAX_BYTES(64, "publicKey 长度超出限制")), RUVIA_OPTIONAL_FIELD(edgeNodeId, ruvia::string, RUVIA_UUID("edgeNodeId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(allowedRoutes, ruvia::array<ruvia::string>, RUVIA_MAX(10000, "allowedRoutes 数量超出限制")));
 RUVIA_MODEL(VpnDesktopPeerBody, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(1, "name 不能为空"), RUVIA_MAX_BYTES(100, "name 长度超出限制")), RUVIA_REQUIRED_FIELD(publicKey, ruvia::string, RUVIA_MIN_BYTES(1, "publicKey 不能为空"), RUVIA_MAX_BYTES(64, "publicKey 长度超出限制")), RUVIA_REQUIRED_FIELD(edgeNodeIds, ruvia::array<ruvia::string>, RUVIA_MAX(64, "最多选择 64 个节点"), RUVIA_CUSTOM(validVpnNodeSelection, "Edge 节点 ID 必须为不重复的 UUID")));
 RUVIA_MODEL(VpnDesktopSelectionBody, RUVIA_REQUIRED_FIELD(edgeNodeIds, ruvia::array<ruvia::string>, RUVIA_MAX(64, "最多选择 64 个节点"), RUVIA_CUSTOM(validVpnNodeSelection, "Edge 节点 ID 必须为不重复的 UUID")));
 

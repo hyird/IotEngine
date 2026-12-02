@@ -112,7 +112,7 @@ class LinkController final {
             channels.push_back({ "packets", { std::string(topic::kPacketDebug) }, snapshot, update });
         }
         co_await service::middleware::serveLive(
-            c,
+            service::middleware::EventStreamRequest{ c },
             access.userId,
             std::move(channels),
             [&c] {

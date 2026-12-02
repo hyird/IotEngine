@@ -32,7 +32,18 @@
 
 namespace service::middleware {
 
-inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" } };
+inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" }, { "Vary", "Accept" } };
+
+// Negotiate before acquiring a connection-bound resource such as a VPN lease.
+struct EventStreamRequest final {
+    explicit EventStreamRequest(ruvia::context& source) : context(source) {
+        if (!source.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "text/event-stream" })) {
+            service::common::fail(10002, "此接口需要 text/event-stream", 406);
+        }
+    }
+
+    ruvia::context& context;
+};
 
 template <typename Model>
 std::string modelJson(const Model& model) {
@@ -376,18 +387,11 @@ inline service::message::live::ChangeSet relevant(const service::message::live::
 // Authorization facts are cached only by this connection and invalidated as
 // soon as an auth notification or subscription interruption is observed.
 template <typename CheckToken, typename OnKeepalive>
-ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken, OnKeepalive onKeepalive) {
+ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken, OnKeepalive onKeepalive) {
     using namespace std::chrono_literals;
-    if (context.request().header("Accept").value_or("").find("text/event-stream") == std::string_view::npos) {
-        service::common::fail(10002, "此接口需要 text/event-stream", 406);
-    }
-    const AuthenticatedUserSnapshot* user = nullptr;
-    try {
-        user = &context.request_state<AuthenticatedUserSnapshot>();
-    } catch (const std::logic_error&) {
-    }
-    if (user != nullptr && user->query != nullptr) {
-        channels.push_back({ "user", {}, user->query, {} });
+    auto& context = live.context;
+    if (const auto& user = context.request_state<AuthenticatedUserSnapshot>(); user.query) {
+        channels.push_back({ "user", {}, user.query, {} });
     }
     std::vector<std::string> topics{ std::string(service::message::live::topic::kAuth) };
     for (const auto& channel : channels) {
@@ -545,8 +549,8 @@ ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::ve
 }
 
 template <typename CheckToken>
-ruvia::task<void> serveLive(ruvia::context& context, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken) {
-    co_await serveLive(context, std::move(userId), std::move(channels), std::move(checkToken), [] {
+ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken) {
+    co_await serveLive(live, std::move(userId), std::move(channels), std::move(checkToken), [] {
     });
 }
 

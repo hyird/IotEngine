@@ -1,7 +1,7 @@
 #pragma once
 
 #include <chrono>
-#include <openssl/rand.h>
+#include <crypto.h>
 #include <stdexcept>
 
 #include "service/common/uuid.h"
@@ -35,7 +35,7 @@ namespace service::utils {
     }
     if (freshTimestamp) {
         std::array<std::uint8_t, 10> sequence;
-        if (RAND_bytes(sequence.data(), static_cast<int>(sequence.size())) != 1) {
+        if (!ruvia::fill_random_bytes(std::as_writable_bytes(std::span{ sequence }))) {
             throw std::runtime_error("UUIDv7 entropy generation failed");
         }
         sequence[0] &= 0x0FU;
@@ -60,7 +60,7 @@ namespace service::utils {
     for (std::size_t index = 3; index < state.sequence.size(); ++index) {
         bytes[index + 6] = state.sequence[index];
     }
-    return service::common::uuidText(bytes.data());
+    return ruvia::uuid(std::as_bytes(std::span{ bytes })).to_string();
 }
 
 } // namespace service::utils

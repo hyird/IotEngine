@@ -119,14 +119,14 @@ inline std::optional<SourceValue> sourceValue(std::string_view valuesJson, std::
             return std::nullopt;
         }
         if (value->is_boolean()) {
-            const bool flag = static_cast<bool>(*holder.get<bool>(field).take_value());
+            const bool flag = *value->get<bool>();
             return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
         }
         if (value->is_number()) {
             return sourceValueFromText(value->view());
         }
         if (value->is_string()) {
-            return sourceValueFromText(holder.get<ruvia::string>(field).take_value()->view());
+            return sourceValueFromText(value->get<ruvia::string>()->view());
         }
         return std::nullopt;
     };
@@ -264,7 +264,7 @@ inline std::string hexText(double value, std::int64_t length) {
     auto number = static_cast<std::uint64_t>(rounded);
     std::string text(width, '0');
     for (auto position = width; position > 0 && number != 0; --position) {
-        text[position - 1] = "0123456789ABCDEF"[number % 16];
+        text[position - 1] = ruvia::upper_hex_digit(static_cast<int>(number % 16));
         number /= 16;
     }
     return text;
@@ -376,7 +376,7 @@ inline TargetWrite targetValue(const service::utils::Expression& expression, std
 
 // 由规则、规则修订与源消息确定的命令幂等键（UUID 形式）；同一样本重放得到同一指令请求。
 inline std::string idempotencyKey(std::string_view ruleId, std::string_view revision, std::string_view messageId) {
-    const auto hash = service::utils::sha256("data-sync:" + std::string(ruleId) + ":" + std::string(revision) + ":" + std::string(messageId));
+    const auto hash = service::utils::sha256Hex("data-sync:" + std::string(ruleId) + ":" + std::string(revision) + ":" + std::string(messageId));
     return hash.substr(0, 8) + '-' + hash.substr(8, 4) + "-5" + hash.substr(13, 3) + "-8" + hash.substr(17, 3) + '-' + hash.substr(20, 12);
 }
 

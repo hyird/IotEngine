@@ -3,7 +3,7 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/uuid.h"
+#include <model_value.h>
 
 namespace service::edge::serial_debug {
 // 目标是浏览器 Redis String 绑定记录的一部分，保留节点完整连接身份与串口路径。
@@ -21,7 +21,7 @@ struct SerialTargetRecord final {
         SerialTargetRecord record{ std::string(value.substr(0, first)),
                                    std::string(value.substr(first + 1, second - first - 1)),
                                    std::string(value.substr(second + 1)) };
-        if (!service::common::isUuid(record.nodeId) || !record.path.starts_with("/dev/") ||
+        if (!ruvia::uuid::try_parse(record.nodeId) || !record.path.starts_with("/dev/") ||
             record.path.size() > 96 || record.path.find_first_of("\r\n") != std::string::npos) {
             return std::nullopt;
         }
@@ -67,8 +67,8 @@ struct BrowserBindingRecord final {
             return std::nullopt;
         }
         auto ticket = SerialTargetRecord::decode(value.substr(second + 1));
-        if (!ticket || !service::common::isUuid(value.substr(0, first)) ||
-            !service::common::isUuid(value.substr(first + 1, second - first - 1))) {
+        if (!ticket || !ruvia::uuid::try_parse(value.substr(0, first)) ||
+            !ruvia::uuid::try_parse(value.substr(first + 1, second - first - 1))) {
             return std::nullopt;
         }
         return BrowserBindingRecord{ std::string(value.substr(0, first)),

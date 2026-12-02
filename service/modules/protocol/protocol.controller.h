@@ -43,7 +43,7 @@ class ProtocolController final {
         const auto& protocolValue = query.get<"protocol">();
         const auto protocol = protocolValue ? std::optional<std::string_view>(protocolValue->view()) : std::nullopt;
         const auto data = co_await ProtocolService::instance().list(request, query.get<"page">(), query.get<"pageSize">(), protocol);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(data));
+        co_return c.json_raw(service::middleware::dataJson(data));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c, const ProtocolListQuery& query) {
@@ -53,13 +53,13 @@ class ProtocolController final {
             service::common::fail(16003, "protocol 不能为空", 400);
         }
         const auto data = co_await ProtocolService::instance().options(request, protocol->view(), query.get<"page">(), query.get<"pageSize">());
-        co_return service::common::jsonBody(c, service::middleware::dataJson(data));
+        co_return c.json_raw(service::middleware::dataJson(data));
     }
 
     ruvia::task<ruvia::http_response> detail(ruvia::context& c, const ProtocolIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto data = co_await ProtocolService::instance().detail(request, params.get<"id">().view());
-        co_return service::common::jsonBody(c, service::middleware::dataJson(data));
+        co_return c.json_raw(service::middleware::dataJson(data));
     }
 
     ruvia::task<ruvia::http_response> testExpression(ruvia::context& c, const ExpressionTestBody& body) {

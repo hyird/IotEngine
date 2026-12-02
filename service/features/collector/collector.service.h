@@ -193,9 +193,8 @@ inline std::string signature(const RuntimeSnapshot& snapshot) {
         }
     }
     std::array<char, 16> output{};
-    constexpr char digits[] = "0123456789abcdef";
     for (std::size_t index = 0; index < output.size(); ++index) {
-        output[index] = digits[(value >> ((output.size() - index - 1) * 4)) & 0x0F];
+        output[index] = ruvia::lower_hex_digit(static_cast<int>((value >> ((output.size() - index - 1) * 4)) & 0x0F));
     }
     return { output.data(), output.size() };
 }
@@ -597,9 +596,9 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
               { "timezone", device.timezone },
               { "online_timeout", std::to_string(device.onlineTimeout) },
               { "heartbeat_mode", device.heartbeatMode },
-              { "heartbeat_hex", message::toHex(device.heartbeatBytes) },
+              { "heartbeat_hex", ruvia::encode_upper_hex(std::as_bytes(std::span(device.heartbeatBytes))) },
               { "registration_mode", device.registrationMode },
-              { "registration_hex", message::toHex(device.registrationBytes) },
+              { "registration_hex", ruvia::encode_upper_hex(std::as_bytes(std::span(device.registrationBytes))) },
               { "modbus_mode", device.modbusMode },
               { "sl651_response_mode", device.sl651ResponseMode },
               { "debug_enabled", device.debugEnabled ? "1" : "0" },

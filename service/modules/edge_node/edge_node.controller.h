@@ -318,7 +318,7 @@ class EdgeManagementController final {
                                     } });
             }
         }
-        co_await service::middleware::serveLive(c, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
             (void)service::middleware::requireAuth(c);
         });
     }
@@ -396,7 +396,7 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> dtuChannels(ruvia::context& c, const EdgeIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, params.get<"id">().view())));
+        co_return c.json_raw(service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> saveDtuChannel(ruvia::context& c, const EdgeIdParams& params, const DtuChannelBody& body) {

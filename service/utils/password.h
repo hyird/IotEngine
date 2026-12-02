@@ -2,43 +2,23 @@
 
 #include <array>
 #include <charconv>
-#include <openssl/crypto.h>
+#include <binary_text_encoding.h>
+#include <crypto.h>
 #include <openssl/evp.h>
-#include <openssl/rand.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "service/utils/crypto.h"
-
 namespace service::utils::password_detail {
 
 inline std::vector<unsigned char> hexDecode(std::string_view value) {
-    auto nibble = [](char ch) -> int {
-        if (ch >= '0' && ch <= '9') {
-            return ch - '0';
-        }
-        if (ch >= 'a' && ch <= 'f') {
-            return ch - 'a' + 10;
-        }
-        if (ch >= 'A' && ch <= 'F') {
-            return ch - 'A' + 10;
-        }
-        return -1;
-    };
     if (value.size() % 2 != 0) {
         return {};
     }
-    std::vector<unsigned char> result;
-    result.reserve(value.size() / 2);
-    for (std::size_t i = 0; i < value.size(); i += 2) {
-        const int high = nibble(value[i]);
-        const int low = nibble(value[i + 1]);
-        if (high < 0 || low < 0) {
-            return {};
-        }
-        result.push_back(static_cast<unsigned char>((high << 4) | low));
+    std::vector<unsigned char> result(value.size() / 2);
+    if (!ruvia::decode_hex(value, std::as_writable_bytes(std::span(result)))) {
+        return {};
     }
     return result;
 }
@@ -55,13 +35,13 @@ inline std::string hashPassword(std::string_view plain) {
     constexpr int iterations = 210000;
     std::array<unsigned char, 16> salt{};
     std::array<unsigned char, 32> key{};
-    if (RAND_bytes(salt.data(), static_cast<int>(salt.size())) != 1 ||
+    if (!ruvia::fill_random_bytes(std::as_writable_bytes(std::span(salt))) ||
         !password_detail::derive(plain, salt.data(), salt.size(), iterations, key.data(), key.size())) {
         throw std::runtime_error("password hashing failed");
     }
     return "pbkdf2_sha256$" + std::to_string(iterations) + "$" +
-        hexEncode(salt.data(), salt.size()) + "$" +
-        hexEncode(key.data(), key.size());
+        ruvia::encode_lower_hex(std::as_bytes(std::span(salt))) + "$" +
+        ruvia::encode_lower_hex(std::as_bytes(std::span(key)));
 }
 
 inline bool comparePassword(std::string_view plain, std::string_view encoded) {
@@ -93,7 +73,7 @@ inline bool comparePassword(std::string_view plain, std::string_view encoded) {
     if (!password_detail::derive(plain, salt.data(), salt.size(), iterations, actual.data(), actual.size())) {
         return false;
     }
-    return CRYPTO_memcmp(actual.data(), expected.data(), expected.size()) == 0;
+    return ruvia::constant_time_bytes_equal(std::as_bytes(std::span(actual)), std::as_bytes(std::span(expected)));
 }
 
 } // namespace service::utils

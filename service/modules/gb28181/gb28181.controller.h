@@ -46,7 +46,7 @@ class Gb28181Controller final {
                                 co_return service::middleware::modelJson(service::common::ok<GbDeviceListResponse>(std::move(result)));
                             },
                              {} });
-        co_await service::middleware::serveLive(c, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
             (void)service::middleware::requireAuth(c);
         });
     }
@@ -113,7 +113,7 @@ class Gb28181Controller final {
 
     ruvia::task<ruvia::http_response> ptz(ruvia::context& c, const GbPtzParams& params, const GbPtzBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto speed = static_cast<std::uint8_t>(body.get<"speed">().value_or(std::int64_t{ 80 }));
+        const auto speed = static_cast<std::uint8_t>(body.get<"speed">().value_or(80));
         co_await gb28181Service().ptz(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), params.get<"action">().view(), speed);
         GbActionDto result;
         result.set<"deviceId">(params.get<"deviceId">().view());

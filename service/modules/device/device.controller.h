@@ -107,7 +107,7 @@ class DeviceController final {
             channels.push_back(commandChannel(commandIds->view()));
         }
         co_await service::middleware::serveLive(
-            c,
+            service::middleware::EventStreamRequest{ c },
             service::middleware::requireAuth(c).userId,
             std::move(channels),
             [&c] {
@@ -251,7 +251,7 @@ class DeviceController final {
 
     ruvia::task<ruvia::http_response> history(ruvia::context& c, const DeviceIdParams& params, const DeviceHistoryQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await DeviceService::instance().history(request, params.get<"id">().view(), query)));
+        co_return c.json_raw(service::middleware::dataJson(co_await DeviceService::instance().history(request, params.get<"id">().view(), query)));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateDeviceBody& body) {
@@ -349,7 +349,7 @@ class ModbusDeviceController final {
     static std::vector<std::string> validatedIds(std::string_view input, std::size_t maximum) {
         std::set<std::string, std::less<>> ids;
         for (const auto id : service::message::live::splitIds(input)) {
-            if (!service::common::isUuid(id)) {
+            if (!ruvia::uuid::try_parse(id)) {
                 service::common::fail(10002, "订阅 ID 列表无效", 400);
             }
             std::string canonical(id);
@@ -394,7 +394,7 @@ class ModbusDeviceController final {
     }
 
     static ruvia::task<void> serve(ruvia::context& c, std::vector<service::middleware::LiveChannel> channels) {
-        co_await service::middleware::serveLive(c, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
             (void)service::middleware::requireAuth(c);
         });
     }

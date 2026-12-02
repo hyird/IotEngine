@@ -6,10 +6,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
-#include <iomanip>
+#include <binary_text_encoding.h>
 #include <limits>
-#include <openssl/crypto.h>
-#include <openssl/hmac.h>
+#include <crypto.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -152,17 +151,11 @@ std::int64_t unixSecondsNow() {
 }
 
 std::string hmacSha256Hex(std::string_view secret, std::string_view payload) {
-    unsigned int length{};
-    unsigned char digest[EVP_MAX_MD_SIZE]{};
-    if (HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()), reinterpret_cast<const unsigned char*>(payload.data()), payload.size(), digest, &length) == nullptr) {
+    ruvia::sha256_digest digest;
+    if (!ruvia::compute_hmac(ruvia::hmac_digest::sha256, secret, payload, digest)) {
         throw std::runtime_error("Unable to sign ZLM playback URL");
     }
-    std::ostringstream value;
-    value << std::hex << std::setfill('0');
-    for (unsigned int index = 0; index < length; ++index) {
-        value << std::setw(2) << static_cast<unsigned int>(digest[index]);
-    }
-    return value.str();
+    return ruvia::encode_lower_hex(digest);
 }
 
 } // namespace
@@ -805,8 +798,7 @@ bool ZlmSdk::authorizePlay(const CallbackState& state, std::string_view stream, 
         state.playTokenSecret,
         std::string(stream) + "\n" + std::to_string(expires)
     );
-    return token.size() == expected.size() &&
-        CRYPTO_memcmp(token.data(), expected.data(), expected.size()) == 0;
+    return ruvia::constant_time_bytes_equal(token, expected);
 }
 
 bool ZlmSdk::validatePlayToken(std::string_view stream, std::string_view token, std::int64_t expires) const {

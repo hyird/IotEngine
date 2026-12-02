@@ -180,7 +180,7 @@ class TerminalService final {
         const auto& input = parsedInput.value();
 
         const auto node = std::string(input.get<"nodeId">().view()), id = std::string(input.get<"sessionId">().view()), user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view());
-        if (!service::common::isUuid(node) || !service::common::isUuid(id) || !service::common::isUuid(user) || !service::common::isUuid(connection)) {
+        if (!ruvia::uuid::try_parse(node) || !ruvia::uuid::try_parse(id) || !ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection)) {
             service::common::fail(17018, "终端会话身份无效", 400);
         }
         const auto bindingKey = TerminalBrowserRecord::key(id);
@@ -197,7 +197,7 @@ class TerminalService final {
             return std::pair(static_cast<unsigned>(*columns), static_cast<unsigned>(*rows));
         };
         std::array<std::uint8_t, 16> bytes{};
-        (void)service::common::uuidBytes(id, bytes.data());
+        (void)service::common::uuidBytes(id, bytes);
         const auto terminalBytes = protocol::bytes(bytes.data(), bytes.size());
         const auto envelope = [&] {
             return protocol::outbound(service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, node);
@@ -263,7 +263,7 @@ class TerminalService final {
             const auto& after = input.get<"after">();
             const auto& ready = input.get<"ready">();
             const auto& closed = input.get<"closed">();
-            const auto cursor = after ? *after : 0;
+            const auto cursor = after.value_or(0);
             if (cursor < 0) {
                 service::common::fail(17018, "终端输出游标无效", 400);
             }
@@ -275,7 +275,7 @@ class TerminalService final {
                 if (!frame.ParseFromArray(wire.data(), static_cast<int>(wire.size()))) {
                     service::common::fail(17018, "终端输出格式无效", 502);
                 }
-                if ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready && *ready) || (frame.has_close() && closed && *closed)) {
+                if ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready.value_or(false)) || (frame.has_close() && closed.value_or(false))) {
                     continue;
                 }
                 if (events.size() == 32) {
@@ -289,7 +289,7 @@ class TerminalService final {
                     event.set<"kind">("close").set<"reason">(frame.close().reason());
                 } else if (frame.has_data()) {
                     event.set<"kind">("data")
-                        .set<"content">(service::utils::encode_base64(frame.data().data()))
+                        .set<"content">(ruvia::base64_encode(frame.data().data()))
                         .set<"sequence">(static_cast<std::int64_t>(frame.data().sequence()));
                 } else {
                     service::common::fail(17018, "终端输出类型无效", 502);
@@ -510,7 +510,7 @@ class TerminalService final {
     template <typename Context>
     static ruvia::task<void> failTerminal(Context& c, const ConnectionIdentity& session, std::string_view terminalId, std::string_view reason) {
         std::array<std::uint8_t, 16> terminalBytes{};
-        if (!service::common::uuidBytes(terminalId, terminalBytes.data())) {
+        if (!service::common::uuidBytes(terminalId, terminalBytes)) {
             co_return;
         }
         webpb::WebTerminalFrame frame;

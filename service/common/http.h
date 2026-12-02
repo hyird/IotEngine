@@ -10,7 +10,6 @@
 #include <string_view>
 #include <utility>
 
-#include "service/common/uuid.h"
 #include "service/utils/number.h"
 #include "service/utils/text.h"
 
@@ -78,12 +77,6 @@ inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
     return status >= 500 ? kServerErrorCode : kBadRequestErrorCode;
 }
 
-inline constexpr ruvia::http_header_view kJsonHeaders[]{ { "Content-Type", "application/json" } };
-
-inline ruvia::http_response jsonBody(ruvia::context& context, std::string payload) {
-    return context.body(std::move(payload), { .headers_ = kJsonHeaders });
-}
-
 template <typename Response, typename Data>
 Response ok(Data&& data) {
     Response response;
@@ -106,7 +99,7 @@ inline ErrorResponse error(std::int64_t code, std::string_view message) {
 }
 
 inline void requireUuid(std::int64_t code, std::string_view value, std::string_view message) {
-    if (!service::common::isUuid(value)) {
+    if (!ruvia::uuid::try_parse(value)) {
         service::common::fail(code, message, 400);
     }
 }

@@ -33,7 +33,7 @@ class GbRequestRoutes final {
     }
 
     ruvia::task<ruvia::http_response> ptz(ruvia::context& c, const GbPtzParams&, const GbPtzBody& body) {
-        const auto speed = std::to_string(body.get<"speed">().value_or(std::int64_t{ 80 }));
+        const auto speed = std::to_string(body.get<"speed">().value_or(80));
         co_return c.text(std::string_view(speed));
     }
 
@@ -77,6 +77,9 @@ void testIdentityValidation(ruvia::test_app& app) {
     for (const auto body : { "{}", R"({"name":" \t "})", R"({"name":null})", R"({"name":12})", "[]", "{" }) {
         expect(app, ruvia::test_request::post("/gb-request/name").json(body), 400);
     }
+    const std::string name = std::string(252, 'x') + "界";
+    expect(app, ruvia::test_request::post("/gb-request/name").json("{\"name\":\"" + name + "\"}"), 200, name);
+    expect(app, ruvia::test_request::post("/gb-request/name").json("{\"name\":\"" + name + "x\"}"), 400);
     expect(app, ruvia::test_request::post("/gb-request/name").json("{\"name\":\"" + std::string(256, 'x') + "\"}"), 400);
     expect(app, ruvia::test_request::post("/gb-request/name").body(R"({"name":"camera"})", "text/plain"), 415);
     expect(app, ruvia::test_request::post("/gb-request/name").body(R"({"name":"camera"})", "Application/JSON; charset=utf-8"), 200, "camera");

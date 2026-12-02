@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 #include <optional>
 #include <string>
@@ -7,7 +8,6 @@
 #include <model.h>
 
 #include "service/common/http.h"
-#include "service/common/uuid.h"
 #include "service/utils/json.h"
 
 namespace service::role {
@@ -45,7 +45,7 @@ RUVIA_MODEL(UpdateRoleBody, RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_MIN_
 
 RUVIA_MODEL(RoleListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")));
 
-RUVIA_MODEL(RoleIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_CUSTOM(service::common::isUuidField, "id 必须是 UUID")));
+RUVIA_MODEL(RoleIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_UUID("id 必须是 UUID")));
 
 RUVIA_MODEL(RoleOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(code, ruvia::string));
 

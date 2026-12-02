@@ -194,6 +194,24 @@ void testBatchPathsAndRetries() {
     const auto object = ruvia::json_value::parse(json).take_value();
     const auto selected = service::utils::jsonField(object, "/a~1b/~0name/1");
     require(selected && selected->view() == "42", "JSON Pointer escape or index failed");
+    const auto rootSelection = service::utils::jsonField(object, "");
+    require(rootSelection && rootSelection->view() == json, "empty selector did not select the root");
+    const service::utils::PayloadRecord literal(R"({"a/b~1~x":"literal"})", "json", ",");
+    require(literal.field("a/b~1~x") == service::utils::PayloadScalar{ std::string("literal") }, "bare key was split or unescaped");
+    const service::utils::PayloadRecord numbers("[0,42]", "json", ",");
+    require(numbers.field("1") == service::utils::PayloadScalar{ 42.0 } && !numbers.field("01") && !numbers.field("2"), "bare array index handling changed");
+    const auto reject = [&](std::string_view path, std::string_view message) {
+        try {
+            (void)service::utils::jsonField(object, path);
+        } catch (const std::invalid_argument& error) {
+            require(message == error.what(), "wrong JSON Pointer error");
+            return;
+        }
+        require(false, "invalid JSON Pointer treated as a missing field");
+    };
+    reject("/missing/bad~2", "invalid JSON Pointer escape");
+    require(!service::utils::jsonField(object, std::string(32, '/')), "valid missing 32-level path was found");
+    reject(std::string(33, '/'), "JSON Pointer exceeds 32 levels");
     const auto retained = [] {
         std::string source = R"({"payload":{"value":"a retained MQTT string longer than small-string storage"}})";
         const auto root = ruvia::json_value::parse(source).take_value();
@@ -206,6 +224,12 @@ void testBatchPathsAndRetries() {
 }
 
 void testTextAndBinaryCommands() {
+    std::string bytes;
+    std::vector<bool> occupied;
+    service::utils::writeBinaryPayloadField(bytes, occupied, "1:2:HEX", std::string("0aff"));
+    require(bytes == std::string("\0\x0a\xff", 3), "MQTT HEX command did not write bytes at the selected offset");
+    const service::utils::PayloadRecord hex(bytes, "binary", "");
+    require(hex.field("1:2:HEX") == service::utils::PayloadScalar{ std::string("0AFF") }, "MQTT HEX field did not use uppercase digits");
     for (const bool binary : { false, true }) {
         Fixture fixture;
         auto& device = fixture.snapshot->devices.front();

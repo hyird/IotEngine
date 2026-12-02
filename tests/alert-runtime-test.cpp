@@ -53,9 +53,9 @@ int main() {
         requireAbsent(metadataSource, "std::stoll(", "alert metadata uses unsafe/partial stoll parsing");
         const auto runtimeSource = readSource("service/features/alert/alert.runtime.h");
         requireAbsent(runtimeSource, "std::stoull(", "alert runtime uses unsafe/partial stoull parsing");
-        const auto serviceSource = readSource("service/modules/alert/alert.types.h");
-        require(serviceSource.find("RUVIA_OPTIONAL_FIELD(remark, ruvia::string") != std::string::npos, "alert remark must have a typed model field");
-        require(serviceSource.find("silenceDuration, std::int64_t") != std::string::npos, "alert silence duration must have an integer model field");
+        const auto rule = ruvia::parse_json<service::alert::RuleInput>(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"offline"}],"remark":"note","silence_duration":19})").take_value();
+        require(rule.get<"remark">().view() == "note", "alert remark was not preserved");
+        require(rule.get<"silenceDuration">() == 19, "alert silence duration was not preserved");
 
         service::alert::alertRequest::validateConditions(
             R"([{"type":"threshold","elementKey":"temperature","operator":">","value":"12.5"}])"

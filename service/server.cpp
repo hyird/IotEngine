@@ -11,6 +11,7 @@
 #include <http_error.h>
 #include <iostream>
 #include <memory>
+#include <one_shot.h>
 #include <optional>
 #include <redis_executor.h>
 #include <stdexcept>
@@ -132,8 +133,8 @@ struct ServiceWorkerComponents {
     std::shared_ptr<service::messaging::outbox::OutboxRuntime> outboxRuntime;
 };
 
-// Only the supervisor owns these collections. Each record is created, driven,
-// stopped and destroyed on its own Collector event loop.
+// The supervisor holds only control handles. Each admitted task owns its
+// Collector and shuts it down on the same loop without a second queue admission.
 class CollectorWorkers final {
   public:
     ~CollectorWorkers() { stop(); }
@@ -152,29 +153,28 @@ class CollectorWorkers final {
         );
         try {
             pool_->start();
-            owners_.resize(count);
-            std::vector<ruvia::root_task<std::unique_ptr<Owner>>> initializing;
-            initializing.reserve(count);
+            tasks_.reserve(count);
+            std::vector<std::future<void>> readiness;
+            readiness.reserve(count);
             for (std::size_t index = 0; index < count; ++index) {
-                initializing.push_back(pool_->loop(index).submit(create(
-                    pool_->loop(index),
+                const auto loop = pool_->loop(index);
+                auto [stop, stopped] = ruvia::make_one_shot<bool>(loop.worker());
+                std::promise<void> ready;
+                readiness.push_back(ready.get_future());
+                auto submitted = loop.submit(run(
+                    loop,
                     redis,
                     gb28181,
-                    service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } }
-                )).take_value());
-            }
-            std::exception_ptr failure;
-            for (std::size_t index = 0; index < count; ++index) {
-                try {
-                    owners_[index] = std::move(initializing[index]).take_value();
-                } catch (...) {
-                    if (!failure) {
-                        failure = std::current_exception();
-                    }
+                    service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } },
+                    std::move(ready), std::move(stopped)
+                ));
+                if (!submitted.accepted()) {
+                    throw std::runtime_error("Collector Worker rejected startup");
                 }
+                tasks_.emplace_back(std::move(stop), std::move(submitted).take_value());
             }
-            if (failure) {
-                std::rethrow_exception(failure);
+            for (auto& ready : readiness) {
+                ready.get();
             }
         } catch (...) {
             stop();
@@ -186,15 +186,12 @@ class CollectorWorkers final {
         if (!pool_) {
             return;
         }
-        std::vector<ruvia::root_task<void>> stopping;
-        for (std::size_t index = 0; index < owners_.size(); ++index) {
-            if (owners_[index]) {
-                stopping.push_back(pool_->loop(index).submit(shutdown(std::move(owners_[index]))).take_value());
-            }
+        for (const auto& task : tasks_) {
+            (void)task.stop.complete(true);
         }
-        for (auto& task : stopping) {
+        for (auto& task : tasks_) {
             try {
-                std::move(task).take_value();
+                std::move(task.completion).take_value();
             } catch (...) {
                 service::collector::logShutdownFailure("worker");
             }
@@ -205,7 +202,7 @@ class CollectorWorkers final {
         } catch (...) {
             service::collector::logShutdownFailure("event_loop_pool");
         }
-        owners_.clear();
+        tasks_.clear();
         pool_.reset();
         try {
             hostLookups_->join();
@@ -216,83 +213,98 @@ class CollectorWorkers final {
     }
 
   private:
+    struct CollectorTask {
+        ruvia::one_shot_completion<bool> stop;
+        ruvia::root_task<void> completion;
+    };
+
     struct Owner {
         std::unique_ptr<service::collector::CollectorWorker> collector;
         std::unique_ptr<service::gb28181::CollectorRuntime> gb28181;
     };
 
-    static ruvia::task<void> shutdown(std::unique_ptr<Owner> owner) {
-        if (owner->gb28181) {
+    static ruvia::task<void> shutdown(Owner& owner) {
+        if (owner.gb28181) {
             try {
-                co_await owner->gb28181->shutdown();
+                co_await owner.gb28181->shutdown();
             } catch (...) {
                 service::collector::logShutdownFailure("gb28181");
             }
         }
-        if (owner->collector) {
+        if (owner.collector) {
             try {
-                co_await owner->collector->shutdown();
+                co_await owner.collector->shutdown();
             } catch (...) {
                 service::collector::logShutdownFailure("business");
             }
         }
-        owner->gb28181.reset();
-        if (owner->collector) {
+        owner.gb28181.reset();
+        if (owner.collector) {
             try {
-                co_await owner->collector->shutdownRedis();
+                co_await owner.collector->shutdownRedis();
             } catch (...) {
                 service::collector::logShutdownFailure("redis");
             }
         }
-        owner->collector.reset();
+        owner.collector.reset();
     }
 
-    static ruvia::task<std::unique_ptr<Owner>> create(
+    static ruvia::task<void> run(
         ruvia::event_loop loop,
         ruvia::redis_config redisConfig,
         service::gb28181::Config gbConfig,
-        service::common::WorkerIdentity identity
+        service::common::WorkerIdentity identity,
+        std::promise<void> ready,
+        ruvia::one_shot_receiver<bool> stopped
     ) {
-        auto owner = std::make_unique<Owner>();
-        auto redis = std::make_unique<ruvia::redis_client>(loop, redisConfig);
+        Owner owner;
+        std::unique_ptr<ruvia::redis_client> redis;
+        bool initialized = false;
         std::exception_ptr failure;
         try {
+            redis = std::make_unique<ruvia::redis_client>(loop, redisConfig);
             co_await redis->connect();
-            owner->collector = std::make_unique<service::collector::CollectorWorker>(
+            owner.collector = std::make_unique<service::collector::CollectorWorker>(
                 loop,
                 std::move(redis),
                 identity
             );
             if (gbConfig.enabled) {
-                owner->gb28181 = std::make_unique<service::gb28181::CollectorRuntime>(
+                owner.gb28181 = std::make_unique<service::gb28181::CollectorRuntime>(
                     loop,
-                    owner->collector->redisExecutor(),
+                    owner.collector->redisExecutor(),
                     std::move(gbConfig),
                     identity
                 );
-                co_await owner->gb28181->initialize();
+                co_await owner.gb28181->initialize();
             }
-            co_await owner->collector->initialize();
+            co_await owner.collector->initialize();
+            ready.set_value();
+            initialized = true;
+            (void)co_await stopped.wait();
         } catch (...) {
-            failure = std::current_exception();
+            if (initialized) {
+                failure = std::current_exception();
+            } else {
+                ready.set_exception(std::current_exception());
+            }
+        }
+        co_await shutdown(owner);
+        if (redis) {
+            try {
+                co_await redis->shutdown();
+            } catch (...) {
+                service::collector::logShutdownFailure("startup_redis");
+            }
         }
         if (failure) {
-            co_await shutdown(std::move(owner));
-            if (redis) {
-                try {
-                    co_await redis->shutdown();
-                } catch (...) {
-                    service::collector::logShutdownFailure("startup_redis");
-                }
-            }
             std::rethrow_exception(failure);
         }
-        co_return owner;
     }
 
     std::optional<ruvia::blocking_pool> hostLookups_;
     std::unique_ptr<ruvia::event_loop_pool> pool_;
-    std::vector<std::unique_ptr<Owner>> owners_;
+    std::vector<CollectorTask> tasks_;
 };
 
 struct ApplicationComponents {
@@ -690,7 +702,7 @@ int main(int argc, char* argv[]) {
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
             const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
-            app.http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
+            app.http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U });
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,

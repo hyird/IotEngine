@@ -13,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/uuid.h"
 #include "service/utils/json.h"
 #include "service/utils/payload.h"
 
@@ -154,7 +153,7 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
                 throw std::invalid_argument("同一设备的上报 Topic 不能重复或交叉匹配");
             }
         }
-        if (!isUuidField(report.get<"id">()) || !reportIds.emplace(report.get<"id">().view()).second ||
+        if (!ruvia::uuid::try_parse(report.get<"id">().view()) || !reportIds.emplace(report.get<"id">().view()).second ||
             report.get<"name">().view().empty() || report.get<"name">().view().size() > 100 ||
             !names.emplace(report.get<"name">().view()).second || !topics.emplace(report.get<"topic">().view()).second) {
             throw std::invalid_argument("上报消息标识、名称和 Topic 必须有效且唯一");
@@ -171,7 +170,7 @@ inline std::vector<std::string> mqttReportConfigurations(const ruvia::json_value
             throw std::invalid_argument("每条上报消息至少绑定一个属性");
         }
         auto projected = baseProjected;
-        const auto parsedReport = ruvia::json_value(report);
+        const ruvia::json_value parsedReport(report);
         (void)parsedReport.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
             if (name != "id" && name != "name" && name != "pointFields") {
                 projected[std::string(name)] = value.view();
@@ -331,8 +330,8 @@ MqttReportLayout mqttReportLayout(const Config& config) {
     layout.identitySource = option(config.template get<"identitySource">(), layout.deviceCodeField.empty() ? "bound" : "payload");
     layout.timeField = mqttReportTimeField(config);
     layout.timeFormat = option(config.template get<"timeFormat">(), "unix_ms");
-    layout.topicDeviceSegment = static_cast<std::size_t>(config.template get<"topicDeviceSegment">().value_or(std::int64_t{ 1 }));
-    layout.recordLength = static_cast<std::size_t>(config.template get<"recordLength">().value_or(std::int64_t{ 0 }));
+    layout.topicDeviceSegment = static_cast<std::size_t>(config.template get<"topicDeviceSegment">().value_or(1));
+    layout.recordLength = static_cast<std::size_t>(config.template get<"recordLength">().value_or(0));
     appendMqttReportPoints(layout.points, config.template get<"points">());
     return layout;
 }

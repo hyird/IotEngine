@@ -46,7 +46,7 @@ class GatewayProtocol final {
         Session result;
         result.nodeId = std::move(nodeId);
         result.workerIndex = workerIndex;
-        service::common::uuidBytes(result.nodeId, result.nodeBytes.data());
+        service::common::uuidBytes(result.nodeId, result.nodeBytes);
         std::memcpy(result.platformBytes.data(), platformId.data(), result.platformBytes.size());
         result.epoch = epoch;
         return result;
@@ -171,18 +171,16 @@ class GatewayProtocol final {
     }
 
     static void stampEnvelope(Session& session, pb::Envelope& envelope, std::string_view messageId, std::int64_t now) {
-        std::uint8_t messageBytes[16]{};
-        if (service::common::uuidBytes(messageId, messageBytes)) {
-            envelope.set_message_id(protocol::bytes(messageBytes, sizeof(messageBytes)));
+        if (const auto id = ruvia::uuid::try_parse(messageId)) {
+            envelope.set_message_id(id->bytes().data(), id->bytes().size());
         }
         envelope.set_created_at_ms(now);
         envelope.set_protocol_version(service::message::edge::kProtocolVersion);
         envelope.set_session_epoch(session.epoch);
         envelope.set_sequence(++session.outboundSequence);
         envelope.set_platform_id(protocol::bytes(session.platformBytes.data(), session.platformBytes.size()));
-        std::uint8_t nodeBytes[16]{};
-        if (service::common::uuidBytes(session.nodeId, nodeBytes)) {
-            envelope.set_node_id(protocol::bytes(nodeBytes, sizeof(nodeBytes)));
+        if (const auto id = ruvia::uuid::try_parse(session.nodeId)) {
+            envelope.set_node_id(id->bytes().data(), id->bytes().size());
         }
     }
 

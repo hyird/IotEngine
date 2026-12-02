@@ -90,7 +90,7 @@ class RpcConsumerRuntime final {
         const auto id = std::string(message.get("id"));
         std::string result;
         try {
-            if (!service::common::isUuid(id) || message.get("version") != service::message::rpc::Contract::version ||
+            if (!ruvia::uuid::try_parse(id) || message.get("version") != service::message::rpc::Contract::version ||
                 message.get("payload").size() > service::message::rpc::Contract::maximumPayload) {
                 service::common::fail(10002, "Invalid background request", 400);
             }

@@ -44,27 +44,27 @@ class AccessAdminController final {
   private:
     ruvia::task<ruvia::http_response> devices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().deviceOptions(request)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().deviceOptions(request)));
     }
 
     ruvia::task<ruvia::http_response> keys(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listKeys(request)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().listKeys(request)));
     }
 
     ruvia::task<ruvia::http_response> webhooks(ruvia::context& c, const WebhookQueryParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listWebhooks(request, query)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().listWebhooks(request, query)));
     }
 
     ruvia::task<ruvia::http_response> logs(ruvia::context& c, const AccessLogParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().listLogs(request, query)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().listLogs(request, query)));
     }
 
     ruvia::task<ruvia::http_response> createKey(ruvia::context& c, const CreateAccessKeyBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().createKey(request, body)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().createKey(request, body)));
     }
 
     ruvia::task<ruvia::http_response> updateKey(ruvia::context& c, const AccessIdParams& params, const UpdateAccessKeyBody& body) {
@@ -75,7 +75,7 @@ class AccessAdminController final {
 
     ruvia::task<ruvia::http_response> rotateKey(ruvia::context& c, const AccessIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().rotateKey(request, params.get<"id">().view())));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().rotateKey(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> removeKey(ruvia::context& c, const AccessIdParams& params) {
@@ -86,7 +86,7 @@ class AccessAdminController final {
 
     ruvia::task<ruvia::http_response> createWebhook(ruvia::context& c, const CreateWebhookBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::jsonBody(c, service::middleware::dataJson(co_await AccessService::instance().createWebhook(request, body)));
+        co_return c.json_raw(service::middleware::dataJson(co_await AccessService::instance().createWebhook(request, body)));
     }
 
     ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c, const AccessIdParams& params, const UpdateWebhookBody& body) {
@@ -173,17 +173,17 @@ class AccessController final {
     template <typename Query, typename Relevant>
     static ruvia::task<void> servePublicQuery(ruvia::context& context, std::vector<std::string> topics, Query query, Relevant relevant, std::function<ruvia::task<std::int64_t>()> authorize, std::chrono::milliseconds coalesceDelay = {}) {
         using namespace std::chrono_literals;
-        if (context.request().header("Accept").value_or("").find("application/json") != std::string_view::npos) {
+        const auto mediaType = context.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "application/json", "text/event-stream" });
+        if (!mediaType) {
+            service::common::fail(10002, "This query requires text/event-stream", 406);
+        }
+        if (*mediaType == "application/json") {
             co_await authorize();
             auto snapshot = co_await query();
             const auto coalesceMs = std::to_string(coalesceDelay.count());
-            const ruvia::http_header_view responseHeaders226[]{ { "Content-Type", "application/json" }, { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", service::message::live::topic::kAccess }, { "X-Snapshot-Coalesce-Ms", coalesceMs } };
-            context.respond(context.body(std::move(snapshot), { .headers_ = responseHeaders226 }));
+            const ruvia::http_header_view responseHeaders226[]{ { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", service::message::live::topic::kAccess }, { "X-Snapshot-Coalesce-Ms", coalesceMs } };
+            context.respond(context.json_raw(std::move(snapshot), { .headers_ = responseHeaders226 }));
             co_return;
-        }
-        if (context.request().header("Accept").value_or("").find("text/event-stream") ==
-            std::string_view::npos) {
-            service::common::fail(10002, "This query requires text/event-stream", 406);
         }
         topics.emplace_back(service::message::live::topic::kAuth);
         topics.emplace_back(service::message::live::topic::kAccess);

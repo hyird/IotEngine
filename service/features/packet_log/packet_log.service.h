@@ -242,7 +242,7 @@ return changed and 1 or 0
         const auto identity = eventId.empty() ? service::utils::nextUuid(uuidState) : std::string(eventId);
         for (std::size_t offset = 0; offset < std::max<std::size_t>(1, payload.size()); offset += 4096) {
             const auto chunk = payload.subspan(offset, std::min<std::size_t>(4096, payload.size() - offset));
-            const auto hex = message::toHex(std::vector<std::uint8_t>(chunk.begin(), chunk.end()));
+            const auto hex = ruvia::encode_upper_hex(std::as_bytes(chunk));
             const auto timestamp = std::to_string(time);
             const auto offsetText = std::to_string(baseOffset + offset);
             const auto& stableId = identity;

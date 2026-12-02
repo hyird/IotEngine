@@ -10,7 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <openssl/rand.h>
+#include <crypto.h>
 #include <optional>
 #include <stdexcept>
 #include <stop_token.h>
@@ -61,7 +61,7 @@ class GatewayService final {
   public:
     static std::uint64_t newSessionEpoch() {
         std::uint64_t value{};
-        if (RAND_bytes(reinterpret_cast<unsigned char*>(&value), static_cast<int>(sizeof(value))) != 1) {
+        if (!ruvia::fill_random_bytes(std::as_writable_bytes(std::span(&value, 1)))) {
             throw std::runtime_error("edge session epoch generation failed");
         }
         return value == 0 ? 1 : value;
@@ -442,7 +442,7 @@ class GatewayService final {
         using Binary = ruvia::db_binary_operator;
         const auto deadlineMs = (ruvia::db_expr::call("floor", { ruvia::db_expr::binary((ruvia::db_expr::column(Attempt::column<"deadline">().name(), "a")).extract(ruvia::db_date_part::epoch), Binary::multiply, ruvia::db_expr::value(1000)) })).cast(ruvia::db_data_type::big_int);
         auto claimBuilder = context.db().template repository<Attempt>().update_builder("a");
-        claimBuilder.set({ Attempt::column<"sent_at">().name(), ruvia::db_expr::call("now") }).template update_from<Operation>("o").and_where((ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a") == (ruvia::db_expr::value(operationId)).cast(ruvia::db_data_type::uuid))).and_where((ruvia::db_expr::column(Operation::column<"id">().name(), "o") == ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a"))).and_where((ruvia::db_expr::column(Attempt::column<"node_id">().name(), "a") == ruvia::db_expr::value(nodeId))).and_where((ruvia::db_expr::column(Attempt::column<"sent_at">().name(), "a")).is_null()).and_where((ruvia::db_expr::column(Attempt::column<"deadline">().name(), "a") > ruvia::db_expr::call("now"))).and_where((ruvia::db_expr::binary(ruvia::db_expr::column(Operation::column<"status">().name(), "o"), Binary::in, ruvia::db_expr::list({ ruvia::db_expr::value("DISPATCHING"), ruvia::db_expr::value("AWAITING_RESULT") }))).is_true()).returning({ { "operation_id", (ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a")).cast(ruvia::db_data_type::text) }, { "value1", deadlineMs } });
+        claimBuilder.set({ Attempt::column<"sent_at">().name(), ruvia::db_expr::call("now") }).template update_from<Operation>("o").and_where(ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a") == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(Operation::column<"id">().name(), "o") == ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a")).and_where(ruvia::db_expr::column(Attempt::column<"node_id">().name(), "a") == ruvia::db_expr::value(nodeId)).and_where(ruvia::db_expr::column(Attempt::column<"sent_at">().name(), "a").is_null()).and_where(ruvia::db_expr::column(Attempt::column<"deadline">().name(), "a") > ruvia::db_expr::call("now")).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "operation_id", (ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a")).cast(ruvia::db_data_type::text) }, { "value1", deadlineMs } });
         const auto claimed = co_await claimBuilder.get_raw_many();
         if (claimed.empty()) {
             co_return std::nullopt;
@@ -544,7 +544,7 @@ class GatewayService final {
     // the firmware directory. Both paths must already be absolute and normalized.
     static bool managedFirmwareFile(const std::filesystem::path& path, const std::filesystem::path& directory) {
         return path.parent_path() == directory && path.extension() == ".bin" &&
-            service::common::isUuid(path.stem().string());
+            ruvia::uuid::try_parse(path.stem().string());
     }
 
     // Records older than the retention with no firmware task that is still running
@@ -575,7 +575,7 @@ class GatewayService final {
         using Firmware = service::edge::persistence::EdgeFirmwareEntity;
         ruvia::db_query removal;
         auto removalBuilder = database.template repository<service::edge::persistence::EdgeFirmwareEntity>().delete_builder();
-        removalBuilder.where((ruvia::db_expr::column(Firmware::column<"id">().name()) == (ruvia::db_expr::value(id)).cast(ruvia::db_data_type::uuid)));
+        removalBuilder.where(ruvia::db_expr::column(Firmware::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
         return removalBuilder;
     }
 

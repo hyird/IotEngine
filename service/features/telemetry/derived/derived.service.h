@@ -214,7 +214,7 @@ class DerivedService final {
 
   public:
     static std::string derivedMessageId(std::string_view input, std::string_view stateKey) {
-        const auto hash = utils::sha256(std::string(input) + ':' + std::string(stateKey));
+        const auto hash = utils::sha256Hex(std::string(input) + ':' + std::string(stateKey));
         return hash.substr(0, 8) + '-' + hash.substr(8, 4) + "-5" + hash.substr(13, 3) + "-8" + hash.substr(17, 3) + '-' + hash.substr(20, 12);
     }
 

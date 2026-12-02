@@ -9,7 +9,7 @@
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
 #include <nanopb.pb.h>
-#include <openssl/evp.h>
+#include <binary_text_encoding.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -18,7 +18,6 @@
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
-#include "service/utils/crypto.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
 
@@ -103,7 +102,7 @@ class TelemetryValues final {
                 return text;
             }
             case pb::ScalarValue::kBytesValue:
-                return "\"" + service::utils::hexEncode(reinterpret_cast<const unsigned char*>(value.bytes_value().data()), value.bytes_value().size()) + "\"";
+                return "\"" + ruvia::encode_lower_hex(value.bytes_value()) + "\"";
             default:
                 return "null";
         }
@@ -149,7 +148,7 @@ class TelemetryValues final {
             case pb::ScalarValue::kDecimalValue:
                 return scalarJson(value);
             case pb::ScalarValue::kBytesValue:
-                return service::utils::hexEncode(reinterpret_cast<const unsigned char*>(value.bytes_value().data()), value.bytes_value().size());
+                return ruvia::encode_lower_hex(value.bytes_value());
             default:
                 return {};
         }
@@ -190,7 +189,7 @@ class TelemetryValues final {
                 const auto& bytes = item.encoded_value();
                 std::string decoded;
                 if (item.encoding() == "HEX" || item.encoding() == "DICT") {
-                    decoded = service::utils::hexEncode(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+                    decoded = ruvia::encode_lower_hex(bytes);
                     for (char& digit : decoded) {
                         if (digit >= 'a' && digit <= 'f') {
                             digit = static_cast<char>(digit - 'a' + 'A');
@@ -201,13 +200,7 @@ class TelemetryValues final {
                         static_cast<unsigned char>(bytes[1]) != 0xD8) {
                         decoded = "INVALID_JPEG";
                     } else {
-                        std::string encoded(4 * ((bytes.size() + 2) / 3) + 1, '\0');
-                        const auto size = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()), reinterpret_cast<const unsigned char*>(bytes.data()), static_cast<int>(bytes.size()));
-                        if (size < 0) {
-                            throw std::runtime_error("edge JPEG encoding failed");
-                        }
-                        encoded.resize(static_cast<std::size_t>(size));
-                        decoded = "data:image/jpeg;base64," + encoded;
+                        decoded = "data:image/jpeg;base64," + ruvia::base64_encode(bytes);
                     }
                 } else {
                     throw std::runtime_error("unsupported edge binary encoding");
@@ -387,7 +380,7 @@ inline std::vector<std::uint8_t> packetBytes(std::string_view mode, std::string_
         if (character == ' ' || character == '\t' || character == '\r' || character == '\n') {
             continue;
         }
-        const int digit = service::common::hexDigit(character);
+        const int digit = ruvia::decode_hex_nibble(character);
         if (digit < 0) {
             throw std::runtime_error("invalid edge config hex: " + std::string(name));
         }

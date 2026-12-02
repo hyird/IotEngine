@@ -89,7 +89,7 @@ ruvia::test_request probe(std::string_view path, std::optional<std::string_view>
     return request;
 }
 
-void requireResponse(ruvia::test_app& app, ruvia::test_request request, std::uint16_t status, std::string_view body, const char* message) {
+void requireResponse(ruvia::test_app& app, const ruvia::test_request& request, std::uint16_t status, std::string_view body, const char* message) {
     const auto response = app.dispatch(request);
     if (response.status().value() != status || response.body() != body) {
         std::cerr << "status=" << response.status().value() << " body=" << response.body() << '\n';

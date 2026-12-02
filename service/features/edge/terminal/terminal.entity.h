@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/uuid.h"
+#include <model_value.h>
 
 namespace service::edge::terminal_state {
 
@@ -55,7 +55,7 @@ struct TerminalBrowserRecord final {
         TerminalBrowserRecord record;
         for (auto* field : { &record.userId, &record.connectionId, &record.nodeId }) {
             const auto separator = value.find('\n');
-            if (separator == value.npos || !service::common::isUuid(value.substr(0, separator))) {
+            if (separator == value.npos || !ruvia::uuid::try_parse(value.substr(0, separator))) {
                 return std::nullopt;
             }
             *field = value.substr(0, separator);

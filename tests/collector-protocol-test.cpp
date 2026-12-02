@@ -893,7 +893,7 @@ void testSl651ObservationReplay() {
         const auto connection = "replay-" + std::to_string(index);
         (void)engine.connected({ .connectionId = connection, .linkId = "replay-link", .sessionEpoch = 1 });
         collector::IngressPacket packet{ .messageId = connection, .linkId = "replay-link", .connectionId = connection, .occurredAtMs = 1789582200000 + 19000 };
-        packet.payload = collector::sl651::detail::hexBytes(frames[index]);
+        packet.payload = service::message::fromHex(frames[index]);
         const auto actions = engine.consume(packet);
         const auto& publication = first(actions, collector::ProtocolActionKind::PublishParsed);
         require(publication.parsed.observedAtMs == 1789582200000, "SL651 replay used sending time instead of observation time");
@@ -913,7 +913,7 @@ void testSl651ObservationReplay() {
         packet.payload = next;
         require(first(engine.consume(packet), collector::ProtocolActionKind::PublishParsed).parsed.acquisitionId != identity, "SL651 distinct observation was deduplicated");
     }
-    auto invalid = collector::sl651::detail::hexBytes(frames[0]);
+    auto invalid = service::message::fromHex(frames[0]);
     auto body = std::vector<std::uint8_t>(invalid.begin() + 14, invalid.end() - 3);
     body[19] = 0x13;
     require(!collector::sl651::detail::observationTimeMilliseconds(body, 0x32, "+08:00"), "invalid SL651 observation month accepted");
@@ -1053,9 +1053,9 @@ void testSl651ElementOrder() {
     } while (std::next_permutation(device.elements.begin(), device.elements.end(), [](const auto& left, const auto& right) {
         return left.id < right.id;
     }));
-    require(collector::sl651::detail::hexBytes("39 23").empty(), "SL651 noncanonical HEX guide was accepted");
-    require(collector::sl651::detail::hexBytes("39 X3").empty(), "SL651 invalid HEX guide was accepted");
-    require(collector::sl651::detail::hexBytes("39 2").empty(), "SL651 odd-length HEX guide was accepted");
+    require(service::message::fromHex("39 23").empty(), "SL651 noncanonical HEX guide was accepted");
+    require(service::message::fromHex("39 X3").empty(), "SL651 invalid HEX guide was accepted");
+    require(service::message::fromHex("39 2").empty(), "SL651 odd-length HEX guide was accepted");
     collector::ProtocolEngine heartbeatEngine(sessionFactories());
     heartbeatEngine.reload(snapshot);
     (void)heartbeatEngine.connected({ .connectionId = "heartbeat-connection", .linkId = "sl-link", .sessionEpoch = 1 });
@@ -3441,7 +3441,7 @@ void testEdgeRawAcquisitionContract() {
     device.elements.push_back({ .id = "point", .name = "Water", .functionCode = "32", .guideHex = "3923", .encoding = "BCD", .length = 4, .digits = 3 });
     record.set_protocol(pb::PROTOCOL_SL651);
     record.set_function_code("32");
-    response = collector::sl651::detail::hexBytes("7E7E010001000102FFFA320031020076260917021000F1F1000100010249F0F02609170210392300001521371B000654272B0000001458FFB02800000000190330CE");
+    response = service::message::fromHex("7E7E010001000102FFFA320031020076260917021000F1F1000100010249F0F02609170210392300001521371B000654272B0000001458FFB02800000000190330CE");
     append({}, response);
     check("\"00001.521\"");
     (*record.mutable_raw_payloads(0)).back() ^= 1;
@@ -3748,8 +3748,8 @@ void testCollectorUuidOwnership() {
     for (std::size_t index = 0; index < 2048; ++index) {
         const auto first = service::utils::nextUuid(firstWorker);
         const auto second = service::utils::nextUuid(secondWorker);
-        require(service::common::isUuid(first) && first[14] == '7', "Collector identity must remain UUIDv7");
-        require(service::common::isUuid(second) && second[14] == '7', "second Collector identity must remain UUIDv7");
+        require(ruvia::uuid::try_parse(first) && first[14] == '7', "Collector identity must remain UUIDv7");
+        require(ruvia::uuid::try_parse(second) && second[14] == '7', "second Collector identity must remain UUIDv7");
         require(previousFirst < first && previousSecond < second, "each Collector UUID sequence must be monotonic");
         require(identities.insert(first).second && identities.insert(second).second, "independent Collector UUID sequences must not collide");
         previousFirst = first;

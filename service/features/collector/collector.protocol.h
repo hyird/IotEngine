@@ -34,9 +34,9 @@ namespace service::collector {
 
 // 连接身份由运行层提供，协议只使用连接内序号确定轮次身份，不生成随机运行身份。
 inline std::string acquisitionIdentity(std::string_view connection, std::uint64_t sequence) {
-    auto hash = service::utils::sha256(std::string(connection) + ":acquisition:" + std::to_string(sequence));
+    auto hash = service::utils::sha256Hex(std::string(connection) + ":acquisition:" + std::to_string(sequence));
     hash[12] = '8';
-    hash[16] = "89ab"[service::common::hexDigit(hash[16]) & 3];
+    hash[16] = "89ab"[ruvia::decode_hex_nibble(hash[16]) & 3];
     return hash.substr(0, 8) + '-' + hash.substr(8, 4) + '-' + hash.substr(12, 4) + '-' +
         hash.substr(16, 4) + '-' + hash.substr(20, 12);
 }
@@ -550,7 +550,7 @@ inline ResolvedCommand resolve(const DeviceDefinition& device, std::span<const C
         }
     }
     if (device.protocol == "MQTT") {
-        const auto parsedConfig = ruvia::parse_json<mqtt::Config>(device.calculationConfig);
+        const auto parsedConfig = ruvia::parse_json_borrowed<mqtt::Config>(device.calculationConfig);
         if (!parsedConfig.has_value()) {
             throw std::invalid_argument("invalid MQTT configuration");
         }

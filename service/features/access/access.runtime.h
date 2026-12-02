@@ -338,7 +338,7 @@ class DeliveryRuntime final {
     ruvia::task<void> deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, DeliveryClient& http, ruvia::stop_token stop) {
         const auto eventType = message.get("event_type");
         const auto deviceId = message.get("device_id");
-        if (!service::message::supportedEvent(eventType) || !service::common::isUuid(deviceId)) {
+        if (!service::message::supportedEvent(eventType) || !ruvia::uuid::try_parse(deviceId)) {
             co_return;
         }
         const auto device = catalog.find(deviceId);
@@ -400,7 +400,7 @@ class DeliveryRuntime final {
             try {
                 auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
                 auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(std::move(completion));
-                http.publishMqtt(service::utils::mqtt::parseBroker(target.url), "iot-" + service::utils::sha256(target.id + delivery.id).substr(0, 19), target.mqtt->username, target.mqtt->password, service::message::openMqttTopic(delivery.deviceId), delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
+                http.publishMqtt(service::utils::mqtt::parseBroker(target.url), "iot-" + service::utils::sha256Hex(target.id + delivery.id).substr(0, 19), target.mqtt->username, target.mqtt->password, service::message::openMqttTopic(delivery.deviceId), delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
                     (void)shared->complete(std::move(result));
                 });
                 auto outcome = co_await receiver.wait({ .stop_token_ = stop });
@@ -428,7 +428,7 @@ class DeliveryRuntime final {
         headers.emplace_back("X-IOT-Timestamp", requestTimestamp);
         headers.emplace_back("X-IOT-Delivery", delivery.id);
         if (!target.secret.empty()) {
-            headers.emplace_back("X-IOT-Signature", "sha256=" + service::utils::hmacSha256(target.secret, delivery.body));
+            headers.emplace_back("X-IOT-Signature", "sha256=" + service::utils::hmacSha256Hex(target.secret, delivery.body));
         }
 
         DeliveryResponse response;

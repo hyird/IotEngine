@@ -9,7 +9,6 @@
 
 #include "service/common/http.h"
 #include "service/common/timestamp.h"
-#include "service/common/uuid.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
@@ -139,7 +138,7 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     const auto group = control_protocol::stream::kProjectionGroup;
     const auto projectionId = message.get("projection_id");
     const auto ownerToken = message.get("owner_token");
-    if (!service::common::isUuid(projectionId) || !control_protocol::stream::completeOwnerToken(ownerToken)) {
+    if (!ruvia::uuid::try_parse(projectionId) || !control_protocol::stream::completeOwnerToken(ownerToken)) {
         LOG_WARN << "[GB28181] invalid projection identity: " << message.id;
         co_await service::utils::redis::acknowledgeAndDelete(redis, identity_.channels, stream, group, message.id);
         co_return;
@@ -1066,7 +1065,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
 ) {
     requireCurrentLoop();
     const auto requestId = std::string(message.get("request_id"));
-    if (!service::common::isUuid(requestId)) {
+    if (!ruvia::uuid::try_parse(requestId)) {
         const std::string id = message.id;
         co_await service::utils::redis::acknowledgeAndDelete(redis_, identity_.channels, control_protocol::stream::control(index_, identity_.instanceId), control_protocol::stream::kControlGroup, id);
         co_return;
@@ -1210,7 +1209,7 @@ CollectorRuntime::execute(std::string operation, std::string payload, ruvia::sto
         throw std::runtime_error("GB28181 SIP actor is unavailable");
     }
 
-    auto request = ruvia::parse_json<service::message::gb28181::ControlRequest>(
+    auto request = ruvia::parse_json_borrowed<service::message::gb28181::ControlRequest>(
         payload.empty() ? std::string_view{ "{}" } : payload
     );
     if (!request.has_value()) {
@@ -1266,9 +1265,7 @@ CollectorRuntime::execute(std::string operation, std::string payload, ruvia::sto
         const auto channel = control_protocol::requiredText(input.get<"channelId">(), "通道编号不能为空");
         const auto action = control_protocol::requiredText(input.get<"action">(), "云台动作不能为空");
         control_protocol::requireAction(action);
-        const auto speedValue = input.get<"speed">();
-        const auto speed = speedValue ? control_protocol::requiredInteger(speedValue, "speed 无效")
-                                      : 80;
+        const auto speed = input.get<"speed">().value_or(80);
         if (speed < 0 || speed > 255) {
             throw std::invalid_argument("speed must be between 0 and 255");
         }

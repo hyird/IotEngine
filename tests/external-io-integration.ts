@@ -120,6 +120,18 @@ try {
     await until(async()=> (received.get(32)??[]).some(payload=>decode(payload).get(1)===desiredRevision),'configuration commit not delivered');
     const commit=decode((received.get(32)??[]).find(payload=>decode(payload).get(1)===desiredRevision)!);
     const previousDigest=commit.get(2) as Buffer;
+    const [persisted]=await db`SELECT payload FROM edge_acquisition_snapshot WHERE node_id=${node} AND revision=${desired.revision}`;
+    const calculation=persisted.payload.calculations.find((entry: {deviceId:string})=>entry.deviceId===device);
+    assert.equal(typeof calculation.config,'string');
+    assert.equal(calculation.sources.length,2);
+    for(const source of calculation.sources) assert.equal(typeof source,'string');
+    const storedFrames=persisted.payload.wires.map((encoded:string)=>{
+        const wire=Buffer.from(encoded,'base64');
+        assert.equal(wire.toString('base64'),encoded);
+        return decode(wire);
+    });
+    assert(storedFrames[0].has(30));
+    assert.deepEqual(decode(storedFrames.at(-1).get(32)).get(2),previousDigest);
     socket.send(envelope(33,Buffer.concat([field(1,commit.get(1) as bigint),field(2,commit.get(2) as Buffer)])));
     await until(async()=> (await db`SELECT 1 FROM edge_node WHERE id=${node} AND status->'config'->>'state'='applied' AND status->'config'->>'activeVersion'=status->'config'->>'desiredVersion'`).length>0,'configuration was not applied');
     const sendRecord=(record:Buffer)=>socket!.send(envelope(40,field(1,record)));

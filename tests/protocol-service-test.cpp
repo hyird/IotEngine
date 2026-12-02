@@ -36,10 +36,6 @@ std::optional<std::string> outcome(const std::function<void()>& action) {
     return std::nullopt;
 }
 
-ruvia::json_value json(const std::string& text) {
-    return ruvia::json_value::parse(text).take_value().take_owned();
-}
-
 struct ConfigCase {
     std::string protocol;
     std::string config;
@@ -48,8 +44,8 @@ struct ConfigCase {
 };
 
 void check(const ConfigCase& item) {
-    const auto text = std::string(item.config);
-    const auto config = json(text);
+    const auto& text = item.config;
+    const auto config = ruvia::json_value::parse(text).take_value();
     const auto actual = outcome([&] {
         ProtocolService::validateConfig(item.protocol, config, item.complete);
     });
@@ -481,7 +477,7 @@ std::string derivedPoint(std::string_view id = kDerived, std::string_view inputI
 }
 
 void checkDerived(const std::string& config, const std::optional<std::string>& expected) {
-    const auto value = json(config);
+    const auto value = ruvia::json_value::parse(config).take_value();
     const auto actual = outcome([&] {
         (void)ProtocolService::validateDerivedPoints(value);
     });
@@ -506,21 +502,21 @@ void testDerivedPoints() {
     {
         // 独立解析拥有输入，后续校验不依赖原文分配器。
         const auto acceptedText = derivedConfig(point);
-        const auto accepted = json(acceptedText);
+        const auto accepted = ruvia::json_value::parse(acceptedText).take_value();
         require(ProtocolService::validateDerivedPoints(accepted), "configured derived points must be reported");
         const std::string emptyText = R"({"registers":[]})";
-        const auto empty = json(emptyText);
+        const auto empty = ruvia::json_value::parse(emptyText).take_value();
         require(!ProtocolService::validateDerivedPoints(empty), "configuration without derived points must not require edge support");
     }
     {
         const std::string deviceText = R"({"derivedPoints":[)" + derivedPoint(kDerived, kPoint) + "]}";
         const std::string protocolText = R"({"registers":[{"id":")" + std::string(kPhysical) + R"("}]})";
         const std::string ioText = R"({"points":[{"id":")" + std::string(kPoint) + R"("}]})";
-        const auto device = json(deviceText);
-        const std::array sources{ json(protocolText), json(ioText) };
+        const auto device = ruvia::json_value::parse(deviceText).take_value();
+        const std::array sources{ ruvia::json_value::parse(protocolText).take_value(), ruvia::json_value::parse(ioText).take_value() };
         require(ProtocolService::validateDerivedPoints(device, sources), "device-level derived point must resolve an IO point from another source");
         const std::string conflictingText = R"({"points":[{"id":")" + std::string(kPhysical) + R"("}]})";
-        const std::array conflictingSources{ json(protocolText), json(conflictingText) };
+        const std::array conflictingSources{ ruvia::json_value::parse(protocolText).take_value(), ruvia::json_value::parse(conflictingText).take_value() };
         const auto conflict = outcome([&] {
             (void)ProtocolService::validateDerivedPoints(device, conflictingSources);
         });

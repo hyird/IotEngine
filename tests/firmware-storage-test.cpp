@@ -50,8 +50,7 @@ Result runTask(ruvia::task<Result> task) {
 }
 
 std::string compileSql(const ruvia::db_query& query) {
-    const auto statement = query.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal);
-    return std::string(statement.sql());
+    return query.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal).take_sql();
 }
 
 std::string lowered(std::string text) {

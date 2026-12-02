@@ -16,7 +16,6 @@
 #include <variant>
 #include <vector>
 
-#include "service/common/uuid.h"
 #include "service/utils/expression.h"
 
 namespace service::common {
@@ -192,9 +191,9 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
         if (point.kind != "expression") {
             point.sourceAlias = text(item.get<"sourceAlias">());
         }
-        point.windowSeconds = item.get<"windowSeconds">().value_or(std::int64_t{ 0 });
-        point.maxAgeSeconds = item.get<"maxAgeSeconds">().value_or(std::int64_t{ 300 });
-        point.visible = static_cast<bool>(item.get<"visible">().value_or(bool{ true }));
+        point.windowSeconds = item.get<"windowSeconds">().value_or(0);
+        point.maxAgeSeconds = item.get<"maxAgeSeconds">().value_or(300);
+        point.visible = item.get<"visible">().value_or(true);
         if (const auto& inputs = item.get<"inputs">()) {
             for (const auto& input : *inputs) {
                 point.inputs.emplace_back(text(input.get<"alias">()), text(input.get<"pointId">()));
@@ -217,7 +216,7 @@ inline unsigned derivedFunctionLevel(const ruvia::json_value& capability) {
         return *level > 0 ? static_cast<unsigned>((std::min)(*level, std::int64_t{ 1024 })) : 0U;
     }
     const auto supported = capability.get<bool>("derivedPoints").take_value();
-    return supported && static_cast<bool>(*supported) ? service::utils::Expression::kBasicFunctionLevel : 0U;
+    return supported.value_or(false) ? service::utils::Expression::kBasicFunctionLevel : 0U;
 }
 
 // 派生点公式与单位条件超出 EdgeNode 公式函数级别时的原因（指出派生点、所需函数与级别）；
@@ -260,15 +259,8 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
     std::set<std::string, std::less<>> physical;
     // UUID 的文本大小写在数据库中表示同一个点；跨来源时必须按同一身份检查冲突。
     const auto canonicalId = [](std::string_view id) {
-        std::string result(id);
-        if (isUuid(id)) {
-            for (auto& character : result) {
-                if (character >= 'A' && character <= 'F') {
-                    character = static_cast<char>(character - 'A' + 'a');
-                }
-            }
-        }
-        return result;
+        const auto parsed = ruvia::uuid::try_parse(id);
+        return parsed ? parsed->to_string() : std::string(id);
     };
     std::set<std::string, std::less<>> canonicalPhysical;
     const auto collectSource = [&](const ruvia::json_value& source) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <binary_text_encoding.h>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -18,67 +19,13 @@ inline constexpr std::size_t kKeyTextSize = 44;
 
 using Key = std::array<std::uint8_t, kKeySize>;
 
-inline constexpr std::string_view kBase64Alphabet{
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-};
-
-inline constexpr int base64Value(char value) noexcept {
-    if (value >= 'A' && value <= 'Z') {
-        return value - 'A';
-    }
-    if (value >= 'a' && value <= 'z') {
-        return value - 'a' + 26;
-    }
-    if (value >= '0' && value <= '9') {
-        return value - '0' + 52;
-    }
-    if (value == '+') {
-        return 62;
-    }
-    if (value == '/') {
-        return 63;
-    }
-    return -1;
-}
-
 inline std::optional<Key> decodeKey(std::string_view text) noexcept {
     if (text.size() != kKeyTextSize || text.back() != '=') {
         return std::nullopt;
     }
     Key result{};
-    std::size_t output = 0;
-    std::uint32_t accumulator = 0;
-    unsigned bits = 0;
-    for (std::size_t index = 0; index + 1 < kKeyTextSize; ++index) {
-        const auto value = base64Value(text[index]);
-        if (value < 0) {
-            return std::nullopt;
-        }
-        accumulator = (accumulator << 6U) | static_cast<std::uint32_t>(value);
-        bits += 6U;
-        if (bits >= 8U) {
-            bits -= 8U;
-            result[output++] = static_cast<std::uint8_t>((accumulator >> bits) & 0xffU);
-        }
-    }
-    // 43 symbols carry 258 bits: 256 key bits and two padding bits that must be zero.
-    if (output != kKeySize || bits != 2U || (accumulator & 0x3U) != 0) {
+    if (ruvia::base64_decode(text, std::as_writable_bytes(std::span(result))) != kKeySize) {
         return std::nullopt;
-    }
-    return result;
-}
-
-inline std::string encodeKey(const Key& key) {
-    std::string result;
-    result.reserve(kKeyTextSize);
-    for (std::size_t index = 0; index < kKeySize; index += 3U) {
-        const std::uint32_t first = key[index];
-        const std::uint32_t second = index + 1U < kKeySize ? key[index + 1U] : 0U;
-        const std::uint32_t third = index + 2U < kKeySize ? key[index + 2U] : 0U;
-        result.push_back(kBase64Alphabet[first >> 2U]);
-        result.push_back(kBase64Alphabet[((first & 0x03U) << 4U) | (second >> 4U)]);
-        result.push_back(index + 1U < kKeySize ? kBase64Alphabet[((second & 0x0fU) << 2U) | (third >> 6U)] : '=');
-        result.push_back(index + 2U < kKeySize ? kBase64Alphabet[third & 0x3fU] : '=');
     }
     return result;
 }

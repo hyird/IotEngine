@@ -18,7 +18,6 @@
 #include "service/common/http.h"
 #include "service/common/message.h"
 #include "service/common/timestamp.h"
-#include "service/common/uuid.h"
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"
 #include "service/features/gb28181/sip/sip.types.h"
@@ -163,7 +162,7 @@ inline std::optional<std::string_view> ownerInstance(std::string_view token) {
 
 inline bool completeOwnerToken(std::string_view token) {
     const auto instance = ownerInstance(token);
-    if (!instance || !service::common::isUuid(*instance)) {
+    if (!instance || !ruvia::uuid::try_parse(*instance)) {
         return false;
     }
     constexpr std::string_view marker{ ":collector:" };
@@ -455,20 +454,11 @@ inline std::string requiredText(const std::optional<ruvia::string>& value, std::
     return std::string(value->view());
 }
 
-inline std::int64_t requiredInteger(const std::optional<std::int64_t>& value, std::string_view message) {
-    if (!value) {
-        service::common::fail(10001, std::string(message), 400);
-    }
-    return static_cast<std::int64_t>(*value);
-}
-
 inline double requiredFinite(const std::optional<double>& value, std::string_view name, double minimum, double maximum) {
-    if (!value || !std::isfinite(static_cast<double>(*value)) ||
-        static_cast<double>(*value) < minimum ||
-        static_cast<double>(*value) > maximum) {
+    if (!value || !std::isfinite(*value) || *value < minimum || *value > maximum) {
         service::common::fail(10001, std::string(name) + " 超出允许范围", 400);
     }
-    return static_cast<double>(*value);
+    return *value;
 }
 
 inline void requireAction(std::string_view action) {

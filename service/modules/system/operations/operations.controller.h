@@ -21,16 +21,12 @@ class OperationsController final {
 
   private:
     ruvia::task<ruvia::http_response> live(ruvia::context& context) {
-        auto response = context.body(ruvia::static_text("{\"status\":\"alive\"}"));
-        response.header("Content-Type", "application/json; charset=UTF-8");
-        co_return response;
+        co_return context.json_raw(ruvia::static_text("{\"status\":\"alive\"}"));
     }
 
     ruvia::task<ruvia::http_response> ready(ruvia::context& context) {
         auto result = co_await OperationsService::readiness(context);
-        auto response = context.body(std::move(result.json), { .status_ = result.ready ? ruvia::http_status::ok : ruvia::http_status::service_unavailable });
-        response.header("Content-Type", "application/json; charset=UTF-8");
-        co_return response;
+        co_return context.json_raw(std::move(result.json), { .status_ = result.ready ? ruvia::http_status::ok : ruvia::http_status::service_unavailable });
     }
 
     ruvia::task<ruvia::http_response> metrics(ruvia::context& context) {

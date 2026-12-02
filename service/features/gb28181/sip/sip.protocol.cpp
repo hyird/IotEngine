@@ -6,11 +6,9 @@
 #include <charconv>
 #include <chrono>
 #include <initializer_list>
-#include <iomanip>
-#include <openssl/crypto.h>
+#include <binary_text_encoding.h>
+#include <crypto.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/rand.h>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -31,31 +29,15 @@ std::string md5Hex(const std::string& input) {
     EVP_DigestFinal_ex(context, digest.data(), &digestLength);
     EVP_MD_CTX_free(context);
 
-    std::ostringstream output;
-    output << std::hex << std::setfill('0');
-    for (unsigned int i = 0; i < digestLength; ++i) {
-        output << std::setw(2) << static_cast<int>(digest[i]);
-    }
-    return output.str();
+    return ruvia::encode_lower_hex(std::as_bytes(std::span(digest).first(digestLength)));
 }
 
 std::string hmacSha256Hex(std::string_view secret, std::string_view payload) {
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digestLength{};
-    if (HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()), reinterpret_cast<const unsigned char*>(payload.data()), payload.size(), digest.data(), &digestLength) == nullptr) {
+    ruvia::sha256_digest digest;
+    if (!ruvia::compute_hmac(ruvia::hmac_digest::sha256, secret, payload, digest)) {
         return {};
     }
-    std::ostringstream output;
-    output << std::hex << std::setfill('0');
-    for (unsigned int index = 0; index < digestLength; ++index) {
-        output << std::setw(2) << static_cast<unsigned int>(digest[index]);
-    }
-    return output.str();
-}
-
-bool constantEqual(std::string_view left, std::string_view right) {
-    return left.size() == right.size() &&
-        CRYPTO_memcmp(left.data(), right.data(), left.size()) == 0;
+    return ruvia::encode_lower_hex(digest);
 }
 
 std::unordered_map<std::string, std::string> parseDigestParams(std::string value) {
@@ -116,7 +98,7 @@ std::optional<std::int64_t> nonceTimestamp(std::string_view nonce, std::string_v
     const auto payload = nonce.substr(0, second);
     const auto signature = nonce.substr(second + 1);
     const auto expected = hmacSha256Hex(secret, payload);
-    if (!constantEqual(signature, expected)) {
+    if (!ruvia::constant_time_bytes_equal(signature, expected)) {
         return std::nullopt;
     }
     std::int64_t timestamp{};
@@ -160,8 +142,8 @@ void appendAll(std::string& output, std::initializer_list<std::string_view> part
 } // namespace
 
 std::string DigestAuth::makeNonce(const std::string& secret) {
-    std::array<unsigned char, 16> bytes{};
-    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+    std::array<std::byte, 16> bytes;
+    if (!ruvia::fill_random_bytes(bytes)) {
         throw std::runtime_error("Unable to create SIP digest nonce");
     }
 
@@ -172,11 +154,8 @@ std::string DigestAuth::makeNonce(const std::string& secret) {
             .count();
     std::ostringstream payload;
     payload << std::hex << timestamp << '.';
-    for (const auto byte : bytes) {
-        payload << std::setw(2) << std::setfill('0')
-                << static_cast<unsigned int>(byte);
-    }
-    const auto value = payload.str();
+    auto value = std::move(payload).str();
+    ruvia::append_lower_hex(value, bytes);
     return value + "." + hmacSha256Hex(secret, value);
 }
 
@@ -236,7 +215,7 @@ DigestAuth::verifyRegister(const SipMessage& message, const std::string& realm, 
         expected = md5Hex(ha1 + ":" + nonce->second + ":" + ha2);
     }
 
-    if (!constantEqual(expected, response->second)) {
+    if (!ruvia::constant_time_bytes_equal(expected, response->second)) {
         return std::nullopt;
     }
     return Proof{

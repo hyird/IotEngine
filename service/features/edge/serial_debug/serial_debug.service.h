@@ -92,11 +92,11 @@ class Service final {
         const auto& input = parsedInput.value();
 
         const auto user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view()), node = std::string(input.get<"nodeId">().view());
-        if (!service::common::isUuid(user) || !service::common::isUuid(connection) || !service::common::isUuid(node)) {
+        if (!ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection) || !ruvia::uuid::try_parse(node)) {
             service::common::fail(17021, "串口会话身份无效", 400);
         }
         const auto id = std::string(input.get<"sessionId">().view());
-        if (!service::common::isUuid(id)) {
+        if (!ruvia::uuid::try_parse(id)) {
             service::common::fail(17021, "串口会话无效", 400);
         }
         const auto closedKey = BrowserBindingRecord::closedKey(id);
@@ -234,11 +234,11 @@ class Service final {
         if (!parsed) {
             co_return false;
         }
-        std::array<std::uint8_t, 16> bytes{};
-        if (!service::common::uuidBytes(id, bytes.data())) {
+        const auto sessionId = ruvia::uuid::try_parse(id);
+        if (!sessionId) {
             co_return false;
         }
-        request.set_session_id(bytes.data(), bytes.size());
+        request.set_session_id(sessionId->bytes().data(), sessionId->bytes().size());
         auto envelope = protocol::outbound(service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, ticket.nodeId);
         envelope.set_session_epoch(parsed->epoch);
         *envelope.mutable_serial_debug_request() = std::move(request);
