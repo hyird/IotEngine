@@ -32,6 +32,7 @@ import {
 import { type ReactNode, useMemo, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { APP_NAME } from '@/config/app';
+import { APP_PALETTE } from '@/config/theme';
 import { usePermissions } from '@/hooks/use_permission';
 import {
     expandedMenuKeys,
@@ -182,49 +183,49 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
     }
 
     return (
-        <Layout className="h-dvh overflow-hidden" style={{ background: '#f5f5f5' }}>
+        <Layout className="h-dvh overflow-hidden" style={{ background: token.colorBgLayout }}>
             <Sider
                 theme="dark"
-                width={236}
-                collapsedWidth={72}
+                width={200}
+                collapsedWidth={64}
                 collapsible
                 collapsed={collapsed}
                 trigger={null}
                 breakpoint="lg"
                 onBreakpoint={(broken) => setCollapsed(broken)}
                 style={{
-                    background: '#001529',
-                    borderInlineEnd: '1px solid rgba(255, 255, 255, 0.1)',
+                    background: APP_PALETTE.sidebarBg,
+                    borderInlineEnd: `1px solid ${APP_PALETTE.sidebarBorder}`,
                 }}
             >
                 <div className="flex h-full flex-col overflow-hidden">
                     <div
                         className={`flex h-[60px] shrink-0 items-center ${
-                            collapsed ? 'justify-center px-2' : 'px-5'
+                            collapsed ? 'justify-center px-2' : 'px-3.5'
                         }`}
-                        style={{ borderBlockEnd: '1px solid rgba(255, 255, 255, 0.1)' }}
+                        style={{ borderBlockEnd: `1px solid ${APP_PALETTE.sidebarBorder}` }}
                     >
                         <div
-                            className="flex size-9 shrink-0 items-center justify-center rounded-md text-lg"
+                            className="flex size-8 shrink-0 items-center justify-center rounded-md text-base"
                             style={{
-                                background: 'rgba(255, 255, 255, 0.12)',
+                                background: APP_PALETTE.sidebarBrandBg,
                                 color: '#fff',
-                                boxShadow: '0 4px 12px rgba(0, 0, 0, 0.18)',
+                                boxShadow: '0 4px 12px rgba(2, 6, 23, 0.28)',
                             }}
                         >
                             <AppstoreOutlined />
                         </div>
                         {!collapsed && (
-                            <div className="ml-3 min-w-0">
+                            <div className="ml-2.5 min-w-0">
                                 <div
-                                    className="truncate text-[15px] font-semibold tracking-wide"
+                                    className="truncate text-[14px] font-semibold tracking-wide"
                                     style={{ color: '#fff' }}
                                 >
                                     {APP_NAME}
                                 </div>
                                 <div
-                                    className="mt-0.5 text-[10px] tracking-[0.16em]"
-                                    style={{ color: 'rgba(255, 255, 255, 0.45)' }}
+                                    className="mt-0.5 text-[10px] tracking-[0.12em]"
+                                    style={{ color: APP_PALETTE.sidebarTextMuted }}
                                 >
                                     INDUSTRIAL IOT
                                 </div>
@@ -233,8 +234,8 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                     </div>
                     {!collapsed && (
                         <div
-                            className="px-5 pb-2 pt-5 text-[11px] font-medium tracking-[0.14em]"
-                            style={{ color: 'rgba(255, 255, 255, 0.45)' }}
+                            className="px-4 pb-1.5 pt-4 text-[11px] font-medium tracking-[0.14em]"
+                            style={{ color: APP_PALETTE.sidebarTextMuted }}
                         >
                             运营控制台
                         </div>
@@ -242,20 +243,21 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                     <Menu
                         theme="dark"
                         mode="inline"
+                        inlineIndent={16}
                         selectedKeys={[location.pathname]}
                         defaultOpenKeys={expandedMenuKeys}
                         items={menuItems}
                         onClick={({ key }) => navigate(key)}
                         className="min-h-0 flex-1 overflow-y-auto border-none py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                        style={{ background: '#001529' }}
+                        style={{ background: APP_PALETTE.sidebarBg }}
                     />
                 </div>
             </Sider>
-            <Layout className="min-w-0" style={{ background: '#f5f5f5' }}>
+            <Layout className="min-w-0" style={{ background: token.colorBgLayout }}>
                 <Header
                     className="z-10 flex h-[60px] shrink-0 items-center justify-between px-3 sm:px-5"
                     style={{
-                        background: '#fff',
+                        background: token.colorBgContainer,
                         borderBlockEnd: `1px solid ${token.colorBorderSecondary}`,
                     }}
                 >
@@ -306,7 +308,7 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
                 <Content
                     className="m-3 min-h-0 overflow-hidden rounded-lg sm:m-4"
                     style={{
-                        background: '#fff',
+                        background: token.colorBgContainer,
                         border: `1px solid ${token.colorBorderSecondary}`,
                         boxShadow: token.boxShadowTertiary,
                     }}

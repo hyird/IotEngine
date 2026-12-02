@@ -21,6 +21,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
+import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermission } from '@/hooks/use_permission';
@@ -250,7 +251,7 @@ function SyncRuleModal({
                         label="目标点位"
                         name="target_point_id"
                         required
-                        extra="仅列出可写的原生点位"
+                        tooltip="仅列出可写的原生点位"
                     >
                         <Select
                             showSearch
@@ -529,11 +530,9 @@ export function SyncPage() {
         <PageContainer
             header={
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
+                    <div className="flex items-center gap-1.5">
                         <h2 className="m-0 text-lg font-semibold text-slate-900">数据同步</h2>
-                        <p className="m-0 mt-1 text-xs text-slate-500">
-                            源点位值变化时按公式写入目标设备点位
-                        </p>
+                        <HelpTip title="源点位值变化时按公式写入目标设备点位" />
                     </div>
                     <Space wrap>
                         <Search

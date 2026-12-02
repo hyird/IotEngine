@@ -230,6 +230,7 @@ function LoginPage() {
                                     autoCapitalize="none"
                                     autoCorrect="off"
                                     spellCheck={false}
+                                    enterKeyHint="next"
                                     name="login-username"
                                 />
                             </Form.Item>
@@ -243,6 +244,7 @@ function LoginPage() {
                                     prefix={<LockOutlined />}
                                     placeholder="请输入密码"
                                     autoComplete="current-password"
+                                    enterKeyHint="done"
                                     name="login-password"
                                 />
                             </Form.Item>

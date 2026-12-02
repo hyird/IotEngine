@@ -15,6 +15,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
@@ -187,11 +188,9 @@ export function SystemDeptPage() {
         <PageContainer
             header={
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
+                    <div className="flex items-center gap-1.5">
                         <h2 className="m-0 text-lg font-semibold text-slate-900">部门管理</h2>
-                        <p className="m-0 mt-1 text-xs text-slate-500">
-                            左侧选择部门，右侧查看直属下级部门
-                        </p>
+                        <HelpTip title="左侧选择部门，右侧查看直属下级部门" />
                     </div>
                     <Space wrap>
                         <Search
@@ -221,10 +220,10 @@ export function SystemDeptPage() {
             }
         >
             <div className="flex h-full min-h-0 flex-col gap-4 lg:flex-row">
-                <aside className="flex max-h-56 shrink-0 flex-col overflow-hidden rounded-lg border border-slate-200 bg-slate-50/70 lg:max-h-none lg:w-60">
-                    <div className="border-b border-slate-200 bg-white px-4 py-3">
+                <aside className="flex max-h-56 shrink-0 flex-col overflow-hidden rounded-lg border border-slate-200 bg-slate-50/70 lg:max-h-none lg:w-52">
+                    <div className="flex items-center gap-1.5 border-b border-slate-200 bg-white px-3.5 py-2.5">
                         <div className="font-medium text-slate-800">部门结构</div>
-                        <div className="mt-0.5 text-xs text-slate-500">选择节点筛选直属部门</div>
+                        <HelpTip title="选择节点筛选直属部门" />
                     </div>
                     <div className="min-h-0 flex-1 overflow-auto p-2">
                         <Tree

@@ -3,3 +3,12 @@
 
 @import "tailwindcss/theme" layer(theme);
 @import "tailwindcss/utilities" layer(utilities);
+
+@layer theme {
+    :root {
+        --app-scrollbar-thumb: #64748b;
+        --app-scrollbar-track: #f1f5f9;
+        scrollbar-color: var(--app-scrollbar-thumb) var(--app-scrollbar-track);
+        scrollbar-width: thin;
+    }
+}

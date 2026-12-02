@@ -47,8 +47,10 @@ export function DeviceTypeTree<T extends DeviceTypeTreeItem>({
                         >
                             <span className="min-w-0 truncate">{item.name}</span>
                             <Space size={4} className="shrink-0">
-                                <Tag color="blue">{summary(item)}</Tag>
-                                <Tag color={item.enabled ? 'green' : 'red'}>
+                                <Tag color="blue" className="!me-0">
+                                    {summary(item)}
+                                </Tag>
+                                <Tag color={item.enabled ? 'green' : 'red'} className="!me-0">
                                     {item.enabled ? '启用' : '禁用'}
                                 </Tag>
                             </Space>

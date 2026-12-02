@@ -471,7 +471,8 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> captureLogs(ruvia::context& c, const EdgeIdParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const LogsQuery query;
+        LogsQuery query;
+        query.set<"limit">(kDefaultLogsLimit);
         (void)co_await EdgeService::instance().logs(request, body.get<"id">().view(), query);
         co_return c.json(service::common::operation("ok"));
     }

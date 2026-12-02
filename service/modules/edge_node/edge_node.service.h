@@ -1828,6 +1828,10 @@ class EdgeService {
         co_return co_await service::utils::callRpc(c, "edge-terminal", operation, service::message::rpc::encode(request));
     }
 
+    static std::int64_t resolveLogsLimit(const LogsQuery& query) noexcept {
+        return query.optional<"limit">().value_or(kDefaultLogsLimit);
+    }
+
     template <typename Context>
     ruvia::task<LogsDto> logSnapshot(Context& c, std::string_view nodeId, const LogsQuery& query) {
         co_await requireNodeCapability(c, nodeId, "logs", "节点日志");
@@ -1840,7 +1844,7 @@ class EdgeService {
             if (!result.ParseFromArray(snapshot.protobufBytes.data(), static_cast<int>(snapshot.protobufBytes.size()))) {
                 service::common::fail(17020, "节点日志快照解析失败", 502);
             }
-            const auto limit = std::clamp<std::int64_t>(query.get<"limit">(), 1, 48);
+            const auto limit = std::clamp<std::int64_t>(resolveLogsLimit(query), 1, kDefaultLogsLimit);
             std::int64_t count = 0;
             for (const auto& line : result.lines()) {
                 if (query.get<"level">() && query.get<"level">()->view() != line.level()) {
@@ -1874,8 +1878,8 @@ class EdgeService {
             service::common::fail(17020, "日志请求 ID 无效", 500);
         }
         request.set_request_id(binary(bytes, sizeof(bytes)));
-        const auto limit = query.get<"limit">();
-        if (limit < 1 || limit > 48) {
+        const auto limit = resolveLogsLimit(query);
+        if (limit < 1 || limit > kDefaultLogsLimit) {
             service::common::fail(17020, "日志条数必须在 1 - 48 之间", 400);
         }
         request.set_limit(static_cast<std::uint32_t>(limit));

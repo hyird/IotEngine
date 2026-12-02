@@ -16,6 +16,7 @@ import type { Ref } from 'react';
 import { useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
+import { HelpTip } from '@/components/help_tip';
 import { PointAccessFields } from '@/components/point_access_fields';
 import { SortableGroupList } from '@/components/sortable_group_list';
 import {
@@ -354,7 +355,7 @@ export function DerivedPointsEditor({
                     <Form.Item
                         name="group"
                         label="分组"
-                        extra="选择已有组或输入新组；留空为未分组，也可拖动到其他组"
+                        tooltip="选择已有组或输入新组；留空为未分组，也可拖动到其他组"
                     >
                         <AutoComplete
                             allowClear
@@ -386,7 +387,7 @@ export function DerivedPointsEditor({
                         name="dataType"
                         label="数据类型"
                         rules={[{ required: true }]}
-                        extra="整数采用固定 bit 位宽，浮点采用 IEEE 754 binary32 / binary64。转换后的值用于上报和后续计算；越界时无效。"
+                        tooltip="整数采用固定 bit 位宽，浮点采用 IEEE 754 binary32 / binary64。转换后的值用于上报和后续计算；越界时无效。"
                     >
                         <Select
                             options={DERIVED_DATA_TYPES.map((value) => ({
@@ -405,7 +406,7 @@ export function DerivedPointsEditor({
                         <Form.Item
                             name="rounding"
                             label="小数处理"
-                            extra="先处理小数再检查范围；四舍五入的半值远离零（-1.5 → -2），截断向零（-1.9 → -1）。公式仍采用 double 精度。"
+                            tooltip="先处理小数再检查范围；四舍五入的半值远离零（-1.5 → -2），截断向零（-1.9 → -1）。公式仍采用 double 精度。"
                         >
                             <Radio.Group
                                 options={[
@@ -485,7 +486,7 @@ export function DerivedPointsEditor({
                         label="计算公式"
                         dependencies={['inputs']}
                         validateTrigger="onBlur"
-                        extra="输入时可补全变量与函数（数学、三角、工程、位运算、BCD 等），“展开编辑器”可查看函数库、插入函数并试算；标注“需新版边缘固件”的扩展函数在边缘链路上需节点固件支持。例如 if(x > 10, x * 2, 0)。"
+                        tooltip="输入时可补全变量与函数（数学、三角、工程、位运算、BCD 等），“展开编辑器”可查看函数库、插入函数并试算；标注“需新版边缘固件”的扩展函数在边缘链路上需节点固件支持。例如 if(x > 10, x * 2, 0)。"
                         rules={expressionRules}
                     >
                         <FormulaEditor
@@ -502,7 +503,7 @@ export function DerivedPointsEditor({
                         name="windowSeconds"
                         label="滑动窗口（秒）"
                         rules={[{ required: true }]}
-                        extra="平均值采用窗口内有效采样的算术平均。"
+                        tooltip="平均值采用窗口内有效采样的算术平均。"
                     >
                         <InputNumber min={1} max={86400} className="w-full" />
                     </Form.Item>
@@ -511,16 +512,18 @@ export function DerivedPointsEditor({
                     name="maxAgeSeconds"
                     label="输入有效期（秒）"
                     rules={[{ required: true }]}
-                    extra="输入缺失或超时，结果显示无效，不按 0 计算。"
+                    tooltip="输入缺失或超时，结果显示无效，不按 0 计算。"
                 >
                     <InputNumber min={1} max={86400} className="w-full" />
                 </Form.Item>
                 {unitMode === 'conditional' && (
                     <>
-                        <Divider titlePlacement="start">单位条件</Divider>
-                        <p>
-                            按顺序使用第一条成立的条件；单位切换不自动换算数值，需要在数值公式中处理。
-                        </p>
+                        <Divider titlePlacement="start">
+                            <span className="inline-flex items-center gap-1.5">
+                                单位条件
+                                <HelpTip title="按顺序使用第一条成立的条件；单位切换不自动换算数值，需要在数值公式中处理。" />
+                            </span>
+                        </Divider>
                         <Form.List name="unitRules">
                             {(fields, { add, remove, move }) => (
                                 <>
@@ -607,11 +610,16 @@ export function DerivedPointsEditor({
                     </>
                 )}
                 {(kind === 'expression' || unitMode === 'conditional') && (
-                    <Card size="small" title="手动校验" className="my-4">
-                        <p className="mb-3 text-xs text-slate-500">
-                            填写各变量的测试值，使用与后台计算相同的规则校验；不会保存配置或写入设备。布尔输入用
-                            0 / 1 表示。
-                        </p>
+                    <Card
+                        size="small"
+                        title={
+                            <span className="inline-flex items-center gap-1.5">
+                                手动校验
+                                <HelpTip title="填写各变量的测试值，使用与后台计算相同的规则校验；不会保存配置或写入设备。布尔输入用 0 / 1 表示。" />
+                            </span>
+                        }
+                        className="my-4"
+                    >
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                             {Array.from(new Set((inputs ?? []).map((input) => input.alias))).map(
                                 (alias) => (

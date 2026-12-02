@@ -3,9 +3,11 @@ import { QueryClient } from '@tanstack/react-query';
 import { Form } from 'antd';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { resolveFormModalStyles } from '../web/components/form_modal';
+import { HelpTip } from '../web/components/help_tip';
 import { LiveQueryError } from '../web/components/live_query_error';
 import { PageContainer } from '../web/components/page_container';
 import { PointAccessFields } from '../web/components/point_access_fields';
+import { APP_PALETTE, appTheme } from '../web/config/theme';
 
 test('PointAccessFields places visible switch in the first column when writable is hidden', () => {
     const readOnlyMarkup = renderToStaticMarkup(
@@ -100,4 +102,17 @@ test('QueryClient invalidateQueries settlement waits for active refetch before r
     expect(queryClient.getQueryData(['demo-list'])).toBe('new');
     unsubscribe();
     queryClient.clear();
+});
+
+test('appTheme exposes unified Slate neutrals and single precision cobalt accent', () => {
+    expect(appTheme.token?.colorPrimary).toBe(APP_PALETTE.primary);
+    expect(appTheme.token?.colorBgLayout).toBe(APP_PALETTE.canvas);
+    expect(appTheme.token?.colorText).toBe(APP_PALETTE.textPrimary);
+    expect(appTheme.token?.colorText).not.toBe('#000000');
+});
+
+test('HelpTip renders an accessible question-circle button with tooltip label', () => {
+    const markup = renderToStaticMarkup(<HelpTip title="选择节点筛选直属部门" />);
+    expect(markup).toContain('aria-label="选择节点筛选直属部门"');
+    expect(markup).toContain('anticon-question-circle');
 });

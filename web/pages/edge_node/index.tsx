@@ -75,6 +75,7 @@ import {
     useState,
 } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
 import { SortableGroupHandle, SortableGroupList } from '@/components/sortable_group_list';
 import type { GroupFormValues } from '@/components/group_form_modal';
 import { GroupTreePanel } from '@/components/group_tree_panel';
@@ -291,13 +292,9 @@ export function EdgeVpnPanel({ node, scope }: { node: Edge.Node; scope: Edge.Eve
                 loading={dataQuery.isFetching}
             />
             <Flex justify="space-between" align="center" gap={12} wrap>
-                <div>
+                <div className="flex items-center gap-1.5">
                     <div className="font-medium text-slate-800">节点 VPN 能力 · iot-server</div>
-                    <div className="mt-1 text-xs text-slate-500">
-                        使用 iot-server 的 WireGuard Server。真实 LAN、桥接接口和掩码由节点上报；
-                        开启能力后预先分配节点地址和虚拟网段；客户端开启 VPN
-                        并选中该节点时才启动隧道， 最后一个客户端停止使用后关闭隧道并保留分配结果。
-                    </div>
+                    <HelpTip title="使用 iot-server 的 WireGuard Server。真实 LAN、桥接接口和掩码由节点上报；开启能力后预先分配节点地址和虚拟网段；客户端开启 VPN 并选中该节点时才启动隧道，最后一个客户端停止使用后关闭隧道并保留分配结果。" />
                 </div>
                 <Space wrap>
                     <Button
@@ -432,14 +429,10 @@ export function EdgeVpnPanel({ node, scope }: { node: Edge.Node; scope: Edge.Eve
                         </Descriptions.Item>
                         <Descriptions.Item label="模式">NAT（自动）</Descriptions.Item>
                     </Descriptions>
-                    <p className="mb-4 text-xs text-slate-500">
-                        真实 LAN、桥接接口、掩码和 NAT 模式由 EdgeNode
-                        自动确定；只允许修改虚拟网段网络号， 且必须与真实 LAN
-                        使用相同掩码并保持全局唯一。
-                    </p>
                     <Form.Item
                         name="virtualCidr"
                         label="虚拟 LAN 网段"
+                        tooltip="真实 LAN、桥接接口、掩码和 NAT 模式由 EdgeNode 自动确定；只允许修改虚拟网段网络号，且必须与真实 LAN 使用相同掩码并保持全局唯一。"
                         rules={[
                             { required: true, message: '请输入虚拟 LAN 网段' },
                             {
@@ -1203,6 +1196,7 @@ export function SerialDebugModal({
                     <Button size="small" onClick={debug.clear}>
                         清空记录
                     </Button>
+                    <HelpTip title="保留最近 200 条记录。关闭调试或会话超时后，节点恢复自动采集。" />
                 </Space>
                 <span className="text-xs text-slate-500">
                     TX {debug.counts.tx} B · RX {debug.counts.rx} B
@@ -1240,9 +1234,6 @@ export function SerialDebugModal({
                     ))
                 )}
             </div>
-            <span className="shrink-0 text-xs text-slate-500">
-                保留最近 200 条记录。关闭调试或会话超时后，节点恢复自动采集。
-            </span>
         </FormModal>
     );
 }
@@ -1534,9 +1525,10 @@ function NodeIoTab({ scope, canControl }: { scope: Edge.EventScope; canControl: 
                     }
                 />
             )}
-            <span className="text-xs text-slate-500">
-                已绑定设备的通道仅可查看，请在设备页面操作。ECM30 模拟量以 mA 显示。
-            </span>
+            <Flex align="center" gap={6}>
+                <span className="text-xs font-medium text-slate-600">IO 通道</span>
+                <HelpTip title="已绑定设备的通道仅可查看，请在设备页面操作。ECM30 模拟量以 mA 显示。" />
+            </Flex>
             <Table
                 rowKey={(row) => row.state.channel}
                 size="small"
@@ -2229,11 +2221,9 @@ export function EdgeNodePage() {
         items.length > 0 && (
             <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
                 <Flex justify="space-between" align="center" gap={8} wrap>
-                    <div className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-1.5">
                         <div className="text-sm font-semibold text-slate-800">未分组</div>
-                        <div className="mt-0.5 text-xs text-slate-500">
-                            没有绑定节点分组的卡片会统一在这里展示
-                        </div>
+                        <HelpTip title="没有绑定节点分组的卡片会统一在这里展示" />
                     </div>
                     {renderSectionStats(items)}
                 </Flex>
@@ -2544,7 +2534,7 @@ export function EdgeNodePage() {
                                 </Descriptions>
                             </div>
                             <Tabs
-                                className="mt-3 min-h-0 min-w-0 flex-1 [&>.ant-tabs-body-holder]:flex [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-col"
+                                className="mt-3 min-h-0 min-w-0 flex-1 [&>.ant-tabs-body-holder]:flex [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-col [&_.ant-table-sticky-scroll]:hidden"
                                 classNames={{ body: 'edge-node-detail-tab-scroll' }}
                                 styles={{
                                     header: { flexShrink: 0 },
@@ -2552,7 +2542,8 @@ export function EdgeNodePage() {
                                         flex: '1 1 0',
                                         minHeight: 0,
                                         minWidth: 0,
-                                        overflow: 'auto',
+                                        overflowX: 'hidden',
+                                        overflowY: 'auto',
                                     },
                                 }}
                                 activeKey={detailTab}
@@ -2584,9 +2575,7 @@ export function EdgeNodePage() {
                                                     gap={12}
                                                     className="mb-3"
                                                 >
-                                                    <span className="text-xs text-slate-500">
-                                                        查看逻辑接口及其物理网卡绑定关系。
-                                                    </span>
+                                                    <HelpTip title="查看逻辑接口及其物理网卡绑定关系" />
                                                     {detail.enrollmentStatus === 'approved' &&
                                                         canConfig && (
                                                             <Tooltip
@@ -2696,9 +2685,7 @@ export function EdgeNodePage() {
                                                     gap={12}
                                                     className="mb-3"
                                                 >
-                                                    <span className="text-xs text-slate-500">
-                                                        查看平台目标版本与节点实际应用版本。
-                                                    </span>
+                                                    <HelpTip title="查看平台目标版本与节点实际应用版本" />
                                                     {detail.enrollmentStatus === 'approved' &&
                                                         canConfig &&
                                                         detail.capability.deviceConfig && (
@@ -2759,9 +2746,6 @@ export function EdgeNodePage() {
                                         label: '移动网络',
                                         children: (
                                             <>
-                                                <p className="mb-3 text-xs text-slate-500">
-                                                    查看 SIM、信号、运营商与拨号状态。
-                                                </p>
                                                 <Descriptions
                                                     bordered
                                                     size="small"
@@ -2841,9 +2825,7 @@ export function EdgeNodePage() {
                                                     gap={12}
                                                     className="mb-3"
                                                 >
-                                                    <span className="text-xs text-slate-500">
-                                                        查看当前版本、刷写进度与历史升级记录。
-                                                    </span>
+                                                    <HelpTip title="查看当前版本、刷写进度与历史升级记录" />
                                                     {detail.enrollmentStatus === 'approved' &&
                                                         canFirmware &&
                                                         detail.capability.firmwareUpdate && (
@@ -3149,9 +3131,7 @@ export function EdgeNodePage() {
                 ) : (
                     <>
                         <Flex justify="space-between" align="center" gap={12} className="mb-3">
-                            <span className="text-xs text-slate-500">
-                                在此集中编辑全部接口；4G 上联网卡已排除，最后一次性原子下发。
-                            </span>
+                            <HelpTip title="在此集中编辑全部接口；4G 上联网卡已排除，最后一次性原子下发。" />
                             <Space>
                                 <Button
                                     disabled={!networkDraft.some((item) => item.dirty)}
@@ -3186,8 +3166,9 @@ export function EdgeNodePage() {
                             scroll={{ x: 'max-content' }}
                         />
                         <div className="mt-4">
-                            <div className="mb-1.5 text-sm font-medium text-slate-700">
-                                失联自动回滚
+                            <div className="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-slate-700">
+                                <span>失联自动回滚</span>
+                                <HelpTip title="节点先保存并应用整套 UCI 配置；若管理链路未恢复，再还原旧配置。" />
                             </div>
                             <InputNumber
                                 min={30}
@@ -3197,9 +3178,6 @@ export function EdgeNodePage() {
                                 value={networkRollbackTimeoutSec}
                                 onChange={(value) => setNetworkRollbackTimeoutSec(value ?? 60)}
                             />
-                            <div className="mt-1.5 text-xs text-slate-500">
-                                节点先保存并应用整套 UCI 配置；若管理链路未恢复，再还原旧配置。
-                            </div>
                         </div>
                     </>
                 )}
@@ -3322,7 +3300,7 @@ export function EdgeNodePage() {
                         label="当前节点固件文件"
                         name="file"
                         required
-                        extra="最大 128 MiB。上传完成后平台计算 SHA-256，并立即只向当前节点下发；刷写重启后，固件版本以节点实际报告为准。"
+                        tooltip="最大 128 MiB。上传完成后平台计算 SHA-256，并立即只向当前节点下发；刷写重启后，固件版本以节点实际报告为准。"
                         getValueFromEvent={(event) => event?.fileList?.[0]?.originFileObj}
                     >
                         <Upload
@@ -4142,33 +4120,31 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
         return <Alert type="info" title="请升级节点固件" role="status" showIcon />;
     return (
         <div className="flex min-w-0 w-full flex-col gap-4">
-            <section
-                aria-label="Modbus TCP 网关配置摘要与操作"
-                // biome-ignore lint/a11y/noNoninteractiveTabindex: 横向滚动区域须可聚焦，供键盘用户用方向键查看全部配置与按钮。
-                tabIndex={0}
-                className="min-w-0 max-w-full overflow-x-auto"
-            >
-                <Flex align="center" gap={12} className="w-max min-w-full whitespace-nowrap">
-                    <strong>Modbus TCP 网关</strong>
-                    {query.data && (
-                        <>
-                            <span>
-                                {(!node.status.online || query.isError) && '上次读取：'}
-                                {query.data.enabled ? (
-                                    <Tag color="success" className="m-0">
-                                        已启用
-                                    </Tag>
-                                ) : (
-                                    <Tag className="m-0">已关闭</Tag>
-                                )}
-                            </span>
-                            <span>
-                                逻辑接口：{query.data.interfaceName || '未配置'}:{query.data.port}
-                            </span>
-                            <span>从站 ID：{query.data.unitId}</span>
-                        </>
-                    )}
-                    <Space className="ms-auto shrink-0">
+            <section aria-label="Modbus TCP 网关配置摘要与操作" className="min-w-0">
+                <Flex align="center" justify="space-between" gap={8} wrap>
+                    <Flex align="center" gap={12} wrap className="min-w-0">
+                        <strong>Modbus TCP 网关</strong>
+                        {query.data && (
+                            <>
+                                <span>
+                                    {(!node.status.online || query.isError) && '上次读取：'}
+                                    {query.data.enabled ? (
+                                        <Tag color="success" className="m-0">
+                                            已启用
+                                        </Tag>
+                                    ) : (
+                                        <Tag className="m-0">已关闭</Tag>
+                                    )}
+                                </span>
+                                <span>
+                                    逻辑接口：{query.data.interfaceName || '未配置'}:
+                                    {query.data.port}
+                                </span>
+                                <span>从站 ID：{query.data.unitId}</span>
+                            </>
+                        )}
+                    </Flex>
+                    <Space wrap className="shrink-0">
                         <Button
                             disabled={!node.status.online || save.isPending || reorder.isPending}
                             loading={query.isFetching}
@@ -4268,7 +4244,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 />
             ) : (
                 registerGroups.map((group) => (
-                    <section key={group.key} aria-label={group.label}>
+                    <section key={group.key} aria-label={group.label} className="min-w-0">
                         <Flex align="center" gap={8} className="mb-2">
                             <Tag color={group.color}>{group.label}</Tag>
                             <span>{group.rows.length} 个点位</span>

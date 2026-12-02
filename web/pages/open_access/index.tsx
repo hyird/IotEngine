@@ -32,6 +32,7 @@ import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { usePermissions } from '@/hooks/use_permission';
@@ -611,7 +612,7 @@ function WebhookFormModal({
                     label="跳过 TLS 证书验证"
                     name="skipTlsVerify"
                     valuePropName="checked"
-                    extra="仅用于自签名证书等受控环境；开启后无法验证目标服务器身份。"
+                    tooltip="仅用于自签名证书等受控环境；开启后无法验证目标服务器身份。"
                 >
                     <Switch checkedChildren="已跳过" unCheckedChildren="严格验证" />
                 </Form.Item>
@@ -628,7 +629,7 @@ function WebhookFormModal({
                 <Form.Item
                     label="签名密钥"
                     name="secret"
-                    extra={editing ? '留空表示保持原密钥不变' : '可选，用于生成 X-IOT-Signature'}
+                    tooltip={editing ? '留空表示保持原密钥不变' : '可选，用于生成 X-IOT-Signature'}
                 >
                     <Input.Password maxLength={255} placeholder="不填则不启用签名密钥" />
                 </Form.Item>
@@ -637,11 +638,9 @@ function WebhookFormModal({
                     {(fields, { add, remove }) => (
                         <div className="rounded-lg border border-dashed border-slate-300 p-4">
                             <div className="mb-3 flex items-center justify-between gap-2">
-                                <div>
+                                <div className="flex items-center gap-1.5">
                                     <div className="font-medium text-slate-800">自定义 Header</div>
-                                    <div className="text-xs text-slate-500">
-                                        用于透传租户标识、来源系统等额外信息
-                                    </div>
+                                    <HelpTip title="用于透传租户标识、来源系统等额外信息" />
                                 </div>
                                 <Button type="dashed" icon={<PlusOutlined />} onClick={() => add()}>
                                     添加 Header
@@ -793,7 +792,7 @@ function MqttFormModal({
                     label="Broker 地址"
                     name="brokerUrl"
                     required
-                    extra="mqtt://host:1883 或 mqtts://host:8883；TLS 会验证服务器证书和主机名。"
+                    tooltip="mqtt://host:1883 或 mqtts://host:8883；TLS 会验证服务器证书和主机名。"
                 >
                     <Input placeholder="mqtts://broker.example.com:8883" />
                 </Form.Item>
@@ -804,7 +803,7 @@ function MqttFormModal({
                     <Form.Item
                         label="密码"
                         name="password"
-                        extra={editing?.hasPassword ? '已保存密码；留空保留原值' : '可选'}
+                        tooltip={editing?.hasPassword ? '已保存密码；留空保留原值' : '可选'}
                     >
                         <Input.Password autoComplete="new-password" />
                     </Form.Item>

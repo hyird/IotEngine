@@ -2,6 +2,7 @@ import { App, Button, Form, Input, Pagination, Result, Select, Space, Table, Tag
 import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { SUPERADMIN_ROLE_CODE } from '@/config/app';
@@ -193,9 +194,9 @@ export function SystemRolePage() {
         <PageContainer
             header={
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
+                    <div className="flex items-center gap-1.5">
                         <h2 className="m-0 text-lg font-semibold text-slate-900">角色管理</h2>
-                        <p className="m-0 mt-1 text-xs text-slate-500">维护角色权限与可用状态</p>
+                        <HelpTip title="维护角色权限与可用状态" />
                     </div>
                     <Space wrap>
                         <Search

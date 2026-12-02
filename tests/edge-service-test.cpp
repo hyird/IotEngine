@@ -202,6 +202,17 @@ int main() {
                 throw std::runtime_error("pending enrollment removal cannot detect a concurrent status change");
             }
         }
+        {
+            const service::edge_node::LogsQuery defaultQuery;
+            if (service::edge_node::EdgeService::resolveLogsLimit(defaultQuery) != service::edge_node::kDefaultLogsLimit) {
+                throw std::runtime_error("default-constructed LogsQuery did not resolve to the default log limit");
+            }
+            service::edge_node::LogsQuery explicitQuery;
+            explicitQuery.set<"limit">(12);
+            if (service::edge_node::EdgeService::resolveLogsLimit(explicitQuery) != 12) {
+                throw std::runtime_error("explicit LogsQuery limit was ignored");
+            }
+        }
         std::cout << "edge service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

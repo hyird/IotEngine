@@ -1,4 +1,4 @@
-import { DownloadOutlined, UploadOutlined } from '@ant-design/icons';
+import { DeleteOutlined, DownloadOutlined, EditOutlined, UploadOutlined } from '@ant-design/icons';
 import {
     Alert,
     App,
@@ -44,6 +44,7 @@ import {
 } from '@/components/derived_points_editor';
 import { DeviceTypeTree } from '@/components/device_type_tree';
 import { FormModal } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
 import { JsonEditor } from '@/components/json_editor';
 import { PageContainer } from '@/components/page_container';
 import { PointAccessFields } from '@/components/point_access_fields';
@@ -145,6 +146,8 @@ type FormListRow = { id: string; key: number; name: number; fieldKey?: number };
 interface CardField<T> {
     /** 为空时作为卡片底部的整行内容。 */
     label: string;
+    /** 问号圆圈悬浮提示。 */
+    tooltip?: ReactNode;
     render: (item: T, index: number) => ReactNode;
     /** 放在卡片标题区的操作。 */
     action?: boolean;
@@ -189,11 +192,14 @@ function FieldCard<T>({
                     .map((field) => (
                         <div key={field.label} className="min-w-0">
                             {field.label && (
-                                <div className="mb-1 text-xs text-slate-500">
-                                    {field.required && (
-                                        <span className="mr-0.5 text-red-500">*</span>
-                                    )}
-                                    {field.label}
+                                <div className="mb-1 flex items-center gap-1 text-xs text-slate-500">
+                                    <span>
+                                        {field.required && (
+                                            <span className="mr-0.5 text-red-500">*</span>
+                                        )}
+                                        {field.label}
+                                    </span>
+                                    {field.tooltip && <HelpTip title={field.tooltip} />}
                                 </div>
                             )}
                             {field.render(item, index)}
@@ -819,13 +825,13 @@ function ProtocolConfigLayout({
     return (
         <PageContainer title={title}>
             <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden lg:flex-row lg:gap-0">
-                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-[390px] lg:pr-3">
+                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-[272px] lg:pr-3">
                     <Card
                         title={<span className="whitespace-nowrap">设备类型</span>}
                         className="flex h-full min-h-0 flex-col overflow-hidden"
                         styles={{
-                            header: { padding: '0 14px' },
-                            body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 14 },
+                            header: { padding: '0 12px' },
+                            body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 10 },
                         }}
                         extra={
                             <Space size={4}>
@@ -835,13 +841,15 @@ function ProtocolConfigLayout({
                                     </Button>
                                 )}
                                 {canEdit && (
-                                    <Button
-                                        size="small"
-                                        disabled={!activeType}
-                                        onClick={() => activeType && onEditType(activeType)}
-                                    >
-                                        编辑
-                                    </Button>
+                                    <Tooltip title="编辑">
+                                        <Button
+                                            size="small"
+                                            aria-label="编辑"
+                                            icon={<EditOutlined />}
+                                            disabled={!activeType}
+                                            onClick={() => activeType && onEditType(activeType)}
+                                        />
+                                    </Tooltip>
                                 )}
                                 {shell.canDelete && (
                                     <Popconfirm
@@ -849,14 +857,16 @@ function ProtocolConfigLayout({
                                         disabled={!activeType}
                                         onConfirm={shell.deleteActiveType}
                                     >
-                                        <Button
-                                            size="small"
-                                            danger
-                                            disabled={!activeType}
-                                            loading={shell.deleteMutation.isPending}
-                                        >
-                                            删除
-                                        </Button>
+                                        <Tooltip title="删除">
+                                            <Button
+                                                size="small"
+                                                danger
+                                                aria-label="删除"
+                                                icon={<DeleteOutlined />}
+                                                disabled={!activeType}
+                                                loading={shell.deleteMutation.isPending}
+                                            />
+                                        </Tooltip>
                                     </Popconfirm>
                                 )}
                                 {shell.canExport && (
@@ -1325,14 +1335,14 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                         label="字节序"
                         name="byteOrder"
                         rules={[{ required: true, message: '请选择字节序' }]}
-                        extra="不同字节序将影响寄存器值解析"
+                        tooltip="不同字节序将影响寄存器值解析"
                     >
                         <Select options={ByteOrderOptions} />
                     </Form.Item>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item
                             label="组包地址间隙"
-                            extra="地址间隙 <= 该值时会合并成同一读包，0 表示只合并连续地址"
+                            tooltip="地址间隙 <= 该值时会合并成同一读包，0 表示只合并连续地址"
                         >
                             <Space.Compact block>
                                 <Form.Item name="packetMergeGap" noStyle>
@@ -1351,7 +1361,10 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                                 />
                             </Space.Compact>
                         </Form.Item>
-                        <Form.Item label="单包最大寄存器数" extra="每个读包最多读取的字寄存器数量">
+                        <Form.Item
+                            label="单包最大寄存器数"
+                            tooltip="每个读包最多读取的字寄存器数量"
+                        >
                             <Space.Compact block>
                                 <Form.Item name="packetMaxQuantity" noStyle>
                                     <InputNumber
@@ -1563,7 +1576,7 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                     <Form.Item
                         label="分组"
                         name="group"
-                        extra="留空归入未分组；拖动到其他分组可换组"
+                        tooltip="留空归入未分组；拖动到其他分组可换组"
                     >
                         <AutoComplete
                             allowClear
@@ -1654,7 +1667,7 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                         <Form.Item
                             label="字节序"
                             name="byteOrder"
-                            extra="留空时继承设备配置；选择后仅覆盖当前寄存器的读写字节序"
+                            tooltip="留空时继承设备配置；选择后仅覆盖当前寄存器的读写字节序"
                         >
                             <Select
                                 allowClear
@@ -2079,7 +2092,7 @@ export function AreaModal({
                 >
                     <Input placeholder="例如: 温度" />
                 </Form.Item>
-                <Form.Item name="group" label="分组" extra="留空归入未分组；拖动到其他分组可换组">
+                <Form.Item name="group" label="分组" tooltip="留空归入未分组；拖动到其他分组可换组">
                     <AutoComplete
                         allowClear
                         options={groupOptionList.options}
@@ -2095,7 +2108,7 @@ export function AreaModal({
                             name="area"
                             label="数据区类型"
                             rules={[{ required: true }]}
-                            extra={
+                            tooltip={
                                 plcModel === 'S7-200'
                                     ? 'S7-200 使用 V/M/I/Q/C/T 区域'
                                     : '不同区域类型映射不同读取方式'
@@ -2145,7 +2158,7 @@ export function AreaModal({
                             name="dataType"
                             label="数据类型"
                             rules={[{ required: true }]}
-                            extra="不同数据类型对应不同解析方式"
+                            tooltip="不同数据类型对应不同解析方式"
                         >
                             <Select
                                 options={getAreaDataTypeOptions(
@@ -2187,7 +2200,7 @@ export function AreaModal({
                                 name="dbNumber"
                                 label="DB 编号"
                                 rules={[{ required: true, message: '请输入 DB 编号' }]}
-                                extra="示例：S7-300 上可读 DB1~DB999；S7-1200 常见为 DB1、DB100 等"
+                                tooltip="示例：S7-300 上可读 DB1~DB999；S7-1200 常见为 DB1、DB100 等"
                             >
                                 <InputNumber min={1} className="w-full" />
                             </Form.Item>
@@ -2237,7 +2250,7 @@ export function AreaModal({
                             label="长度（字节）"
                             rules={[{ required: true, message: '请输入字符串长度' }]}
                             className="flex-1"
-                            extra="字符串长度单位为字节"
+                            tooltip="字符串长度单位为字节"
                         >
                             <InputNumber min={1} className="!w-full" />
                         </Form.Item>
@@ -2632,7 +2645,7 @@ const S7ConfigPage = () => {
                         name="plcModel"
                         label="PLC型号"
                         rules={[{ required: true, message: '请选择PLC型号' }]}
-                        extra="切换型号会自动带入对应的默认连接模式和参数"
+                        tooltip="切换型号会自动带入对应的默认连接模式和参数"
                     >
                         <Select
                             options={plcModelOptions.map(({ value, label }) => ({ value, label }))}
@@ -2643,7 +2656,7 @@ const S7ConfigPage = () => {
                         name="connectionMode"
                         label="连接模式"
                         rules={[{ required: true, message: '请选择连接模式' }]}
-                        extra={connectionModeTip}
+                        tooltip={connectionModeTip}
                     >
                         <Select
                             options={connectionModeSelectOptions}
@@ -2662,7 +2675,7 @@ const S7ConfigPage = () => {
                                         { required: true, message: '请输入本地 TSAP' },
                                         { validator: validateTsapValue },
                                     ]}
-                                    extra="支持 4D57、0200、0x4D57、4D.57"
+                                    tooltip="支持 4D57、0200、0x4D57、4D.57"
                                 >
                                     <Input placeholder="例如 4D57" />
                                 </Form.Item>
@@ -2675,7 +2688,7 @@ const S7ConfigPage = () => {
                                         { required: true, message: '请输入远端 TSAP' },
                                         { validator: validateTsapValue },
                                     ]}
-                                    extra="S7-200 常见值为 4D57 或 0200"
+                                    tooltip="S7-200 常见值为 4D57 或 0200"
                                 >
                                     <Input placeholder="例如 4D57" />
                                 </Form.Item>
@@ -2687,7 +2700,7 @@ const S7ConfigPage = () => {
                                 name="connectionType"
                                 label="连接类型"
                                 rules={[{ required: true, message: '请选择连接类型' }]}
-                                extra={connectionTypeTip}
+                                tooltip={connectionTypeTip}
                             >
                                 <Select options={connectionTypeOptions} />
                             </Form.Item>
@@ -2697,7 +2710,7 @@ const S7ConfigPage = () => {
                                         name="rack"
                                         label="Rack"
                                         rules={[{ required: true, message: '请输入 Rack' }]}
-                                        extra="西门子机架号，通常从 0 开始"
+                                        tooltip="西门子机架号，通常从 0 开始"
                                     >
                                         <InputNumber min={0} className="w-full" />
                                     </Form.Item>
@@ -2707,7 +2720,7 @@ const S7ConfigPage = () => {
                                         name="slot"
                                         label="Slot"
                                         rules={[{ required: true, message: '请输入 Slot' }]}
-                                        extra="CPU 或通信模块所在槽位"
+                                        tooltip="CPU 或通信模块所在槽位"
                                     >
                                         <InputNumber min={0} className="w-full" />
                                     </Form.Item>
@@ -2719,7 +2732,7 @@ const S7ConfigPage = () => {
                         name="probeMode"
                         label="连接探测模式"
                         rules={[{ required: true, message: '请选择探测模式' }]}
-                        extra="标准模式完成 ISO-CC 和通信协商后才读数据；兼容模式直接读；自动模式仅在标准握手超时后降级"
+                        tooltip="标准模式完成 ISO-CC 和通信协商后才读数据；兼容模式直接读；自动模式仅在标准握手超时后降级"
                     >
                         <Select
                             options={[
@@ -3045,7 +3058,7 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
 
                     <Form.Item
                         label="映射项"
-                        extra={
+                        tooltip={
                             mapType === 'BIT'
                                 ? '配置二进制位对应的文本（位号范围 0-31，可选择位值为0或1时触发）'
                                 : '配置数值对应的文本'
@@ -3446,7 +3459,7 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
                             <Form.Item
                                 label="分组"
                                 name="group"
-                                extra="留空归入未分组；拖动到其他分组可换组"
+                                tooltip="留空归入未分组；拖动到其他分组可换组"
                             >
                                 <AutoComplete
                                     allowClear
@@ -3477,7 +3490,7 @@ const ElementModal = forwardRef<ElementModalRef, ElementModalProps>(
                                     positionMode === 'OFFSET' ? '正文偏移（字节）' : '引导符（HEX）'
                                 }
                                 name="position"
-                                extra={
+                                tooltip={
                                     positionMode === 'OFFSET'
                                         ? '从流水号首字节计 0，分包先重组；偏移 8 跳过流水号和发报时间。'
                                         : undefined
@@ -3727,7 +3740,7 @@ const PresetValueModal = forwardRef<PresetValueModalRef, PresetValueModalProps>(
                 width={600}
             >
                 <Form form={form} layout="vertical">
-                    <Form.Item label="预设值选项" extra="配置后指令下发时可从下拉列表选择">
+                    <Form.Item label="预设值选项" tooltip="配置后指令下发时可从下拉列表选择">
                         <Form.List name="options">
                             {(fields, { add, remove, move }) => (
                                 <>
@@ -4818,7 +4831,7 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                             <Form.Item
                                 name={['config', 'connection', 'writePassword']}
                                 label="写入认证（权限字节＋密码，按报文字节顺序）"
-                                extra="只读采集可留空；配置可写点位时需填写。"
+                                tooltip="只读采集可留空；配置可写点位时需填写。"
                             >
                                 <Input.Password maxLength={8} autoComplete="new-password" />
                             </Form.Item>
@@ -4899,7 +4912,7 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                         >
                             <Input />
                         </Form.Item>
-                        <Form.Item name="group" label="分组" extra="留空归入未分组">
+                        <Form.Item name="group" label="分组" tooltip="留空归入未分组">
                             <AutoComplete
                                 allowClear
                                 options={groupOptions.options}
@@ -4997,7 +5010,7 @@ function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
                                 <Form.Item
                                     name="address"
                                     label="地址（十进制）"
-                                    extra={
+                                    tooltip={
                                         protocol === 'MC'
                                             ? 'X、Y、B、W 等十六进制地址先换算为十进制，例如 X10 填 16。'
                                             : undefined
@@ -5292,7 +5305,7 @@ export function ExternalIoConfigPage() {
                         name="edgeNodeModel"
                         label="边缘节点型号"
                         rules={[{ required: true, message: '请选择边缘节点型号' }]}
-                        extra={
+                        tooltip={
                             (editing?.config as ExternalIoConfig | undefined)?.points.length
                                 ? '已有点位时型号固定；如需其他型号，请新增方案。'
                                 : '型号决定 IO 类型和通道数量，保存后在右侧添加点位。'
@@ -5391,7 +5404,7 @@ export function ExternalIoConfigPage() {
                     >
                         <Input maxLength={100} />
                     </Form.Item>
-                    <Form.Item name="group" label="分组" extra="留空归入未分组">
+                    <Form.Item name="group" label="分组" tooltip="留空归入未分组">
                         <AutoComplete
                             allowClear
                             options={groupOptions.options}
@@ -5402,7 +5415,18 @@ export function ExternalIoConfigPage() {
                         />
                     </Form.Item>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name="kind" label="IO 类型" rules={[{ required: true }]}>
+                        <Form.Item
+                            name="kind"
+                            label="IO 类型"
+                            rules={[{ required: true }]}
+                            tooltip={
+                                selectedKind === 'AI'
+                                    ? 'ECM30 AI 量程为 4～20 mA；新增点位以 mA 采集，旧版点位保留原单位。'
+                                    : selectedKind === 'DO'
+                                      ? 'DO 为布尔输出，可在设备管理中控制。'
+                                      : 'DI 为布尔输入，只读采集。'
+                            }
+                        >
                             <Select
                                 options={availableKinds.map((kind) => ({
                                     value: kind,
@@ -5432,13 +5456,6 @@ export function ExternalIoConfigPage() {
                             />
                         </Form.Item>
                     </div>
-                    <p className="mb-4 text-sm text-slate-500">
-                        {selectedKind === 'AI'
-                            ? 'ECM30 AI 量程为 4～20 mA；新增点位以 mA 采集，旧版点位保留原单位。'
-                            : selectedKind === 'DO'
-                              ? 'DO 为布尔输出，可在设备管理中控制。'
-                              : 'DI 为布尔输入，只读采集。'}
-                    </p>
                     <PointAccessFields initialVisible />
                 </Form>
             </FormModal>
@@ -5859,13 +5876,15 @@ export function MqttConfigPage() {
                             items={[
                                 {
                                     key: 'points',
-                                    label: `设备属性（${points.length}）`,
+                                    label: (
+                                        <span className="inline-flex items-center gap-1">
+                                            设备属性（{points.length}）
+                                            <HelpTip title="先定义属性，再在上报或控制消息中引用。属性可以仅用于控制；修改模板不会删除属性。" />
+                                        </span>
+                                    ),
                                     forceRender: true,
                                     children: (
                                         <>
-                                            <p className="mb-3 text-sm text-slate-500">
-                                                先定义属性，再在上报或控制消息中引用。属性可以仅用于控制；修改模板不会删除属性。
-                                            </p>
                                             <Table<MqttPoint>
                                                 rowKey="id"
                                                 size="small"
@@ -6105,7 +6124,12 @@ export function MqttConfigPage() {
                                             >
                                                 添加属性
                                             </Button>
-                                            <Divider titlePlacement="start">固有属性</Divider>
+                                            <Divider titlePlacement="start">
+                                                <span className="inline-flex items-center gap-1.5">
+                                                    固有属性
+                                                    <HelpTip title='在这里定义固有属性名称和类型，具体值在设备管理中逐项填写。控制消息用 "$param:固有属性名" 引用。' />
+                                                </span>
+                                            </Divider>
                                             <Form.Item
                                                 name="identityProperty"
                                                 label="设备标识符"
@@ -6115,7 +6139,7 @@ export function MqttConfigPage() {
                                                         message: '请选择设备标识固有属性',
                                                     },
                                                 ]}
-                                                extra="自行定义一个文本固有属性，再选择它作为设备标识符；具体值在设备管理中填写。"
+                                                tooltip="自行定义一个文本固有属性，再选择它作为设备标识符；具体值在设备管理中填写。"
                                             >
                                                 <Select
                                                     placeholder="选择用户定义的固有属性"
@@ -6131,10 +6155,6 @@ export function MqttConfigPage() {
                                                         }))}
                                                 />
                                             </Form.Item>
-                                            <p className="mb-3 text-sm text-slate-500">
-                                                在这里定义固有属性名称和类型，具体值在设备管理中逐项填写。控制消息用
-                                                "$param:固有属性名" 引用。
-                                            </p>
                                             <Form.List name="parameters">
                                                 {(fields, { add, remove }) => (
                                                     <>
@@ -6291,13 +6311,14 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '上报 Topic',
+                                                                    tooltip:
+                                                                        'Topic 用 {param:固有属性名} 引用设备值；共享 Topic 时，在模板中引用所选设备标识固有属性。',
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'topic',
                                                                             ]}
-                                                                            extra="Topic 用 {param:固有属性名} 引用设备值；共享 Topic 时，在模板中引用所选设备标识固有属性。"
                                                                             className="!mb-0"
                                                                         >
                                                                             <MqttMessageInput
@@ -6335,6 +6356,8 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '数据时间',
+                                                                    tooltip:
+                                                                        '选择 $time 时，上报模板必须包含且只能包含一个完整的 "$time"。',
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[
@@ -6348,9 +6371,6 @@ export function MqttConfigPage() {
                                                                                         '请选择数据时间',
                                                                                 },
                                                                             ]}
-                                                                            extra={
-                                                                                '选择 $time 时，上报模板必须包含且只能包含一个完整的 "$time"。'
-                                                                            }
                                                                             className="!mb-0"
                                                                         >
                                                                             <Select
@@ -6406,13 +6426,14 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '上报消息模板',
+                                                                    tooltip:
+                                                                        '用 $point:属性名 绑定消息属性，$param:固有属性名 标记设备标识。所有 JSON 字段均由你定义。',
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'reportTemplate',
                                                                             ]}
-                                                                            extra="用 $point:属性名 绑定消息属性，$param:固有属性名 标记设备标识。所有 JSON 字段均由你定义。"
                                                                             className="!mb-0"
                                                                         >
                                                                             <MqttMessageInput
@@ -6509,7 +6530,7 @@ export function MqttConfigPage() {
                                                                     </Form.Item>
                                                                     <Form.Item
                                                                         label="测试设备标识符"
-                                                                        extra="共享 Topic 时可留空，查看所有设备记录。"
+                                                                        tooltip="共享 Topic 时可留空，查看所有设备记录。"
                                                                     >
                                                                         <Input
                                                                             aria-label="测试设备标识符"
@@ -6536,7 +6557,7 @@ export function MqttConfigPage() {
                                                                 </Form.Item>
                                                                 <Form.Item
                                                                     label="测试设备时区"
-                                                                    extra="仅用于不含时区的 ISO 时间，格式为 ±HH:MM。"
+                                                                    tooltip="仅用于不含时区的 ISO 时间，格式为 ±HH:MM。"
                                                                 >
                                                                     <Input
                                                                         value={sampleTimezone}
@@ -6624,14 +6645,15 @@ export function MqttConfigPage() {
                                 },
                                 {
                                     key: 'commands',
-                                    label: `控制消息（${commands.length}）`,
+                                    label: (
+                                        <span className="inline-flex items-center gap-1">
+                                            控制消息（{commands.length}）
+                                            <HelpTip title="可配置多种控制消息，下发时选择一种。每条消息独立选择必填控制点，选填属性未填写时省略对应的 JSON 字段。" />
+                                        </span>
+                                    ),
                                     forceRender: true,
                                     children: (
                                         <>
-                                            <p className="mb-3 text-sm text-slate-500">
-                                                可配置多种控制消息，下发时选择一种。每条消息独立选择必填控制点，选填属性未填写时省略对应的
-                                                JSON 字段。
-                                            </p>
                                             <Form.List name="commands">
                                                 {(fields, { add, remove: removeCommand, move }) => (
                                                     <>
@@ -6671,13 +6693,14 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '控制 Topic',
+                                                                    tooltip:
+                                                                        '可插入 {param:固有属性名} 或 {point:属性名}，每个占位符独占一层。',
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'topic',
                                                                             ]}
-                                                                            extra="可插入 {param:固有属性名} 或 {point:属性名}，每个占位符独占一层。"
                                                                             className="!mb-0"
                                                                         >
                                                                             <MqttMessageInput
@@ -6693,15 +6716,14 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '控制消息模板',
+                                                                    tooltip:
+                                                                        '使用 "$point:属性名" 引用本次填写的控制值，"$param:固有属性名" 引用设备固有属性。字段名称、结构和指令关联值均由你定义。',
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'template',
                                                                             ]}
-                                                                            extra={
-                                                                                '使用 "$point:属性名" 引用本次填写的控制值，"$param:固有属性名" 引用设备固有属性。字段名称、结构和指令关联值均由你定义。'
-                                                                            }
                                                                             className="!mb-0"
                                                                         >
                                                                             <MqttMessageInput
@@ -6716,13 +6738,14 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '设备回执规则（JSON，可选）',
+                                                                    tooltip:
+                                                                        'matchFields 与原指令同路径字段比较，须包含用户定义的必填控制属性；关联值应在每次操作中唯一。超时不会自动重发。留空时仅确认 Broker 接收。',
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[
                                                                                 field.name,
                                                                                 'response',
                                                                             ]}
-                                                                            extra="matchFields 与原指令同路径字段比较，须包含用户定义的必填控制属性；关联值应在每次操作中唯一。超时不会自动重发。留空时仅确认 Broker 接收。"
                                                                             getValueProps={(
                                                                                 value: unknown
                                                                             ) => ({
@@ -6751,6 +6774,8 @@ export function MqttConfigPage() {
                                                                 },
                                                                 {
                                                                     label: '必填控制点',
+                                                                    tooltip:
+                                                                        '仅列出当前 Topic 或消息引用的属性。Topic 和数组直接引用的属性必须设为必填。',
                                                                     render: (field) => {
                                                                         const command =
                                                                             commands[field.name];
@@ -6774,7 +6799,6 @@ export function MqttConfigPage() {
                                                                                     field.name,
                                                                                     'requiredPointIds',
                                                                                 ]}
-                                                                                extra="仅列出当前 Topic 或消息引用的属性。Topic 和数组直接引用的属性必须设为必填。"
                                                                                 className="!mb-0"
                                                                             >
                                                                                 <Checkbox.Group

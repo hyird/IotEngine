@@ -589,7 +589,7 @@ export function DeviceFormModal({
                                     },
                                 },
                             ]}
-                            extra={
+                            tooltip={
                                 mode === 'HEX'
                                     ? '十六进制字符串，空格会自动去除'
                                     : 'ASCII 字符串，支持 \\r \\n 转义'
@@ -804,7 +804,7 @@ export function DeviceFormModal({
                                   ? '管理编码'
                                   : '设备编码'
                         }
-                        extra={
+                        tooltip={
                             protocol === 'MQTT'
                                 ? 'MQTT 设备识别使用下方由设备类型指定的固有属性。'
                                 : undefined

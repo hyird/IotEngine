@@ -158,13 +158,13 @@ const DeviceCard = ({
         </>
     );
     const className =
-        'flex h-full w-full flex-col gap-1 rounded-lg border border-slate-200/90 bg-white px-2.5 py-2 text-left shadow-[0_2px_8px_rgba(15,23,42,0.05)] transition-all hover:border-slate-300 hover:shadow-[0_6px_16px_rgba(15,23,42,0.09)]';
+        'flex h-full w-full flex-col gap-1 rounded-lg border border-slate-200/90 bg-white px-2.5 py-2 text-left shadow-[0_2px_8px_rgba(15,23,42,0.05)] transition-[border-color,box-shadow,transform] duration-150 ease-out hover:border-slate-300 hover:shadow-[0_6px_16px_rgba(15,23,42,0.09)] motion-reduce:transition-none';
 
     if (onClick) {
         return (
             <button
                 type="button"
-                className={`${className} cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2`}
+                className={`${className} cursor-pointer active:scale-[0.99] motion-reduce:active:scale-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600`}
                 aria-label={ariaLabel}
                 onClick={onClick}
             >

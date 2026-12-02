@@ -2,6 +2,7 @@ import { App, Button, Form, Input, Pagination, Result, Select, Space, Table, Tag
 import type { ColumnsType } from 'antd/es/table';
 import { useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
@@ -218,11 +219,9 @@ const SystemUserPage = () => {
         <PageContainer
             header={
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
+                    <div className="flex items-center gap-1.5">
                         <h2 className="m-0 text-lg font-semibold text-slate-900">用户管理</h2>
-                        <p className="m-0 mt-1 text-xs text-slate-500">
-                            维护用户资料、角色与账号状态
-                        </p>
+                        <HelpTip title="维护用户资料、角色与账号状态" />
                     </div>
                     <Space wrap>
                         <Search
@@ -286,18 +285,27 @@ const SystemUserPage = () => {
 
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item label="用户名" name="username" required>
-                            <Input placeholder="登录用户名" disabled={!!editing} maxLength={50} />
+                            <Input
+                                placeholder="登录用户名"
+                                disabled={!!editing}
+                                maxLength={50}
+                                autoComplete="username"
+                                autoCapitalize="none"
+                                autoCorrect="off"
+                                spellCheck={false}
+                            />
                         </Form.Item>
 
                         <Form.Item label="密码" name="password" required={!editing}>
                             <Input.Password
                                 placeholder={editing ? '留空则不修改密码' : '请输入密码'}
                                 maxLength={100}
+                                autoComplete="new-password"
                             />
                         </Form.Item>
 
                         <Form.Item label="昵称" name="nickname">
-                            <Input placeholder="用户昵称" maxLength={100} />
+                            <Input placeholder="用户昵称" maxLength={100} autoComplete="nickname" />
                         </Form.Item>
 
                         <Form.Item label="状态" name="status" required>
@@ -308,11 +316,24 @@ const SystemUserPage = () => {
                         </Form.Item>
 
                         <Form.Item label="手机号" name="phone">
-                            <Input placeholder="7–20 位数字，可包含 +、- 或空格" maxLength={20} />
+                            <Input
+                                type="tel"
+                                inputMode="tel"
+                                autoComplete="tel"
+                                placeholder="7–20 位数字，可包含 +、- 或空格"
+                                maxLength={20}
+                            />
                         </Form.Item>
 
                         <Form.Item label="邮箱" name="email">
-                            <Input placeholder="电子邮箱" maxLength={100} />
+                            <Input
+                                type="email"
+                                inputMode="email"
+                                autoComplete="email"
+                                spellCheck={false}
+                                placeholder="电子邮箱"
+                                maxLength={100}
+                            />
                         </Form.Item>
                     </div>
 

@@ -947,7 +947,8 @@ export function compileMqttTemplate(draft: MqttTemplateDraft): MqttConfig {
             return config;
         } catch (error) {
             throw new Error(
-                `上报消息 ${index + 1}：${error instanceof Error ? error.message : '配置无效'}`
+                `上报消息 ${index + 1}：${error instanceof Error ? error.message : '配置无效'}`,
+                { cause: error }
             );
         }
     });

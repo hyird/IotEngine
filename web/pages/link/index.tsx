@@ -462,7 +462,7 @@ export function IotLinkPage() {
                         label="模式"
                         name="mode"
                         rules={[{ required: true, message: '请选择模式' }]}
-                        extra={editing ? '链路创建后模式不可修改' : undefined}
+                        tooltip={editing ? '链路创建后模式不可修改' : undefined}
                     >
                         <Select
                             disabled={Boolean(editing)}
@@ -474,7 +474,7 @@ export function IotLinkPage() {
                         label="协议"
                         name="protocol"
                         rules={[{ required: true, message: '请选择协议' }]}
-                        extra={editing ? '链路创建后协议不可修改' : undefined}
+                        tooltip={editing ? '链路创建后协议不可修改' : undefined}
                     >
                         <Select
                             disabled={Boolean(editing)}

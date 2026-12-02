@@ -37,7 +37,8 @@ inline constexpr auto kDefaultBridge = RUVIA_DEFAULT(false){};
 inline constexpr auto kDefaultPrefixLength = RUVIA_DEFAULT(0){};
 inline constexpr auto kDefaultRollbackTimeoutSec = RUVIA_DEFAULT(60){};
 inline constexpr auto kDefaultKeepSettings = RUVIA_DEFAULT(true){};
-inline constexpr auto kDefaultLimit = RUVIA_DEFAULT(48){};
+inline constexpr std::int64_t kDefaultLogsLimit{ 48 };
+inline constexpr auto kDefaultLimit = RUVIA_DEFAULT(kDefaultLogsLimit){};
 
 inline bool isUciSectionName(const ruvia::string& value) {
     const auto text = value.view();
