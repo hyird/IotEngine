@@ -118,7 +118,10 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
     };
     const closeForm = () => {
         setFormOpen(false);
+    };
+    const clearFormTarget = () => {
         setEditing(null);
+        setParentId(null);
     };
     const openCreate = (nextParentId: string | null) => {
         setEditing(null);
@@ -245,6 +248,7 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
                 saving={saving}
                 remarkMaxLength={remarkMaxLength}
                 onCancel={closeForm}
+                afterClose={clearFormTarget}
                 onFinish={(values) => onSave(values, closeForm)}
             />
         </>

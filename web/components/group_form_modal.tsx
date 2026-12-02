@@ -1,5 +1,5 @@
 import { Form, Input, InputNumber, Select, TreeSelect } from 'antd';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { FormModal } from './form_modal';
 
 export type GroupStatus = 'enabled' | 'disabled';
@@ -30,6 +30,7 @@ export interface GroupFormModalProps {
     saving: boolean;
     remarkMaxLength?: number;
     onCancel: () => void;
+    afterClose?: () => void;
     onFinish: (values: GroupFormValues) => void;
 }
 
@@ -63,11 +64,15 @@ export function GroupFormModal({
     saving,
     remarkMaxLength,
     onCancel,
+    afterClose,
     onFinish,
 }: GroupFormModalProps) {
     const [form] = Form.useForm<GroupFormValues>();
+    const prevOpenRef = useRef(false);
     useEffect(() => {
-        if (!open) return;
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
         form.resetFields();
         form.setFieldsValue(
             editing
@@ -84,10 +89,11 @@ export function GroupFormModal({
             cancelText="取消"
             confirmLoading={saving}
             onCancel={onCancel}
+            afterClose={afterClose}
             onOk={() => form.submit()}
-            destroyOnClose
+            destroyOnHidden
         >
-            <Form form={form} layout="vertical" onFinish={onFinish} className="mt-4">
+            <Form form={form} layout="vertical" onFinish={onFinish}>
                 <Form.Item name="id" hidden>
                     <Input />
                 </Form.Item>

@@ -1,0 +1,84 @@
+import { type RefObject, useEffect, useRef, useState } from 'react';
+
+interface TableScrollYOptions {
+    /** 最小表体滚动高度（px），避免矮屏或首帧折叠为 0。 */
+    minHeight?: number;
+    /** 预留底部缓冲（px），避免边界 1px 触发外层溢出。 */
+    offset?: number;
+    /** 为 false 时跳过监听（例如弹窗未打开）。 */
+    enabled?: boolean;
+}
+
+/**
+ * 测量表格外层弹性容器剩余高度，自动扣除 AntD 表头与表内分页高度，
+ * 避免硬编码 `calc(100vh - ...)` 在 Header 折行或窄屏下裁切表底。
+ */
+export function useTableScrollY<T extends HTMLElement = HTMLDivElement>({
+    minHeight = 160,
+    offset = 2,
+    enabled = true,
+}: TableScrollYOptions = {}): { containerRef: RefObject<T | null>; scrollY: number | undefined } {
+    const containerRef = useRef<T | null>(null);
+    const [scrollY, setScrollY] = useState<number>();
+
+    useEffect(() => {
+        if (!enabled) return;
+        const container = containerRef.current;
+        if (!container) return;
+
+        let observedHeader: Element | null = null;
+        let observedPagination: Element | null = null;
+
+        const measure = () => {
+            const containerHeight = container.clientHeight;
+            if (containerHeight <= 0) return;
+
+            const header = container.querySelector('.ant-table-header, .ant-table-thead');
+            const pagination = container.querySelector('.ant-table-pagination');
+            const headerHeight = header?.getBoundingClientRect().height ?? 0;
+            let paginationHeight = 0;
+            if (pagination) {
+                const style = window.getComputedStyle(pagination);
+                paginationHeight =
+                    pagination.getBoundingClientRect().height +
+                    Number.parseFloat(style.marginTop || '0') +
+                    Number.parseFloat(style.marginBottom || '0');
+            }
+            const next = Math.max(
+                minHeight,
+                Math.floor(containerHeight - headerHeight - paginationHeight - offset)
+            );
+            setScrollY((prev) => (prev === next ? prev : next));
+        };
+
+        const resizeObserver = new ResizeObserver(measure);
+        resizeObserver.observe(container);
+
+        const syncChildren = () => {
+            const nextHeader = container.querySelector('.ant-table-header, .ant-table-thead');
+            if (nextHeader !== observedHeader) {
+                if (observedHeader) resizeObserver.unobserve(observedHeader);
+                if (nextHeader) resizeObserver.observe(nextHeader);
+                observedHeader = nextHeader;
+            }
+            const nextPagination = container.querySelector('.ant-table-pagination');
+            if (nextPagination !== observedPagination) {
+                if (observedPagination) resizeObserver.unobserve(observedPagination);
+                if (nextPagination) resizeObserver.observe(nextPagination);
+                observedPagination = nextPagination;
+            }
+            measure();
+        };
+
+        const mutationObserver = new MutationObserver(syncChildren);
+        mutationObserver.observe(container, { childList: true, subtree: true });
+        syncChildren();
+
+        return () => {
+            mutationObserver.disconnect();
+            resizeObserver.disconnect();
+        };
+    }, [enabled, minHeight, offset]);
+
+    return { containerRef, scrollY };
+}

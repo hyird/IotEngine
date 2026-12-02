@@ -45,7 +45,7 @@ function LoginPage() {
     };
     return (
         <main
-            className="flex min-h-screen items-center justify-center overflow-hidden p-4 sm:p-8"
+            className="flex min-h-dvh items-center justify-center overflow-hidden p-4 sm:p-8"
             style={{ background: themeToken.colorBgLayout }}
         >
             <div
@@ -215,7 +215,13 @@ function LoginPage() {
                         </div>
 
                         <Form<Auth.LoginRequest> form={form} layout="vertical" onFinish={onFinish}>
-                            <Form.Item label="用户名" name="username">
+                            <Form.Item
+                                label="用户名"
+                                name="username"
+                                rules={[
+                                    { required: true, whitespace: true, message: '请输入用户名' },
+                                ]}
+                            >
                                 <Input
                                     size="large"
                                     prefix={<UserOutlined />}
@@ -224,17 +230,19 @@ function LoginPage() {
                                     autoCapitalize="none"
                                     autoCorrect="off"
                                     spellCheck={false}
-                                    required
                                     name="login-username"
                                 />
                             </Form.Item>
-                            <Form.Item label="密码" name="password">
+                            <Form.Item
+                                label="密码"
+                                name="password"
+                                rules={[{ required: true, message: '请输入密码' }]}
+                            >
                                 <Input.Password
                                     size="large"
                                     prefix={<LockOutlined />}
                                     placeholder="请输入密码"
                                     autoComplete="current-password"
-                                    required
                                     name="login-password"
                                 />
                             </Form.Item>

@@ -148,6 +148,8 @@ interface CardField<T> {
     render: (item: T, index: number) => ReactNode;
     /** 放在卡片标题区的操作。 */
     action?: boolean;
+    /** 必填标记。 */
+    required?: boolean;
 }
 
 /** 可编辑草稿项的小卡片：标签纵排，操作与拖拽手柄在标题区。 */
@@ -187,7 +189,12 @@ function FieldCard<T>({
                     .map((field) => (
                         <div key={field.label} className="min-w-0">
                             {field.label && (
-                                <div className="mb-1 text-xs text-slate-500">{field.label}</div>
+                                <div className="mb-1 text-xs text-slate-500">
+                                    {field.required && (
+                                        <span className="mr-0.5 text-red-500">*</span>
+                                    )}
+                                    {field.label}
+                                </div>
                             )}
                             {field.render(item, index)}
                         </div>
@@ -204,18 +211,20 @@ function FormListCards({
     details,
     title = (index) => `第 ${index + 1} 项`,
     disabled,
+    minItemWidth = 320,
 }: {
     fields: { key: number; name: number; fieldKey?: number }[];
     move: (from: number, to: number) => void;
     details: CardField<FormListRow>[];
     title?: (index: number) => ReactNode;
     disabled?: boolean;
+    minItemWidth?: number;
 }) {
     const { has } = usePermissions();
     return (
         <SortableGroupList<FormListRow>
             items={fields.map((field) => ({ ...field, id: String(field.key) }))}
-            minItemWidth={320}
+            minItemWidth={minItemWidth}
             disabled={disabled || !has('iot:protocol:edit')}
             onReorder={async (next) => {
                 const order = fields.map((field) => field.key);
@@ -316,21 +325,21 @@ function DeviceTypeBasicSettings({ readInterval, commandFastRead }: DeviceTypeBa
                 {readInterval && (
                     <DeviceTypeSecondsItem
                         field="readInterval"
-                        label="采集间隔（秒）"
+                        label="采集间隔"
                         tooltip="平台采集时控制读取频率；边缘采集时控制上报频率"
+                        className={commandFastRead ? 'sm:col-span-2' : undefined}
                     />
                 )}
                 {commandFastRead && (
                     <>
                         <DeviceTypeSecondsItem
                             field="commandFastReadDuration"
-                            label="写入后快读时长（秒，0 关闭）"
+                            label="写入后快读时长（0 关闭）"
                             tooltip="写入成功后按快读间隔加速读取的时长，0 关闭"
-                            className="sm:col-start-1"
                         />
                         <DeviceTypeSecondsItem
                             field="commandFastReadInterval"
-                            label="快读间隔（秒）"
+                            label="快读间隔"
                             tooltip="快读时长内的读取间隔"
                         />
                     </>
@@ -339,14 +348,13 @@ function DeviceTypeBasicSettings({ readInterval, commandFastRead }: DeviceTypeBa
                     name="storagePolicy"
                     label="存储策略"
                     tooltip="每次上报：每条上报都写入历史；数据变化时：仅点位值变化时写入历史"
-                    className="sm:col-start-1"
                     rules={[{ required: true, message: '请选择存储策略' }]}
                 >
                     <Select options={STORAGE_POLICY_OPTIONS} />
                 </Form.Item>
                 <DeviceTypeSecondsItem
                     field="storageIntervalSeconds"
-                    label="存储间隔（秒，0 不限）"
+                    label="存储间隔（0 不限）"
                     tooltip="历史记录每 N 秒最多保存一条，0 不限；存储策略为“数据变化时”时还要求数据变化"
                 />
             </div>
@@ -811,11 +819,14 @@ function ProtocolConfigLayout({
     return (
         <PageContainer title={title}>
             <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden lg:flex-row lg:gap-0">
-                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-[360px] lg:pr-3">
+                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-[390px] lg:pr-3">
                     <Card
-                        title="设备类型"
+                        title={<span className="whitespace-nowrap">设备类型</span>}
                         className="flex h-full min-h-0 flex-col overflow-hidden"
-                        styles={{ body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 16 } }}
+                        styles={{
+                            header: { padding: '0 14px' },
+                            body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 14 },
+                        }}
                         extra={
                             <Space size={4}>
                                 {shell.canAdd && (
@@ -1244,8 +1255,6 @@ const useFilterableGroupOptions = (groups: string[]) => {
     };
 };
 
-const pairedFormItemClassName = 'min-w-0 flex-1';
-
 const numericInputClassName = 'min-w-0 flex-1';
 
 const numericUnitClassName = 'pointer-events-none !w-20 text-center';
@@ -1320,10 +1329,9 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                     >
                         <Select options={ByteOrderOptions} />
                     </Form.Item>
-                    <Flex gap={16} align="start">
+                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item
                             label="组包地址间隙"
-                            className={pairedFormItemClassName}
                             extra="地址间隙 <= 该值时会合并成同一读包，0 表示只合并连续地址"
                         >
                             <Space.Compact block>
@@ -1343,11 +1351,7 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                                 />
                             </Space.Compact>
                         </Form.Item>
-                        <Form.Item
-                            label="单包最大寄存器数"
-                            className={pairedFormItemClassName}
-                            extra="每个读包最多读取的字寄存器数量"
-                        >
+                        <Form.Item label="单包最大寄存器数" extra="每个读包最多读取的字寄存器数量">
                             <Space.Compact block>
                                 <Form.Item name="packetMaxQuantity" noStyle>
                                     <InputNumber
@@ -1365,7 +1369,7 @@ export const DeviceTypeModal = forwardRef<ModbusDeviceTypeModalRef, DeviceTypeMo
                                 />
                             </Space.Compact>
                         </Form.Item>
-                    </Flex>
+                    </div>
                 </Form>
             </FormModal>
         );
@@ -1571,12 +1575,11 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                         />
                     </Form.Item>
 
-                    <Flex gap={16}>
+                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item
                             label="寄存器类型"
                             name="registerType"
                             rules={[{ required: true, message: '请选择寄存器类型' }]}
-                            className="flex-1"
                         >
                             <Select
                                 options={RegisterTypeOptions}
@@ -1607,7 +1610,6 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                             label="地址"
                             name="address"
                             rules={[{ required: true, message: '请输入地址' }]}
-                            className="flex-1"
                         >
                             <InputNumber
                                 min={0}
@@ -1616,7 +1618,7 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                                 placeholder="0-65535"
                             />
                         </Form.Item>
-                    </Flex>
+                    </div>
 
                     <Form.Item
                         label="数据类型"
@@ -1663,22 +1665,22 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                     )}
 
                     {dataType === 'BOOL' && (
-                        <Flex gap={16}>
-                            <Form.Item label="0 值显示" name="boolLabel0" className="flex-1">
+                        <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                            <Form.Item label="0 值显示" name="boolLabel0">
                                 <Input placeholder="如：关闭、OFF" />
                             </Form.Item>
-                            <Form.Item label="1 值显示" name="boolLabel1" className="flex-1">
+                            <Form.Item label="1 值显示" name="boolLabel1">
                                 <Input placeholder="如：开启、ON" />
                             </Form.Item>
-                        </Flex>
+                        </div>
                     )}
 
-                    <Flex gap={16}>
-                        <Form.Item label="单位" name="unit" className="flex-1">
+                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                        <Form.Item label="单位" name="unit">
                             <Input placeholder="如：V、A、℃、%" />
                         </Form.Item>
                         {(dataType === 'FLOAT32' || dataType === 'DOUBLE') && (
-                            <Form.Item label="小数位数" name="decimals" className="flex-1">
+                            <Form.Item label="小数位数" name="decimals">
                                 <InputNumber
                                     min={0}
                                     max={8}
@@ -1687,7 +1689,7 @@ export const RegisterModal = forwardRef<RegisterModalRef, RegisterModalProps>(
                                 />
                             </Form.Item>
                         )}
-                    </Flex>
+                    </div>
 
                     <PointAccessFields
                         showWritable={
@@ -1918,9 +1920,11 @@ export interface AreaModalProps {
     initialValue?: S7.Area;
     plcModel?: S7.PlcModel;
     groupOptions?: string[];
+    saving?: boolean;
     onCancel: () => void;
+    afterClose?: () => void;
     visible?: boolean;
-    onSubmit: (value: S7.Area, visible: boolean) => void;
+    onSubmit: (value: S7.Area, visible: boolean) => Promise<void> | void;
 }
 export function AreaModal({
     open,
@@ -1929,10 +1933,13 @@ export function AreaModal({
     visible = true,
     plcModel,
     groupOptions = [],
+    saving = false,
     onCancel,
+    afterClose,
     onSubmit,
 }: AreaModalProps) {
     const [form] = Form.useForm<S7.Area & { visible: boolean }>();
+    const prevOpenRef = useRef(false);
     const areaType = Form.useWatch('area', form);
     const dataType = normalizeS7DataType(Form.useWatch('dataType', form) as string | undefined);
     const dbNumber = Form.useWatch('dbNumber', form);
@@ -2006,10 +2013,9 @@ export function AreaModal({
         startBit
     );
     useEffect(() => {
-        if (!open) {
-            form.resetFields();
-            return;
-        }
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
         form.resetFields();
         form.setFieldsValue({ ...initialFormValues, visible });
     }, [form, initialFormValues, open, visible]);
@@ -2053,13 +2059,15 @@ export function AreaModal({
             size,
             writable: isWritableArea ? values.writable : false,
         };
-        onSubmit(nextValues, pointVisible);
+        await onSubmit(nextValues, pointVisible);
     };
     return (
         <FormModal
             title={mode === 'create' ? '新增数据区' : '编辑数据区'}
             open={open}
+            confirmLoading={saving}
             onCancel={onCancel}
+            afterClose={afterClose}
             onOk={handleOk}
             destroyOnHidden
         >
@@ -2500,12 +2508,37 @@ const S7ConfigPage = () => {
             });
         }
         setDeviceTypeModalOpen(false);
-        setEditingDeviceType(false);
-        setEditingDeviceTypeItem(undefined);
-        createForm.resetFields();
         await refetch();
     };
     const editingArea = activeConfig?.areas.find((area) => area.id === editingAreaId);
+    const editingAreaInitialValue = useMemo(
+        () =>
+            editingArea
+                ? {
+                      ...editingArea,
+                      area:
+                          normalizeAreaTypeForPlcModel(activeConfig?.plcModel, editingArea.area) ??
+                          editingArea.area,
+                      dataType: bitOnlyAreaTypes.includes(editingArea.area as S7.AreaType)
+                          ? ('BOOL' as const)
+                          : editingArea.area === 'CT' || editingArea.area === 'TM'
+                            ? ('UINT16' as const)
+                            : normalizeS7DataType(editingArea.dataType),
+                      size: bitOnlyAreaTypes.includes(editingArea.area as S7.AreaType)
+                          ? 1
+                          : editingArea.area === 'CT' || editingArea.area === 'TM'
+                            ? getDataTypeSize('UINT16')
+                            : editingArea.size,
+                      dbNumber:
+                          normalizeAreaTypeForPlcModel(activeConfig?.plcModel, editingArea.area) ===
+                          'V'
+                              ? undefined
+                              : editingArea.dbNumber,
+                      startBit: editingArea.startBit,
+                  }
+                : undefined,
+        [activeConfig?.plcModel, editingArea]
+    );
     return (
         <ProtocolConfigLayout
             shell={shell}
@@ -2577,8 +2610,8 @@ const S7ConfigPage = () => {
                 title={editingDeviceType ? '编辑设备类型' : '新建设备类型'}
                 open={deviceTypeModalOpen}
                 confirmLoading={saveMutation.isPending}
-                onCancel={() => {
-                    setDeviceTypeModalOpen(false);
+                onCancel={() => setDeviceTypeModalOpen(false)}
+                afterClose={() => {
                     setEditingDeviceType(false);
                     setEditingDeviceTypeItem(undefined);
                     createForm.resetFields();
@@ -2734,39 +2767,12 @@ const S7ConfigPage = () => {
             <AreaModal
                 open={areaModalOpen}
                 mode={editingArea ? 'edit' : 'create'}
-                initialValue={
-                    editingArea
-                        ? {
-                              ...editingArea,
-                              area:
-                                  normalizeAreaTypeForPlcModel(
-                                      activeConfig?.plcModel,
-                                      editingArea.area
-                                  ) ?? editingArea.area,
-                              dataType: bitOnlyAreaTypes.includes(editingArea.area as S7.AreaType)
-                                  ? 'BOOL'
-                                  : editingArea.area === 'CT' || editingArea.area === 'TM'
-                                    ? 'UINT16'
-                                    : normalizeS7DataType(editingArea.dataType),
-                              size: bitOnlyAreaTypes.includes(editingArea.area as S7.AreaType)
-                                  ? 1
-                                  : editingArea.area === 'CT' || editingArea.area === 'TM'
-                                    ? getDataTypeSize('UINT16')
-                                    : editingArea.size,
-                              dbNumber:
-                                  normalizeAreaTypeForPlcModel(
-                                      activeConfig?.plcModel,
-                                      editingArea.area
-                                  ) === 'V'
-                                      ? undefined
-                                      : editingArea.dbNumber,
-                              startBit: editingArea.startBit,
-                          }
-                        : undefined
-                }
+                initialValue={editingAreaInitialValue}
                 plcModel={activeConfig?.plcModel}
                 groupOptions={areaGroupNames}
+                saving={saveMutation.isPending}
                 onCancel={() => setAreaModalOpen(false)}
+                afterClose={() => setEditingAreaId(null)}
                 visible={!editingArea || activeConfig?.pointVisibility?.[editingArea.id] !== false}
                 onSubmit={async (value, visible) => {
                     if (!activeTypeId || !activeConfig) return;
@@ -2787,7 +2793,6 @@ const S7ConfigPage = () => {
                     });
                     await refetch();
                     setAreaModalOpen(false);
-                    setEditingAreaId(null);
                 }}
             />
         </ProtocolConfigLayout>
@@ -2891,9 +2896,7 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
         const [typeId, setTypeId] = useState<string>();
         const [funcId, setFuncId] = useState<string>();
         const [element, setElement] = useState<SL651.Element>();
-        const [pendingElement, setPendingElement] = useState<SL651.Element>();
         const [form] = Form.useForm();
-        /** Modal 打开动画完成后设置表单值，避免闪烁 */
         const initForm = (ele: SL651.Element) => {
             form.resetFields();
             const mapType = ele.dictConfig?.mapType || 'VALUE';
@@ -2935,7 +2938,7 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                 setTypeId(t);
                 setFuncId(fId);
                 setElement(ele);
-                setPendingElement(ele);
+                initForm(ele);
                 setOpen(true);
             },
         }));
@@ -3020,12 +3023,6 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                 onCancel={() => setOpen(false)}
                 onOk={handleOk}
                 confirmLoading={saveMutation.isPending}
-                afterOpenChange={(visible) => {
-                    if (visible && pendingElement) {
-                        initForm(pendingElement);
-                        setPendingElement(undefined);
-                    }
-                }}
                 forceRender
                 width={800}
             >
@@ -3064,6 +3061,7 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                                         details={[
                                             {
                                                 label: mapType === 'BIT' ? '位号' : '数值',
+                                                required: true,
                                                 render: (field) => (
                                                     <Form.Item
                                                         name={[field.name, 'key']}
@@ -3171,102 +3169,84 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                                                                               add: addCondition,
                                                                               remove:
                                                                                   removeCondition,
-                                                                              move: moveCondition,
                                                                           }
                                                                       ) => (
-                                                                          <>
-                                                                              <FormListCards
-                                                                                  fields={
-                                                                                      conditions
-                                                                                  }
-                                                                                  move={
-                                                                                      moveCondition
-                                                                                  }
-                                                                                  disabled={
-                                                                                      saveMutation.isPending
-                                                                                  }
-                                                                                  details={[
-                                                                                      {
-                                                                                          label: '依赖位号',
-                                                                                          render: (
-                                                                                              condition
-                                                                                          ) => (
-                                                                                              <Form.Item
-                                                                                                  name={[
-                                                                                                      condition.name,
-                                                                                                      'bitIndex',
-                                                                                                  ]}
-                                                                                                  className="!mb-0"
-                                                                                                  rules={[
+                                                                          <div className="space-y-2">
+                                                                              {conditions.map(
+                                                                                  (condition) => (
+                                                                                      <div
+                                                                                          key={
+                                                                                              condition.key
+                                                                                          }
+                                                                                          className="grid grid-cols-[minmax(0,1fr)_88px_auto] items-start gap-2"
+                                                                                      >
+                                                                                          <Form.Item
+                                                                                              name={[
+                                                                                                  condition.name,
+                                                                                                  'bitIndex',
+                                                                                              ]}
+                                                                                              className="!mb-0"
+                                                                                              rules={[
+                                                                                                  {
+                                                                                                      required: true,
+                                                                                                      message:
+                                                                                                          '输入位号',
+                                                                                                  },
+                                                                                                  {
+                                                                                                      pattern:
+                                                                                                          /^([0-9]|[1-2][0-9]|3[0-1])$/,
+                                                                                                      message:
+                                                                                                          '位号 0-31',
+                                                                                                  },
+                                                                                              ]}
+                                                                                          >
+                                                                                              <Input
+                                                                                                  size="small"
+                                                                                                  placeholder="依赖位号 0-31"
+                                                                                              />
+                                                                                          </Form.Item>
+                                                                                          <Form.Item
+                                                                                              name={[
+                                                                                                  condition.name,
+                                                                                                  'bitValue',
+                                                                                              ]}
+                                                                                              initialValue="1"
+                                                                                              className="!mb-0"
+                                                                                              rules={[
+                                                                                                  {
+                                                                                                      required: true,
+                                                                                                  },
+                                                                                              ]}
+                                                                                          >
+                                                                                              <Select
+                                                                                                  size="small"
+                                                                                                  options={[
                                                                                                       {
-                                                                                                          required: true,
+                                                                                                          value: '1',
+                                                                                                          label: '=1',
                                                                                                       },
                                                                                                       {
-                                                                                                          pattern:
-                                                                                                              /^([0-9]|[1-2][0-9]|3[0-1])$/,
-                                                                                                          message:
-                                                                                                              '位号 0-31',
+                                                                                                          value: '0',
+                                                                                                          label: '=0',
                                                                                                       },
                                                                                                   ]}
-                                                                                              >
-                                                                                                  <Input />
-                                                                                              </Form.Item>
-                                                                                          ),
-                                                                                      },
-                                                                                      {
-                                                                                          label: '期望值',
-                                                                                          render: (
-                                                                                              condition
-                                                                                          ) => (
-                                                                                              <Form.Item
-                                                                                                  name={[
-                                                                                                      condition.name,
-                                                                                                      'bitValue',
-                                                                                                  ]}
-                                                                                                  initialValue="1"
-                                                                                                  className="!mb-0"
-                                                                                                  rules={[
-                                                                                                      {
-                                                                                                          required: true,
-                                                                                                      },
-                                                                                                  ]}
-                                                                                              >
-                                                                                                  <Select
-                                                                                                      options={[
-                                                                                                          {
-                                                                                                              value: '1',
-                                                                                                              label: '=1',
-                                                                                                          },
-                                                                                                          {
-                                                                                                              value: '0',
-                                                                                                              label: '=0',
-                                                                                                          },
-                                                                                                      ]}
-                                                                                                  />
-                                                                                              </Form.Item>
-                                                                                          ),
-                                                                                      },
-                                                                                      {
-                                                                                          label: '操作',
-                                                                                          action: true,
-                                                                                          render: (
-                                                                                              condition
-                                                                                          ) => (
-                                                                                              <Button
-                                                                                                  type="link"
-                                                                                                  danger
-                                                                                                  onClick={() =>
-                                                                                                      removeCondition(
-                                                                                                          condition.name
-                                                                                                      )
-                                                                                                  }
-                                                                                              >
-                                                                                                  删除
-                                                                                              </Button>
-                                                                                          ),
-                                                                                      },
-                                                                                  ]}
-                                                                              />
+                                                                                              />
+                                                                                          </Form.Item>
+                                                                                          <Button
+                                                                                              size="small"
+                                                                                              type="text"
+                                                                                              danger
+                                                                                              onClick={() =>
+                                                                                                  removeCondition(
+                                                                                                      condition.name
+                                                                                                  )
+                                                                                              }
+                                                                                          >
+                                                                                              删除
+                                                                                          </Button>
+                                                                                      </div>
+                                                                                  )
+                                                                              )}
                                                                               <Button
                                                                                   size="small"
                                                                                   onClick={() =>
@@ -3280,7 +3260,7 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                                                                               >
                                                                                   添加依赖条件
                                                                               </Button>
-                                                                          </>
+                                                                          </div>
                                                                       )}
                                                                   </Form.List>
                                                               </>
@@ -3305,6 +3285,7 @@ const DictConfigModal = forwardRef<DictConfigModalRef, DictConfigModalProps>(
                                     />
                                     <Button
                                         type="dashed"
+                                        className="mt-3"
                                         onClick={() => {
                                             if (mapType === 'BIT') {
                                                 add({
@@ -3801,7 +3782,12 @@ const PresetValueModal = forwardRef<PresetValueModalRef, PresetValueModalProps>(
                                             },
                                         ]}
                                     />
-                                    <Button type="dashed" onClick={() => add()} block>
+                                    <Button
+                                        type="dashed"
+                                        className="mt-3"
+                                        onClick={() => add()}
+                                        block
+                                    >
                                         + 添加预设值
                                     </Button>
                                 </>
@@ -5842,6 +5828,7 @@ export function MqttConfigPage() {
         >
             <FormModal
                 open={open}
+                width={880}
                 title={editing ? '编辑 MQTT 设备类型' : '新增 MQTT 设备类型'}
                 onCancel={close}
                 onOk={submit}
@@ -5884,7 +5871,7 @@ export function MqttConfigPage() {
                                                 size="small"
                                                 pagination={false}
                                                 dataSource={points}
-                                                scroll={{ x: 720 }}
+                                                scroll={{ x: 650 }}
                                                 columns={[
                                                     {
                                                         title: '属性名称',
@@ -6257,6 +6244,7 @@ export function MqttConfigPage() {
                                                     <>
                                                         <FormListCards
                                                             fields={fields}
+                                                            minItemWidth={640}
                                                             move={(from, to) => {
                                                                 move(from, to);
                                                                 invalidatePreview();
@@ -6265,6 +6253,7 @@ export function MqttConfigPage() {
                                                             details={[
                                                                 {
                                                                     label: '消息名称',
+                                                                    required: true,
                                                                     render: (field) => (
                                                                         <>
                                                                             <Form.Item
@@ -6648,11 +6637,13 @@ export function MqttConfigPage() {
                                                     <>
                                                         <FormListCards
                                                             fields={fields}
+                                                            minItemWidth={640}
                                                             move={move}
                                                             disabled={!canEdit || save.isPending}
                                                             details={[
                                                                 {
                                                                     label: '消息名称',
+                                                                    required: true,
                                                                     render: (field) => (
                                                                         <Form.Item
                                                                             name={[

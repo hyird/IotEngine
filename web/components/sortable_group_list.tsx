@@ -325,17 +325,34 @@ export function SortableGroupList<T extends SortableItem>({
     // 分组 ID 始终来自受控数据，避免跨组预览导致空组消失或 ID 改变。
     const display = useMemo(() => {
         if (!preview) return layout;
-        const sections = layout.sections.map((section) => ({
-            ...section,
-            items: preview.filter((item) => groupName(item) === section.name),
-        }));
+        const sectionByName = new Map(layout.sections.map((section) => [section.name, section]));
+        const orderedNames: string[] = [];
+        for (const item of preview) {
+            const name = grouped ? groupName(item) : '';
+            if (sectionByName.has(name) && !orderedNames.includes(name)) orderedNames.push(name);
+        }
+        for (const section of layout.sections) {
+            if (!orderedNames.includes(section.name)) orderedNames.push(section.name);
+        }
+        const sections = orderedNames.flatMap((name) => {
+            const section = sectionByName.get(name);
+            if (!section) return [];
+            return [
+                {
+                    ...section,
+                    items: preview.filter(
+                        (item) => (grouped ? groupName(item) : '') === section.name
+                    ),
+                },
+            ];
+        });
         const groupOf = new Map<UniqueIdentifier, string>();
         for (const section of sections) {
             groupOf.set(section.id, section.name);
             for (const item of section.items) groupOf.set(item.id, section.name);
         }
         return { ...layout, ordered: preview, sections, groupOf };
-    }, [layout, preview]);
+    }, [grouped, layout, preview]);
     const activeItem = items.find((item) => item.id === activeId);
 
     const isGroupId = (id: UniqueIdentifier) => typeof id === 'number';
@@ -441,7 +458,11 @@ export function SortableGroupList<T extends SortableItem>({
             return;
         }
         const next = nextOrder(active.id, over.id) ?? preview;
-        if (!next) return;
+        if (!next) {
+            setPreview(undefined);
+            return;
+        }
+        setPreview(next);
         savingRef.current = true;
         setSaving(true);
         try {
@@ -510,10 +531,10 @@ export function SortableGroupList<T extends SortableItem>({
             <SortableContext
                 items={
                     grouped
-                        ? layout.sections
+                        ? display.sections
                               .filter((section) => section.name)
                               .map((section) => section.id)
-                        : layout.ordered.map((item) => item.id)
+                        : display.ordered.map((item) => item.id)
                 }
                 strategy={verticalListSortingStrategy}
             >
@@ -536,7 +557,7 @@ export function SortableGroupList<T extends SortableItem>({
                 ) : table ? (
                     <Table<T>
                         {...table}
-                        dataSource={layout.ordered}
+                        dataSource={display.ordered}
                         rowKey="id"
                         components={sortableTableComponents}
                         onRow={(item) => ({
@@ -545,7 +566,7 @@ export function SortableGroupList<T extends SortableItem>({
                         })}
                     />
                 ) : (
-                    <div data-sortable-cards>{renderGrid(layout.ordered)}</div>
+                    <div data-sortable-cards>{renderGrid(display.ordered)}</div>
                 )}
             </SortableContext>
             {grouped && renderItem && (

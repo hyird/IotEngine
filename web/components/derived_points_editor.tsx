@@ -418,32 +418,41 @@ export function DerivedPointsEditor({
                 </div>
                 <Form.List name="inputs">
                     {(fields, { add, remove }) => (
-                        <>
+                        <div className="mb-4">
+                            <div className="mb-2 grid grid-cols-[100px_minmax(0,1fr)_56px] gap-2 text-sm text-slate-700">
+                                <span>
+                                    <span className="mr-1 text-red-500">*</span>变量名
+                                </span>
+                                <span>
+                                    <span className="mr-1 text-red-500">*</span>输入点位
+                                </span>
+                                <span />
+                            </div>
                             {fields.map((field) => (
                                 <div
                                     key={field.key}
-                                    className="grid grid-cols-[100px_minmax(0,1fr)_auto] gap-2"
+                                    className="grid grid-cols-[100px_minmax(0,1fr)_auto] items-start gap-2"
                                 >
                                     <Form.Item
                                         name={[field.name, 'alias']}
-                                        label="变量名"
-                                        rules={[{ required: true }]}
+                                        className="!mb-3"
+                                        rules={[{ required: true, message: '请输入变量名' }]}
                                     >
-                                        <Input />
+                                        <Input placeholder="x1" />
                                     </Form.Item>
                                     <Form.Item
                                         name={[field.name, 'pointId']}
-                                        label="输入点位"
-                                        rules={[{ required: true }]}
+                                        className="!mb-3"
+                                        rules={[{ required: true, message: '请选择输入点位' }]}
                                     >
                                         <Select
                                             showSearch
                                             optionFilterProp="label"
+                                            placeholder="选择输入点位"
                                             options={options}
                                         />
                                     </Form.Item>
                                     <Button
-                                        className="mt-7"
                                         disabled={fields.length <= 1}
                                         onClick={() => remove(field.name)}
                                     >
@@ -452,13 +461,12 @@ export function DerivedPointsEditor({
                                 </div>
                             ))}
                             <Button
-                                className="mb-4"
                                 disabled={fields.length >= 16}
                                 onClick={() => add({ alias: `x${fields.length + 1}`, pointId: '' })}
                             >
                                 添加输入
                             </Button>
-                        </>
+                        </div>
                     )}
                 </Form.List>
                 {kind !== 'expression' && (

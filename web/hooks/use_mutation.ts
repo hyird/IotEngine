@@ -26,7 +26,7 @@ export function useMutationWithMessage<TData = void, TVariables = void>(
 
     return useReactMutation({
         mutationFn: options.mutationFn,
-        onSuccess: (data, variables) => {
+        onSuccess: async (data, variables) => {
             if (options.successMessage) {
                 const msg =
                     typeof options.successMessage === 'function'
@@ -35,9 +35,13 @@ export function useMutationWithMessage<TData = void, TVariables = void>(
                 message.success(msg);
             }
 
-            options.invalidateKeys?.forEach((key) => {
-                queryClient.invalidateQueries({ queryKey: key });
-            });
+            if (options.invalidateKeys?.length) {
+                await Promise.allSettled(
+                    options.invalidateKeys.map((key) =>
+                        queryClient.invalidateQueries({ queryKey: key })
+                    )
+                );
+            }
 
             options.onSuccess?.(data, variables);
         },
@@ -78,13 +82,17 @@ export function useSaveMutation<TData, TCreateData, TUpdateData>(
                 await options.createFn(data as unknown as TCreateData);
             }
         },
-        onSuccess: (_, variables) => {
+        onSuccess: async (_, variables) => {
             const isUpdate = !!(variables as TData & { id?: string }).id;
             message.success(isUpdate ? options.updateMessage : options.createMessage);
 
-            options.invalidateKeys?.forEach((key) => {
-                queryClient.invalidateQueries({ queryKey: key });
-            });
+            if (options.invalidateKeys?.length) {
+                await Promise.allSettled(
+                    options.invalidateKeys.map((key) =>
+                        queryClient.invalidateQueries({ queryKey: key })
+                    )
+                );
+            }
         },
     });
 }

@@ -19,6 +19,7 @@ import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermissions } from '@/hooks/use_permission';
+import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { validateForm } from '@/utils/validation';
 import { useUserOptions } from '../user/user.service';
 import type { User } from '../user/user.types';
@@ -42,6 +43,7 @@ export function SystemDeptPage() {
     const [form] = Form.useForm<DeptFormValues>();
     const { modal } = App.useApp();
     const { has } = usePermissions();
+    const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     const canQuery = has('system:dept:query');
     const canAdd = has('system:dept:add');
     const canEdit = has('system:dept:edit');
@@ -121,6 +123,7 @@ export function SystemDeptPage() {
     };
     const showEdit = (dept: Dept.Item) => {
         setEditing(dept);
+        form.resetFields();
         form.setFieldsValue({ ...dept });
         setOpen(true);
     };
@@ -195,7 +198,7 @@ export function SystemDeptPage() {
                             allowClear
                             placeholder="部门名称 / 编码"
                             onChange={(event) => search(event.target.value)}
-                            className="w-[240px]"
+                            className="w-[240px] max-w-full"
                         />
                         {canAdd && (
                             <Button type="primary" onClick={showCreate}>
@@ -243,28 +246,30 @@ export function SystemDeptPage() {
                         />
                     </div>
                 </aside>
-                <section className="min-h-0 min-w-0 flex-1 overflow-hidden">
-                    <div className="mb-2 flex h-7 items-center text-sm text-slate-500">
+                <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                    <div className="mb-2 flex h-7 shrink-0 items-center text-sm text-slate-500">
                         当前：
                         <span className="font-medium text-slate-700">
                             {selectedDepartment?.name ?? '全部部门'}
                         </span>
                     </div>
-                    <Table
-                        rowKey="id"
-                        columns={columns}
-                        dataSource={data?.list || []}
-                        loading={isLoading}
-                        pagination={false}
-                        sticky
-                        scroll={{ x: 'max-content', y: 'calc(100vh - 330px)' }}
-                    />
+                    <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
+                        <Table
+                            rowKey="id"
+                            columns={columns}
+                            dataSource={data?.list || []}
+                            loading={isLoading}
+                            pagination={false}
+                            scroll={{ x: 'max-content', y: tableScrollY }}
+                        />
+                    </div>
                 </section>
             </div>
             <FormModal
                 open={open}
                 title={editing ? '编辑部门' : '新建部门'}
                 onCancel={() => setOpen(false)}
+                afterClose={() => setEditing(null)}
                 onOk={() => form.submit()}
                 confirmLoading={save.isPending}
                 destroyOnHidden
@@ -273,33 +278,37 @@ export function SystemDeptPage() {
                     <Form.Item name="id" hidden>
                         <Input />
                     </Form.Item>
-                    <Form.Item label="部门名称" name="name">
-                        <Input maxLength={128} />
-                    </Form.Item>
-                    <Form.Item label="部门编码" name="code">
-                        <Input maxLength={64} />
-                    </Form.Item>
-                    <Form.Item label="上级部门" name="parent_id">
-                        <Select options={[{ value: '', label: '顶级部门' }, ...parentOptions]} />
-                    </Form.Item>
-                    <Form.Item label="负责人" name="leader_id">
-                        <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={[{ value: '', label: '未指定' }, ...leaderOptions]}
-                        />
-                    </Form.Item>
-                    <Form.Item label="排序" name="sort_order">
-                        <InputNumber min={0} className="!w-full" />
-                    </Form.Item>
-                    <Form.Item label="状态" name="status">
-                        <Select
-                            options={[
-                                { value: 'enabled', label: '启用' },
-                                { value: 'disabled', label: '禁用' },
-                            ]}
-                        />
-                    </Form.Item>
+                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                        <Form.Item label="部门名称" name="name" required>
+                            <Input maxLength={128} placeholder="请输入部门名称" />
+                        </Form.Item>
+                        <Form.Item label="部门编码" name="code">
+                            <Input maxLength={64} placeholder="可选部门编码" />
+                        </Form.Item>
+                        <Form.Item label="上级部门" name="parent_id">
+                            <Select
+                                options={[{ value: '', label: '顶级部门' }, ...parentOptions]}
+                            />
+                        </Form.Item>
+                        <Form.Item label="负责人" name="leader_id">
+                            <Select
+                                showSearch
+                                optionFilterProp="label"
+                                options={[{ value: '', label: '未指定' }, ...leaderOptions]}
+                            />
+                        </Form.Item>
+                        <Form.Item label="排序" name="sort_order">
+                            <InputNumber min={0} className="!w-full" />
+                        </Form.Item>
+                        <Form.Item label="状态" name="status" required>
+                            <Select
+                                options={[
+                                    { value: 'enabled', label: '启用' },
+                                    { value: 'disabled', label: '禁用' },
+                                ]}
+                            />
+                        </Form.Item>
+                    </div>
                 </Form>
             </FormModal>
         </PageContainer>

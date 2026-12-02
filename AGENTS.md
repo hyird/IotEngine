@@ -164,8 +164,16 @@ build/                       # 构建、生成产物与临时验证记录
 
 - 锁定 Bun，安装用 `bun install --frozen-lockfile`；升级依赖用最新稳定版，删除前核对源码、构建与运行用途。
 - selector、Hook 默认值、effect 依赖保持引用稳定；路由提供友好错误兜底。
-- 左侧树负责导航或筛选，右侧平面表格；表头与分页固定，表格内部滚动，验证窄屏与横向滚动。虚拟列表切换数据后重新测量并恢复滚动位置；指标卡片统一使用 CSS Grid。
-- 表单统一使用 `FormModal`：默认宽 `720px`、高 `min(720px, 90dvh)`，标题与操作区固定，内容独立滚动，标签纵排。
+- 表单生命周期与防回弹：
+  - 表单弹窗只在打开边沿（`open: false → true`）或命令式打开入口初始化一次并先 `resetFields()`；禁止在 `useEffect` 依赖易变内联 props、异步列表或 SSE 对象时反复重置编辑中表单，也不在 `afterOpenChange(true)` 延迟或重复回填。
+  - 关闭或保存成功后只在 `afterClose` 中清理 `editing` 与重置表单，禁止与 `setOpen(false)` 同帧清空导致退场动画闪回默认态或空态；提交期间须绑定 `confirmLoading`。
+  - 写入型 Mutation 完成后等待关联 `invalidateQueries` 刷新再结束；拖拽排序、即时开关与 SSE 受控控件在服务端确认前保留待确认状态（失败回滚），避免保存后瞬间弹回旧值。
+- 表单与弹窗布局：
+  - 表单统一使用 `FormModal`：默认宽 `720px`、最大高 `min(720px, 90dvh)`（短表单自适应高度，长表单标题与操作区固定、内容独立滚动，调用方 `styles` 优先于默认值），标签纵排；含代码编辑器等宽内容弹窗按需放宽并单列展示，抽屉内弹窗显式传高于抽屉的 `zIndex`。
+  - 必填项（含提交时 Zod 校验）须在 `Form.Item` 标注 `required` 或 `rules`，禁止在 `<Input>` 上挂原生 HTML `required`；多列字段用响应式网格（`grid-cols-1 gap-x-4 sm:grid-cols-2`），仅设水平间距避免与 `Form.Item` 下边距叠加；单位统一用 `suffix`，辅助说明归 `extra`/`tooltip`，多选长列表设 `maxTagCount="responsive"`，不使用已废弃的 Ant Design 属性（如 `destroyOnClose`、`bordered`、`valueStyle`）。
+- 页面布局与滚动：
+  - 左侧树负责导航或筛选，右侧平面表格；`PageContainer` 主体为弹性纵排，滚动区与表格容器须用 `min-h-0 flex-1` 承接，避免顶部提示条裁切底部。
+  - 表头与分页固定（分页放 `footer`），主表滚动高度通过 `useTableScrollY` 随容器自适应，禁止硬编码 `calc(100vh - ...)` 与多重嵌套滚动，验证窄屏与横向滚动。虚拟列表切换数据后重新测量并恢复滚动位置；指标卡片统一使用 CSS Grid。
 - `web/styles/index.css` 只含框架导入、层声明、主题变量；主题用 Ant Design 或 Tailwind 配置，不加组件覆盖样式。
 
 Windows 客户端（`clients/windows/`）：

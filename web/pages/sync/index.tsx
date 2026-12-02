@@ -24,6 +24,7 @@ import { FormulaEditor } from '@/components/formula_editor';
 import { PageContainer } from '@/components/page_container';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermission } from '@/hooks/use_permission';
+import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
 import { validateForm } from '@/utils/validation';
 import { useDeviceOptions } from '../device/device.service';
@@ -114,11 +115,13 @@ function SyncRuleModal({
     editing,
     form,
     onClose,
+    afterClose,
 }: {
     open: boolean;
     editing: Sync.RuleItem | null;
     form: FormInstance<RuleFormValues>;
     onClose: () => void;
+    afterClose?: () => void;
 }) {
     const save = useSyncRuleSave();
     const sourceDeviceId = Form.useWatch('source_device_id', form);
@@ -193,6 +196,7 @@ function SyncRuleModal({
             open={open}
             title={editing ? '编辑同步规则' : '新增同步规则'}
             onCancel={onClose}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={save.isPending}
             destroyOnHidden
@@ -280,12 +284,13 @@ function SyncRuleModal({
                     />
                 </Form.Item>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Form.Item label="写入下限" name="lower_limit" extra={LIMIT_HELP}>
+                    <Form.Item label="写入下限" name="lower_limit" tooltip={LIMIT_HELP}>
                         <InputNumber className="w-full" placeholder="不限" />
                     </Form.Item>
                     <Form.Item
                         label="写入上限"
                         name="upper_limit"
+                        tooltip={LIMIT_HELP}
                         dependencies={['lower_limit']}
                         rules={[
                             ({ getFieldValue }) => ({
@@ -299,7 +304,7 @@ function SyncRuleModal({
                     >
                         <InputNumber className="w-full" placeholder="不限" />
                     </Form.Item>
-                    <Form.Item label="死区" name="deadband" extra={DEADBAND_HELP}>
+                    <Form.Item label="死区" name="deadband" tooltip={DEADBAND_HELP}>
                         <InputNumber min={0} className="w-full" />
                     </Form.Item>
                     <Form.Item
@@ -368,6 +373,7 @@ export function SyncPage() {
     const [open, setOpen] = useState(false);
     const [form] = Form.useForm<RuleFormValues>();
     const { modal } = App.useApp();
+    const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     const canQuery = usePermission('iot:sync:query');
     const canAdd = usePermission('iot:sync:add');
     const canEdit = usePermission('iot:sync:edit');
@@ -535,7 +541,7 @@ export function SyncPage() {
                             placeholder="搜索规则名称"
                             onChange={(event) => search(event.target.value)}
                             onSearch={search}
-                            className="w-[240px]"
+                            className="w-[240px] max-w-full"
                         />
                         <Button
                             icon={<ReloadOutlined />}
@@ -565,21 +571,23 @@ export function SyncPage() {
                 </div>
             }
         >
-            <Table<Sync.RuleItem>
-                rowKey="id"
-                columns={columns}
-                dataSource={data?.list || []}
-                loading={isLoading}
-                pagination={false}
-                size="middle"
-                sticky
-                scroll={{ x: 'max-content', y: 'calc(100vh - 280px)' }}
-            />
+            <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
+                <Table<Sync.RuleItem>
+                    rowKey="id"
+                    columns={columns}
+                    dataSource={data?.list || []}
+                    loading={isLoading}
+                    pagination={false}
+                    size="middle"
+                    scroll={{ x: 'max-content', y: tableScrollY }}
+                />
+            </div>
             <SyncRuleModal
                 open={open}
                 editing={editing}
                 form={form}
                 onClose={() => setOpen(false)}
+                afterClose={() => setEditing(null)}
             />
         </PageContainer>
     );

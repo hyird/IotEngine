@@ -175,14 +175,14 @@ export default function AdminLayout({ user, userLoading, features, onLogout }: A
 
     if (userLoading && !user) {
         return (
-            <div className="flex h-screen items-center justify-center">
+            <div className="flex h-dvh items-center justify-center">
                 <Spin size="large" />
             </div>
         );
     }
 
     return (
-        <Layout className="h-screen overflow-hidden" style={{ background: '#f5f5f5' }}>
+        <Layout className="h-dvh overflow-hidden" style={{ background: '#f5f5f5' }}>
             <Sider
                 theme="dark"
                 width={236}

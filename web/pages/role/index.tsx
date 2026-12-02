@@ -7,6 +7,7 @@ import { StatusTag } from '@/components/status_tag';
 import { SUPERADMIN_ROLE_CODE } from '@/config/app';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermissions } from '@/hooks/use_permission';
+import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { validateForm } from '@/utils/validation';
 import { createRoleSchema, updateRoleSchema } from './role.schema';
 import { useRoleDelete, useRoleList, useRoleSave } from './role.service';
@@ -87,6 +88,7 @@ export function SystemRolePage() {
     const [form] = Form.useForm<RoleFormValues>();
     const { modal } = App.useApp();
     const { has } = usePermissions();
+    const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     const canQuery = has('system:role:query');
     const canAdd = has('system:role:add');
     const canEdit = has('system:role:edit');
@@ -109,6 +111,7 @@ export function SystemRolePage() {
     };
     const showEdit = (role: Role.Item) => {
         setEditing(role);
+        form.resetFields();
         form.setFieldsValue({ ...role });
         setOpen(true);
     };
@@ -199,7 +202,7 @@ export function SystemRolePage() {
                             allowClear
                             placeholder="角色名称 / 编码"
                             onChange={(event) => search(event.target.value)}
-                            className="w-[240px]"
+                            className="w-[240px] max-w-full"
                         />
                         {canAdd && (
                             <Button type="primary" onClick={showCreate}>
@@ -221,19 +224,21 @@ export function SystemRolePage() {
                 </div>
             }
         >
-            <Table
-                rowKey="id"
-                columns={columns}
-                dataSource={data?.list || []}
-                loading={isLoading}
-                pagination={false}
-                sticky
-                scroll={{ x: 'max-content', y: 'calc(100vh - 280px)' }}
-            />
+            <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
+                <Table
+                    rowKey="id"
+                    columns={columns}
+                    dataSource={data?.list || []}
+                    loading={isLoading}
+                    pagination={false}
+                    scroll={{ x: 'max-content', y: tableScrollY }}
+                />
+            </div>
             <FormModal
                 open={open}
                 title={editing ? '编辑角色' : '新建角色'}
                 onCancel={() => setOpen(false)}
+                afterClose={() => setEditing(null)}
                 onOk={() => form.submit()}
                 confirmLoading={save.isPending}
                 destroyOnHidden
@@ -242,19 +247,29 @@ export function SystemRolePage() {
                     <Form.Item name="id" hidden>
                         <Input />
                     </Form.Item>
-                    <Form.Item label="角色名称" name="name">
-                        <Input maxLength={128} />
-                    </Form.Item>
-                    <Form.Item label="角色编码" name="code">
-                        <Input maxLength={64} />
-                    </Form.Item>
+                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                        <Form.Item label="角色名称" name="name" required>
+                            <Input maxLength={128} placeholder="请输入角色名称" />
+                        </Form.Item>
+                        <Form.Item label="角色编码" name="code" required>
+                            <Input maxLength={64} placeholder="请输入角色编码" />
+                        </Form.Item>
+                    </div>
                     <Form.Item label="描述" name="description">
-                        <TextArea rows={3} maxLength={500} />
+                        <TextArea rows={3} maxLength={500} placeholder="可选描述" />
                     </Form.Item>
                     <Form.Item label="权限" name="permissions">
-                        <Select mode="multiple" options={permissionOptions} />
+                        <Select
+                            mode="multiple"
+                            maxTagCount="responsive"
+                            allowClear
+                            showSearch
+                            optionFilterProp="label"
+                            placeholder="选择角色权限"
+                            options={permissionOptions}
+                        />
                     </Form.Item>
-                    <Form.Item label="状态" name="status">
+                    <Form.Item label="状态" name="status" required>
                         <Select
                             options={[
                                 { value: 'enabled', label: '启用' },

@@ -40,6 +40,7 @@ import {
     App,
     Button,
     Descriptions,
+    Divider,
     Drawer,
     Dropdown,
     Empty,
@@ -264,7 +265,6 @@ export function EdgeVpnPanel({ node, scope }: { node: Edge.Node; scope: Edge.Eve
     const closeRoute = () => {
         if (!routeUpdate.isPending) {
             setRouteOpen(false);
-            setEditingRoute(undefined);
         }
     };
     return (
@@ -406,6 +406,7 @@ export function EdgeVpnPanel({ node, scope }: { node: Edge.Node; scope: Edge.Eve
                 open={routeOpen}
                 title="修改虚拟网段"
                 onCancel={closeRoute}
+                afterClose={() => setEditingRoute(undefined)}
                 onOk={() => routeForm.submit()}
                 confirmLoading={routeUpdate.isPending}
                 destroyOnHidden
@@ -1017,6 +1018,7 @@ export function SerialDebugModal({
             zIndex={EDGE_ACTION_MODAL_Z_INDEX}
             onCancel={onClose}
             styles={{
+                container: { height: 'min(720px, 90dvh)' },
                 body: { display: 'flex', flexDirection: 'column', gap: 12, overflow: 'hidden' },
             }}
             footer={
@@ -1133,7 +1135,7 @@ export function SerialDebugModal({
                     if (parsed) run(() => debug.send('manual', parsed));
                 }}
             >
-                <div className="grid grid-cols-3 gap-x-3 sm:grid-cols-5">
+                <div className="grid grid-cols-2 gap-x-3 sm:grid-cols-3">
                     <Form.Item label="波特率" name="baudRate" className="mb-2">
                         <Select
                             options={[
@@ -1577,8 +1579,11 @@ export function EdgeNodePage() {
     );
     const [detailTab, setDetailTab] = useState('networks');
     const [renamingNode, setRenamingNode] = useState<Edge.Node>();
+    const [renameOpen, setRenameOpen] = useState(false);
     const [groupingNode, setGroupingNode] = useState<Edge.Node>();
+    const [groupOpen, setGroupOpen] = useState(false);
     const [networkNode, setNetworkNode] = useState<Edge.Node>();
+    const [networkManagerOpen, setNetworkManagerOpen] = useState(false);
     const [networkDraft, setNetworkDraft] = useState<NetworkDraftItem[]>([]);
     const [networkRollbackTimeoutSec, setNetworkRollbackTimeoutSec] = useState(60);
     const [editingNetwork, setEditingNetwork] = useState<NetworkDraftItem>();
@@ -1591,6 +1596,11 @@ export function EdgeNodePage() {
     }>();
     const [logLevel, setLogLevel] = useState<Edge.LogLevel>();
     const [nodeLogLevel, setNodeLogLevel] = useState<Edge.LogSetting>();
+    const pendingLogLevelRef = useRef<{
+        nodeId: string;
+        previous?: Edge.LogSetting;
+        target: Edge.LogSetting;
+    } | null>(null);
     const [networkOpen, setNetworkOpen] = useState(false);
     const [firmwareOpen, setFirmwareOpen] = useState(false);
     const [firmwareUploadProgress, setFirmwareUploadProgress] =
@@ -1733,12 +1743,24 @@ export function EdgeNodePage() {
         const exists = data?.some((node) => node.id === selectedId) ?? true;
         if (!exists) setSelectedId(undefined);
     }, [data, selectedId]);
+    const detailId = detail?.id;
+    const serverLogLevel = detail?.status.log?.level;
     useEffect(() => {
-        if (detail) setNodeLogLevel(detail.status.log?.level);
-    }, [detail]);
+        if (!detailId) {
+            pendingLogLevelRef.current = null;
+            return;
+        }
+        const pending = pendingLogLevelRef.current;
+        if (pending && pending.nodeId === detailId) {
+            if (serverLogLevel === pending.previous) return;
+            pendingLogLevelRef.current = null;
+        }
+        setNodeLogLevel(serverLogLevel);
+    }, [detailId, serverLogLevel]);
     const showDetail = useCallback((node: Edge.Node) => {
         setDetailTab('networks');
         setLogLevel(undefined);
+        pendingLogLevelRef.current = null;
         setSelectedId(node.id);
     }, []);
     if (!canQuery) {
@@ -1785,6 +1807,7 @@ export function EdgeNodePage() {
         setEditingNetwork(undefined);
         setNetworkOpen(false);
         setNetworkNode(current);
+        setNetworkManagerOpen(true);
     };
     const showNetworkEditor = (item?: NetworkDraftItem) => {
         const interfaces = networkNode?.interfaces ?? [];
@@ -1840,8 +1863,7 @@ export function EdgeNodePage() {
             { id: networkNode.id, data: parsed.data },
             {
                 onSuccess: () => {
-                    setNetworkNode(undefined);
-                    setNetworkDraft([]);
+                    setNetworkManagerOpen(false);
                 },
             }
         );
@@ -1849,10 +1871,12 @@ export function EdgeNodePage() {
     const showRename = (node: Edge.Node) => {
         nameForm.setFieldsValue({ name: node.name || node.hostname });
         setRenamingNode(node);
+        setRenameOpen(true);
     };
     const showGroup = (node: Edge.Node) => {
         groupForm.setFieldsValue({ groupId: node.groupId || '' });
         setGroupingNode(node);
+        setGroupOpen(true);
     };
     const showFirmware = (node: Edge.Node) => {
         firmwareUpgrade.reset();
@@ -2300,7 +2324,10 @@ export function EdgeNodePage() {
                 }
                 loading={isFetching}
             />
-            <div ref={scrollContainerRef} className="h-full overflow-y-auto overflow-x-hidden">
+            <div
+                ref={scrollContainerRef}
+                className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+            >
                 {isLoading && nodes.length === 0 ? (
                     <div className={EDGE_CARD_GRID_CLASS}>
                         {['first', 'second', 'third', 'fourth'].map((key) => (
@@ -2349,7 +2376,7 @@ export function EdgeNodePage() {
                 }
                 extra={
                     detail ? (
-                        <Space>
+                        <Space wrap>
                             {canEdit && (
                                 <>
                                     <Button
@@ -2446,73 +2473,76 @@ export function EdgeNodePage() {
                             ref={detailContentRef}
                             className="flex min-h-0 min-w-0 flex-1 flex-col"
                         >
-                            <Descriptions
-                                bordered
-                                size="small"
-                                column={{ xs: 2, sm: 2, lg: 3 }}
-                                className="shrink-0"
-                                styles={{
-                                    label: { padding: '4px 6px', fontSize: 12 },
-                                    content: {
-                                        padding: '4px 6px',
-                                        fontSize: 12,
-                                        overflowWrap: 'anywhere',
-                                    },
-                                }}
-                            >
-                                <Descriptions.Item label="IMEI">{detail.imei}</Descriptions.Item>
-                                <Descriptions.Item label="ICCID">
-                                    <span className="break-all font-mono">
-                                        {detail.mobile.iccid || '-'}
-                                    </span>
-                                </Descriptions.Item>
-                                <Descriptions.Item label="状态">
-                                    {statusTag(detail.enrollmentStatus)}{' '}
-                                    {detail.status.online ? (
-                                        <Tag color="success">在线</Tag>
-                                    ) : (
-                                        <Tag>离线</Tag>
-                                    )}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="型号">
-                                    {detail.model || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="软件版本">
-                                    {detail.softwareVersion || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="架构">
-                                    {detail.architecture || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="OpenWrt">
-                                    {detail.openwrtRelease || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="待上报队列">
-                                    {detail.status.outbox.records} 条 /{' '}
-                                    {formatBytes(detail.status.outbox.bytes)}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="今日流量">
-                                    {trafficPair(detail.status.tcpTraffic, 'daily')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="本月流量">
-                                    {trafficPair(detail.status.tcpTraffic, 'monthly')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="今日 VPN">
-                                    {trafficPair(detail.status.vpnTraffic, 'daily')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="本月 VPN">
-                                    {trafficPair(detail.status.vpnTraffic, 'monthly')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="ttyd">
-                                    {detail.capability.terminal ? (
-                                        <Tag color="success">已检测</Tag>
-                                    ) : (
-                                        <Tag>未安装</Tag>
-                                    )}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="最近上报">
-                                    {formatDateTime(detail.status.lastSeenAt)}
-                                </Descriptions.Item>
-                            </Descriptions>
+                            <div className="max-h-[34vh] shrink-0 overflow-y-auto">
+                                <Descriptions
+                                    bordered
+                                    size="small"
+                                    column={{ xs: 1, sm: 2, lg: 3 }}
+                                    styles={{
+                                        label: { padding: '4px 6px', fontSize: 12 },
+                                        content: {
+                                            padding: '4px 6px',
+                                            fontSize: 12,
+                                            overflowWrap: 'anywhere',
+                                        },
+                                    }}
+                                >
+                                    <Descriptions.Item label="IMEI">
+                                        {detail.imei}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="ICCID">
+                                        <span className="break-all font-mono">
+                                            {detail.mobile.iccid || '-'}
+                                        </span>
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="状态">
+                                        {statusTag(detail.enrollmentStatus)}{' '}
+                                        {detail.status.online ? (
+                                            <Tag color="success">在线</Tag>
+                                        ) : (
+                                            <Tag>离线</Tag>
+                                        )}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="型号">
+                                        {detail.model || '-'}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="软件版本">
+                                        {detail.softwareVersion || '-'}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="架构">
+                                        {detail.architecture || '-'}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="OpenWrt">
+                                        {detail.openwrtRelease || '-'}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="待上报队列">
+                                        {detail.status.outbox.records} 条 /{' '}
+                                        {formatBytes(detail.status.outbox.bytes)}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="今日流量">
+                                        {trafficPair(detail.status.tcpTraffic, 'daily')}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="本月流量">
+                                        {trafficPair(detail.status.tcpTraffic, 'monthly')}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="今日 VPN">
+                                        {trafficPair(detail.status.vpnTraffic, 'daily')}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="本月 VPN">
+                                        {trafficPair(detail.status.vpnTraffic, 'monthly')}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="ttyd">
+                                        {detail.capability.terminal ? (
+                                            <Tag color="success">已检测</Tag>
+                                        ) : (
+                                            <Tag>未安装</Tag>
+                                        )}
+                                    </Descriptions.Item>
+                                    <Descriptions.Item label="最近上报">
+                                        {formatDateTime(detail.status.lastSeenAt)}
+                                    </Descriptions.Item>
+                                </Descriptions>
+                            </div>
                             <Tabs
                                 className="mt-3 min-h-0 min-w-0 flex-1 [&>.ant-tabs-body-holder]:flex [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-col"
                                 classNames={{ body: 'edge-node-detail-tab-scroll' }}
@@ -2689,7 +2719,11 @@ export function EdgeNodePage() {
                                                             </Button>
                                                         )}
                                                 </Flex>
-                                                <Descriptions bordered size="small" column={2}>
+                                                <Descriptions
+                                                    bordered
+                                                    size="small"
+                                                    column={{ xs: 1, sm: 2 }}
+                                                >
                                                     <Descriptions.Item label="状态">
                                                         {statusTag(detail.status.config.state)}
                                                     </Descriptions.Item>
@@ -2728,7 +2762,11 @@ export function EdgeNodePage() {
                                                 <p className="mb-3 text-xs text-slate-500">
                                                     查看 SIM、信号、运营商与拨号状态。
                                                 </p>
-                                                <Descriptions bordered size="small" column={2}>
+                                                <Descriptions
+                                                    bordered
+                                                    size="small"
+                                                    column={{ xs: 1, sm: 2 }}
+                                                >
                                                     <Descriptions.Item label="4G 状态">
                                                         {mobileState(detail)}
                                                     </Descriptions.Item>
@@ -2821,7 +2859,7 @@ export function EdgeNodePage() {
                                                 <Descriptions
                                                     bordered
                                                     size="small"
-                                                    column={2}
+                                                    column={{ xs: 1, sm: 2 }}
                                                     className="mb-3"
                                                 >
                                                     <Descriptions.Item label="当前版本">
@@ -2891,6 +2929,15 @@ export function EdgeNodePage() {
                                                             loading={logLevelControl.isPending}
                                                             disabled={!canConfig}
                                                             onSelect={(value) => {
+                                                                if (selectedId) {
+                                                                    pendingLogLevelRef.current = {
+                                                                        nodeId: selectedId,
+                                                                        previous:
+                                                                            detail.status.log
+                                                                                ?.level,
+                                                                        target: value,
+                                                                    };
+                                                                }
                                                                 setNodeLogLevel(value);
                                                                 if (selectedId)
                                                                     logLevelControl.mutate(
@@ -2901,11 +2948,14 @@ export function EdgeNodePage() {
                                                                         {
                                                                             onSuccess: () =>
                                                                                 void refreshEventLogs(),
-                                                                            onError: () =>
+                                                                            onError: () => {
+                                                                                pendingLogLevelRef.current =
+                                                                                    null;
                                                                                 setNodeLogLevel(
                                                                                     detail.status
                                                                                         .log?.level
-                                                                                ),
+                                                                                );
+                                                                            },
                                                                         }
                                                                     );
                                                             }}
@@ -2966,16 +3016,21 @@ export function EdgeNodePage() {
             </Drawer>
 
             <FormModal
-                open={Boolean(networkNode)}
+                open={networkManagerOpen}
                 zIndex={EDGE_ACTION_MODAL_Z_INDEX}
                 onCancel={() => {
                     if (networkOpen) {
                         setNetworkOpen(false);
                         setEditingNetwork(undefined);
                     } else {
-                        setNetworkNode(undefined);
-                        setNetworkDraft([]);
+                        setNetworkManagerOpen(false);
                     }
+                }}
+                afterClose={() => {
+                    setNetworkNode(undefined);
+                    setNetworkDraft([]);
+                    setNetworkOpen(false);
+                    setEditingNetwork(undefined);
                 }}
                 onOk={() => (networkOpen ? networkForm.submit() : submitNetworkDraft())}
                 okText={networkOpen ? '保存修改' : '保存并下发全部配置'}
@@ -3025,10 +3080,10 @@ export function EdgeNodePage() {
                             <Input />
                         </Form.Item>
                         <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                            <Form.Item label="逻辑接口名称" name="name">
+                            <Form.Item label="逻辑接口名称" name="name" required>
                                 <Input maxLength={15} placeholder="例如 lan" />
                             </Form.Item>
-                            <Form.Item label="地址方式" name="mode">
+                            <Form.Item label="地址方式" name="mode" required>
                                 <Select
                                     options={[
                                         { value: 'dhcp', label: 'DHCP 客户端' },
@@ -3056,7 +3111,7 @@ export function EdgeNodePage() {
                             />
                         </Form.Item>
                         {networkBridge ? (
-                            <Form.Item label="网桥成员" name="bridgePorts">
+                            <Form.Item label="网桥成员" name="bridgePorts" required>
                                 <Select
                                     mode="multiple"
                                     options={networkDeviceOptions}
@@ -3066,7 +3121,7 @@ export function EdgeNodePage() {
                                 />
                             </Form.Item>
                         ) : (
-                            <Form.Item label="物理网卡" name="device">
+                            <Form.Item label="物理网卡" name="device" required>
                                 <Select
                                     options={networkDeviceOptions}
                                     placeholder="选择物理网卡"
@@ -3078,10 +3133,10 @@ export function EdgeNodePage() {
                         {networkMode === 'static' && (
                             <>
                                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                                    <Form.Item label="IPv4 地址" name="ip">
+                                    <Form.Item label="IPv4 地址" name="ip" required>
                                         <Input placeholder="192.168.1.1" />
                                     </Form.Item>
-                                    <Form.Item label="IPv4 前缀长度" name="prefixLength">
+                                    <Form.Item label="IPv4 前缀长度" name="prefixLength" required>
                                         <InputNumber className="w-full" min={1} max={30} />
                                     </Form.Item>
                                 </div>
@@ -3128,17 +3183,21 @@ export function EdgeNodePage() {
                             pagination={false}
                             columns={networkDraftColumns}
                             dataSource={networkDraft}
-                            scroll={{ x: 'max-content', y: 360 }}
+                            scroll={{ x: 'max-content' }}
                         />
                         <div className="mt-4">
-                            <div className="mb-1 text-sm">失联自动回滚（秒）</div>
+                            <div className="mb-1.5 text-sm font-medium text-slate-700">
+                                失联自动回滚
+                            </div>
                             <InputNumber
                                 min={30}
                                 max={300}
+                                suffix="秒"
+                                className="w-40"
                                 value={networkRollbackTimeoutSec}
                                 onChange={(value) => setNetworkRollbackTimeoutSec(value ?? 60)}
                             />
-                            <div className="mt-1 text-xs text-slate-500">
+                            <div className="mt-1.5 text-xs text-slate-500">
                                 节点先保存并应用整套 UCI 配置；若管理链路未恢复，再还原旧配置。
                             </div>
                         </div>
@@ -3147,10 +3206,11 @@ export function EdgeNodePage() {
             </FormModal>
 
             <FormModal
-                open={Boolean(renamingNode)}
+                open={renameOpen}
                 zIndex={EDGE_ACTION_MODAL_Z_INDEX}
                 title={`修改节点名称${renamingNode ? ` · ${renamingNode.imei}` : ''}`}
-                onCancel={() => setRenamingNode(undefined)}
+                onCancel={() => setRenameOpen(false)}
+                afterClose={() => setRenamingNode(undefined)}
                 onOk={() => nameForm.submit()}
                 confirmLoading={nodeName.isPending}
                 forceRender
@@ -3164,21 +3224,22 @@ export function EdgeNodePage() {
                         if (parsed && renamingNode)
                             nodeName.mutate(
                                 { id: renamingNode.id, data: parsed },
-                                { onSuccess: () => setRenamingNode(undefined) }
+                                { onSuccess: () => setRenameOpen(false) }
                             );
                     }}
                 >
-                    <Form.Item label="节点名称" name="name">
+                    <Form.Item label="节点名称" name="name" required>
                         <Input maxLength={100} showCount placeholder="请输入节点名称" />
                     </Form.Item>
                 </Form>
             </FormModal>
 
             <FormModal
-                open={Boolean(groupingNode)}
+                open={groupOpen}
                 zIndex={EDGE_ACTION_MODAL_Z_INDEX}
                 title={`设置节点分组${groupingNode ? ` · ${groupingNode.name || groupingNode.imei}` : ''}`}
-                onCancel={() => setGroupingNode(undefined)}
+                onCancel={() => setGroupOpen(false)}
+                afterClose={() => setGroupingNode(undefined)}
                 onOk={() => groupForm.submit()}
                 confirmLoading={nodeGroup.isPending}
                 forceRender
@@ -3194,7 +3255,7 @@ export function EdgeNodePage() {
                                 id: groupingNode.id,
                                 data: { groupId: values.groupId || '' },
                             },
-                            { onSuccess: () => setGroupingNode(undefined) }
+                            { onSuccess: () => setGroupOpen(false) }
                         );
                     }}
                 >
@@ -3216,6 +3277,8 @@ export function EdgeNodePage() {
                 onCancel={() => {
                     if (firmwareUpgrade.isPending) return;
                     setFirmwareOpen(false);
+                }}
+                afterClose={() => {
                     setFirmwareNode(undefined);
                     setFirmwareUploadProgress(undefined);
                     firmwareUpgrade.reset();
@@ -3249,8 +3312,6 @@ export function EdgeNodePage() {
                                 {
                                     onSuccess: () => {
                                         setFirmwareOpen(false);
-                                        setFirmwareNode(undefined);
-                                        setFirmwareUploadProgress(undefined);
                                     },
                                 }
                             );
@@ -3260,6 +3321,8 @@ export function EdgeNodePage() {
                     <Form.Item
                         label="当前节点固件文件"
                         name="file"
+                        required
+                        extra="最大 128 MiB。上传完成后平台计算 SHA-256，并立即只向当前节点下发；刷写重启后，固件版本以节点实际报告为准。"
                         getValueFromEvent={(event) => event?.fileList?.[0]?.originFileObj}
                     >
                         <Upload
@@ -3271,10 +3334,6 @@ export function EdgeNodePage() {
                             <Button disabled={firmwareUpgrade.isPending}>选择固件</Button>
                         </Upload>
                     </Form.Item>
-                    <p className="text-xs text-slate-500">
-                        最大 128 MiB。上传完成后平台计算 SHA-256，并立即只向当前节点下发；
-                        刷写重启后，固件版本以节点实际报告为准。
-                    </p>
                     {firmwareUploadProgress && (
                         <div className="mb-5 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
                             <Flex justify="space-between" gap={12} className="mb-2 text-xs">
@@ -3297,13 +3356,19 @@ export function EdgeNodePage() {
                             />
                         </div>
                     )}
-                    <Form.Item label="保留 UCI 配置" name="keepSettings" valuePropName="checked">
+                    <Form.Item
+                        label="保留 UCI 配置"
+                        name="keepSettings"
+                        valuePropName="checked"
+                        extra={
+                            <span className="text-red-500">
+                                节点将下载固件、校验大小和 SHA-256，然后调用
+                                sysupgrade；请确认固件与目标硬件完全匹配。
+                            </span>
+                        }
+                    >
                         <Switch />
                     </Form.Item>
-                    <p className="text-xs text-red-500">
-                        节点将下载固件、校验大小和 SHA-256，然后调用
-                        sysupgrade；请确认固件与目标硬件完全匹配。
-                    </p>
                 </Form>
             </FormModal>
             {serialDebug && (
@@ -3340,46 +3405,53 @@ function DtuPacketInput({
         bytes.every((byte) => Number.parseInt(byte, 16) <= 127);
     const currentFormat = format === 'ascii' && asciiAvailable ? 'ascii' : 'hex';
     return (
-        <div className="flex flex-col gap-2">
-            <Select<'hex' | 'ascii'>
-                className="w-28"
-                value={currentFormat}
-                options={[
-                    { value: 'hex', label: 'HEX' },
-                    { value: 'ascii', label: 'ASCII', disabled: !asciiAvailable },
-                ]}
-                onChange={(next) => {
-                    setFormat(next);
-                    setError('');
-                }}
-            />
-            <Input.TextArea
-                id={id}
-                rows={2}
-                maxLength={currentFormat === 'ascii' ? 256 : 512}
-                status={error ? 'error' : undefined}
-                value={
-                    currentFormat === 'ascii'
-                        ? bytes
-                              .map((byte) => String.fromCharCode(Number.parseInt(byte, 16)))
-                              .join('')
-                        : value
-                }
-                onChange={(event) => {
-                    if (currentFormat === 'hex') {
+        <div className="flex flex-col gap-1.5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[100px_minmax(0,1fr)]">
+                <Select<'hex' | 'ascii'>
+                    className="w-full"
+                    value={currentFormat}
+                    options={[
+                        { value: 'hex', label: 'HEX' },
+                        { value: 'ascii', label: 'ASCII', disabled: !asciiAvailable },
+                    ]}
+                    onChange={(next) => {
+                        setFormat(next);
                         setError('');
-                        onChange?.(event.target.value);
-                        return;
+                    }}
+                />
+                <Input.TextArea
+                    id={id}
+                    rows={2}
+                    placeholder={
+                        currentFormat === 'hex'
+                            ? '十六进制字节，例如 01020304（留空不启用）'
+                            : 'ASCII 文本（留空不启用）'
                     }
-                    const parsed = dtuAsciiPacketSchema.safeParse(event.target.value);
-                    if (!parsed.success) {
-                        setError(parsed.error.issues[0]?.message ?? 'ASCII 内容无效');
-                        return;
+                    maxLength={currentFormat === 'ascii' ? 256 : 512}
+                    status={error ? 'error' : undefined}
+                    value={
+                        currentFormat === 'ascii'
+                            ? bytes
+                                  .map((byte) => String.fromCharCode(Number.parseInt(byte, 16)))
+                                  .join('')
+                            : value
                     }
-                    setError('');
-                    onChange?.(parsed.data);
-                }}
-            />
+                    onChange={(event) => {
+                        if (currentFormat === 'hex') {
+                            setError('');
+                            onChange?.(event.target.value);
+                            return;
+                        }
+                        const parsed = dtuAsciiPacketSchema.safeParse(event.target.value);
+                        if (!parsed.success) {
+                            setError(parsed.error.issues[0]?.message ?? 'ASCII 内容无效');
+                            return;
+                        }
+                        setError('');
+                        onChange?.(parsed.data);
+                    }}
+                />
+            </div>
             {error && <span className="text-xs text-red-500">{error}</span>}
         </div>
     );
@@ -3393,11 +3465,29 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
     const remove = useDtuDelete(node.id);
     const [editing, setEditing] = useState(false);
     const [traceChannel, setTraceChannel] = useState<string>();
+    const [pendingDebug, setPendingDebug] = useState<{
+        channelId: string;
+        value: boolean;
+    } | null>(null);
     const [form] = Form.useForm<Edge.DtuChannel>();
     const mode = Form.useWatch('southMode', form);
     const canWrite = has('iot:edge:config') && query.data?.supported;
     const channels = query.data?.channels ?? [];
     const selected = channels.find((item) => item.channelId === traceChannel);
+    const displayedDebugEnabled =
+        pendingDebug && selected && pendingDebug.channelId === selected.channelId
+            ? pendingDebug.value
+            : (selected?.debugEnabled ?? false);
+    useEffect(() => {
+        if (
+            pendingDebug &&
+            selected &&
+            pendingDebug.channelId === selected.channelId &&
+            (selected.debugEnabled ?? false) === pendingDebug.value
+        ) {
+            setPendingDebug(null);
+        }
+    }, [pendingDebug, selected]);
     const edit = (channel?: Edge.DtuChannel) => {
         form.resetFields();
         form.setFieldsValue(
@@ -3553,6 +3643,7 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
             <FormModal
                 title="透传通道配置"
                 open={editing}
+                zIndex={EDGE_ACTION_MODAL_Z_INDEX}
                 onCancel={() => setEditing(false)}
                 confirmLoading={save.isPending}
                 onOk={async () => {
@@ -3566,6 +3657,9 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                     <Form.Item name="channelId" hidden>
                         <Input />
                     </Form.Item>
+                    <Divider titlePlacement="start" plain className="!mt-0 !mb-4">
+                        基础与南向连接
+                    </Divider>
                     <Form.Item name="name" label="通道名称" required>
                         <Input maxLength={100} />
                     </Form.Item>
@@ -3593,7 +3687,7 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                                     }))}
                                 />
                             </Form.Item>
-                            <div className="grid grid-cols-2 gap-x-4">
+                            <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                                 <Form.Item name="baudRate" label="波特率">
                                     <Select
                                         options={[
@@ -3630,8 +3724,13 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                                 <Form.Item name="rs485" label="RS485" valuePropName="checked">
                                     <Switch />
                                 </Form.Item>
-                                <Form.Item name="serialFrameMs" label="空闲组帧间隔（ms）">
-                                    <InputNumber min={0} max={1000} className="w-full" />
+                                <Form.Item name="serialFrameMs" label="空闲组帧间隔">
+                                    <InputNumber
+                                        min={0}
+                                        max={1000}
+                                        suffix="ms"
+                                        className="w-full"
+                                    />
                                 </Form.Item>
                             </div>
                         </>
@@ -3649,6 +3748,9 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                             </Form.Item>
                         </div>
                     )}
+                    <Divider titlePlacement="start" plain className="!my-4">
+                        北向服务与缓冲
+                    </Divider>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item name="northHost" label="北向 TCP 服务器" required>
                             <Input placeholder="域名或 IP" />
@@ -3658,21 +3760,32 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
                         </Form.Item>
                     </div>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name="maxClients" label="TCP Server 客户端上限">
-                            <InputNumber min={1} max={16} className="w-full" />
-                        </Form.Item>
-                        <Form.Item name="queueBytes" label="每个方向/客户端的缓冲（字节）">
-                            <InputNumber min={4096} max={65536} step={4096} className="w-full" />
+                        {mode === 'tcp_server' && (
+                            <Form.Item name="maxClients" label="TCP Server 客户端上限">
+                                <InputNumber min={1} max={16} className="w-full" />
+                            </Form.Item>
+                        )}
+                        <Form.Item name="queueBytes" label="单向缓冲大小">
+                            <InputNumber
+                                min={4096}
+                                max={65536}
+                                step={4096}
+                                suffix="字节"
+                                className="w-full"
+                            />
                         </Form.Item>
                     </div>
+                    <Divider titlePlacement="start" plain className="!my-4">
+                        注册包、心跳与调试
+                    </Divider>
                     <Form.Item name="registrationHex" label="注册包">
                         <DtuPacketInput />
                     </Form.Item>
                     <Form.Item name="heartbeatHex" label="心跳包">
                         <DtuPacketInput />
                     </Form.Item>
-                    <Form.Item name="heartbeatIntervalSec" label="心跳间隔（秒，0 关闭）">
-                        <InputNumber min={0} max={86400} className="w-full" />
+                    <Form.Item name="heartbeatIntervalSec" label="心跳间隔（0 关闭）">
+                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
                     </Form.Item>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         <Form.Item name="uplinkOnly" label="仅上行" valuePropName="checked">
@@ -3687,20 +3800,40 @@ function DtuPanel({ node, scope }: { node: Edge.Node; scope: Edge.EventScope }) 
             <FormModal
                 title={`透传调试 · ${selected?.name ?? ''}`}
                 open={Boolean(traceChannel)}
-                onCancel={() => setTraceChannel(undefined)}
-                footer={<Button onClick={() => setTraceChannel(undefined)}>关闭窗口</Button>}
+                zIndex={EDGE_ACTION_MODAL_Z_INDEX}
+                onCancel={() => {
+                    setTraceChannel(undefined);
+                    setPendingDebug(null);
+                }}
+                footer={
+                    <Button
+                        onClick={() => {
+                            setTraceChannel(undefined);
+                            setPendingDebug(null);
+                        }}
+                    >
+                        关闭窗口
+                    </Button>
+                }
             >
                 {selected && (
                     <Space orientation="vertical" className="w-full" size="middle">
                         <Flex justify="space-between">
                             <span>透传调试</span>
                             <Switch
-                                checked={selected.debugEnabled ?? false}
+                                checked={displayedDebugEnabled}
                                 disabled={!canWrite}
                                 loading={save.isPending}
-                                onChange={(debugEnabled) =>
-                                    save.mutate({ ...selected, debugEnabled })
-                                }
+                                onChange={(debugEnabled) => {
+                                    setPendingDebug({
+                                        channelId: selected.channelId,
+                                        value: debugEnabled,
+                                    });
+                                    save.mutate(
+                                        { ...selected, debugEnabled },
+                                        { onError: () => setPendingDebug(null) }
+                                    );
+                                }}
                             />
                         </Flex>
                         {selected.status?.error && (
@@ -3983,6 +4116,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                 addresses: desired.map((point) => point.address),
             });
         } catch (error) {
+            setOrderPreview(undefined);
             if (isGatewayUpgradeError(error)) return;
             throw error;
         }
@@ -4163,6 +4297,7 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
             )}
             <FormModal
                 open={open}
+                zIndex={EDGE_ACTION_MODAL_Z_INDEX}
                 title="Modbus 网关配置"
                 onCancel={() => {
                     if (!save.isPending) setOpen(false);
@@ -4206,10 +4341,17 @@ function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canConfig: b
                     }}
                 >
                     {needsConfigUpgrade && (
-                        <Alert type="info" title="请升级节点固件" role="status" showIcon />
+                        <Alert
+                            className="mb-3"
+                            type="info"
+                            title="请升级节点固件"
+                            role="status"
+                            showIcon
+                        />
                     )}
                     {save.error && !isGatewayUpgradeError(save.error) && (
                         <Alert
+                            className="mb-3"
                             type="error"
                             title="网关配置未应用"
                             description={save.error.message}

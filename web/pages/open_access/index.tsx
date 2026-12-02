@@ -16,7 +16,6 @@ import {
     Grid,
     Input,
     InputNumber,
-    Modal,
     Popover,
     Result,
     Select,
@@ -31,7 +30,7 @@ import {
 import type { ColumnsType, TablePaginationConfig } from 'antd/es/table';
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
@@ -291,6 +290,7 @@ function AccessKeyFormModal({
     devices,
     devicesLoading,
     onCancel,
+    afterClose,
     onFinish,
 }: {
     open: boolean;
@@ -299,9 +299,11 @@ function AccessKeyFormModal({
     devices: Access.DeviceOption[];
     devicesLoading: boolean;
     onCancel: () => void;
+    afterClose?: () => void;
     onFinish: (values: Access.KeySaveDto) => void;
 }) {
     const [form] = Form.useForm<AccessKeyFormValues>();
+    const prevOpenRef = useRef(false);
     const selectedDeviceIds = Form.useWatch('deviceIds', form) ?? [];
     const allowCommand = Form.useWatch('allowCommand', form) ?? false;
     const selectableDeviceIds = useMemo(
@@ -314,8 +316,11 @@ function AccessKeyFormModal({
     const allDevicesSelected =
         selectableDeviceIds.length > 0 &&
         selectableDeviceIds.every((id) => selectedDeviceIds.includes(id));
-    const handleOpenChange = (isOpen: boolean) => {
-        if (!isOpen) return;
+    useEffect(() => {
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
+        form.resetFields();
         if (editing) {
             form.setFieldsValue({
                 name: editing.name,
@@ -330,7 +335,6 @@ function AccessKeyFormModal({
             });
             return;
         }
-        form.resetFields();
         form.setFieldsValue({
             status: 'enabled',
             allowRealtime: true,
@@ -340,19 +344,16 @@ function AccessKeyFormModal({
             deviceIds: [],
             expiresAt: null,
         });
-    };
+    }, [editing, form, open]);
     return (
         <FormModal
             open={open}
             title={editing ? '编辑主动调用配置' : '新建主动调用配置'}
-            onCancel={() => {
-                onCancel();
-                form.resetFields();
-            }}
+            onCancel={onCancel}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={loading}
             destroyOnHidden
-            afterOpenChange={handleOpenChange}
         >
             <Form<AccessKeyFormValues>
                 form={form}
@@ -380,20 +381,21 @@ function AccessKeyFormModal({
                 </Form.Item>
 
                 <Form.Item
-                    label={
-                        <div className="flex w-full items-center justify-between gap-3">
-                            <span>可访问设备</span>
+                    label="可访问设备"
+                    name="deviceIds"
+                    required
+                    extra={
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                            <span>该设备范围同时用于主动调用、Webhook 和 MQTT 推送</span>
                             <Space size={8}>
                                 <Button
                                     type="link"
                                     size="small"
                                     className="!h-auto !p-0"
                                     disabled={!selectableDeviceIds.length || allDevicesSelected}
-                                    onClick={(event) => {
-                                        event.preventDefault();
-                                        event.stopPropagation();
-                                        form.setFieldsValue({ deviceIds: selectableDeviceIds });
-                                    }}
+                                    onClick={() =>
+                                        form.setFieldsValue({ deviceIds: selectableDeviceIds })
+                                    }
                                 >
                                     选择全部
                                 </Button>
@@ -402,23 +404,17 @@ function AccessKeyFormModal({
                                     size="small"
                                     className="!h-auto !p-0"
                                     disabled={!selectedDeviceIds.length}
-                                    onClick={(event) => {
-                                        event.preventDefault();
-                                        event.stopPropagation();
-                                        form.setFieldsValue({ deviceIds: [] });
-                                    }}
+                                    onClick={() => form.setFieldsValue({ deviceIds: [] })}
                                 >
                                     清空
                                 </Button>
                             </Space>
                         </div>
                     }
-                    name="deviceIds"
-                    required
-                    extra="该设备范围同时用于主动调用、Webhook 和 MQTT 推送"
                 >
                     <Select
                         mode="multiple"
+                        maxTagCount="responsive"
                         allowClear
                         showSearch
                         loading={devicesLoading}
@@ -432,7 +428,7 @@ function AccessKeyFormModal({
                     />
                 </Form.Item>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="grid grid-cols-2 gap-x-4 sm:grid-cols-4">
                     <Form.Item label="实时查询" name="allowRealtime" valuePropName="checked">
                         <Switch checkedChildren="允许" unCheckedChildren="关闭" />
                     </Form.Item>
@@ -447,7 +443,7 @@ function AccessKeyFormModal({
                     </Form.Item>
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item label="状态" name="status" required>
                         <Select options={STATUS_OPTIONS} />
                     </Form.Item>
@@ -479,6 +475,7 @@ function WebhookFormModal({
     loading,
     accessKeys,
     onCancel,
+    afterClose,
     onFinish,
 }: {
     open: boolean;
@@ -486,13 +483,18 @@ function WebhookFormModal({
     loading: boolean;
     accessKeys: Access.KeyItem[];
     onCancel: () => void;
+    afterClose?: () => void;
     onFinish: (values: Access.WebhookSaveDto) => void;
 }) {
     const [form] = Form.useForm<WebhookFormValues>();
+    const prevOpenRef = useRef(false);
     const selectedAccessKeyId = Form.useWatch('accessKeyId', form);
     const selectedAccessKey = accessKeys.find((item) => item.id === selectedAccessKeyId);
-    const handleOpenChange = (isOpen: boolean) => {
-        if (!isOpen) return;
+    useEffect(() => {
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
+        form.resetFields();
         if (editing) {
             form.setFieldsValue({
                 accessKeyId: editing.accessKeyId,
@@ -507,7 +509,6 @@ function WebhookFormModal({
             });
             return;
         }
-        form.resetFields();
         form.setFieldsValue({
             accessKeyId: accessKeys.length === 1 ? accessKeys[0]?.id : undefined,
             status: 'enabled',
@@ -516,19 +517,16 @@ function WebhookFormModal({
             eventTypes: ['device.data.reported'],
             headers: [],
         });
-    };
+    }, [accessKeys, editing, form, open]);
     return (
         <FormModal
             open={open}
             title={editing ? '编辑 Webhook' : '新建 Webhook'}
-            onCancel={() => {
-                onCancel();
-                form.resetFields();
-            }}
+            onCancel={onCancel}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={loading}
             destroyOnHidden
-            afterOpenChange={handleOpenChange}
         >
             <Form<WebhookFormValues>
                 form={form}
@@ -564,7 +562,7 @@ function WebhookFormModal({
                     description="Webhook 不单独配置设备，推送范围完全继承所绑定调用配置的设备列表。"
                 />
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item
                         label="绑定调用配置"
                         name="accessKeyId"
@@ -591,12 +589,18 @@ function WebhookFormModal({
                     </Form.Item>
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item label="名称" name="name" required>
                         <Input maxLength={64} placeholder="例如：运营平台回调" />
                     </Form.Item>
-                    <Form.Item label="超时秒数" name="timeoutSeconds" required>
-                        <InputNumber min={1} max={30} className="!w-full" placeholder="1-30 秒" />
+                    <Form.Item label="超时时间" name="timeoutSeconds" required>
+                        <InputNumber
+                            min={1}
+                            max={30}
+                            suffix="秒"
+                            className="!w-full"
+                            placeholder="1-30"
+                        />
                     </Form.Item>
                 </div>
 
@@ -688,6 +692,7 @@ function MqttFormModal({
     loading,
     accessKeys,
     onCancel,
+    afterClose,
     onFinish,
 }: {
     open: boolean;
@@ -695,9 +700,11 @@ function MqttFormModal({
     loading: boolean;
     accessKeys: Access.KeyItem[];
     onCancel: () => void;
+    afterClose?: () => void;
     onFinish: (values: Access.MqttSaveDto) => void;
 }) {
     const [form] = Form.useForm<Access.MqttSaveDto & { clearPassword?: boolean }>();
+    const prevOpenRef = useRef(false);
     const keyId = Form.useWatch('accessKeyId', form);
     const selected = accessKeys.find((key) => key.id === keyId);
     const availableEvents = EVENT_TYPE_OPTIONS.filter((event) =>
@@ -709,28 +716,31 @@ function MqttFormModal({
                   : 'device:realtime'
         )
     );
+    useEffect(() => {
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
+        form.resetFields();
+        form.setFieldsValue(
+            editing
+                ? { ...editing, password: '', clearPassword: false }
+                : {
+                      accessKeyId: accessKeys.length === 1 ? accessKeys[0]?.id : undefined,
+                      status: 'enabled',
+                      timeoutSeconds: 5,
+                      eventTypes: [],
+                  }
+        );
+    }, [accessKeys, editing, form, open]);
     return (
         <FormModal
             open={open}
             title={editing ? '编辑 MQTT 推送' : '新建 MQTT 推送'}
             onCancel={onCancel}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={loading}
             destroyOnHidden
-            afterOpenChange={(visible) => {
-                if (!visible) return;
-                form.resetFields();
-                form.setFieldsValue(
-                    editing
-                        ? { ...editing, password: '', clearPassword: false }
-                        : {
-                              accessKeyId: accessKeys.length === 1 ? accessKeys[0]?.id : undefined,
-                              status: 'enabled',
-                              timeoutSeconds: 5,
-                              eventTypes: [],
-                          }
-                );
-            }}
         >
             <Form
                 form={form}
@@ -753,7 +763,7 @@ function MqttFormModal({
                     title="按授权范围推送"
                     description="继承调用配置的设备和权限。Topic 固定为 iot/{deviceId}，通过 JSON 的 event 字段区分事件。使用 MQTT 3.1.1 / QoS 1；接收方请按 deliveryId 去重。"
                 />
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item
                         label="绑定调用配置"
                         name="accessKeyId"
@@ -775,8 +785,8 @@ function MqttFormModal({
                     <Form.Item label="名称" name="name" required>
                         <Input maxLength={64} />
                     </Form.Item>
-                    <Form.Item label="投递超时（秒）" name="timeoutSeconds" required>
-                        <InputNumber min={1} max={30} className="w-full" />
+                    <Form.Item label="投递超时" name="timeoutSeconds" required>
+                        <InputNumber min={1} max={30} suffix="秒" className="w-full" />
                     </Form.Item>
                 </div>
                 <Form.Item
@@ -787,7 +797,7 @@ function MqttFormModal({
                 >
                     <Input placeholder="mqtts://broker.example.com:8883" />
                 </Form.Item>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item label="用户名" name="username">
                         <Input autoComplete="off" />
                     </Form.Item>
@@ -1596,7 +1606,7 @@ function AccessContent() {
                 </div>
             }
         >
-            <div className="h-full overflow-y-auto pr-1">
+            <div className="min-h-0 flex-1 overflow-y-auto pr-1">
                 <div className="mb-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                     <Card size="small" className="border-slate-200">
                         <div className="text-xs uppercase tracking-[0.2em] text-slate-400">
@@ -1655,8 +1665,7 @@ function AccessContent() {
                         dataSource={accessKeys}
                         loading={loadingAccessKeys}
                         pagination={false}
-                        sticky
-                        scroll={{ x: 1760, y: 280 }}
+                        scroll={{ x: 1760 }}
                         locale={{
                             emptyText: canAdd
                                 ? '暂无调用配置，请点击右上角“新建调用配置”'
@@ -1669,7 +1678,7 @@ function AccessContent() {
                     <Tabs
                         activeKey={activeTab}
                         onChange={setActiveTab}
-                        className="px-4 pt-3"
+                        className="px-4 pt-3 pb-4"
                         items={[
                             {
                                 key: TAB_WEBHOOK,
@@ -1688,8 +1697,7 @@ function AccessContent() {
                                             dataSource={filteredWebhooks}
                                             loading={loadingWebhooks}
                                             pagination={false}
-                                            sticky
-                                            scroll={{ x: 1950, y: 340 }}
+                                            scroll={{ x: 1950 }}
                                         />
                                     </div>
                                 ),
@@ -1720,8 +1728,7 @@ function AccessContent() {
                                                 )
                                             )}
                                             pagination={false}
-                                            sticky
-                                            scroll={{ x: 1650, y: 340 }}
+                                            scroll={{ x: 1650 }}
                                         />
                                     </div>
                                 ),
@@ -1805,8 +1812,7 @@ function AccessContent() {
                                                 showSizeChanger: true,
                                                 showTotal: (total) => `共 ${total} 条`,
                                             }}
-                                            sticky
-                                            scroll={{ x: 1960, y: 340 }}
+                                            scroll={{ x: 1960 }}
                                         />
                                     </div>
                                 ),
@@ -1822,19 +1828,14 @@ function AccessContent() {
                 loading={keyCreate.isPending || keyUpdate.isPending}
                 devices={devices}
                 devicesLoading={loadingDevices}
-                onCancel={() => {
-                    setAccessKeyModalOpen(false);
-                    setEditingAccessKey(null);
-                }}
+                onCancel={() => setAccessKeyModalOpen(false)}
+                afterClose={() => setEditingAccessKey(null)}
                 onFinish={(values) => {
                     if (editingAccessKey) {
                         keyUpdate.mutate(
                             { id: editingAccessKey.id, data: values },
                             {
-                                onSuccess: () => {
-                                    setAccessKeyModalOpen(false);
-                                    setEditingAccessKey(null);
-                                },
+                                onSuccess: () => setAccessKeyModalOpen(false),
                             }
                         );
                         return;
@@ -1853,16 +1854,11 @@ function AccessContent() {
                 editing={editingMqtt}
                 accessKeys={accessKeys}
                 loading={mqttCreate.isPending || mqttUpdate.isPending}
-                onCancel={() => {
-                    setMqttModalOpen(false);
-                    setEditingMqtt(null);
-                }}
+                onCancel={() => setMqttModalOpen(false)}
+                afterClose={() => setEditingMqtt(null)}
                 onFinish={(data) => {
                     const options = {
-                        onSuccess: () => {
-                            setMqttModalOpen(false);
-                            setEditingMqtt(null);
-                        },
+                        onSuccess: () => setMqttModalOpen(false),
                     };
                     if (editingMqtt) mqttUpdate.mutate({ id: editingMqtt.id, data }, options);
                     else mqttCreate.mutate(data, options);
@@ -1873,19 +1869,14 @@ function AccessContent() {
                 editing={editingWebhook}
                 loading={webhookCreate.isPending || webhookUpdate.isPending}
                 accessKeys={accessKeys}
-                onCancel={() => {
-                    setWebhookModalOpen(false);
-                    setEditingWebhook(null);
-                }}
+                onCancel={() => setWebhookModalOpen(false)}
+                afterClose={() => setEditingWebhook(null)}
                 onFinish={(values) => {
                     if (editingWebhook) {
                         webhookUpdate.mutate(
                             { id: editingWebhook.id, data: values },
                             {
-                                onSuccess: () => {
-                                    setWebhookModalOpen(false);
-                                    setEditingWebhook(null);
-                                },
+                                onSuccess: () => setWebhookModalOpen(false),
                             }
                         );
                         return;
@@ -1896,11 +1887,12 @@ function AccessContent() {
                 }}
             />
 
-            <Modal
+            <FormModal
                 open={usageModalOpen}
                 title="开放接入使用说明"
                 footer={null}
-                width={980}
+                width="min(980px, 95vw)"
+                styles={{ container: { maxHeight: '86dvh' } }}
                 destroyOnHidden
                 onCancel={() => setUsageModalOpen(false)}
             >
@@ -2016,12 +2008,13 @@ function AccessContent() {
                         },
                     ]}
                 />
-            </Modal>
+            </FormModal>
 
             <Drawer
                 title="调用记录详情"
                 open={selectedLog !== null}
                 size={880}
+                styles={{ wrapper: { maxWidth: '100vw' } }}
                 destroyOnHidden
                 onClose={() => setSelectedLog(null)}
             >
@@ -2030,7 +2023,7 @@ function AccessContent() {
                         <Descriptions
                             bordered
                             size="small"
-                            column={2}
+                            column={{ xs: 1, sm: 2 }}
                             items={[
                                 {
                                     key: 'createdAt',
@@ -2135,7 +2128,7 @@ function AccessContent() {
                                 },
                             ]}
                         />
-                        <div className="grid gap-4 xl:grid-cols-2">
+                        <div className="grid grid-cols-1 gap-4">
                             <JsonPayloadCard
                                 title="请求体"
                                 content={selectedRequest}

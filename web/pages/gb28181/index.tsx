@@ -182,13 +182,13 @@ export function DeviceListCard({
                     title="设备在线"
                     value={stats.onlineDevices}
                     suffix={`/ ${devices.length}`}
-                    valueStyle={{ fontSize: 20 }}
+                    styles={{ content: { fontSize: 20 } }}
                 />
                 <Statistic
                     title="通道在线"
                     value={stats.onlineChannels}
                     suffix={`/ ${stats.channelCount}`}
-                    valueStyle={{ fontSize: 20 }}
+                    styles={{ content: { fontSize: 20 } }}
                 />
             </div>
             <div className="min-h-0 flex-1 overflow-auto">
@@ -199,6 +199,7 @@ export function DeviceListCard({
                     columns={deviceColumns}
                     dataSource={filteredDevices}
                     loading={loading}
+                    scroll={{ x: 'max-content' }}
                     pagination={{ pageSize: 10, size: 'small' }}
                     onRow={(record) => ({
                         onClick: () => onSelect(record),
@@ -688,7 +689,7 @@ export function Gb28181LivePlayer({ session }: { session: GB28181.PreviewStartRe
                 <button
                     type="button"
                     onClick={toggleMuted}
-                    className="absolute bottom-3 left-3 z-20 rounded bg-black/60 px-2 py-1 text-xs text-white transition hover:bg-black/80"
+                    className="absolute right-3 top-3 z-20 rounded bg-black/60 px-2 py-1 text-xs text-white transition hover:bg-black/80"
                 >
                     {muted ? '开启声音' : '关闭声音'}
                 </button>
@@ -792,7 +793,7 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
         };
     }
     const panel = (
-        <div className="w-[240px] select-none space-y-3 rounded-lg bg-black/70 p-3 text-white shadow-xl backdrop-blur-md">
+        <div className="w-[280px] select-none space-y-3 rounded-lg bg-black/70 p-3 text-white shadow-xl backdrop-blur-md">
             <div className="flex items-center justify-between">
                 <Text strong className="!text-white">
                     云台控制
@@ -997,6 +998,7 @@ export function Gb28181Page() {
     const activeSession = lease.session;
     const [ptzSpeed, setPtzSpeed] = useState(80);
     const [renameTarget, setRenameTarget] = useState<RenameTarget>();
+    const [renameOpen, setRenameOpen] = useState(false);
     const [renameValue, setRenameValue] = useState('');
     const healthQuery = useGb28181Health({ enabled: canQuery });
     const devicesQuery = useGb28181Devices({
@@ -1093,6 +1095,7 @@ export function Gb28181Page() {
             reportedName: device.reported_name || device.id,
         });
         setRenameValue(device.name || device.id);
+        setRenameOpen(true);
     };
     const openRenameChannel = () => {
         if (!selectedDevice || !selectedChannel) return;
@@ -1103,6 +1106,7 @@ export function Gb28181Page() {
             reportedName: selectedChannel.reported_name || selectedChannel.id,
         });
         setRenameValue(selectedChannel.name || selectedChannel.id);
+        setRenameOpen(true);
     };
     const submitRename = () => {
         if (!renameTarget) return;
@@ -1111,7 +1115,7 @@ export function Gb28181Page() {
             message.warning('名称不能为空');
             return;
         }
-        const close = () => setRenameTarget(undefined);
+        const close = () => setRenameOpen(false);
         if (renameTarget.kind === 'device') {
             renameDeviceMutation.mutate(
                 { deviceId: renameTarget.deviceId, name },
@@ -1255,7 +1259,7 @@ export function Gb28181Page() {
                 retry={devicesQuery.refetch}
                 loading={devicesQuery.isFetching}
             />
-            <div className="grid h-full min-h-0 grid-cols-1 grid-rows-[minmax(0,2fr)_minmax(0,3fr)] gap-4 overflow-hidden 2xl:grid-cols-[420px_minmax(0,1fr)] 2xl:grid-rows-1">
+            <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(220px,2fr)_minmax(0,3fr)] gap-4 overflow-hidden xl:grid-cols-[360px_minmax(0,1fr)] xl:grid-rows-1 2xl:grid-cols-[420px_minmax(0,1fr)]">
                 <div className="min-h-0 min-w-0 overflow-hidden">
                     <DeviceListCard
                         devices={devices}
@@ -1276,20 +1280,26 @@ export function Gb28181Page() {
                     <Card
                         size="small"
                         title={
-                            <Space wrap>
+                            <Space wrap size={6}>
                                 <PlayCircleOutlined />
-                                实时预览
+                                <span>实时预览</span>
                                 {selectedDevice && (
                                     <Tag>{selectedDevice.name || selectedDevice.id}</Tag>
                                 )}
                                 {ptzCapabilityTag(selectedChannel)}
+                                {isRecording && <Tag color="red">录像中</Tag>}
+                            </Space>
+                        }
+                    >
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                            <Space wrap size={8}>
                                 <Select
                                     size="small"
                                     value={selectedChannel?.id}
                                     placeholder="选择通道"
                                     options={channelOptions}
                                     disabled={!selectedDevice}
-                                    className="min-w-[260px]"
+                                    className="w-[240px] max-w-full"
                                     onChange={setSelectedChannelId}
                                 />
                                 <Button
@@ -1301,10 +1311,9 @@ export function Gb28181Page() {
                                     编辑通道名
                                 </Button>
                             </Space>
-                        }
-                        extra={
-                            <Space wrap>
+                            <Space wrap size={8}>
                                 <Button
+                                    size="small"
                                     icon={<SendOutlined />}
                                     disabled={!selectedDevice || !canControl}
                                     loading={catalogMutation.isPending}
@@ -1313,6 +1322,7 @@ export function Gb28181Page() {
                                     目录查询
                                 </Button>
                                 <Button
+                                    size="small"
                                     type="primary"
                                     icon={<PlayCircleOutlined />}
                                     disabled={!canControl}
@@ -1322,6 +1332,7 @@ export function Gb28181Page() {
                                     开始预览
                                 </Button>
                                 <Button
+                                    size="small"
                                     danger
                                     icon={<PauseCircleOutlined />}
                                     disabled={!activeSession || !canControl}
@@ -1330,8 +1341,8 @@ export function Gb28181Page() {
                                 >
                                     停止
                                 </Button>
-                                {isRecording && <Tag color="red">录像中</Tag>}
                                 <Button
+                                    size="small"
                                     disabled={
                                         !canRecord ||
                                         !activeSession ||
@@ -1344,6 +1355,7 @@ export function Gb28181Page() {
                                     开始录像
                                 </Button>
                                 <Button
+                                    size="small"
                                     disabled={!canRecord || !activeSession || !isRecording}
                                     loading={recordingStopMutation.isPending}
                                     onClick={handleStopRecording}
@@ -1351,8 +1363,7 @@ export function Gb28181Page() {
                                     停止录像
                                 </Button>
                             </Space>
-                        }
-                    >
+                        </div>
                         <div className="relative aspect-video overflow-hidden rounded bg-black">
                             {activeSession ? (
                                 <Gb28181LivePlayer
@@ -1393,12 +1404,13 @@ export function Gb28181Page() {
             </div>
             <FormModal
                 title={renameTarget?.kind === 'device' ? '编辑摄像头名称' : '编辑通道名称'}
-                open={Boolean(renameTarget)}
+                open={renameOpen}
                 okText="保存"
                 cancelText="取消"
                 confirmLoading={renameDeviceMutation.isPending || renameChannelMutation.isPending}
                 onOk={submitRename}
-                onCancel={() => setRenameTarget(undefined)}
+                onCancel={() => setRenameOpen(false)}
+                afterClose={() => setRenameTarget(undefined)}
                 destroyOnHidden
             >
                 <Form layout="vertical" onFinish={submitRename}>

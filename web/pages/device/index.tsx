@@ -83,6 +83,7 @@ import {
 } from '@/components/time_series_chart';
 import { VirtualGrid } from '@/components/virtual_grid';
 import { usePermissions } from '@/hooks/use_permission';
+import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { useAuthStore } from '@/store/auth_store';
 import { formatDateTime } from '@/utils/date_time';
 import { useEdgeConfigurationDetail, useEdgeSelectionList } from '../edge_node/edge_node.service';
@@ -445,6 +446,7 @@ interface Props {
     linkOptions: Link.Option[];
     groups: DeviceGroup.TreeItem[];
     onCancel: () => void;
+    afterClose?: () => void;
     onFinish: (values: DeviceFormValues) => void;
 }
 export function DeviceFormModal({
@@ -454,6 +456,7 @@ export function DeviceFormModal({
     linkOptions,
     groups,
     onCancel,
+    afterClose,
     onFinish,
 }: Props) {
     const [form] = Form.useForm<DeviceFormValues>();
@@ -659,20 +662,22 @@ export function DeviceFormModal({
                   }
         );
     }, [editing, form, linkOptions]);
+    const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
-        if (open) syncForm();
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
+        syncForm();
     }, [open, syncForm]);
     return (
         <FormModal
             open={open}
             title={editing ? '编辑设备' : '新增设备'}
             onCancel={onCancel}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={loading}
             destroyOnHidden
-            afterOpenChange={(visible) => {
-                if (visible) syncForm();
-            }}
         >
             <ConfigProvider
                 theme={{
@@ -825,7 +830,7 @@ export function DeviceFormModal({
                     >
                         接入配置
                     </Divider>
-                    <Form.Item label="接入方式">
+                    <Form.Item label="接入方式" className="col-span-full">
                         <Radio.Group
                             aria-label="接入方式"
                             optionType="button"
@@ -1078,9 +1083,12 @@ export function DeviceFormModal({
                     </Form.Item>
                     {source !== 'collector' && nodeId && (
                         <div className="col-span-full">
-                            <Divider titlePlacement="start">外部 IO</Divider>
+                            <Divider style={{ margin: '8px 0 12px' }} titlePlacement="start">
+                                外部 IO
+                            </Divider>
                             {!ioSupported && (
                                 <Alert
+                                    className="mb-3"
                                     type="info"
                                     showIcon
                                     message={
@@ -1136,6 +1144,7 @@ export function DeviceFormModal({
                                 ioModel &&
                                 !externalIoCompatible(ioModel.config as ExternalIoConfig, node) && (
                                     <Alert
+                                        className="mb-3"
                                         type="error"
                                         showIcon
                                         message="当前方案与节点不兼容，请更换方案或节点。"
@@ -1143,6 +1152,7 @@ export function DeviceFormModal({
                                 )}
                             {selectedIoModelId && ioPoints.length > 0 && (
                                 <Table
+                                    className="mt-2 mb-3"
                                     size="small"
                                     rowKey="id"
                                     dataSource={ioPoints}
@@ -1215,11 +1225,8 @@ export function DeviceFormModal({
                             ]}
                         />
                     </Form.Item>
-                    <Form.Item name="online_timeout" label="离线超时（秒）">
-                        <InputNumber className="w-full" min={1} max={86400} />
-                    </Form.Item>
-                    <Form.Item name="remote_control" label="允许远控" valuePropName="checked">
-                        <Switch />
+                    <Form.Item name="online_timeout" label="离线超时">
+                        <InputNumber className="w-full" min={1} max={86400} suffix="秒" />
                     </Form.Item>
                     <Form.Item name="timezone" label="设备时区">
                         <Select
@@ -1231,7 +1238,14 @@ export function DeviceFormModal({
                             })}
                         />
                     </Form.Item>
-                    <Divider className="col-span-full" titlePlacement="start">
+                    <Form.Item name="remote_control" label="允许远控" valuePropName="checked">
+                        <Switch />
+                    </Form.Item>
+                    <Divider
+                        className="col-span-full"
+                        style={{ margin: '8px 0 12px' }}
+                        titlePlacement="start"
+                    >
                         固有属性
                     </Divider>
                     {!parameterDefinitions.length && (
@@ -1766,7 +1780,7 @@ const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps) => {
         {
             title: '操作',
             key: 'actions',
-            width: 76,
+            width: 104,
             render: (_, share) =>
                 share.inherited ? (
                     <Typography.Text type="secondary">分组维护</Typography.Text>
@@ -1814,6 +1828,7 @@ const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps) => {
                     <Form.Item label="部门" name="department_ids">
                         <Select
                             mode="multiple"
+                            maxTagCount="responsive"
                             allowClear
                             showSearch
                             optionFilterProp="label"
@@ -1825,6 +1840,7 @@ const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps) => {
                     <Form.Item label="用户" name="user_ids">
                         <Select
                             mode="multiple"
+                            maxTagCount="responsive"
                             allowClear
                             showSearch
                             optionFilterProp="label"
@@ -1849,7 +1865,7 @@ const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps) => {
                     loading={sharesLoading}
                     pagination={false}
                     size="middle"
-                    scroll={{ x: 'max-content', y: 'calc(100dvh - 520px)' }}
+                    scroll={{ x: 'max-content' }}
                     locale={{
                         emptyText: isGroup ? '当前分组暂无分享记录' : '当前设备暂无分享记录',
                     }}
@@ -2130,21 +2146,10 @@ const DeviceHistoryModal = ({
     );
     const { data, isLoading, isFetching } = useDeviceHistory(device.id, query, mode === 'table');
     // 表体高度取自表格所在弹性区域：工具栏在窄屏换行时表格随之收缩，弹窗内只有表体一个滚动区域。
-    const [tableBodyHeight, setTableBodyHeight] = useState<number>();
-    const observeTableArea = useCallback((element: HTMLDivElement | null) => {
-        if (!element) return;
-        const observer = new ResizeObserver(() => {
-            const header = element.querySelector<HTMLElement>('.ant-table-header');
-            setTableBodyHeight(
-                Math.max(
-                    HISTORY_TABLE_MIN_BODY_HEIGHT,
-                    element.clientHeight - (header?.offsetHeight ?? 0)
-                )
-            );
-        });
-        observer.observe(element);
-        return () => observer.disconnect();
-    }, []);
+    const { containerRef: tableAreaRef, scrollY: tableBodyHeight } = useTableScrollY({
+        minHeight: HISTORY_TABLE_MIN_BODY_HEIGHT,
+        enabled: mode === 'table',
+    });
     const records = data?.list ?? EMPTY_HISTORY_RECORDS;
     const pointColumns = useMemo(
         () => buildHistoryPointColumns(device, records),
@@ -2220,6 +2225,7 @@ const DeviceHistoryModal = ({
                             onChange={setMode}
                         />
                         <DatePicker.RangePicker
+                            className="max-w-full"
                             showTime
                             allowClear={false}
                             value={range}
@@ -2253,11 +2259,10 @@ const DeviceHistoryModal = ({
                     />
                 ) : (
                     <>
-                        <div ref={observeTableArea} className="min-h-0 flex-1 overflow-hidden">
+                        <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
                             <Table
                                 rowKey="id"
                                 size="small"
-                                sticky
                                 pagination={false}
                                 columns={columns}
                                 dataSource={records}
@@ -3116,7 +3121,6 @@ const DevicePage = () => {
     }, []);
     const closeForm = () => {
         setFormOpen(false);
-        setEditing(null);
     };
     const save = (values: DeviceFormValues) => {
         const parsed = saveDeviceSchema.safeParse(values);
@@ -3263,7 +3267,7 @@ const DevicePage = () => {
                 className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 [margin-left:var(--group-depth-offset)]"
                 style={
                     {
-                        '--group-depth-offset': depth > 0 ? `${depth * 12}px` : '0px',
+                        '--group-depth-offset': depth > 0 ? `${Math.min(depth, 3) * 12}px` : '0px',
                     } as CSSProperties
                 }
             >
@@ -3401,7 +3405,10 @@ const DevicePage = () => {
                 }
                 loading={isListFetching || isRealtimeSnapshotFetching}
             />
-            <div ref={scrollContainerRef} className="h-full overflow-y-auto overflow-x-hidden">
+            <div
+                ref={scrollContainerRef}
+                className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+            >
                 <div className="mb-2.5 grid grid-cols-2 gap-2 xl:grid-cols-4">
                     {[
                         {
@@ -3519,6 +3526,7 @@ const DevicePage = () => {
                 linkOptions={linkOptions}
                 groups={groupTree}
                 onCancel={closeForm}
+                afterClose={() => setEditing(null)}
                 onFinish={save}
             />
             <DeviceShareDrawer resource={sharing} onClose={() => setSharing(null)} />

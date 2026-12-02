@@ -11,7 +11,7 @@ export function PointAccessFields({
     initialVisible,
 }: PointAccessFieldsProps) {
     return (
-        <div className="grid grid-cols-2 gap-x-4">
+        <div className={showWritable ? 'grid grid-cols-1 gap-x-4 sm:grid-cols-2' : undefined}>
             {showWritable && (
                 <Form.Item
                     name="writable"
@@ -25,7 +25,6 @@ export function PointAccessFields({
             <Form.Item
                 name="visible"
                 label="显示"
-                className="col-start-2"
                 valuePropName="checked"
                 initialValue={initialVisible}
                 tooltip="关闭后仅隐藏展示，仍继续采集、计算、存储和告警。"

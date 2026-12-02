@@ -47,7 +47,9 @@ export function PageContainer({ title, header, children, footer }: PageContainer
                     {header && <div className={title ? 'mt-4' : ''}>{header}</div>}
                 </div>
             )}
-            <div className="min-h-0 flex-1 overflow-hidden px-4 py-4 sm:px-5">{children}</div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-4 sm:px-5">
+                {children}
+            </div>
             {footer && (
                 <div
                     className="shrink-0 border-t px-4 py-3 sm:px-5"

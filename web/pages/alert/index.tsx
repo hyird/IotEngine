@@ -9,7 +9,6 @@ import {
     Grid,
     Input,
     InputNumber,
-    Modal,
     Pagination,
     Result,
     Select,
@@ -20,13 +19,14 @@ import {
     Tag,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermission } from '@/hooks/use_permission';
+import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
 import { createUuid } from '@/utils/uuid';
 import { useDeviceConfigurationList, useDeviceOptions } from '../device/device.service';
@@ -146,7 +146,7 @@ export function ConditionEditor({
                 className="absolute top-1 right-1"
             />
 
-            <div className="flex items-start gap-2">
+            <div className="flex flex-wrap items-start gap-2 pr-8">
                 <div className="w-[100px] shrink-0">
                     <Select
                         value={value.type}
@@ -221,11 +221,11 @@ export function ConditionEditor({
                 )}
 
                 {value.type === 'offline' && (
-                    <div className="flex-1 min-w-0">
+                    <div className="flex-1 min-w-[160px]">
                         <InputNumber
                             value={value.duration}
                             onChange={(v) => update({ duration: v ?? 300 })}
-                            addonAfter="秒"
+                            suffix="秒"
                             min={60}
                             max={86400}
                             placeholder="离线超时时间"
@@ -350,16 +350,20 @@ interface AlertRuleFormModalProps {
         unknown
     >;
     onClose: () => void;
+    afterClose?: () => void;
 }
 export function AlertRuleFormModal({
     open,
     editing,
     saveMutation,
     onClose,
+    afterClose,
 }: AlertRuleFormModalProps) {
     const [form] = Form.useForm<AlertRuleFormValues>();
     const [conditions, setConditions] = useState<EditableCondition[]>([]);
     const [protocolType, setProtocolType] = useState<Protocol.Type | ''>('');
+    const prevOpenRef = useRef(false);
+    const protocolTouchedRef = useRef(false);
     // 获取带协议类型的设备列表（useMemo 稳定引用，避免 ?? [] 每次创建新数组）
     const { data: deviceStaticData } = useDeviceConfigurationList({ enabled: open });
     const allDevices = useMemo(() => deviceStaticData?.list ?? [], [deviceStaticData?.list]);
@@ -389,40 +393,51 @@ export function AlertRuleFormModal({
                 : EMPTY_ELEMENT_OPTIONS,
         [protocolConfig, selectedDevice?.protocol_type]
     );
+    // 仅在弹窗打开边沿初始化一次，避免 allDevices 刷新把编辑中的字段和条件冲回旧值。
     useEffect(() => {
-        if (open) {
-            if (editing) {
-                // 编辑模式：从已有设备推导协议类型
-                const editDevice = allDevices.find((d) => d.id === editing.device_id);
-                setProtocolType((editDevice?.protocol_type as Protocol.Type) || '');
-                form.setFieldsValue({
-                    id: editing.id,
-                    name: editing.name,
-                    device_id: editing.device_id,
-                    severity: editing.severity,
-                    logic: editing.logic,
-                    silence_duration: editing.silence_duration,
-                    recovery_condition: editing.recovery_condition,
-                    recovery_wait_seconds: editing.recovery_wait_seconds,
-                    status: editing.status,
-                    remark: editing.remark ?? '',
-                });
-                setConditions((editing.conditions || []).map(editableCondition));
-            } else {
-                form.resetFields();
-                form.setFieldsValue({
-                    severity: 'warning',
-                    logic: 'and',
-                    silence_duration: 300,
-                    recovery_condition: 'reverse',
-                    recovery_wait_seconds: 60,
-                    status: 'enabled',
-                });
-                setConditions([]);
-                setProtocolType('');
-            }
+        const wasOpen = prevOpenRef.current;
+        prevOpenRef.current = open;
+        if (!open || wasOpen) return;
+        protocolTouchedRef.current = false;
+        if (editing) {
+            const editDevice = allDevices.find((d) => d.id === editing.device_id);
+            setProtocolType((editDevice?.protocol_type as Protocol.Type) || '');
+            form.resetFields();
+            form.setFieldsValue({
+                id: editing.id,
+                name: editing.name,
+                device_id: editing.device_id,
+                severity: editing.severity,
+                logic: editing.logic,
+                silence_duration: editing.silence_duration,
+                recovery_condition: editing.recovery_condition,
+                recovery_wait_seconds: editing.recovery_wait_seconds,
+                status: editing.status,
+                remark: editing.remark ?? '',
+            });
+            setConditions((editing.conditions || []).map(editableCondition));
+        } else {
+            form.resetFields();
+            form.setFieldsValue({
+                severity: 'warning',
+                logic: 'and',
+                silence_duration: 300,
+                recovery_condition: 'reverse',
+                recovery_wait_seconds: 60,
+                status: 'enabled',
+            });
+            setConditions([]);
+            setProtocolType('');
         }
     }, [open, editing, form, allDevices]);
+    // 若编辑打开时设备列表尚未返回，加载完成后只补全协议筛选，不触碰表单值与条件。
+    useEffect(() => {
+        if (!open || !editing || protocolTouchedRef.current || protocolType) return;
+        const editDevice = allDevices.find((d) => d.id === editing.device_id);
+        if (editDevice?.protocol_type) {
+            setProtocolType(editDevice.protocol_type as Protocol.Type);
+        }
+    }, [allDevices, editing, open, protocolType]);
     const addCondition = () => {
         setConditions((prev) => [
             ...prev,
@@ -462,6 +477,7 @@ export function AlertRuleFormModal({
             open={open}
             title={editing ? '编辑规则' : '新建规则'}
             onCancel={onClose}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={saveMutation.isPending}
             destroyOnHidden
@@ -479,11 +495,12 @@ export function AlertRuleFormModal({
                     <Input placeholder="如：水位超高告警" />
                 </Form.Item>
 
-                <div className="flex gap-4">
-                    <Form.Item label="协议类型" className="w-[140px]">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-[160px_minmax(0,1fr)]">
+                    <Form.Item label="协议类型">
                         <Select
                             value={protocolType || undefined}
                             onChange={(v) => {
+                                protocolTouchedRef.current = true;
                                 setProtocolType(v);
                                 form.setFieldValue('device_id', undefined);
                             }}
@@ -497,7 +514,6 @@ export function AlertRuleFormModal({
                         label="关联设备"
                         name="device_id"
                         rules={[{ required: true, message: '请选择关联设备' }]}
-                        className="flex-1"
                     >
                         <Select
                             showSearch
@@ -508,8 +524,8 @@ export function AlertRuleFormModal({
                     </Form.Item>
                 </div>
 
-                <div className="flex gap-4">
-                    <Form.Item label="严重级别" name="severity" className="flex-1">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="严重级别" name="severity">
                         <Select>
                             <Select.Option value="critical">严重</Select.Option>
                             <Select.Option value="warning">警告</Select.Option>
@@ -517,7 +533,7 @@ export function AlertRuleFormModal({
                         </Select>
                     </Form.Item>
 
-                    <Form.Item label="条件逻辑" name="logic" className="flex-1">
+                    <Form.Item label="条件逻辑" name="logic">
                         <Select>
                             <Select.Option value="and">全部满足 (AND)</Select.Option>
                             <Select.Option value="or">任一满足 (OR)</Select.Option>
@@ -558,12 +574,12 @@ export function AlertRuleFormModal({
                     ))}
                 </div>
 
-                <div className="flex gap-4">
-                    <Form.Item label="冷却时间(秒)" name="silence_duration" className="flex-1">
-                        <InputNumber min={0} max={86400} className="w-full" />
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="冷却时间" name="silence_duration">
+                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
                     </Form.Item>
 
-                    <Form.Item label="状态" name="status" className="flex-1">
+                    <Form.Item label="状态" name="status">
                         <Select>
                             <Select.Option value="enabled">启用</Select.Option>
                             <Select.Option value="disabled">禁用</Select.Option>
@@ -571,8 +587,8 @@ export function AlertRuleFormModal({
                     </Form.Item>
                 </div>
 
-                <div className="flex gap-4">
-                    <Form.Item label="恢复策略" name="recovery_condition" className="flex-1">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="恢复策略" name="recovery_condition">
                         <Select>
                             <Select.Option value="reverse">条件反向恢复</Select.Option>
                             <Select.Option value="auto_60">自动恢复 (60秒)</Select.Option>
@@ -582,8 +598,8 @@ export function AlertRuleFormModal({
                         </Select>
                     </Form.Item>
 
-                    <Form.Item label="恢复等待(秒)" name="recovery_wait_seconds" className="flex-1">
-                        <InputNumber min={0} max={86400} className="w-full" />
+                    <Form.Item label="恢复等待" name="recovery_wait_seconds">
+                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
                     </Form.Item>
                 </div>
 
@@ -620,6 +636,7 @@ interface AlertTemplateFormModalProps {
         unknown
     >;
     onClose: () => void;
+    afterClose?: () => void;
 }
 export function AlertTemplateFormModal({
     open,
@@ -627,10 +644,12 @@ export function AlertTemplateFormModal({
     editingDetail,
     saveMutation,
     onClose,
+    afterClose,
 }: AlertTemplateFormModalProps) {
     const [form] = Form.useForm<TemplateFormValues>();
     const [conditions, setConditions] = useState<EditableCondition[]>([]);
     const [protocolType, setProtocolType] = useState<Protocol.Type | ''>('');
+    const initializedKeyRef = useRef<string | null>(null);
     // 根据协议类型获取配置选项列表
     const { data: configOptionsData } = useProtocolConfigOptions(protocolType as Protocol.Type, {
         enabled: open && !!protocolType,
@@ -652,43 +671,44 @@ export function AlertTemplateFormModal({
         [protocolConfig, protocolType]
     );
     useEffect(() => {
-        if (open) {
-            if (editing && editingDetail) {
-                // 编辑模式：从详情中恢复协议类型
-                if (editingDetail.protocol_config_id) {
-                    // 协议类型将在 protocolConfig 加载后自动确定
-                    // 先尝试从 TemplateItem 的 protocol_type 获取
-                    if (editing.protocol_type) {
-                        setProtocolType(editing.protocol_type as Protocol.Type);
-                    }
-                } else {
-                    setProtocolType('');
-                }
-                form.setFieldsValue({
-                    id: editingDetail.id,
-                    name: editingDetail.name,
-                    category: editingDetail.category ?? '',
-                    description: editingDetail.description ?? '',
-                    severity: editingDetail.severity,
-                    logic: editingDetail.logic,
-                    silence_duration: editingDetail.silence_duration,
-                    recovery_condition: editingDetail.recovery_condition,
-                    recovery_wait_seconds: editingDetail.recovery_wait_seconds,
-                    protocol_config_id: editingDetail.protocol_config_id || undefined,
-                });
-                setConditions((editingDetail.conditions || []).map(editableCondition));
+        if (!open) {
+            initializedKeyRef.current = null;
+            return;
+        }
+        const targetKey = editing ? (editingDetail ? `edit:${editingDetail.id}` : null) : 'create';
+        if (!targetKey || initializedKeyRef.current === targetKey) return;
+        initializedKeyRef.current = targetKey;
+        if (editing && editingDetail) {
+            if (editingDetail.protocol_config_id && editing.protocol_type) {
+                setProtocolType(editing.protocol_type as Protocol.Type);
             } else {
-                form.resetFields();
-                form.setFieldsValue({
-                    severity: 'warning',
-                    logic: 'and',
-                    silence_duration: 300,
-                    recovery_condition: 'reverse',
-                    recovery_wait_seconds: 60,
-                });
-                setConditions([]);
                 setProtocolType('');
             }
+            form.resetFields();
+            form.setFieldsValue({
+                id: editingDetail.id,
+                name: editingDetail.name,
+                category: editingDetail.category ?? '',
+                description: editingDetail.description ?? '',
+                severity: editingDetail.severity,
+                logic: editingDetail.logic,
+                silence_duration: editingDetail.silence_duration,
+                recovery_condition: editingDetail.recovery_condition,
+                recovery_wait_seconds: editingDetail.recovery_wait_seconds,
+                protocol_config_id: editingDetail.protocol_config_id || undefined,
+            });
+            setConditions((editingDetail.conditions || []).map(editableCondition));
+        } else {
+            form.resetFields();
+            form.setFieldsValue({
+                severity: 'warning',
+                logic: 'and',
+                silence_duration: 300,
+                recovery_condition: 'reverse',
+                recovery_wait_seconds: 60,
+            });
+            setConditions([]);
+            setProtocolType('');
         }
     }, [open, editing, editingDetail, form]);
     const addCondition = () => {
@@ -733,6 +753,7 @@ export function AlertTemplateFormModal({
             open={open}
             title={editing ? '编辑模板' : '新建模板'}
             onCancel={onClose}
+            afterClose={afterClose}
             onOk={() => form.submit()}
             confirmLoading={saveMutation.isPending}
             destroyOnHidden
@@ -750,8 +771,8 @@ export function AlertTemplateFormModal({
                     <Input placeholder="如：高温告警模板" />
                 </Form.Item>
 
-                <div className="flex gap-4">
-                    <Form.Item label="分类" name="category" className="flex-1">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="分类" name="category">
                         <AutoComplete
                             options={['温度', '水位', '流量', '压力', '湿度', '通用'].map((v) => ({
                                 value: v,
@@ -761,7 +782,7 @@ export function AlertTemplateFormModal({
                         />
                     </Form.Item>
 
-                    <Form.Item label="协议类型" className="flex-1">
+                    <Form.Item label="协议类型">
                         <Select
                             value={protocolType || undefined}
                             onChange={(v) => {
@@ -793,8 +814,8 @@ export function AlertTemplateFormModal({
                     <Input.TextArea rows={2} placeholder="模板描述（可选）" />
                 </Form.Item>
 
-                <div className="flex gap-4">
-                    <Form.Item label="严重级别" name="severity" className="flex-1">
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="严重级别" name="severity">
                         <Select>
                             <Select.Option value="critical">严重</Select.Option>
                             <Select.Option value="warning">警告</Select.Option>
@@ -802,7 +823,7 @@ export function AlertTemplateFormModal({
                         </Select>
                     </Form.Item>
 
-                    <Form.Item label="条件逻辑" name="logic" className="flex-1">
+                    <Form.Item label="条件逻辑" name="logic">
                         <Select>
                             <Select.Option value="and">全部满足 (AND)</Select.Option>
                             <Select.Option value="or">任一满足 (OR)</Select.Option>
@@ -845,12 +866,12 @@ export function AlertTemplateFormModal({
                     ))}
                 </div>
 
-                <div className="flex gap-4">
-                    <Form.Item label="冷却时间(秒)" name="silence_duration" className="flex-1">
-                        <InputNumber min={0} max={86400} className="w-full" />
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                    <Form.Item label="冷却时间" name="silence_duration">
+                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
                     </Form.Item>
 
-                    <Form.Item label="恢复策略" name="recovery_condition" className="flex-1">
+                    <Form.Item label="恢复策略" name="recovery_condition">
                         <Select>
                             <Select.Option value="reverse">条件反向恢复</Select.Option>
                             <Select.Option value="auto_60">自动恢复 (60秒)</Select.Option>
@@ -861,8 +882,8 @@ export function AlertTemplateFormModal({
                     </Form.Item>
                 </div>
 
-                <Form.Item label="恢复等待(秒)" name="recovery_wait_seconds">
-                    <InputNumber min={0} max={86400} className="w-full" />
+                <Form.Item label="恢复等待" name="recovery_wait_seconds">
+                    <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
                 </Form.Item>
             </Form>
         </FormModal>
@@ -1079,7 +1100,7 @@ function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () => void
                 v ? (
                     <span>
                         {v}
-                        <Tag className="ml-1" bordered={false}>
+                        <Tag className="ml-1" variant="filled">
                             {record.protocol_type}
                         </Tag>
                     </span>
@@ -1123,13 +1144,14 @@ function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () => void
         },
     ];
     return (
-        <Modal
+        <FormModal
             open={open}
             title="规则配置"
             onCancel={onClose}
             footer={null}
-            width={1000}
-            destroyOnClose
+            width="min(1040px, 95vw)"
+            styles={{ container: { maxHeight: '88dvh' } }}
+            destroyOnHidden
         >
             {/* ---- 规则模板 ---- */}
             <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
@@ -1232,18 +1254,16 @@ function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () => void
                 open={ruleFormVisible}
                 editing={ruleEditing}
                 saveMutation={ruleSaveMutation}
-                onClose={() => {
-                    setRuleFormVisible(false);
-                    setRuleEditing(null);
-                }}
+                onClose={() => setRuleFormVisible(false)}
+                afterClose={() => setRuleEditing(null)}
             />
             <AlertTemplateFormModal
                 open={tplFormVisible}
                 editing={tplEditing}
                 editingDetail={tplEditingDetail}
                 saveMutation={tplSaveMutation}
-                onClose={() => {
-                    setTplFormVisible(false);
+                onClose={() => setTplFormVisible(false)}
+                afterClose={() => {
                     setTplEditing(null);
                     setTplEditingDetail(null);
                 }}
@@ -1257,7 +1277,7 @@ function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () => void
                 onCancel={() => setApplyingTemplate(null)}
                 loading={applyMutation.isPending}
             />
-        </Modal>
+        </FormModal>
     );
 }
 // ==================== 应用模板弹窗 ====================
@@ -1329,18 +1349,7 @@ const AlertPage = () => {
     const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
     const [configModalOpen, setConfigModalOpen] = useState(false);
     const compactPagination = !(Grid.useBreakpoint().sm ?? true);
-    const [tableBodyHeight, setTableBodyHeight] = useState(0);
-    const observeTableArea = useCallback((element: HTMLDivElement | null) => {
-        if (!element) return;
-        const header = element.querySelector<HTMLElement>('.ant-table-header');
-        const measure = () =>
-            setTableBodyHeight(Math.max(0, element.clientHeight - (header?.offsetHeight ?? 0)));
-        const observer = new ResizeObserver(measure);
-        observer.observe(element);
-        if (header) observer.observe(header);
-        measure();
-        return () => observer.disconnect();
-    }, []);
+    const { containerRef: tableAreaRef, scrollY: tableBodyHeight } = useTableScrollY();
     const { modal } = App.useApp();
     const recordParams = {
         page: pagination.page,
@@ -1485,7 +1494,7 @@ const AlertPage = () => {
                     </div>
 
                     {/* 记录筛选 + 操作 */}
-                    <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
                         <Space wrap>
                             <Select
                                 value={severity}
@@ -1537,7 +1546,7 @@ const AlertPage = () => {
             }
         >
             {/* 表头和分页固定，只滚动表体。 */}
-            <div ref={observeTableArea} className="h-full min-h-0 overflow-hidden">
+            <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
                 <Table<Alert.RecordItem>
                     rowKey="id"
                     columns={recordColumns}

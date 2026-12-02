@@ -6,6 +6,7 @@ import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermissions } from '@/hooks/use_permission';
+import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { validateForm } from '@/utils/validation';
 import { useDeptOptions } from '../dept/dept.service';
 import type { Dept } from '../dept/dept.types';
@@ -40,6 +41,7 @@ const SystemUserPage = () => {
     const [form] = Form.useForm<UserFormValues>();
     const { modal } = App.useApp();
     const { has } = usePermissions();
+    const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     const canQuery = has('system:user:query');
     const canAdd = has('system:user:add');
     const canEdit = has('system:user:edit');
@@ -86,6 +88,7 @@ const SystemUserPage = () => {
     };
     const openEditModal = (record: User.Item) => {
         setEditing(record);
+        form.resetFields();
         form.setFieldsValue({
             id: record.id,
             username: record.username,
@@ -111,7 +114,6 @@ const SystemUserPage = () => {
     const onFinish = (values: UserFormValues) => {
         const onSuccess = () => {
             setModalVisible(false);
-            setEditing(null);
         };
         if (editing) {
             const validated = validateForm(form, updateUserSchema, {
@@ -228,7 +230,7 @@ const SystemUserPage = () => {
                             placeholder="用户名 / 昵称 / 手机 / 邮箱"
                             onChange={(e) => debouncedSearch(e.target.value)}
                             onSearch={doSearch}
-                            className="w-[280px]"
+                            className="w-full sm:w-[260px]"
                         />
                         {canAdd && (
                             <Button type="primary" onClick={openCreateModal}>
@@ -251,31 +253,30 @@ const SystemUserPage = () => {
                 </div>
             }
         >
-            <Table<User.Item>
-                rowKey="id"
-                columns={columns}
-                dataSource={userPage?.list || []}
-                loading={loadingUsers}
-                pagination={false}
-                size="middle"
-                scroll={{ x: 'max-content', y: 'calc(100vh - 280px)' }}
-                sticky
-            />
+            <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
+                <Table<User.Item>
+                    rowKey="id"
+                    columns={columns}
+                    dataSource={userPage?.list || []}
+                    loading={loadingUsers}
+                    pagination={false}
+                    size="middle"
+                    scroll={{ x: 'max-content', y: tableScrollY }}
+                />
+            </div>
 
             <FormModal
                 open={modalVisible}
                 title={editing ? '编辑用户' : '新建用户'}
                 okText="确定"
                 cancelText="取消"
-                onCancel={() => {
-                    setModalVisible(false);
+                onCancel={() => setModalVisible(false)}
+                afterClose={() => {
                     setEditing(null);
+                    form.resetFields();
                 }}
                 onOk={() => form.submit()}
                 confirmLoading={saveMutation.isPending}
-                afterOpenChange={(open) => {
-                    if (!open) form.resetFields();
-                }}
                 destroyOnHidden
             >
                 <Form<UserFormValues> form={form} layout="vertical" onFinish={onFinish}>
@@ -283,38 +284,37 @@ const SystemUserPage = () => {
                         <Input />
                     </Form.Item>
 
-                    <Form.Item label="用户名" name="username">
-                        <Input placeholder="登录用户名" disabled={!!editing} maxLength={50} />
-                    </Form.Item>
+                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                        <Form.Item label="用户名" name="username" required>
+                            <Input placeholder="登录用户名" disabled={!!editing} maxLength={50} />
+                        </Form.Item>
 
-                    <Form.Item label="密码" name="password">
-                        <Input.Password
-                            placeholder={editing ? '留空则不修改密码' : '请输入密码'}
-                            maxLength={100}
-                        />
-                    </Form.Item>
+                        <Form.Item label="密码" name="password" required={!editing}>
+                            <Input.Password
+                                placeholder={editing ? '留空则不修改密码' : '请输入密码'}
+                                maxLength={100}
+                            />
+                        </Form.Item>
 
-                    <Form.Item label="昵称" name="nickname">
-                        <Input placeholder="用户昵称" maxLength={100} />
-                    </Form.Item>
+                        <Form.Item label="昵称" name="nickname">
+                            <Input placeholder="用户昵称" maxLength={100} />
+                        </Form.Item>
 
-                    <Form.Item label="手机号" name="phone">
-                        <Input placeholder="7–20 位数字，可包含 +、- 或空格" maxLength={20} />
-                    </Form.Item>
+                        <Form.Item label="状态" name="status" required>
+                            <Select>
+                                <Select.Option value="enabled">启用</Select.Option>
+                                <Select.Option value="disabled">禁用</Select.Option>
+                            </Select>
+                        </Form.Item>
 
-                    <Form.Item label="邮箱" name="email">
-                        <Input placeholder="电子邮箱" maxLength={100} />
-                    </Form.Item>
+                        <Form.Item label="手机号" name="phone">
+                            <Input placeholder="7–20 位数字，可包含 +、- 或空格" maxLength={20} />
+                        </Form.Item>
 
-                    <Form.Item label="角色" name="role_ids">
-                        <Select
-                            mode="multiple"
-                            allowClear={false}
-                            placeholder="选择角色"
-                            disabled={editing?.username === 'admin'}
-                            options={roleSelectOptions}
-                        />
-                    </Form.Item>
+                        <Form.Item label="邮箱" name="email">
+                            <Input placeholder="电子邮箱" maxLength={100} />
+                        </Form.Item>
+                    </div>
 
                     <Form.Item label="部门" name="department_id">
                         <Select
@@ -327,11 +327,17 @@ const SystemUserPage = () => {
                         />
                     </Form.Item>
 
-                    <Form.Item label="状态" name="status">
-                        <Select>
-                            <Select.Option value="enabled">启用</Select.Option>
-                            <Select.Option value="disabled">禁用</Select.Option>
-                        </Select>
+                    <Form.Item label="角色" name="role_ids" required>
+                        <Select
+                            mode="multiple"
+                            maxTagCount="responsive"
+                            allowClear={false}
+                            showSearch
+                            optionFilterProp="label"
+                            placeholder="选择角色"
+                            disabled={editing?.username === 'admin'}
+                            options={roleSelectOptions}
+                        />
                     </Form.Item>
                 </Form>
             </FormModal>
