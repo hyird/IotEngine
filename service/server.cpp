@@ -702,7 +702,7 @@ int main(int argc, char* argv[]) {
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
             const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
-            app.http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U });
+            app.http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,
