@@ -333,7 +333,9 @@ const CommandPopover = ({
             className={
                 useTwoColumns
                     ? 'w-[440px] max-w-[calc(100vw-32px)]'
-                    : 'w-[320px] max-w-[calc(100vw-32px)]'
+                    : hasAnyOptions
+                      ? 'w-[380px] max-w-[calc(100vw-32px)]'
+                      : 'w-[320px] max-w-[calc(100vw-32px)]'
             }
         >
             <Flex
@@ -374,9 +376,7 @@ const CommandPopover = ({
                     return (
                         <div
                             key={element._key}
-                            className={`rounded px-1 py-0.5 transition-colors hover:bg-slate-50 ${
-                                hasOptions ? 'border-b border-slate-100 pb-1.5' : ''
-                            }`}
+                            className="rounded px-1 py-0.5 transition-colors hover:bg-slate-50"
                         >
                             <Flex align="center" gap={6}>
                                 {!isMqttCommand && (
@@ -413,9 +413,28 @@ const CommandPopover = ({
                                         ) : null}
                                     </span>
                                 </Tooltip>
+                                {hasOptions && (
+                                    <Flex wrap justify="end" gap={4} className="shrink-0">
+                                        {element.options?.map((option) => (
+                                            <Button
+                                                key={option.value}
+                                                size="small"
+                                                type="primary"
+                                                ghost
+                                                className="!h-6 !px-1.5 !text-xs"
+                                                loading={pending}
+                                                onClick={() =>
+                                                    handlePresetClick(element, option.value)
+                                                }
+                                            >
+                                                {option.label}
+                                            </Button>
+                                        ))}
+                                    </Flex>
+                                )}
                                 <Input
                                     size="small"
-                                    className={`${useTwoColumns ? '!w-[78px]' : '!w-[96px]'} shrink-0 tabular-nums`}
+                                    className={`${useTwoColumns || hasOptions ? '!w-[76px]' : '!w-[96px]'} shrink-0 tabular-nums`}
                                     value={element.value}
                                     placeholder={
                                         isMqttCommand && !element.required
@@ -443,23 +462,6 @@ const CommandPopover = ({
                                     }}
                                 />
                             </Flex>
-                            {hasOptions && (
-                                <Flex wrap gap={4} className="ml-[22px] mt-1">
-                                    {element.options?.map((option) => (
-                                        <Button
-                                            key={option.value}
-                                            size="small"
-                                            type="primary"
-                                            ghost
-                                            className="!h-5 !px-1.5 !text-xs"
-                                            loading={pending}
-                                            onClick={() => handlePresetClick(element, option.value)}
-                                        >
-                                            {option.label}
-                                        </Button>
-                                    ))}
-                                </Flex>
-                            )}
                         </div>
                     );
                 })}
