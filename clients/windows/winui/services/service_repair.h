@@ -1,4 +1,5 @@
 #pragma once
+#include <stop_token>
 #include <string>
 
 namespace iotvpn {
@@ -7,5 +8,5 @@ struct ServiceRepairResult {
     bool cancelled = false;
     std::string message;
 };
-ServiceRepairResult repairLocalService();
+ServiceRepairResult repairLocalService(std::stop_token stop = {});
 }

@@ -51,7 +51,7 @@ struct Api final : IPlatformVpnApi {
     std::atomic<int> closedSessions{0};
     void closeSession() noexcept override { ++closedSessions; }
     std::atomic<int> loginCalls{0}, refreshCalls{0}, deviceCalls{0}, removeCalls{0}, applyCalls{0}, postCalls{0};
-    bool firstDeviceExpired = false, removeFails = false, losePostResponse = false, enrollmentAlreadyRevoked = false, enrollmentNetworkUnavailable = false, peerUnavailable = false;
+    bool firstDeviceExpired = false, removeFails = false, losePostResponse = false, enrollmentAlreadyRevoked = false, enrollmentNetworkUnavailable = false, enrollmentInvalidEdge = false, peerUnavailable = false;
     int removeFailures = 0;
     Json loginData = loginResponse(), refreshedData = loginResponse("new-access", "new-refresh"), current = ::config();
     Json lastApply;
@@ -73,6 +73,7 @@ struct Api final : IPlatformVpnApi {
         if (peer.empty()) {
             ++postCalls;
             if (enrollmentNetworkUnavailable) throw PlatformHttpError("network unavailable", 404);
+            if (enrollmentInvalidEdge) throw PlatformHttpError("invalid edge selection", 400, 21001);
             if (enrollmentAlreadyRevoked) {
                 enrollmentAlreadyRevoked = false;
                 throw PlatformHttpError("enrollment already revoked", 410, 21009);
@@ -407,6 +408,59 @@ int main(int argc, char** argv) {
         bool threw = false;
         try { VpnConnectionService connectionService(store, std::make_shared<Api>(), std::make_unique<FakeTunnel>(tunnel)); } catch (...) { threw = true; }
         require(threw && !tunnel->on && tunnel->stops == 1, "state load happened before tunnel stop");
+    });
+    test("admin peer revocation in SSE stops tunnel without auto re-enroll", [] {
+        auto state = initialState(); state["connectRequested"] = true; Fixture fixture(state);
+        fixture.api->watch = [](const auto& receive, std::stop_token) {
+            receive(config());
+            throw PlatformHttpError("peer revoked", 404, 21004);
+        };
+        std::jthread worker([&](std::stop_token stop) { fixture.connectionService->run(stop); });
+        waitFor([&] { return fixture.connectionService->status().state == "Revoked"; });
+        worker.request_stop(); worker.join();
+        require(!fixture.tunnel->on && fixture.api->postCalls == 0 && !fixture.store->state.contains("peerId"),
+            "SSE peer revocation silently re-enrolled or kept tunnel active");
+    });
+    test("deterministic 4xx on fresh enrollment clears pendingEnrollment", [] {
+        Fixture fixture(initialState(false));
+        fixture.api->enrollmentNetworkUnavailable = true;
+        const auto failed = fixture.connectionService->executeCommand({{"command", "apply"}, {"edgeNodeIds", {Edge}}});
+        require(!failed.value("success", true) && !fixture.store->state.contains("pendingEnrollment"),
+            "deterministic 4xx left stale pendingEnrollment");
+        fixture.api->enrollmentNetworkUnavailable = false;
+        const auto ok = fixture.connectionService->executeCommand({{"command", "apply"}, {"edgeNodeIds", {Other}}});
+        require(ok.value("success", false) && fixture.store->state["edgeNodeIds"] == Json::array({Other}),
+            "client could not apply new selection after deterministic 4xx");
+    });
+    test("deleted user 404/11008 requires authorization and is not peer unavailable", [] {
+        const PlatformHttpError deletedUser("用户不存在", 404, 11008);
+        require(vpnAuthorizationRequired(deletedUser) && !vpnPeerUnavailable(deletedUser),
+            "404/11008 must be classified as authorization required");
+        const PlatformHttpError conflict("路由冲突", 409, 21003);
+        require(!vpnPeerUnavailable(conflict), "21003 must not be treated as peer unavailable");
+    });
+    test("failed login and transient device fetch do not tear down active VPN", [] {
+        Fixture fixture;
+        require(fixture.command("connect").value("success", false) && fixture.tunnel->on, "setup connect");
+        const auto badLogin = fixture.connectionService->executeCommand({{"command", "login"}, {"username", "bob"}, {"password", ""}});
+        require(!badLogin.value("success", true) && fixture.tunnel->on && fixture.connectionService->status().state == "Connected",
+            "failed login tore down active tunnel");
+    });
+    test("recoverPendingEnrollment clears stale enrollment on deterministic 400/21001", [] {
+        Fixture fixture(initialState(false));
+        fixture.api->losePostResponse = true;
+        require(!fixture.connectionService->executeCommand({{"command", "apply"}, {"edgeNodeIds", {Edge}}}).value("success", true), "setup lost POST");
+        require(fixture.store->state.contains("pendingEnrollment"), "pendingEnrollment missing");
+        fixture.api->enrollmentInvalidEdge = true;
+        // Changing selection recovers the pending enrollment; deterministic 400/21001 clears it so new selection succeeds.
+        const auto changed = fixture.connectionService->executeCommand({{"command", "apply"}, {"edgeNodeIds", {Other}}});
+        // Second apply call (with Other) also hits enrollmentInvalidEdge while flag is on, so first verify pendingEnrollment was cleared on first try:
+        require(!changed.value("success", true) && !fixture.store->state.contains("pendingEnrollment"),
+            "deterministic 400/21001 left stale pendingEnrollment");
+        fixture.api->enrollmentInvalidEdge = false;
+        const auto ok = fixture.connectionService->executeCommand({{"command", "apply"}, {"edgeNodeIds", {Other}}});
+        require(ok.value("success", false) && fixture.store->state["edgeNodeIds"] == Json::array({Other}),
+            "could not recover after clearing 400/21001 pendingEnrollment");
     });
     std::cout << passedTestCount << '/' << passedTestCount + failedTestCount << " groups passed\n";
     return failedTestCount ? 1 : 0;

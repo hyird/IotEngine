@@ -20,6 +20,7 @@ struct SlaveSettings {
     std::string name;
     TcpSettings tcp;
     unsigned char unit;
+    std::string deviceId;
     std::vector<PointMapping> mappings;
 };
 

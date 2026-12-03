@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <wincrypt.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <thread>
@@ -28,7 +29,7 @@ std::filesystem::path moduleDirectory() {
     path.resize(count); return std::filesystem::path(path).parent_path();
 }
 std::vector<std::uint8_t> readFile(const std::filesystem::path& path, std::size_t limit) {
-    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!file) win32Error("Cannot read file");
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file.value, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
@@ -43,18 +44,36 @@ std::vector<std::uint8_t> readFile(const std::filesystem::path& path, std::size_
     return data;
 }
 void atomicWrite(const std::filesystem::path& path, std::span<const std::uint8_t> data) {
-    const auto temporary = std::filesystem::path(path.wstring() + L".new");
-    {
-        Handle file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        if (!file) win32Error("Cannot stage file");
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(file.value, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-            throw std::runtime_error("State file cannot be a reparse point");
-        DWORD written = 0;
-        if (!WriteFile(file.value, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) || written != data.size() || !FlushFileBuffers(file.value))
-            win32Error("Cannot save state");
+    static std::atomic<std::uint64_t> counter{0};
+    const auto suffix = L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++counter) + L".new";
+    const auto temporary = std::filesystem::path(path.wstring() + suffix);
+    try {
+        {
+            Handle file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!file) win32Error("Cannot stage file");
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(file.value, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                throw std::runtime_error("State file cannot be a reparse point");
+            DWORD written = 0;
+            if (!WriteFile(file.value, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) || written != data.size() || !FlushFileBuffers(file.value))
+                win32Error("Cannot save state");
+        }
+        DWORD lastError = ERROR_SUCCESS;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                return;
+            }
+            lastError = GetLastError();
+            if (lastError != ERROR_SHARING_VIOLATION && lastError != ERROR_ACCESS_DENIED) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25 * (1 << attempt)));
+        }
+        win32Error("Cannot replace state", lastError);
+    } catch (...) {
+        DeleteFileW(temporary.c_str());
+        throw;
     }
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) win32Error("Cannot replace state");
 }
 
 

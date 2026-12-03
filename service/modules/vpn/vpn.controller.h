@@ -163,7 +163,7 @@ class VpnController final {
                                     co_return std::nullopt;
                                 }
                                 co_return co_await snapshot(request);
-                            } });
+                            }, true, true });
         try {
             co_await service::middleware::serveLive(live, userId, std::move(channels), [&] {
                 if (leaseFailure) {

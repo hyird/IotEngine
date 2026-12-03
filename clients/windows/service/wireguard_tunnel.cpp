@@ -238,7 +238,8 @@ public:
                 route.DestinationPrefix.Prefix.Ipv4.sin_addr=allowed[i].Address.V4;
                 route.DestinationPrefix.PrefixLength=allowed[i].Cidr;
                 route.NextHop.si_family=AF_INET; route.Metric=0; route.Protocol=MIB_IPPROTO_NETMGMT;
-                check(CreateIpForwardEntry2(&route),"Cannot add tunnel route");
+                const auto error=CreateIpForwardEntry2(&route);
+                if(error!=ERROR_OBJECT_ALREADY_EXISTS) check(error,"Cannot add tunnel route");
             }
             if (!api().setState(adapter_,WIREGUARD_ADAPTER_STATE_UP)) win32Error("Cannot start tunnel adapter");
             activeAddress_=field(config,"assignedIpv4"); activePublicKey_=field(config,"publicKey"); activeHubKey_=field(config,"hubPublicKey"); activeRoutes_=nextRoutes;
@@ -292,7 +293,8 @@ public:
         if(error) win32Error("Cannot resolve tunnel endpoint",error);
         SOCKADDR_INET address{};
         for(auto next=result;next;next=next->ai_next) {
-            if(next->ai_family==AF_INET||next->ai_family==AF_INET6) { memcpy(&address,next->ai_addr,next->ai_addrlen); break; }
+            if(next->ai_family==AF_INET) { memcpy(&address,next->ai_addr,next->ai_addrlen); break; }
+            if(next->ai_family==AF_INET6&&!address.si_family) { memcpy(&address,next->ai_addr,next->ai_addrlen); }
         }
         freeaddrinfo(result);
         if(!address.si_family) throw std::runtime_error("WireGuard endpoint has no usable address");

@@ -62,6 +62,10 @@ local action=ARGV[1]
 if action=='initialize' then
   if redis.call('ZSCORE',KEYS[1],'initialized') then return 0 end
   redis.call('ZADD',KEYS[1],'+inf','initialized',now,'retry')
+elseif action=='trigger' then
+  local last=tonumber(redis.call('ZSCORE',KEYS[1],'auth_trigger') or '0')
+  if last>0 and now-last<1000 then return 0 end
+  redis.call('ZADD',KEYS[1],now,'auth_trigger',now,'retry')
 elseif action=='attempt' or action=='failed' then
   redis.call('ZADD',KEYS[1],now+300000,'retry')
 else
@@ -79,8 +83,11 @@ return 1
 inline constexpr std::string_view kHubScheduleReadScript = R"lua(
 local time=redis.call('TIME')
 local now=time[1]*1000+math.floor(time[2]/1000)
-local next=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf','9007199254740991','WITHSCORES','LIMIT',0,1)
-return {now,tonumber(next[2]) or 0}
+local items=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf','9007199254740991','WITHSCORES')
+for i=1,#items,2 do
+  if items[i]~='auth_trigger' then return {now,tonumber(items[i+1]) or 0} end
+end
+return {now,0}
 )lua";
 
 // Leave the claimed member in place at a recovery deadline until reconciliation
@@ -89,8 +96,14 @@ inline constexpr std::string_view kHubScheduleClaimScript = R"lua(
 local time=redis.call('TIME')
 local now=time[1]*1000+math.floor(time[2]/1000)
 local due=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',now)
-if not due[1] then return 0 end
-for _,member in ipairs(due) do redis.call('ZADD',KEYS[1],now+300000,member) end
+local claimed=0
+for _,member in ipairs(due) do
+  if member~='auth_trigger' then
+    redis.call('ZADD',KEYS[1],now+300000,member)
+    claimed=1
+  end
+end
+if claimed==0 then return 0 end
 redis.call('PEXPIRE',KEYS[1],600000)
 redis.call('PUBLISH',KEYS[2],'claimed')
 return 1
@@ -213,6 +226,7 @@ class VpnRuntimeService final {
         peersBuilder
             .select({ { "id", (ruvia::db_expr::column(Peer::column<"id">().name())).cast(ruvia::db_data_type::text) }, { "updated_idle_ms", (updatedIdleMs).cast(ruvia::db_data_type::text) }, { "handshake_idle_ms", (handshakeIdleMs).cast(ruvia::db_data_type::text) }, { "has_handshake", (ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, ruvia::db_expr::column(Peer::column<"last_handshake_at">().name()))).cast(ruvia::db_data_type::text) } })
             .where(ruvia::db_expr::column(Peer::column<"peer_type">().name()) == ruvia::db_expr::value("windows"))
+            .and_where(ruvia::db_expr::column(Peer::column<"client_managed">().name()).is_true())
             .and_where(ruvia::db_expr::column(Peer::column<"status">().name()) != ruvia::db_expr::value("revoked"));
         const auto rows = co_await peersBuilder.get_raw_many();
         std::optional<std::int64_t> nextExpiryMs;
@@ -837,6 +851,10 @@ class VpnHubService final {
 
     ruvia::task<void> initialize(ruvia::web_worker_context& context) {
         co_await updateSchedule(context, "initialize");
+    }
+
+    ruvia::task<void> scheduleImmediate(ruvia::web_worker_context& context) {
+        co_await updateSchedule(context, "trigger");
     }
 
     ruvia::task<std::optional<std::chrono::milliseconds>> nextDeadline(ruvia::web_worker_context& context) {

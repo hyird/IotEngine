@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <optional>
 #include <set>
 #include <thread>
+#include <utility>
 
 namespace iotvpn::gui {
 inline std::string text(const Json& object, const char* name, std::string fallback = {}) {
@@ -26,16 +28,22 @@ public:
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
     explicit ConnectionController(Transport transport, bool synchronous = false, Clock clock = [] { return std::chrono::steady_clock::now(); })
         : transport_(std::move(transport)), synchronous_(synchronous), clock_(std::move(clock)) {}
-    ~ConnectionController() { worker_.request_stop(); if (worker_.joinable()) worker_.join(); }
+    ~ConnectionController() {
+        clearQueuedRequest();
+        worker_.request_stop();
+        if (worker_.joinable()) worker_.join();
+    }
     ConnectionController(const ConnectionController&) = delete;
     ConnectionController& operator=(const ConnectionController&) = delete;
     bool loggedIn = false, busy = false, connected = false, serviceRepairNeeded = false;
     bool vpnEnabled = false;
+    std::optional<bool> pendingVpnEnabled;
     std::string username, message;
     Json status = {{"state","LoggedOut"}};
     std::set<std::string> selected, applied;
     std::vector<EdgeDevice> devices;
 
+    bool displayedVpnEnabled() const { return pendingVpnEnabled.value_or(vpnEnabled); }
     bool changed() const { return selected != applied; }
     std::vector<EdgeDevice> filtered(std::string_view query) const {
         const auto lower = [](std::string value) { for (auto& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A'; return value; };
@@ -49,17 +57,32 @@ public:
         if (changed) ++selectionRevision_;
     }
     void request(std::string command, Json data = Json::object()) {
-        if (busy) return;
+        if (busy) {
+            if (pendingCommand_ == "status" && command != "status") {
+                clearQueuedRequest();
+                if (command == "connect" || command == "disconnect") {
+                    pendingVpnEnabled = (command == "connect");
+                }
+                queuedRequest_ = {std::move(command), std::move(data)};
+            } else {
+                wipePassword(data);
+            }
+            return;
+        }
         if (command == "apply" || command == "connect") {
             if (selected.size() > 64) { message = "单个客户端最多选择 64 台设备。"; return; }
             data["edgeNodeIds"] = selected;
             if (command == "apply") data["vpnEnabled"] = vpnEnabled;
+        }
+        if (command == "connect" || command == "disconnect") {
+            pendingVpnEnabled = (command == "connect");
         }
         data["command"] = command;
         if (synchronous_) {
             Json response;
             try { response = transport_(data, {}); }
             catch (const std::exception& error) { response = {{"success",false},{"message",error.what()}}; }
+            wipePassword(data);
             complete(command,response,selectionRevision_); return;
         }
         busy = true; pendingCommand_ = std::move(command); pendingSelectionRevision_ = selectionRevision_;
@@ -79,7 +102,17 @@ public:
         if (busy && pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             auto result = pending_.get(); if (worker_.joinable()) worker_.join(); busy = false;
             try { complete(pendingCommand_,result,pendingSelectionRevision_); }
-            catch (const std::exception&) { message = "本机服务返回的数据无效，请重试。"; }
+            catch (const std::exception&) {
+                clearQueuedRequest();
+                pendingVpnEnabled.reset();
+                message = "本机服务返回的数据无效，请重试。";
+            }
+            if (queuedRequest_) {
+                auto next = std::move(*queuedRequest_);
+                queuedRequest_.reset();
+                request(std::move(next.first), std::move(next.second));
+                return;
+            }
         }
         if (!automatic || busy) return;
         const auto now = clock_();
@@ -87,12 +120,27 @@ public:
         else if (loggedIn && now >= nextStatus_) { nextStatus_ = now + std::chrono::seconds(5); request("status"); }
     }
 private:
+    static void wipePassword(Json& data) noexcept {
+        if (data.is_object() && data.contains("password") && data["password"].is_string()) {
+            auto& password = data["password"].get_ref<std::string&>();
+            std::fill(password.begin(), password.end(), '\0');
+            data.erase("password");
+        }
+    }
+    void clearQueuedRequest() noexcept {
+        if (queuedRequest_) {
+            wipePassword(queuedRequest_->second);
+            queuedRequest_.reset();
+        }
+    }
     void update(const Json& snapshot, bool reset, bool preserveSelection = false) {
         if (!snapshot.is_object()) return;
         status = snapshot; const auto user = text(snapshot,"username");
         const bool accountChanged = !user.empty() && !username.empty() && user != username;
         if (!user.empty()) username = user;
+        if (accountChanged) clearQueuedRequest();
         if (requiresLogin(snapshot)) {
+            if (queuedRequest_ && queuedRequest_->first != "login") clearQueuedRequest();
             loggedIn = connected = vpnEnabled = false; selected.clear(); applied.clear(); devices.clear(); loadDevices_ = false; return;
         }
         const bool wasLoggedIn = loggedIn; loggedIn = true;
@@ -119,10 +167,18 @@ private:
         devices = std::move(next);
     }
     void complete(const std::string& command, const Json& response, std::uint64_t requestSelectionRevision) {
+        if (!queuedRequest_ || (queuedRequest_->first != "connect" && queuedRequest_->first != "disconnect")) {
+            pendingVpnEnabled.reset();
+        }
         const bool success = response.is_object() && response.value("success",false);
         serviceRepairNeeded = !success && response.is_object() && response.value("serviceRepair", false);
         if (response.contains("status")) update(response["status"],success && command == "login",requestSelectionRevision != selectionRevision_);
-        if (!success) { message = text(response,"message","操作未完成，请稍后重试。"); return; }
+        if (!success) {
+            clearQueuedRequest();
+            pendingVpnEnabled.reset();
+            message = text(response,"message","操作未完成，请稍后重试。");
+            return;
+        }
         if (command != "status") message = text(response,"message");
         const auto error = text(status,"error");
         if (!error.empty()) message = error;
@@ -130,12 +186,13 @@ private:
         if (message.size() > 1600) message.resize(1600);
         if (command == "devices" && loggedIn) loadDevices(response.value("devices",Json::array()));
         if (command == "login") loadDevices_ = true;
-        if (command == "logout") { update({{"state","LoggedOut"}},true); message = text(response,"message"); }
+        if (command == "logout") { clearQueuedRequest(); update({{"state","LoggedOut"}},true); message = text(response,"message"); }
         nextStatus_ = clock_() + std::chrono::seconds(5);
     }
     Transport transport_; bool synchronous_ = false, loadDevices_ = false;
     Clock clock_;
     std::jthread worker_; std::future<Json> pending_; std::string pendingCommand_;
+    std::optional<std::pair<std::string, Json>> queuedRequest_;
     std::uint64_t selectionRevision_ = 0, pendingSelectionRevision_ = 0;
     std::chrono::steady_clock::time_point nextStatus_{};
 };

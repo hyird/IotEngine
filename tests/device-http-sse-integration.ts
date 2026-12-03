@@ -312,7 +312,7 @@ try {
     ]);
     assert((await request('GET', `${modbusApi}/devices`, undefined, 0, user)).some((row: Row) => row.id === device));
     const accessiblePoints = await request('GET', modbusPoints, undefined, 0, user);
-    assert.deepEqual(accessiblePoints, [{id:modbusPointId,name:'Modbus setpoint',unit:'V',dataType:'UINT16',operations:[]}]);
+    assert.deepEqual(accessiblePoints, [{id:modbusPointId,name:'Modbus setpoint',unit:'V',dataType:'UINT16',readable:true,operations:[]}]);
     await until(modbus, modbusView, () => rowsOf(modbusView, 'realtime').some(row => row.id === device));
     assert.deepEqual(rowsOf(modbusView, 'realtime').map(row => row.id), [device]);
     await request('POST', modbusCommand, write, 18005, user);

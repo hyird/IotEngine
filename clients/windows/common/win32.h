@@ -39,6 +39,10 @@ struct Handle {
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     Handle(Handle&& other) noexcept : value(std::exchange(other.value, INVALID_HANDLE_VALUE)) {}
+    void reset(HANDLE handle = INVALID_HANDLE_VALUE) noexcept {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = handle;
+    }
     explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
 };
 struct ServiceHandle {

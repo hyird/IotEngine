@@ -408,7 +408,8 @@ void testViewModelStateProjectionAndRepair() {
     auto afterSelect = vm.viewState();
     require(afterSelect.canToggleVpn, "VPN toggle should be enabled after selecting a device");
     require(afterSelect.selectionText == "已选择 1 台 · 待应用", "pending selection indicator missing");
-    require(afterSelect.deviceSignature != state.deviceSignature, "device signature did not change on selection");
+    require(afterSelect.deviceSignature == state.deviceSignature && afterSelect.devices[0].selected,
+            "selection must update in place without changing list structure signature");
 
     vm.setSearchQuery("Device b");
     auto filtered = vm.viewState();
@@ -419,6 +420,82 @@ void testViewModelStateProjectionAndRepair() {
     require(emptyFiltered.showEmpty && emptyFiltered.emptyText == "没有匹配的设备", "filtered empty message mismatch");
     require(iotvpn::gui::formatLocalTimestamp({{"lastSyncAt", "invalid"}}) == "时间不可用",
             "invalid timestamp fallback mismatch");
+}
+
+void testPendingVpnToggleAndQueuedRequestDuringStatus() {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool statusEntered = false, releaseStatus = false, connectCalled = false;
+    ConnectionController controller([&](const Json& request, std::stop_token) {
+        if (request["command"] == "status") {
+            {
+                std::lock_guard lock(mutex);
+                statusEntered = true;
+            }
+            cv.notify_one();
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return releaseStatus; });
+            return success({{"status", status("Disconnected", "alice", {"a"})}});
+        }
+        connectCalled = (request["command"] == "connect");
+        return success({{"status", status("Connected", "alice", {"a"})}});
+    });
+    controller.loggedIn = true;
+    controller.selected = {"a"};
+    controller.applied = {"a"};
+    controller.vpnEnabled = false;
+    controller.request("status");
+    {
+        std::unique_lock lock(mutex);
+        require(cv.wait_for(lock, 1s, [&] { return statusEntered; }), "status request did not start");
+    }
+    controller.request("connect");
+    {
+        std::lock_guard lock(mutex);
+        releaseStatus = true;
+    }
+    cv.notify_one();
+    waitIdle(controller);
+    require(connectCalled && controller.vpnEnabled && controller.displayedVpnEnabled(),
+            "user action during background status poll was dropped");
+
+    // Failed status poll must discard queued user action and reset pending VPN state.
+    statusEntered = false;
+    releaseStatus = false;
+    bool secondConnectCalled = false;
+    ConnectionController failingController([&](const Json& request, std::stop_token) {
+        if (request["command"] == "status") {
+            {
+                std::lock_guard lock(mutex);
+                statusEntered = true;
+            }
+            cv.notify_one();
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return releaseStatus; });
+            return Json{{"success", false}, {"message", "service unavailable"}, {"serviceRepair", true}};
+        }
+        secondConnectCalled = true;
+        return success({{"status", status("Connected", "alice", {"a"})}});
+    });
+    failingController.loggedIn = true;
+    failingController.selected = {"a"};
+    failingController.applied = {"a"};
+    failingController.vpnEnabled = false;
+    failingController.request("status");
+    {
+        std::unique_lock lock(mutex);
+        require(cv.wait_for(lock, 1s, [&] { return statusEntered; }), "failing status did not start");
+    }
+    failingController.request("connect");
+    require(failingController.displayedVpnEnabled(), "queued connect should reflect optimistic toggle");
+    {
+        std::lock_guard lock(mutex);
+        releaseStatus = true;
+    }
+    cv.notify_one();
+    waitIdle(failingController);
+    require(!secondConnectCalled && !failingController.displayedVpnEnabled() && failingController.serviceRepairNeeded,
+            "failed status poll did not clear queued request or pending VPN toggle");
 }
 } // namespace
 
@@ -434,6 +511,7 @@ int main() {
         {"VPN intent and saved selection", testVpnIntentAndSavedSelection},
         {"viewmodel login and credentials", testViewModelLoginAndCredentials},
         {"viewmodel state projection and repair", testViewModelStateProjectionAndRepair},
+        {"pending vpn toggle and queued request", testPendingVpnToggleAndQueuedRequestDuringStatus},
     };
     int passed = 0;
     for (const auto& [name, test] : tests) {

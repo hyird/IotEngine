@@ -4,12 +4,13 @@
 #include <stop_token>
 #include <mutex>
 namespace iotvpn::service {
-inline bool vpnPeerUnavailable(const PlatformHttpError& error) {
-    return error.code == 21003 || error.code == 21004 || error.httpStatus == 404 || error.httpStatus == 410;
-}
 inline bool vpnAuthorizationRequired(const PlatformHttpError& error) {
-    return !vpnPeerUnavailable(error) && (error.httpStatus == 401 || error.httpStatus == 403 ||
-        error.isTokenExpired() || error.code == 11002 || error.code == 11007 || error.code == 11008);
+    return error.httpStatus == 401 || error.httpStatus == 403 ||
+        error.isTokenExpired() || error.code == 11002 || error.code == 11007 || error.code == 11008;
+}
+inline bool vpnPeerUnavailable(const PlatformHttpError& error) {
+    return !vpnAuthorizationRequired(error) &&
+        (error.code == 21004 || error.code == 21009 || error.httpStatus == 404 || error.httpStatus == 410);
 }
 struct IPlatformVpnApi {
     virtual ~IPlatformVpnApi() = default;

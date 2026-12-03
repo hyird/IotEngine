@@ -5,10 +5,13 @@ import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = '00000000-0000-7000-8000-000000000002';
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const viewer = crypto.randomUUID(), role = crypto.randomUUID();
+function token(actor: string) {
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: actor, user_id: actor, username: actor === admin ? 'admin' : actor, token_type: 'access', iat: now, exp: now + 3600 })}`;
+    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+}
 const point = crypto.randomUUID(),
     enabledPoint = crypto.randomUUID(),
     target = crypto.randomUUID(),
@@ -145,11 +148,11 @@ const broker = Bun.listen<{ buffer: Buffer; subscribed: boolean }>({
     },
 });
 
-async function http(method: string, path: string, data?: unknown, auth = true) {
+async function http(method: string, path: string, data?: unknown, actor: string | false = admin) {
     const response = await fetch(apiBase + path, {
         method,
         headers: {
-            ...(auth ? { Authorization: `Bearer ${token}` } : {}),
+            ...(actor ? { Authorization: `Bearer ${token(actor)}` } : {}),
             'Content-Type': 'application/json',
         },
         body: data === undefined ? undefined : JSON.stringify(data),
@@ -157,8 +160,8 @@ async function http(method: string, path: string, data?: unknown, auth = true) {
     });
     return { status: response.status, body: await response.json() };
 }
-async function ok(method: string, path: string, data?: unknown) {
-    const response = await http(method, path, data);
+async function ok(method: string, path: string, data?: unknown, actor = admin) {
+    const response = await http(method, path, data, actor);
     assert.equal(response.status, 200, JSON.stringify(response.body));
     assert.equal(response.body.code, 0, JSON.stringify(response.body));
     return response.body.data;
@@ -293,10 +296,17 @@ try {
         });
         devices.push((await db`SELECT id FROM device WHERE name=${`${name}-${code}`}`)[0].id);
     }
-    published = true;
+    type ModbusPoint = { id: string; readable: boolean; operations: { id: string; name: string }[] };
+    const modbusPoints = (actor = admin): Promise<ModbusPoint[]> => ok('GET', `/v1/modbus-server/devices/${devices[0]}/points`, undefined, actor);
     const card = () => ok('GET', `/v1/device/${devices[0]}`);
     assert.deepEqual((await card()).cardPointIds, [point, enabledPoint, derived], 'card must include the union of reports and visible derived values');
     assert.equal((await card()).element_count, 3);
+    await until(async () => (await card()).elements.some((element: { id: string; quality: string }) =>
+        element.id === point && element.quality === 'missing'), 'report point was not initialized before telemetry');
+    const initialPoints = await modbusPoints();
+    assert.equal(initialPoints.find(element => element.id === point)?.readable, true, 'an unsampled report point remains readable');
+    assert.equal(initialPoints.find(element => element.id === derived)?.readable, true, 'derived points remain readable');
+    published = true;
     for (const socket of clients) telemetry(socket);
     await until(
         async () =>
@@ -325,6 +335,9 @@ try {
         const current = await card();
         return JSON.stringify(current.cardPointIds) === JSON.stringify([point, derived]) && current.element_count === 2;
     }, 'removing a report did not remove its control-only point from the card');
+    const formerlyReported = (await modbusPoints()).find(element => element.id === enabledPoint);
+    assert.equal(formerlyReported?.readable, false, 'named reports override the leftover legacy field and previous sample');
+    assert.deepEqual(formerlyReported?.operations.map(operation => operation.id), [''], 'legacy control remains selectable without a message ID');
     await until(async () => {
         const connection = await redis.send('HGET', [connectionKey, 'connection_id']);
         return !!connection && connection !== previousConnection && acknowledgements > previousAcknowledgements;
@@ -355,6 +368,25 @@ try {
         const connection = await redis.send('HGET', [connectionKey, 'connection_id']);
         return resultSubscriptions >= 2 && !!connection && connection !== reportConnection;
     }, 'result subscriptions and device connection were not projected');
+    await until(async () => (await card()).elements.some((element: { id: string }) => element.id === requestPoint),
+        'control parameter was not projected');
+    await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${viewer},${viewer},'unused-test-password')`;
+    await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:device:query","iot:device:command"]'::jsonb)`;
+    await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${viewer},${role})`;
+    const sharePath = `/v1/device/${devices[0]}/shares`;
+    const share = { subject_type: 'user', subject_id: viewer };
+    await ok('PUT', sharePath, { shares: [{ ...share, access_level: 'view' }] });
+    const viewPoints = await modbusPoints(viewer);
+    assert(!viewPoints.some(element => element.id === requestPoint), 'a view grant must not expose a control-only point');
+    assert.equal(viewPoints.find(element => element.id === point)?.readable, true);
+    await ok('PUT', sharePath, { shares: [{ ...share, access_level: 'operate' }] });
+    const operatePoints = await modbusPoints(viewer);
+    const controlOnly = operatePoints.find(element => element.id === requestPoint);
+    assert.equal(controlOnly?.readable, false, 'a control-only parameter is write-only');
+    assert.deepEqual(controlOnly?.operations, [{id:commandMessageId,name:'设置并确认'}]);
+    const reportAndCommand = operatePoints.find(element => element.id === point);
+    assert.equal(reportAndCommand?.readable, true, 'a point present in both contracts remains readable');
+    assert.deepEqual(reportAndCommand?.operations.map(operation => operation.id), [commandMessageId]);
     let requestNumber=1000;
     const submit = () => ok('POST', `/v1/device/${devices[0]}/commands`, {idempotency_key: crypto.randomUUID(), mqttMessageId: commandMessageId, elements: [{elementId: point, value: '15'},{elementId:requestPoint,value:String(++requestNumber)}]});
     const status = async (id: string) => (await db`SELECT status,reason FROM command_operation WHERE id=${id}`)[0];
@@ -404,15 +436,25 @@ try {
     await ok('PUT', `/v1/protocol/configs/${model}`, {config:{pointVisibility:{[point]:false}}});
     await until(async () => JSON.stringify((await card()).cardPointIds) === JSON.stringify([enabledPoint, derived]),
         'explicitly hidden report point remained on the card');
-    await ok('POST', '/v1/protocol/configs', {protocol:'MQTT',name:`${name}-legacy`,config:{...config,reports:undefined}});
+    await ok('POST', '/v1/protocol/configs', {protocol:'MQTT',name:`${name}-legacy`,config:{
+        ...config, reports:undefined, reportTemplate:config.reports[0].reportTemplate,
+        points:[...config.points, responseConfig.points[2]],
+    }});
     legacyModel = (await db`SELECT id FROM protocol_config WHERE name=${`${name}-legacy`}`)[0].id;
     await ok('PUT', `/v1/device/${devices[0]}`, {protocol_config_id:legacyModel});
     await until(async () => JSON.stringify((await card()).cardPointIds) === JSON.stringify([point, enabledPoint, derived]),
         'legacy single-message field mappings were not included on the card');
+    const legacyPoints = await modbusPoints();
+    assert.equal(legacyPoints.find(element => element.id === enabledPoint)?.readable, true, 'legacy field mapping does not require a named report');
+    assert(!legacyPoints.some(element => element.id === requestPoint), 'a point with no report field and no matching control is not exposed');
     console.log(
         `PASS MQTT integration: two devices, telemetry, legacy PUBACK, generic parameters, matched device success/failure, timeout without replay, missed result wake recovery`
     );
 } finally {
+    await db`DELETE FROM device_access_grant WHERE user_id=${viewer}`;
+    await db`DELETE FROM sys_user_role WHERE user_id=${viewer}`;
+    await db`DELETE FROM sys_role WHERE id=${role}`;
+    await db`DELETE FROM sys_user WHERE id=${viewer}`;
     for (const device of devices) await http('DELETE', `/v1/device/${device}`);
     if (link) await http('DELETE', `/v1/link/${link}`);
     if (model) await http('DELETE', `/v1/protocol/configs/${model}`);

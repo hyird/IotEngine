@@ -1691,21 +1691,33 @@ class ProjectionService final {
     }
 
     static ruvia::task<void> saveConfigApplied(ruvia::web_worker_context& context, std::string_view nodeId, const pb::ConfigApplied& result) {
-        if (result.revision() == 0 || result.sha256().size() != 32) {
+        if (result.revision() == 0 || result.revision() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            result.sha256().size() != ruvia::sha256_digest_size) {
             co_return;
         }
+        using Node = service::edge::persistence::EdgeNodeEntity;
+        using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
+        using ruvia::db_expr;
+        using ruvia::db_data_type;
+        using service::common::database::uuid;
         const auto digest = ruvia::encode_lower_hex(result.sha256());
-        auto revisionBuilder = context.db().template repository<service::edge::persistence::EdgeConfigRevisionEntity>().update_builder();
-        revisionBuilder.set({ service::edge::persistence::EdgeConfigRevisionEntity::column<"status">().name(), ruvia::db_expr::value(std::string_view{ "applied" }) }).set({ service::edge::persistence::EdgeConfigRevisionEntity::column<"message">().name(), ruvia::db_expr::value(std::string_view{}) }).set({ service::edge::persistence::EdgeConfigRevisionEntity::column<"completed_at">().name(), ruvia::db_expr::call("now") }).where(ruvia::db_expr::column(service::edge::persistence::EdgeConfigRevisionEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeConfigRevisionEntity::column<"revision">().name()) == ruvia::db_expr::value(static_cast<std::int64_t>(result.revision())).cast(ruvia::db_data_type::big_int)).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeConfigRevisionEntity::column<"sha256">().name()) == ruvia::db_expr::value(std::string_view(digest)));
-        (void)co_await revisionBuilder.execute();
+        const auto revisionValue = db_expr::value(static_cast<std::int64_t>(result.revision())).cast(db_data_type::big_int);
+        ruvia::db_query applied;
+        applied.update(Revision::table_name())
+            .set({ Revision::column<"status">().name(), db_expr::value("applied") })
+            .set({ Revision::column<"message">().name(), db_expr::value("") })
+            .set({ Revision::column<"completed_at">().name(), db_expr::call("now") })
+            .where(Revision::column<"node_id">().to_expr() == uuid(nodeId))
+            .and_where(Revision::column<"revision">().to_expr() == revisionValue)
+            .and_where(Revision::column<"sha256">().to_expr() == std::string_view(digest))
+            .returning({ Revision::column<"node_id">().to_expr() });
 
-        const auto status = ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"status">().name());
-        const auto revisionValue = (ruvia::db_expr::value(static_cast<std::int64_t>(result.revision()))).cast(ruvia::db_data_type::big_int);
+        const auto status = Node::column<"status">().to_expr();
         const auto desired = config::detail::configVersion(status, "desiredVersion");
         const auto matches = desired == revisionValue;
         const auto configWithActive = ruvia::db_expr::call(
             "jsonb_set",
-            { status, config::detail::jsonPath("{config,activeVersion}"), ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::greatest({ config::detail::configVersion(status, "activeVersion"), revisionValue }) }), ruvia::db_expr::value(true).cast(ruvia::db_data_type::boolean) }
+            { status, config::detail::jsonPath("{config,activeVersion}"), ruvia::db_expr::call("to_jsonb", { revisionValue }), ruvia::db_expr::value(true).cast(ruvia::db_data_type::boolean) }
         );
         const auto configWithState = ruvia::db_expr::call(
             "jsonb_set",
@@ -1715,8 +1727,14 @@ class ProjectionService final {
             "jsonb_set",
             { configWithState, config::detail::jsonPath("{config,message}"), ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::case_when({ { matches, service::common::database::text("") } }, ruvia::db_expr::coalesce({ status.json_get("config").json_get_text("message"), ruvia::db_expr::value(std::string_view{}) })) }), ruvia::db_expr::value(true).cast(ruvia::db_data_type::boolean) }
         );
-        auto nodeBuilder = context.db().template repository<service::edge::persistence::EdgeNodeEntity>().update_builder();
-        nodeBuilder.set({ service::edge::persistence::EdgeNodeEntity::column<"status">().name(), configWithMessage }).set({ service::edge::persistence::EdgeNodeEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") }).where(ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
+        // A receipt can affect node state only if the revision update matched.
+        auto nodeBuilder = context.db().template repository<Node>().update_builder();
+        nodeBuilder.with("applied", applied)
+            .set({ Node::column<"status">().name(), configWithMessage })
+            .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+            .update_from_cte("applied")
+            .where(Node::column<"id">().to_expr() == db_expr::column("node_id", "applied"))
+            .and_where(config::detail::configVersion(status, "activeVersion") <= revisionValue);
         (void)co_await nodeBuilder.execute();
     }
 

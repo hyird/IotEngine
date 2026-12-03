@@ -53,7 +53,7 @@ void validateListenIpv4(const std::string& text) {
     }
 }
 
-std::vector<PointMapping> parsePoints(const Json& points, std::set<std::string, std::less<>>& deviceIds, std::size_t& totalPoints) {
+void parsePoints(const Json& points, SlaveSettings& slave, std::size_t& totalPoints) {
     if (!points.is_array() || points.empty() || points.size() > 2048) {
         throw std::invalid_argument("每个从站需配置 1 至 2048 个点位映射");
     }
@@ -61,35 +61,46 @@ std::vector<PointMapping> parsePoints(const Json& points, std::set<std::string, 
     if (totalPoints > 4096) {
         throw std::invalid_argument("所有从站合计最多映射 4096 个点位");
     }
-    std::vector<PointMapping> mappings;
+    auto& mappings = slave.mappings;
     mappings.reserve(points.size());
     for (const auto& point : points) {
-        auto device = point.at("deviceId").get<std::string>();
+        const auto& device = point.at("deviceId").get_ref<const std::string&>();
         auto element = point.at("elementId").get<std::string>();
         if (!uuid(device) || element.empty() || element.size() > 128 || element.find('\0') != element.npos) {
             throw std::invalid_argument("设备 UUID 或点位 ID 无效");
         }
-        std::ranges::transform(device, device.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        if (deviceIds.insert(device).second && deviceIds.size() > 128) {
-            throw std::invalid_argument("最多映射 128 台设备");
+        if (slave.deviceId.empty()) {
+            slave.deviceId = device;
+            std::ranges::transform(slave.deviceId, slave.deviceId.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+        } else if (!std::ranges::equal(device, slave.deviceId, [](unsigned char ch, char canonical) {
+                       return std::tolower(ch) == canonical;
+                   })) {
+            throw std::invalid_argument("从站「" + slave.name + "」只能绑定一台设备，请将其他设备的点位拆到不同站号");
         }
         std::string operation;
         if (point.contains("mqttMessageId")) {
             operation = point.at("mqttMessageId").get<std::string>();
         }
         const bool writable = point.at("writable").get<bool>();
-        if (!operation.empty() && (!writable || !uuid(operation))) {
-            throw std::invalid_argument("MQTT 控制消息 ID 无效");
+        if (!operation.empty()) {
+            if (!writable || !uuid(operation)) {
+                throw std::invalid_argument("MQTT 控制消息 ID 无效");
+            }
+            std::ranges::transform(operation, operation.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
         }
-        mappings.push_back({ std::move(device), std::move(element), option<RegisterArea>(point, "area", areas), static_cast<std::uint16_t>(integer(point, "address", 0, 65535)), option<ValueType>(point, "type", types), writable, std::move(operation) });
+        mappings.push_back({ std::move(element), option<RegisterArea>(point, "area", areas),
+                             static_cast<std::uint16_t>(integer(point, "address", 0, 65535)),
+                             option<ValueType>(point, "type", types), writable, std::move(operation),
+                             point.value("readable", true) });
     }
     validateMappings(mappings);
-    return mappings;
 }
 
-SlaveSettings parseSlave(const Json& source, std::size_t index, std::set<std::string, std::less<>>& deviceIds, std::size_t& totalPoints) {
+SlaveSettings parseSlave(const Json& source, std::size_t index, std::size_t& totalPoints) {
     if (!source.is_object() || source.size() != 5) {
         throw std::invalid_argument("从站配置格式无效");
     }
@@ -104,8 +115,9 @@ SlaveSettings parseSlave(const Json& source, std::size_t index, std::set<std::st
     validateListenIpv4(address);
     const auto port = static_cast<unsigned short>(integer(source, "port", 1, 65535));
     const auto unit = static_cast<unsigned char>(integer(source, "unit", 1, 247));
-    auto mappings = parsePoints(source.at("points"), deviceIds, totalPoints);
-    return SlaveSettings{ std::move(name), TcpSettings{ std::move(address), port }, unit, std::move(mappings) };
+    SlaveSettings slave{ std::move(name), TcpSettings{ std::move(address), port }, unit, {}, {} };
+    parsePoints(source.at("points"), slave, totalPoints);
+    return slave;
 }
 
 void validateSlaves(const std::vector<SlaveSettings>& slaves) {
@@ -177,11 +189,10 @@ Settings parseSettings(const Json& source) {
     if (!slaves.is_array() || slaves.empty() || slaves.size() > 64) {
         throw std::invalid_argument("请配置 1 至 64 个 Modbus 从站");
     }
-    std::set<std::string, std::less<>> deviceIds;
     std::size_t totalPoints = 0;
     settings.slaves.reserve(slaves.size());
     for (std::size_t i = 0; i < slaves.size(); ++i) {
-        settings.slaves.push_back(parseSlave(slaves[i], i, deviceIds, totalPoints));
+        settings.slaves.push_back(parseSlave(slaves[i], i, totalPoints));
     }
     validateSlaves(settings.slaves);
     return settings;

@@ -88,8 +88,15 @@ Json loadConfiguration() {
         return nullptr;
     }
     auto config = iotvpn::parseJson({ reinterpret_cast<const char*>(bytes.data()), bytes.size() });
-    if (!config.is_object() || !config.contains("settings") || !config.at("settings").contains("slaves")) {
+    if (!config.is_object() || !config.contains("enabled") || !config.at("enabled").is_boolean() ||
+        !config.contains("settings") || !config.at("settings").is_object() ||
+        !config.at("settings").contains("slaves") || !config.at("settings").at("slaves").is_array()) {
         return nullptr;
+    }
+    for (const auto& slave : config.at("settings").at("slaves")) {
+        if (!slave.is_object() || !slave.contains("points") || !slave.at("points").is_array()) {
+            return nullptr;
+        }
     }
     return config;
 }

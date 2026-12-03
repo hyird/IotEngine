@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <thread>
 
 #include "modbus.config.h"
@@ -24,8 +27,15 @@ Json platformPoints(const PlatformAddress& address, std::string_view access, std
 class ModbusRuntime {
   public:
     using SaveRefresh = std::function<void(std::string_view)>;
+    using ClearRefresh = std::function<void()>;
 
-    ModbusRuntime(Settings settings, Tokens tokens, SaveRefresh saveRefresh);
+    ModbusRuntime(
+        Settings settings,
+        Tokens tokens,
+        SaveRefresh saveRefresh,
+        ClearRefresh clearRefresh = {},
+        std::chrono::milliseconds sessionRenewalInterval = std::chrono::hours(12)
+    );
     ~ModbusRuntime();
     Json status() const;
 
@@ -37,7 +47,7 @@ class ModbusRuntime {
     };
 
     struct SlaveKey {
-        std::string address;
+        std::string_view address;
         unsigned short port;
         unsigned char unit;
 
@@ -45,7 +55,23 @@ class ModbusRuntime {
     };
 
     using RegisterTable = std::array<std::map<unsigned, const PointMapping*>, 4>;
+    struct DeviceBinding {
+        std::set<std::string_view, std::less<>> elements;
+        std::mutex writeGate;
+    };
+
+    struct SlaveMapping {
+        std::string_view deviceId;
+        DeviceBinding& device;
+        RegisterTable registers;
+
+        SlaveMapping(std::string_view id, DeviceBinding& binding) : deviceId(id), device(binding) {}
+    };
+
     using Result = std::variant<std::vector<unsigned char>, ModbusError>;
+    std::string refreshAccessToken(std::string_view failedAccess);
+    void markSessionExpired();
+    void keepSessionAlive(std::stop_token stop);
     void subscribe(std::stop_token stop);
     void updateRealtime(std::string_view raw);
     void disconnect(std::string message);
@@ -56,25 +82,32 @@ class ModbusRuntime {
         std::span<const unsigned char> pdu,
         std::stop_token stop
     );
-    Result read(const RegisterTable& table, const ModbusRequest& request, RegisterArea area);
-    Result write(const RegisterTable& table, const ModbusRequest& request, RegisterArea area, std::stop_token stop);
-    bool waitForExecution(const Json& commandIds, std::string_view device, std::string token, std::stop_token stop);
+    Result read(const SlaveMapping& slave, const ModbusRequest& request, RegisterArea area);
+    Result write(const SlaveMapping& slave, const ModbusRequest& request, RegisterArea area, std::stop_token stop);
+    bool waitForExecution(const Json& commandIds, std::string_view deviceId, std::string token, std::string& failure, std::stop_token stop);
     Json request(std::string_view method, std::string_view path, std::string_view token, const Json& body, std::stop_token stop) const;
 
     Settings settings_;
     SaveRefresh saveRefresh_;
+    ClearRefresh clearRefresh_;
+    std::chrono::milliseconds sessionRenewalInterval_;
     mutable std::mutex mutex_;
-    std::mutex writeGate_;
+    std::mutex refreshMutex_;
+    std::stop_source runtimeStop_;
     Tokens tokens_;
     bool ready_ = false;
+    bool sessionExpired_ = false;
     std::string platformStatus_ = "正在连接平台";
+    std::string fatalTransportError_;
     std::string transportError_;
     std::string writeError_;
     std::map<std::string, Device, std::less<>> devices_;
-    std::map<std::string, std::set<std::string, std::less<>>, std::less<>> mappedElements_;
-    std::map<SlaveKey, RegisterTable> slaves_;
+    // Endpoint and point identifiers borrow the immutable settings_.
+    std::map<std::string_view, DeviceBinding, std::less<>> bindings_;
+    std::map<SlaveKey, SlaveMapping> slaves_;
     ModbusTransport transport_;
     std::jthread subscription_;
+    std::jthread sessionRenewal_;
 };
 
 } // namespace modbus_server

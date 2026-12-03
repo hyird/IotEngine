@@ -137,14 +137,32 @@ void verifyFiles(const fs::path& root) {
     verifySignature(driver);
 }
 void writeReport(const fs::path& path, const std::string& text) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc); if (!output) fail("Cannot write report");
-    output << text << "\n"; if (!output) fail("Cannot write report");
+    const auto absolute = fs::absolute(path);
+    // Avoid failing on standard Windows junctions in %TEMP% ancestors, while
+    // strictly refusing to overwrite existing files, symlinks, or hard links.
+    iotvpn::Handle file(CreateFileW(absolute.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) fail("Cannot write report");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.value, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        info.nNumberOfLinks != 1) {
+        fail("Report path is unsafe");
+    }
+    const std::string line = text + "\n";
+    DWORD written = 0;
+    if (!WriteFile(file.value, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) || written != line.size())
+        fail("Cannot write report");
+}
+void tryWriteReport(const fs::path& path, const std::string& text) noexcept {
+    if (path.empty()) return;
+    try { writeReport(path, text); } catch (...) {}
 }
 Options parse(int argc, wchar_t** argv) {
     Options result; std::array<bool, 4> seen{};
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg(argv[i]);
-        if (arg == L"--prepare" || arg == L"--install" || arg == L"--repair" || arg == L"--remove" || arg == L"--stop" || arg == L"--verify-files" || arg == L"--probe" || arg == L"--rollback" || arg == L"--commit") {
+        if (arg == L"--prepare" || arg == L"--prepare-remove" || arg == L"--install" || arg == L"--repair" || arg == L"--remove" || arg == L"--stop" || arg == L"--verify-files" || arg == L"--probe" || arg == L"--rollback" || arg == L"--commit") {
             if (!result.command.empty()) fail("Exactly one command is required"); result.command = arg; continue;
         }
         if (arg == L"--owner" || arg == L"--root" || arg == L"--report") {
@@ -171,6 +189,8 @@ void saveSnapshot() {
 void stopAll() { for (const auto& name : ServiceNames) sc::services::ensureStopped(name); }
 void rollback() {
     requireAdmin(); validateRoots();
+    std::error_code ignored;
+    fs::remove(stateRoot()/L"uninstall-pending", ignored);
     const auto path = stateRoot()/L"installer-rollback.json";
     if (!fs::exists(path)) return;
     const auto bytes = iotvpn::readFile(path);
@@ -180,9 +200,23 @@ void rollback() {
     for (const auto& name : ServiceNames) if (sc::services::decodeServiceSnapshot(j.at(iotvpn::utf8(name))).running) sc::services::start(name);
     fs::remove(path);
 }
-void commit() { requireAdmin(); validateRoots(); fs::remove(stateRoot()/L"installer-rollback.json"); }
+void commit() {
+    requireAdmin(); validateRoots();
+    std::error_code ignored;
+    fs::remove(stateRoot()/L"installer-rollback.json", ignored);
+    if (fs::exists(stateRoot()/L"uninstall-pending", ignored)) {
+        fs::remove(stateRoot()/L"uninstall-pending", ignored);
+        fs::remove(stateRoot()/L"state.dpapi", ignored);
+        fs::remove(stateRoot()/L"state.dpapi.corrupt", ignored);
+        fs::remove(stateRoot()/L"owner.sid", ignored);
+    }
+}
 void prepare(const std::wstring& owner) {
     requireAdmin(); validateOwner(owner); validateRoots(); validateStateOwner(owner); validateServices(); ensureGuiClosed();
+    saveSnapshot(); stopAll();
+}
+void prepareRemove() {
+    requireAdmin(); validateRoots(); validateServices(); ensureGuiClosed();
     saveSnapshot(); stopAll();
 }
 void stop() {
@@ -230,6 +264,10 @@ void repair(const std::wstring& owner) {
 }
 void removeServices() {
     requireAdmin(); validateRoots(); validateServices(); ensureGuiClosed(); stopAll(); for (const auto& name : ServiceNames) sc::services::remove(name);
+    if (fs::exists(stateRoot())) {
+        const std::string marker = "remove";
+        iotvpn::atomicWrite(stateRoot()/L"uninstall-pending", {reinterpret_cast<const std::uint8_t*>(marker.data()), marker.size()});
+    }
 }
 }
 
@@ -242,23 +280,25 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         try { options = parse(argc, argv); } catch (...) { LocalFree(argv); throw; }
         report = options.report; LocalFree(argv); parsing = false;
         if (options.command == L"--probe") {
-            const auto owner = interactiveOwner(); if (!options.report.empty()) writeReport(options.report, "PASS sid=" + iotvpn::utf8(owner.sid) + " session=" + std::to_string(owner.session));
+            const auto owner = interactiveOwner(); tryWriteReport(options.report, "PASS sid=" + iotvpn::utf8(owner.sid) + " session=" + std::to_string(owner.session));
         } else if (options.command == L"--verify-files") {
-            verifyFiles(fs::absolute(options.root)); if (!options.report.empty()) writeReport(options.report, "PASS files");
+            verifyFiles(fs::absolute(options.root)); tryWriteReport(options.report, "PASS files");
         } else if (options.command == L"--prepare") {
-            prepare(options.owner.empty() ? interactiveOwner().sid : canonicalSid(options.owner)); if (!options.report.empty()) writeReport(options.report, "PASS prepared");
+            prepare(options.owner.empty() ? interactiveOwner().sid : canonicalSid(options.owner)); tryWriteReport(options.report, "PASS prepared");
+        } else if (options.command == L"--prepare-remove") {
+            prepareRemove(); tryWriteReport(options.report, "PASS prepared");
         } else if (options.command == L"--install") {
-            install(options.owner.empty() ? interactiveOwner().sid : canonicalSid(options.owner)); if (!options.report.empty()) writeReport(options.report, "PASS installed");
+            install(options.owner.empty() ? interactiveOwner().sid : canonicalSid(options.owner)); tryWriteReport(options.report, "PASS installed");
         } else if (options.command == L"--repair") {
-            repair(options.owner.empty() ? interactiveOwner().sid : canonicalSid(options.owner)); if (!options.report.empty()) writeReport(options.report, "PASS repaired");
+            repair(options.owner.empty() ? interactiveOwner().sid : canonicalSid(options.owner)); tryWriteReport(options.report, "PASS repaired");
         } else if (options.command == L"--rollback") {
             rollback();
         } else if (options.command == L"--commit") {
             commit();
         } else if (options.command == L"--stop") {
-            stop(); if (!options.report.empty()) writeReport(options.report, "PASS stopped");
+            stop(); tryWriteReport(options.report, "PASS stopped");
         } else {
-            removeServices(); if (!options.report.empty()) writeReport(options.report, "PASS removed");
+            removeServices(); tryWriteReport(options.report, "PASS removed");
         }
         return 0;
     } catch (const std::exception& error) {

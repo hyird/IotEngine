@@ -23,13 +23,13 @@ enum class ValueType { boolean,
                        float64 };
 
 struct PointMapping {
-    std::string deviceId;
     std::string elementId;
     RegisterArea area;
     std::uint16_t address;
     ValueType type;
     bool writable;
     std::string mqttMessageId{};
+    bool readable = true;
 };
 
 std::uint16_t valueWidth(ValueType type);

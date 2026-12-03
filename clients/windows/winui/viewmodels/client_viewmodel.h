@@ -6,7 +6,9 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,6 +69,7 @@ struct ClientDependencies {
     ConnectionController::Transport transport;
     CredentialStore credentials;
     std::function<iotvpn::ServiceRepairResult()> repairService;
+    std::function<iotvpn::ServiceRepairResult(std::stop_token)> repairServiceCancellable;
     ConnectionController::Clock clock = [] { return std::chrono::steady_clock::now(); };
     bool synchronous = false;
     bool enableCredentials = true;
@@ -117,7 +120,9 @@ private:
     void completeRepair(const iotvpn::ServiceRepairResult& result);
 
     CredentialStore credentials_;
+    std::shared_ptr<std::mutex> credentialGate_ = std::make_shared<std::mutex>();
     std::function<iotvpn::ServiceRepairResult()> repairService_;
+    std::function<iotvpn::ServiceRepairResult(std::stop_token)> repairServiceCancellable_;
     bool synchronous_ = false;
     bool enableCredentials_ = true;
     bool enableServiceRepair_ = true;

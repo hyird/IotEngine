@@ -125,7 +125,7 @@
         <TextBlock x:Name="MappingTitle" Text="寄存器映射表"
                    Style="{ThemeResource BodyStrongTextBlockStyle}"
                    TextTrimming="CharacterEllipsis"/>
-        <TextBlock x:Name="MappingSubtitle" Text="共 0 项 · 拖动行调整顺序，零基地址自动连续重排"
+        <TextBlock x:Name="MappingSubtitle" Text="共 0 项 · 拖动行调整顺序，只写命令排在同区可读地址之后"
                    Style="{ThemeResource CaptionTextBlockStyle}"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                    TextTrimming="CharacterEllipsis"/>
@@ -148,7 +148,7 @@
          <ColumnDefinition Width="86"/>
          <ColumnDefinition Width="82"/>
          <ColumnDefinition Width="*"/>
-         <ColumnDefinition Width="56"/>
+         <ColumnDefinition Width="76"/>
         </Grid.ColumnDefinitions>
         <TextBlock Text="" Style="{ThemeResource CaptionTextBlockStyle}"/>
         <TextBlock Grid.Column="1" Text="寄存器区" Style="{ThemeResource CaptionTextBlockStyle}"
@@ -159,7 +159,7 @@
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
         <TextBlock Grid.Column="4" Text="设备 / 点位" Style="{ThemeResource CaptionTextBlockStyle}"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-        <TextBlock Grid.Column="5" Text="读写" Style="{ThemeResource CaptionTextBlockStyle}"
+        <TextBlock Grid.Column="5" Text="访问方式" Style="{ThemeResource CaptionTextBlockStyle}"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
        </Grid>
       </Border>
@@ -168,7 +168,7 @@
        <ListView x:Name="Points" SelectionMode="Single"
                  CanReorderItems="True" AllowDrop="True"/>
        <TextBlock x:Name="MappingEmpty"
-                  Text="当前从站尚未添加寄存器映射&#xA;点击右上角「添加映射」选择设备点位并加入寄存器表"
+                  Text="当前从站尚未添加寄存器映射&#xA;点击「添加映射」，第一条映射将绑定本从站的平台设备"
                   HorizontalAlignment="Center" VerticalAlignment="Center"
                   TextAlignment="Center" TextWrapping="Wrap" Margin="20"
                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -245,10 +245,10 @@
         <ColumnDefinition Width="*"/>
        </Grid.ColumnDefinitions>
        <ComboBox x:Name="Area" Header="寄存器区" SelectedIndex="2" HorizontalAlignment="Stretch">
-        <x:String>0x 线圈</x:String>
-        <x:String>1x 离散输入</x:String>
-        <x:String>4x 保持寄存器</x:String>
-        <x:String>3x 输入寄存器</x:String>
+        <ComboBoxItem Content="0x 线圈"/>
+        <ComboBoxItem Content="1x 离散输入"/>
+        <ComboBoxItem Content="4x 保持寄存器"/>
+        <ComboBoxItem Content="3x 输入寄存器"/>
        </ComboBox>
        <ComboBox x:Name="Type" Grid.Column="1" Header="数据类型" SelectedIndex="2"
                  HorizontalAlignment="Stretch">
@@ -264,16 +264,19 @@
        </ComboBox>
       </Grid>
 
-      <TextBlock x:Name="RegisterPreview" Style="{ThemeResource CaptionTextBlockStyle}"
+      <TextBlock x:Name="RegisterPreview" Style="{ThemeResource CaptionTextBlockStyle}" TextWrapping="Wrap"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
 
       <Grid ColumnSpacing="10">
        <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
         <ColumnDefinition Width="*"/>
        </Grid.ColumnDefinitions>
-       <CheckBox x:Name="Writable" Content="允许 Modbus 写入设备" VerticalAlignment="Bottom"
-                 Margin="0,0,0,4"/>
+       <ComboBox x:Name="Access" Header="访问方式" SelectedIndex="0" HorizontalAlignment="Stretch">
+        <ComboBoxItem Content="只读"/>
+        <ComboBoxItem Content="读写"/>
+        <ComboBoxItem Content="只写命令"/>
+       </ComboBox>
        <ComboBox x:Name="Operations" Grid.Column="1" Header="写入操作"
                  PlaceholderText="无可用写入操作" HorizontalAlignment="Stretch"/>
       </Grid>

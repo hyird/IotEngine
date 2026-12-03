@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <memory>
 #include <string_view>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
@@ -52,7 +53,10 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
 
     void startupFailed(const wchar_t* message) {
         gExitCode = 1;
-        if (!gLayoutTest) {
+        if (gLayoutTest) {
+            std::fputs(to_string(hstring{ message }).c_str(), stderr);
+            std::fputc('\n', stderr);
+        } else {
             MessageBoxW(nullptr, message, L"IotEngine Modbus Server", MB_OK | MB_ICONERROR);
         }
         Exit();

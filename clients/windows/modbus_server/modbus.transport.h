@@ -21,7 +21,7 @@ using PduReceiver = std::function<std::vector<unsigned char>(
     std::span<const unsigned char>,
     std::stop_token
 )>;
-using TransportFailure = std::function<void(std::string)>;
+using TransportFailure = std::function<void(std::string, bool)>;
 
 class ModbusTransport {
   public:

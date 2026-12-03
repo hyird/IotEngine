@@ -1,10 +1,24 @@
 #include <cstddef>
 #include <iostream>
+#include <string_view>
 
 #include "../common/win32.h"
+#include <wincrypt.h>
+
+#include "../common/text.h"
+#include "../modbus_server/modbus.config.h"
 #include "../modbus_server/modbus.ipc.h"
+#include "../modbus_server/modbus.store.h"
 
 using iotvpn::Json;
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
 
 Json request(Json body) {
     return iotvpn::pipeRequest(modbus_server::kEndpoint, body, 5000);
@@ -42,55 +56,150 @@ void verifyRestrictedClientIsDenied() {
     }
 }
 
-int main() {
+Json configuredSettings() {
+    auto settings = modbus_server::defaultSettings();
+    auto& slave = settings.at("slaves").at(0);
+    slave["name"] = "Restart fixture";
+    slave["port"] = 15020;
+    slave["points"] = Json::array({ {
+        { "deviceId", "10000000-0000-4000-8000-000000000001" },
+        { "elementId", "read-only" },
+        { "area", "input" },
+        { "address", 0 },
+        { "type", "INT16" },
+        { "writable", false },
+    } });
+    slave["points"].push_back({
+        { "deviceId", "10000000-0000-4000-8000-000000000001" },
+        { "elementId", "request-id" },
+        { "area", "holding" },
+        { "address", 0 },
+        { "type", "UINT16" },
+        { "writable", true },
+        { "readable", false },
+    });
+    return settings;
+}
+
+Json mixedDeviceSettings() {
+    auto settings = configuredSettings();
+    auto& points = settings.at("slaves").at(0).at("points");
+    auto other = points.at(0);
+    other["deviceId"] = "10000000-0000-4000-8000-000000000002";
+    other["address"] = 1;
+    points.push_back(std::move(other));
+    return settings;
+}
+
+void seedLoginForRestart() {
+    auto plain = iotvpn::utf8(modbus_server::installedOwner()) + '\n' + std::string(modbus_server::kPlatformOrigin) + "\nfixture-session-not-for-network";
+    DATA_BLOB input{ static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(plain.data()) }, encrypted{};
+    // The probe and service run as different Windows users. The test-only
+    // plaintext is readable by LocalSystem; production writes use user-scope DPAPI.
+    if (!CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) {
+        iotvpn::win32Error("Protect restart fixture");
+    }
+    const auto result = RegSetKeyValueW(HKEY_LOCAL_MACHINE, modbus_server::kRegistryPath, L"Session",
+                                       REG_BINARY, encrypted.pbData, encrypted.cbData);
+    LocalFree(encrypted.pbData);
+    if (result != ERROR_SUCCESS) {
+        iotvpn::win32Error("Persist restart fixture", result);
+    }
+}
+
+void verifySessionRestart() {
+    const auto status = request({ { "command", "status" } });
+    require(status.at("state").at("loggedIn").get<bool>() && !status.at("state").at("running").get<bool>() &&
+                status.at("settings") == modbus_server::defaultSettings(),
+            "Service lost the stored login after restart before the first configuration save");
+    const auto logout = request({ { "command", "logout" } });
+    require(logout.at("success").get<bool>() && !logout.at("state").at("loggedIn").get<bool>(), "Logout did not clear the session");
+    const auto settings = configuredSettings();
+    require(request({ { "command", "save" }, { "settings", settings } }).at("success").get<bool>(),
+            "Service rejected a valid configuration");
+    require(request({ { "command", "status" } }).at("settings") == settings, "Service did not return its saved configuration");
+    std::cout << "PASS session recovery before first save, logout and valid configuration save\n";
+}
+
+void verifyConfigRestart() {
+    const auto status = request({ { "command", "status" } });
+    const auto& state = status.at("state");
+    require(status.at("settings") == configuredSettings() && !state.at("running").get<bool>() &&
+                !state.at("loggedIn").get<bool>() && state.at("error").get_ref<const std::string&>().empty(),
+            "Restart did not preserve settings, the disabled state and logout");
+    require(!request({ { "command", "start" } }).at("success").get<bool>(), "Configured service started without login");
+    modbus_server::saveConfiguration({ { "settings", mixedDeviceSettings() }, { "enabled", true } });
+    std::cout << "PASS service restart retained configuration and did not restore a logged-out session\n";
+}
+
+void verifyMixedRestart() {
+    const auto status = request({ { "command", "status" } });
+    const auto& state = status.at("state");
+    require(status.at("settings") == mixedDeviceSettings() && !state.at("running").get<bool>() &&
+                state.at("error").get_ref<const std::string&>().find("只能绑定一台设备") != std::string::npos,
+            "An enabled legacy mixed-device configuration must remain intact and must not start");
+    const auto repaired = request({ { "command", "save" }, { "settings", configuredSettings() } });
+    require(repaired.at("success").get<bool>() && repaired.at("state").at("error").get_ref<const std::string&>().empty(),
+            "A stopped legacy configuration cannot be corrected and saved");
+    const auto result = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, modbus_server::kRegistryPath, L"Configuration");
+    if (result != ERROR_SUCCESS) {
+        iotvpn::win32Error("Remove test configuration", result);
+    }
+    std::cout << "PASS enabled legacy mixed-device settings stayed stopped, unchanged and repairable\n";
+}
+
+void verifyFreshInstall() {
+    const auto status = request({ { "command", "status" } });
+    const auto& state = status.at("state");
+    require(status.at("success").get<bool>() && !state.at("running").get<bool>() &&
+                !state.at("loggedIn").get<bool>() && state.at("error").get_ref<const std::string&>().empty() &&
+                status.at("settings") == modbus_server::defaultSettings(),
+            "Installation did not start in the unconfigured, disabled state");
+    auto settings = configuredSettings();
+    auto& slaves = settings.at("slaves");
+    slaves[0]["address"] = "224.0.0.1";
+    require(!request({ { "command", "save" }, { "settings", settings } }).at("success").get<bool>(),
+            "The service allowed a multicast listener");
+    slaves[0]["address"] = "127.0.0.1";
+    slaves.push_back(slaves.at(0));
+    require(!request({ { "command", "save" }, { "settings", settings } }).at("success").get<bool>(),
+            "The service allowed duplicate address/port/unit slaves");
+    slaves[1]["address"] = "0.0.0.0";
+    slaves[1]["unit"] = 2;
+    require(!request({ { "command", "save" }, { "settings", settings } }).at("success").get<bool>(),
+            "The service allowed mixing wildcard and specific IP on the same port");
+    slaves.erase(slaves.begin() + 1);
+    settings["origin"] = "https://other.example.test";
+    require(!request({ { "command", "save" }, { "settings", settings } }).at("success").get<bool>(),
+            "The service allowed overriding the fixed platform");
+    require(!request({ { "command", "save" }, { "settings", mixedDeviceSettings() } }).at("success").get<bool>(),
+            "The service allowed points from different devices within one slave");
+    require(!request({ { "command", "start" } }).at("success").get<bool>(),
+            "Gateway started without configuration or authorization");
+    require(request({ { "command", "status" } }).at("settings") == status.at("settings"),
+            "The service modified settings after rejecting a request");
+    verifyRestrictedClientIsDenied();
+    std::cout << "PASS installed service PID verification and fail-closed configuration\n";
+    std::cout << "PASS the installed IPC pipe denies both read and write to a restricted process token\n";
+    seedLoginForRestart();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
     try {
-        const auto status = request({ { "command", "status" } });
-        const auto& state = status.at("state");
-        if (!status.value("success", false) || state.value("running", true) || !state.at("error").get_ref<const std::string&>().empty()) {
-            throw std::runtime_error("Installation did not start in the disabled state");
+        const std::string_view stage = argc == 2 ? argv[1] : "";
+        if (argc == 1) {
+            verifyFreshInstall();
+        } else if (stage == "--after-session-restart") {
+            verifySessionRestart();
+        } else if (stage == "--after-config-restart") {
+            verifyConfigRestart();
+        } else if (stage == "--after-mixed-restart") {
+            verifyMixedRestart();
+        } else {
+            throw std::invalid_argument("Unknown Modbus IPC verification stage");
         }
-        auto settings = status.at("settings");
-        if (settings.size() != 2 || !settings.contains("slaves") || !settings.at("slaves").is_array() || settings.at("slaves").empty()) {
-            throw std::runtime_error("The service returned obsolete listener settings");
-        }
-        auto slave = settings.at("slaves").at(0);
-        slave["points"] = Json::array({ {
-            { "deviceId", "10000000-0000-4000-8000-000000000001" },
-            { "elementId", "read-only" },
-            { "area", "input" },
-            { "address", 0 },
-            { "type", "INT16" },
-            { "writable", false },
-        } });
-        settings["slaves"] = Json::array({ slave });
-        settings["slaves"][0]["address"] = "224.0.0.1";
-        if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
-            throw std::runtime_error("The service allowed a multicast listener");
-        }
-        settings["slaves"][0]["address"] = "127.0.0.1";
-        settings["slaves"].push_back(settings["slaves"][0]);
-        if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
-            throw std::runtime_error("The service allowed duplicate address/port/unit slaves");
-        }
-        settings["slaves"][1]["address"] = "0.0.0.0";
-        settings["slaves"][1]["unit"] = 2;
-        if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
-            throw std::runtime_error("The service allowed mixing wildcard and specific IP on the same port");
-        }
-        settings["slaves"].erase(settings["slaves"].begin() + 1);
-        settings["origin"] = "https://other.example.test";
-        if (request({ { "command", "save" }, { "settings", settings } }).value("success", true)) {
-            throw std::runtime_error("The service allowed overriding the fixed platform");
-        }
-        if (request({ { "command", "start" } }).value("success", true)) {
-            throw std::runtime_error("Gateway started without configuration or authorization");
-        }
-        if (request({ { "command", "status" } }).at("settings") != status.at("settings")) {
-            throw std::runtime_error("The service modified settings after rejecting a request");
-        }
-        verifyRestrictedClientIsDenied();
-        std::cout << "PASS installed service PID verification and fail-closed configuration\n";
-        std::cout << "PASS the installed IPC pipe denies both read and write to a restricted process token\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

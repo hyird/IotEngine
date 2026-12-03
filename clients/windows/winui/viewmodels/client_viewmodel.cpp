@@ -112,7 +112,7 @@ ClientDependencies makeLiveDependencies() {
         }
     };
     dependencies.credentials = makeSystemCredentialStore();
-    dependencies.repairService = [] { return iotvpn::repairLocalService(); };
+    dependencies.repairServiceCancellable = [](std::stop_token stop) { return iotvpn::repairLocalService(stop); };
     dependencies.synchronous = false;
     dependencies.enableCredentials = true;
     dependencies.enableServiceRepair = true;
@@ -167,12 +167,14 @@ ClientDependencies makeSelfTestDependencies(std::shared_ptr<Json> sharedState) {
 ClientViewModel::ClientViewModel(ClientDependencies dependencies)
     : credentials_(std::move(dependencies.credentials)),
       repairService_(std::move(dependencies.repairService)),
+      repairServiceCancellable_(std::move(dependencies.repairServiceCancellable)),
       synchronous_(dependencies.synchronous),
       enableCredentials_(dependencies.enableCredentials),
       enableServiceRepair_(dependencies.enableServiceRepair) {
     auto innerTransport = std::move(dependencies.transport);
     auto wrappedTransport = [innerTransport = std::move(innerTransport),
                              credentials = credentials_,
+                             credentialGate = credentialGate_,
                              enableCredentials = enableCredentials_](const Json& request, std::stop_token stop) {
         auto result = innerTransport(request, stop);
         if (enableCredentials &&
@@ -180,6 +182,7 @@ ClientViewModel::ClientViewModel(ClientDependencies dependencies)
             result.is_object() &&
             result.value("success", false)) {
             try {
+                std::lock_guard lock(*credentialGate);
                 if (request.value("rememberCredentials", false)) {
                     if (credentials.save) {
                         credentials.save(request.at("username").get_ref<const std::string&>(),
@@ -212,6 +215,7 @@ bool ClientViewModel::loadSavedCredentials(SavedCredentials& credentials) {
         return false;
     }
     try {
+        std::lock_guard lock(*credentialGate_);
         return credentials_.load(credentials.username, credentials.password);
     } catch (...) {
         controller_->message = "无法读取已保存的账号，请重新输入。";
@@ -224,6 +228,7 @@ void ClientViewModel::clearSavedCredentials() {
         return;
     }
     try {
+        std::lock_guard lock(*credentialGate_);
         credentials_.clear();
     } catch (...) {
         controller_->message = "无法清除已保存的账号，请重试。";
@@ -298,15 +303,18 @@ void ClientViewModel::setSearchQuery(std::string query) {
 }
 
 void ClientViewModel::repairService() {
-    if (!enableServiceRepair_ || !canInteract() || !repairService_) {
+    if (!enableServiceRepair_ || !canInteract() || (!repairService_ && !repairServiceCancellable_)) {
         return;
     }
     repairing_ = true;
     controller_->message = "正在修复本机服务，请允许管理员权限。";
+    const auto invokeRepair = [repair = repairService_, cancellable = repairServiceCancellable_](std::stop_token stop) {
+        return cancellable ? cancellable(stop) : repair();
+    };
     if (synchronous_) {
         iotvpn::ServiceRepairResult result;
         try {
-            result = repairService_();
+            result = invokeRepair({});
         } catch (...) {
             result = {false, false, "服务修复失败，请稍后重试。"};
         }
@@ -315,11 +323,10 @@ void ClientViewModel::repairService() {
     }
     std::promise<iotvpn::ServiceRepairResult> promise;
     pendingRepair_ = promise.get_future();
-    const auto repair = repairService_;
-    repairWorker_ = std::jthread([repair, promise = std::move(promise)](std::stop_token) mutable {
+    repairWorker_ = std::jthread([invokeRepair, promise = std::move(promise)](std::stop_token stop) mutable {
         iotvpn::ServiceRepairResult result;
         try {
-            result = repair();
+            result = invokeRepair(stop);
         } catch (...) {
             result = {false, false, "服务修复失败，请稍后重试。"};
         }
@@ -364,7 +371,7 @@ ClientViewState ClientViewModel::viewState() const {
     state.loginButtonText = controller_->busy ? "正在登录…" : "登录";
     state.message = controller_->message;
     state.hasMessage = !state.message.empty();
-    state.vpnEnabled = controller_->vpnEnabled;
+    state.vpnEnabled = controller_->displayedVpnEnabled();
     state.canApply = state.canInteract && controller_->selected.size() <= kMaxSelectedDevices;
     state.canToggleVpn = state.canInteract &&
                          (controller_->vpnEnabled ||
@@ -387,8 +394,9 @@ ClientViewState ClientViewModel::viewState() const {
     state.devices.reserve(filteredDevices.size());
     for (const auto& device : filteredDevices) {
         const bool isSelected = controller_->selected.contains(device.id);
-        state.deviceSignature += device.id + device.name + device.imei + device.subnet + device.address +
-                                 (device.online ? "1" : "0") + (isSelected ? "1" : "0");
+        // Selection state is updated in place without rebuilding the ListView items.
+        state.deviceSignature += device.id + '\x1f' + device.name + '\x1f' + device.imei + '\x1f' + device.subnet + '\x1f' + device.address +
+                                 (device.online ? "1\x1e" : "0\x1e");
         state.devices.push_back({
             .id = device.id,
             .title = device.name + (device.online ? "  ·  在线" : "  ·  离线"),

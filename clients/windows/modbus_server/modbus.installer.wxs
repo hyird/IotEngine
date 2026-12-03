@@ -1,8 +1,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="IotEngine Modbus Server" Manufacturer="IotEngine" Version="$(var.Version)"
            Scope="perMachine" UpgradeCode="5D0DA35B-F352-45EC-8A5D-10F164ECB379">
-    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of IotEngine Modbus Server is installed." />
+    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of IotEngine Modbus Server is installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="both" Condition="NOT REMOVE" />
     <Launch Condition="VersionNT64 AND Privileged" Message="IotEngine Modbus Server requires an administrator on Windows x64." />
     <Property Id="MODBUSOWNER" Secure="yes">
       <RegistrySearch Id="ExistingModbusOwner" Root="HKLM" Key="Software\IotEngine\Modbus" Name="Owner"
@@ -20,13 +21,16 @@
         <File Id="ModbusServiceExe" Source="$(var.Service)" KeyPath="yes" />
         <ServiceInstall Name="IotEngine.Modbus" DisplayName="IotEngine Modbus Server"
                         Description="Serves platform device data via Modbus TCP."
-                        Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+                        Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem">
+          <ServiceDependency Id="Tcpip" />
+        </ServiceInstall>
         <ServiceControl Name="IotEngine.Modbus" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
       <Component Directory="INSTALLFOLDER" Guid="7DD6462C-81EE-450B-AC92-D45195740DB9" Bitness="always64">
         <RegistryValue Root="HKLM" Key="Software\IotEngine\Modbus" Name="Owner" Value="[MODBUSOWNER]" Type="string" KeyPath="yes">
           <PermissionEx Sddl="D:P(A;;KA;;;SY)(A;;KA;;;BA)" />
         </RegistryValue>
+        <RemoveRegistryKey Action="removeOnUninstall" Root="HKLM" Key="Software\IotEngine\Modbus" />
         <Shortcut Id="ModbusStartMenu" Directory="ProgramMenuFolder" Name="IotEngine Modbus Server"
                   Target="[#ModbusGuiExe]" WorkingDirectory="GUIFOLDER" />
       </Component>

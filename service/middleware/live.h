@@ -87,6 +87,9 @@ struct LiveChannel {
     // payload to send (usually deltaJson) or nullopt when nothing visible
     // changed. Channels without it resend `snapshot` for every relevant change.
     std::function<ruvia::task<std::optional<std::string>>(RequestContext&, const service::message::live::ChangeSet&)> update;
+    // Close the SSE stream after writing a 403/404 error event (only for dedicated single-channel streams).
+    bool closeOnDenied = false;
+    bool closeOnNotFound = false;
 };
 
 // Entity membership of one collection channel (protocol state, no I/O). The
@@ -402,40 +405,48 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
         }
     }
     co_await withLiveSubscription(context, std::move(topics), context.stop_token(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
-        auto snapshot = [&](const LiveChannel& channel) -> ruvia::task<std::string> {
+        struct ChannelResult final {
+            std::optional<std::string> payload;
+            bool terminal = false;
+        };
+        auto isTerminal = [](const LiveChannel& channel, const ruvia::http_error& failure) {
+            const auto code = failure.status().value();
+            return code == 401 || (channel.closeOnDenied && code == 403) || (channel.closeOnNotFound && code == 404);
+        };
+        auto snapshot = [&](const LiveChannel& channel) -> ruvia::task<ChannelResult> {
             try {
                 RequestContext request(context, userId, subscription.stop_token());
                 request.shareAuthorization(subscription.authorization);
-                co_return co_await channel.snapshot(request);
+                co_return ChannelResult{ co_await channel.snapshot(request), false };
             } catch (const ruvia::http_error& failure) {
                 if (subscription.stop_token().stop_requested()) {
-                    co_return std::string{};
+                    co_return ChannelResult{};
                 }
-                co_return live_detail::failurePayload(failure);
+                co_return ChannelResult{ live_detail::failurePayload(failure), isTerminal(channel, failure) };
             } catch (const std::exception& failure) {
                 if (subscription.stop_token().stop_requested() && live_detail::cancelled(failure)) {
-                    co_return std::string{};
+                    co_return ChannelResult{};
                 }
                 LOG_WARN << "SSE snapshot failed: " << failure.what();
-                co_return std::string(live_detail::kInterrupted);
+                co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
             }
         };
-        auto update = [&](const LiveChannel& channel, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+        auto update = [&](const LiveChannel& channel, const service::message::live::ChangeSet& changes) -> ruvia::task<ChannelResult> {
             try {
                 RequestContext request(context, userId, subscription.stop_token());
                 request.shareAuthorization(subscription.authorization);
-                co_return co_await channel.update(request, changes);
+                co_return ChannelResult{ co_await channel.update(request, changes), false };
             } catch (const ruvia::http_error& failure) {
                 if (subscription.stop_token().stop_requested()) {
-                    co_return std::nullopt;
+                    co_return ChannelResult{};
                 }
-                co_return live_detail::failurePayload(failure);
+                co_return ChannelResult{ live_detail::failurePayload(failure), isTerminal(channel, failure) };
             } catch (const std::exception& failure) {
                 if (subscription.stop_token().stop_requested() && live_detail::cancelled(failure)) {
-                    co_return std::nullopt;
+                    co_return ChannelResult{};
                 }
                 LOG_WARN << "SSE update failed: " << failure.what();
-                co_return std::string(live_detail::kInterrupted);
+                co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
             }
         };
         checkToken();
@@ -474,7 +485,7 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
             const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
             refresh = false;
             const auto generation = subscription.generation();
-            std::vector<std::optional<std::string>> payloads(channels.size());
+            std::vector<ChannelResult> payloads(channels.size());
             for (std::size_t index = 0; index < channels.size(); ++index) {
                 if (subscription.stop_token().stop_requested()) {
                     co_return;
@@ -499,23 +510,31 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
                 refresh = true;
                 continue;
             }
+            bool closeStream = false;
             for (std::size_t index = 0; index < channels.size(); ++index) {
                 if (!subscription.ready() || generation != subscription.generation()) {
                     refresh = true;
                     break;
                 }
-                const auto& payload = payloads[index];
+                const auto& result = payloads[index];
+                const auto& payload = result.payload;
                 if (!payload) {
                     continue;
                 }
                 const auto digest = std::hash<std::string>{}(*payload);
                 // Recovery is observable even when the persisted state is
                 // identical; ordinary/auth duplicates remain suppressed.
-                if (!initial && !recoveryPending && sent[index] == digest) {
+                if (!result.terminal && !initial && !recoveryPending && sent[index] == digest) {
                     continue;
                 }
                 sent[index] = digest;
                 co_await stream.write({ .data_ = *payload, .event_ = channels[index].event });
+                if (result.terminal) {
+                    closeStream = true;
+                }
+            }
+            if (closeStream) {
+                co_return;
             }
             if (refresh) {
                 continue;

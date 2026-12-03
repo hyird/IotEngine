@@ -9,6 +9,7 @@
 #include <utility>
 #include <windows.h>
 #include <winsock2.h>
+#include <mstcpip.h>
 #include <ws2tcpip.h>
 
 #include "../common/win32.h"
@@ -73,7 +74,22 @@ Socket listenTcp(const TcpSettings& settings) {
         const auto message = "绑定 Modbus TCP 地址失败 (" + settings.address + ":" + std::to_string(settings.port) + ")";
         win32Error(message.c_str(), WSAGetLastError());
     }
+    u_long nonblocking = 1;
+    if (ioctlsocket(listener.value, FIONBIO, &nonblocking) != 0) {
+        win32Error("设置 Modbus TCP 监听非阻塞模式失败", WSAGetLastError());
+    }
     return listener;
+}
+
+void enableKeepAlive(SOCKET socket) {
+    const BOOL enabled = TRUE;
+    (void)setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+    tcp_keepalive keepalive{};
+    keepalive.onoff = 1;
+    keepalive.keepalivetime = 30000;
+    keepalive.keepaliveinterval = 5000;
+    DWORD ignored = 0;
+    (void)WSAIoctl(socket, SIO_KEEPALIVE_VALS, &keepalive, sizeof(keepalive), nullptr, 0, &ignored, nullptr, nullptr);
 }
 
 bool waitSocket(SOCKET socket, bool write, std::stop_token stop, std::chrono::steady_clock::time_point deadline) {
@@ -120,9 +136,10 @@ bool sendFrame(SOCKET socket, std::span<const unsigned char> bytes, std::stop_to
 }
 
 void serveTcp(SOCKET socket, const std::string& address, unsigned short port, const PduReceiver& receive, std::stop_token stop) {
+    constexpr auto kIdleTimeout = 300s;
     std::vector<unsigned char> pending;
     std::array<unsigned char, 1024> bytes{};
-    auto deadline = std::chrono::steady_clock::time_point::max();
+    auto deadline = std::chrono::steady_clock::now() + kIdleTimeout;
     while (waitSocket(socket, false, stop, deadline)) {
         const auto count = recv(socket, reinterpret_cast<char*>(bytes.data()), static_cast<int>(bytes.size()), 0);
         if (count == 0) {
@@ -158,7 +175,7 @@ void serveTcp(SOCKET socket, const std::string& address, unsigned short port, co
             consumed = true;
         }
         if (pending.empty()) {
-            deadline = std::chrono::steady_clock::time_point::max();
+            deadline = std::chrono::steady_clock::now() + kIdleTimeout;
         } else if (empty || consumed) {
             deadline = std::chrono::steady_clock::now() + 5s;
         }
@@ -195,8 +212,9 @@ struct ModbusTransport::State {
             std::jthread worker;
         };
 
+        constexpr std::size_t kMaxClientsPerEndpoint = 32;
         std::vector<Client> clients;
-        clients.reserve(8);
+        clients.reserve(kMaxClientsPerEndpoint);
         while (waitSocket(endpoint.listener.value, false, stop, std::chrono::steady_clock::time_point::max())) {
             std::erase_if(clients, [](const Client& client) {
                 return client.done->load();
@@ -211,14 +229,16 @@ struct ModbusTransport::State {
                 }
                 win32Error("接受 Modbus TCP 连接失败", error);
             }
-            if (clients.size() == 8) {
+            if (clients.size() >= kMaxClientsPerEndpoint) {
+                failed("Modbus TCP 并发连接数已达上限（32），已拒绝新连接", false);
                 continue;
             }
             u_long nonblocking = 1;
             if (ioctlsocket(client.value, FIONBIO, &nonblocking) != 0) {
-                failed("设置 Modbus TCP 连接模式失败");
+                failed("设置 Modbus TCP 连接模式失败", false);
                 continue;
             }
+            enableKeepAlive(client.value);
             auto done = std::make_shared<std::atomic<bool>>(false);
             const auto& listenAddress = endpoint.tcp.address;
             const auto listenPort = endpoint.tcp.port;
@@ -227,7 +247,7 @@ struct ModbusTransport::State {
                                         serveTcp(socket.value, listenAddress, listenPort, receive, cancel);
                                     } catch (const std::exception& error) {
                                         if (!cancel.stop_requested()) {
-                                            failed(error.what());
+                                            failed(error.what(), false);
                                         }
                                     }
                                     done->store(true);
@@ -254,7 +274,7 @@ void ModbusTransport::start(PduReceiver receive, TransportFailure failed) {
                 State::acceptClients(*target, receive, failed, stop);
             } catch (const std::exception& error) {
                 if (!stop.stop_requested()) {
-                    failed(error.what());
+                    failed(error.what(), true);
                 }
             }
         });

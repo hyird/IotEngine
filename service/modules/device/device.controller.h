@@ -89,11 +89,15 @@ class DeviceController final {
             return DeviceService::instance().realtime(request, ids);
         }));
         std::string debugId;
+        auto debugAuthorized = std::make_shared<bool>(false);
         if (const auto& debugDeviceId = events.get<"debugDeviceId">()) {
             debugId = std::string(debugDeviceId->view());
-            auto snapshot = [deviceId = debugId](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+            auto snapshot = [deviceId = debugId, debugAuthorized](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+                *debugAuthorized = false;
                 co_await service::middleware::requirePermission(request, "iot:device:edit");
-                co_return service::middleware::modelJson(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceService::instance().debugPackets(request, deviceId)));
+                auto payload = service::middleware::modelJson(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceService::instance().debugPackets(request, deviceId)));
+                *debugAuthorized = true;
+                co_return payload;
             };
             auto update = [snapshot, deviceId = debugId](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                 if (!touches(changes, topic::kPacketDebug, { deviceId })) {
@@ -113,8 +117,8 @@ class DeviceController final {
             [&c] {
                 (void)service::middleware::requireAuth(c);
             },
-            [&c, debugId]() -> ruvia::task<void> {
-                if (!debugId.empty()) {
+            [&c, debugId, debugAuthorized]() -> ruvia::task<void> {
+                if (!debugId.empty() && *debugAuthorized) {
                     co_await DeviceService::touchDebug(c.redis(), debugId);
                 }
                 co_return;
@@ -122,7 +126,7 @@ class DeviceController final {
         );
     }
 
-    static service::middleware::LiveChannel commandChannel(std::string_view ids, bool requireQuery = false) {
+    static service::middleware::LiveChannel commandChannel(std::string_view ids, bool requireQuery = false, bool closeOnTerminal = false) {
         namespace topic = service::message::live::topic;
         std::set<std::string, std::less<>> subscribed;
         for (const auto id : service::message::live::splitIds(ids)) {
@@ -140,7 +144,7 @@ class DeviceController final {
             }
             co_return co_await snapshot(request);
         };
-        return { "commands", { std::string(topic::kCommand) }, snapshot, update };
+        return { "commands", { std::string(topic::kCommand) }, snapshot, update, closeOnTerminal, closeOnTerminal };
     }
 
     // Whether `topic` changed as a whole or for one of `ids`.
@@ -380,6 +384,7 @@ class ModbusDeviceController final {
     }
 
     ruvia::task<void> commandEvents(ruvia::context& c, const ModbusCommandEventsQuery& query) {
+        const service::middleware::EventStreamRequest live{ c };
         const auto ids = validatedIds(query.get<"commandIds">().view(), 256);
         std::string scope;
         for (const auto& id : ids) {
@@ -388,9 +393,13 @@ class ModbusDeviceController final {
             }
             scope += id;
         }
+        service::middleware::RequestContext preflight(c, service::middleware::requireAuth(c).userId);
+        (void)co_await deviceCommandPort(preflight).statuses(preflight, scope);
         std::vector<service::middleware::LiveChannel> channels;
-        channels.push_back(DeviceController::commandChannel(scope, true));
-        co_await serve(c, std::move(channels));
+        channels.push_back(DeviceController::commandChannel(scope, true, true));
+        co_await service::middleware::serveLive(live, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+            (void)service::middleware::requireAuth(c);
+        });
     }
 
     static ruvia::task<void> serve(ruvia::context& c, std::vector<service::middleware::LiveChannel> channels) {

@@ -1803,7 +1803,16 @@ export function EdgeNodePage() {
     };
     const showNetworkEditor = (item?: NetworkDraftItem) => {
         const interfaces = networkNode?.interfaces ?? [];
-        const firstDevice = physicalNetworkInterfaces(interfaces)[0]?.name;
+        const occupiedDevices = new Set(
+            networkDraft
+                .filter((entry) => entry.operation === 'upsert')
+                .flatMap((entry) =>
+                    entry.bridge ? entry.bridgePorts : entry.device ? [entry.device] : []
+                )
+        );
+        const firstDevice = physicalNetworkInterfaces(interfaces).find(
+            (iface) => !occupiedDevices.has(iface.name)
+        )?.name;
         networkForm.setFieldsValue(
             item
                 ? {
@@ -1834,17 +1843,40 @@ export function EdgeNodePage() {
     };
     const submitNetworkDraft = () => {
         if (!networkNode) return;
+        const activeNames = new Set<string>();
+        const activeDevices = new Set<string>();
+        const pendingDeleteNames = new Set<string>(
+            networkDraft
+                .filter((item) => item.operation === 'delete')
+                .map((item) => item.sourceName ?? item.name)
+        );
+        for (const item of networkDraft) {
+            if (item.operation !== 'upsert') continue;
+            if (activeNames.has(item.name) || pendingDeleteNames.has(item.name)) {
+                void message.error(`逻辑接口名称「${item.name}」与现有或待删除接口冲突`);
+                return;
+            }
+            activeNames.add(item.name);
+            const ports = item.bridge ? (item.bridgePorts ?? []) : item.device ? [item.device] : [];
+            for (const port of ports) {
+                if (activeDevices.has(port)) {
+                    void message.error(`物理网卡「${port}」被多个接口重复占用`);
+                    return;
+                }
+                activeDevices.add(port);
+            }
+        }
         const parsed = networkSchema.safeParse({
-            interfaces: networkDraft.map(
-                ({ original, dirty, up, sourceName, ...item }): Edge.NetworkConfig => {
+            interfaces: networkDraft
+                .filter((item) => item.dirty)
+                .map(({ original, dirty, up, sourceName, ...item }): Edge.NetworkConfig => {
                     if (item.operation === 'delete') {
                         return { ...item, name: sourceName ?? item.name };
                     }
                     return sourceName && sourceName !== item.name
                         ? { ...item, previousName: sourceName }
                         : item;
-                }
-            ),
+                }),
             rollbackTimeoutSec: networkRollbackTimeoutSec,
         });
         if (!parsed.success) {
@@ -1908,8 +1940,12 @@ export function EdgeNodePage() {
         },
         {
             title: '网卡 / 网桥成员',
-            render: (_, item) =>
-                item.bridge ? item.bridgePorts.join(', ') || '-' : item.device || '-',
+            render: (_, item) => {
+                const binding = normalizeReportedNetwork(item, detail?.interfaces ?? []);
+                return binding.bridge
+                    ? binding.bridgePorts.join(', ') || '-'
+                    : binding.device || '-';
+            },
         },
         {
             title: 'IPv4',
@@ -3036,6 +3072,34 @@ export function EdgeNodePage() {
                                 values
                             );
                             if (!parsed) return;
+                            const editingKey = editingNetwork
+                                ? (editingNetwork.sourceName ?? editingNetwork.name)
+                                : undefined;
+                            const duplicateName = networkDraft.some(
+                                (item) =>
+                                    (item.sourceName ?? item.name) !== editingKey &&
+                                    (item.name === parsed.name ||
+                                        (item.operation === 'delete' &&
+                                            (item.sourceName ?? item.name) === parsed.name))
+                            );
+                            if (duplicateName) {
+                                void message.error(
+                                    `逻辑接口名称「${parsed.name}」已存在或正待删除，请直接编辑原接口`
+                                );
+                                return;
+                            }
+                            const requestedDevices = parsed.bridge
+                                ? (parsed.bridgePorts ?? [])
+                                : parsed.device
+                                  ? [parsed.device]
+                                  : [];
+                            const conflictDevice = requestedDevices.find((port) =>
+                                assignedNetworkDevices.has(port)
+                            );
+                            if (conflictDevice) {
+                                void message.error(`物理网卡「${conflictDevice}」已被其他接口占用`);
+                                return;
+                            }
                             const draft: NetworkDraftItem = {
                                 ...parsed,
                                 operation: 'upsert',
@@ -3131,7 +3195,7 @@ export function EdgeNodePage() {
                 ) : (
                     <>
                         <Flex justify="space-between" align="center" gap={12} className="mb-3">
-                            <HelpTip title="在此集中编辑全部接口；4G 上联网卡已排除，最后一次性原子下发。" />
+                            <HelpTip title="仅下发已修改的接口，全部变更一次生效；无线 AP 由节点自动加入对应网桥。" />
                             <Space>
                                 <Button
                                     disabled={!networkDraft.some((item) => item.dirty)}

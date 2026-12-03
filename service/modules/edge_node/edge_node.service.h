@@ -1264,9 +1264,96 @@ class EdgeService {
             service::common::fail(17003, "至少配置一个网络接口", 400);
         }
         const auto available = co_await manageableInterfaces(c, nodeId);
+        std::unordered_map<std::string, std::vector<std::string>> existingNetworks;
+        {
+            std::unordered_map<std::string, std::vector<std::string>> bridgeMembers;
+            {
+                auto bridgeBuilder = c.db().template repository<entities::EdgeNodeInterfaceEntity>().query_builder();
+                bridgeBuilder
+                    .select({
+                        { "name", ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"name">()) },
+                        { "bridge_ports", ruvia::db_expr::coalesce({ ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"bridge_ports">()), ruvia::db_expr::value("[]").cast(Type::jsonb) }).cast(Type::text) },
+                    })
+                    .where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid))
+                    .and_where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"is_bridge">()).is_true());
+                const auto bridgeRows = co_await bridgeBuilder.get_raw_many();
+                for (const auto& row : bridgeRows) {
+                    const std::string bridgeName(row[0].value().value_or(std::string_view{}));
+                    if (bridgeName.empty()) {
+                        continue;
+                    }
+                    std::vector<std::string> members;
+                    if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(row[1].value().value_or("[]")); parsed.has_value()) {
+                        for (const auto& entry : parsed.value()) {
+                            members.emplace_back(entry.view());
+                        }
+                    }
+                    bridgeMembers.emplace(bridgeName, std::move(members));
+                }
+            }
+            auto existingBuilder = c.db().template repository<entities::EdgeNodeNetworkEntity>().query_builder();
+            existingBuilder
+                .select({
+                    { "name", ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"name">()) },
+                    { "is_bridge", ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"is_bridge">()) },
+                    { "device", ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"device">()) },
+                    { "bridge_ports", ruvia::db_expr::coalesce({ ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"bridge_ports">()), ruvia::db_expr::value("[]").cast(Type::jsonb) }).cast(Type::text) },
+                })
+                .where(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
+            const auto rows = co_await existingBuilder.get_raw_many();
+            for (const auto& row : rows) {
+                const std::string logicalName(row[0].value().value_or(std::string_view{}));
+                if (logicalName.empty() || logicalName == "loopback") {
+                    continue;
+                }
+                const bool isBridge = row[1].value().value_or(std::string_view{}) == "t";
+                const std::string dev(row[2].value().value_or(std::string_view{}));
+                std::vector<std::string> ports;
+                if (isBridge) {
+                    if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(row[3].value().value_or("[]")); parsed.has_value()) {
+                        for (const auto& entry : parsed.value()) {
+                            ports.emplace_back(entry.view());
+                        }
+                    }
+                    if (ports.empty()) {
+                        if (const auto found = bridgeMembers.find(dev.empty() ? "br-" + logicalName : dev); found != bridgeMembers.end()) {
+                            ports = found->second;
+                        }
+                    }
+                } else if (!dev.empty()) {
+                    if (const auto found = bridgeMembers.find(dev); found != bridgeMembers.end() && !found->second.empty()) {
+                        ports = found->second;
+                    } else {
+                        ports.push_back(dev);
+                    }
+                }
+                existingNetworks.emplace(logicalName, std::move(ports));
+            }
+        }
+        std::unordered_set<std::string> touchedOriginalNames;
+        for (const auto& config : configs) {
+            const std::string operation(config.get<"operation">().view());
+            const std::string name(config.get<"name">().view());
+            const std::string previousName =
+                config.get<"previousName">() ? std::string(config.get<"previousName">()->view())
+                                             : std::string{};
+            if (operation == "delete") {
+                touchedOriginalNames.insert(name);
+            } else if (operation == "upsert") {
+                touchedOriginalNames.insert(previousName.empty() ? name : previousName);
+            }
+        }
         std::unordered_set<std::string> names;
         std::unordered_set<std::string> previousNames;
         std::unordered_set<std::string> devices;
+        for (const auto& [existingName, ports] : existingNetworks) {
+            if (touchedOriginalNames.contains(existingName)) {
+                continue;
+            }
+            for (const auto& port : ports) {
+                devices.insert(port);
+            }
+        }
         const auto taskId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         module_pb::NetworkConfigRequest request;
         std::uint8_t requestId[16]{};
@@ -1306,6 +1393,9 @@ class EdgeService {
                         "同一请求不能重复修改原逻辑接口 " + previousName,
                         400
                     );
+                }
+                if (existingNetworks.contains(name) && !touchedOriginalNames.contains(name)) {
+                    service::common::fail(17003, "逻辑接口 " + name + " 已存在", 400);
                 }
             }
 

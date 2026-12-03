@@ -23,6 +23,7 @@ public:
     VpnServiceStatus status() const;
     static bool equivalentConfig(const Json& a, const Json& b);
 private:
+    void cancelActiveWatch() noexcept;
     void invalidateWatch();
     bool shouldWatch() const;
     void requireSession() const;
@@ -45,7 +46,7 @@ private:
     std::shared_ptr<IPlatformVpnApi> api_;
     std::unique_ptr<WireGuardTunnel> tunnel_;
     Json state_;
-    mutable std::mutex gate_, statusGate_;
+    mutable std::mutex gate_, statusGate_, watchGate_;
     std::condition_variable_any changes_;
     std::shared_ptr<std::stop_source> watch_;
     std::uint64_t generation_ = 0;

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 
-// 只连接本地隔离服务。模拟节点 Hello 与能力上报，不发送心跳、采集数据或写入指令。
+// 只连接本地隔离服务。模拟节点 Hello、能力上报、配置应用和心跳，不发送写入指令。
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
+const admin = '00000000-0000-7000-8000-000000000002';
 const uuid = () => crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 function integer(input: number | bigint) {
@@ -123,13 +124,201 @@ async function reconnect(applied: bigint, desired: bigint, expectConfig: boolean
         await db`DELETE FROM edge_node WHERE id=${node}`;
     }
 }
+
+async function until(check: () => boolean | Promise<boolean>, reason: string) {
+    const deadline = Date.now() + 5000;
+    do {
+        if (await check()) return;
+        await Bun.sleep(25);
+    } while (Date.now() < deadline);
+    throw new Error(reason);
+}
+
+async function repairSnapshots(initial: bigint) {
+    const node = uuid(), serial = imei(), model = uuid(), link = uuid(), device = uuid();
+    const deviceStatusKey = `iot:runtime:edge:${node}:device:${device}`;
+    let socket: WebSocket | undefined;
+    async function connect(applied: bigint) {
+        socket?.close();
+        const connection = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
+        socket = connection;
+        connection.binaryType = 'arraybuffer';
+        let epoch = 0n, sequence = 0;
+        const commits: { revision: bigint; digest: Buffer }[] = [];
+        let heartbeatAck = 0n;
+        const send = (tag: number, value: Buffer) => connection.send(Buffer.concat([
+            field(1, 6), field(2, bytes(uuid())), field(3, bytes(node)), field(4, bytes(platform)),
+            field(5, epoch), field(6, Date.now()), field(8, ++sequence), field(tag, value),
+        ]));
+        connection.onopen = () => send(20, Buffer.concat([
+            field(1, serial), field(2, 'fixture'), field(3, '0.3.70'),
+            field(8, applied), field(23, 1), field(37, 1),
+        ]));
+        connection.onmessage = event => {
+            const message = decode(Buffer.from(event.data as ArrayBuffer));
+            if (message.has(21)) {
+                epoch = message.get(5) as bigint;
+                send(26, Buffer.alloc(0));
+            }
+            if (message.has(25)) {
+                const ack = decode(message.get(25) as Buffer);
+                if (ack.has(6)) heartbeatAck = ack.get(6) as bigint;
+            }
+            if (message.has(32)) {
+                const commit = decode(message.get(32) as Buffer);
+                commits.push({ revision: commit.get(1) as bigint, digest: commit.get(2) as Buffer });
+            }
+        };
+        async function heartbeat(revision: bigint, marker: number) {
+            send(24, Buffer.concat([field(2, revision), field(5, marker), field(26, marker)]));
+            // Wait for both gateway requeue and ordered projection, even if no config is sent.
+            await until(async () => heartbeatAck === BigInt(marker) && (await db`SELECT 1 FROM edge_node WHERE id=${node}
+                AND status#>>'{outbox,records}'=${String(marker)}`).length > 0, 'heartbeat was not acknowledged and projected');
+        }
+        async function projectThrough(marker: string) {
+            // This ordered frame does not overwrite activeVersion like a heartbeat would.
+            send(27, field(1, Buffer.concat([field(1, bytes(device)), field(2, 'online'), field(3, marker)])));
+            await until(async () => await redis.send('HGET', [deviceStatusKey, 'reason']) === marker, 'device status marker was not projected');
+        }
+        await until(() => epoch > 0n, 'node did not connect');
+        return { send, commits, heartbeat, projectThrough };
+    }
+    async function applied(revision: bigint) {
+        await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node}
+            AND status#>>'{config,desiredVersion}'=${revision.toString()}
+            AND status#>>'{config,activeVersion}'=${revision.toString()}
+            AND status#>>'{config,state}'='applied'`).length > 0, 'configuration was not applied');
+    }
+    async function configuration(revision: bigint) {
+        const [row] = await db`SELECT node.status#>>'{config,desiredVersion}' AS desired,
+            node.status#>>'{config,activeVersion}' AS active, node.status#>>'{config,state}' AS state,
+            node.status#>>'{config,message}' AS message, rev.status AS receipt
+            FROM edge_node node JOIN edge_config_revision rev ON rev.node_id=node.id
+            WHERE node.id=${node} AND rev.revision=${revision.toString()}::bigint`;
+        assert(row, 'known configuration revision is missing');
+        return [row.desired, row.active, row.state, row.message, row.receipt];
+    }
+    try {
+        const status = { config: { desiredVersion: Number(initial), activeVersion: Number(initial), state: 'applied' } };
+        await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability,status)
+            VALUES(${node},${platform},${serial},'approved','{"deviceConfig":true}'::jsonb,${status}::jsonb)`;
+        const config = {
+            storagePolicy: 'report', readInterval: 1, byteOrder: 'BIG_ENDIAN',
+            registers: [{ id: uuid(), name: 'pressure', registerType: 'HOLDING_REGISTER', dataType: 'UINT16', address: 100, quantity: 1 }],
+        };
+        await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
+        const endpoint = { transport: 'tcp', interface: 'lo', mode: 'TCP Client', ip: '127.0.0.1', port: 502 };
+        await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by)
+            VALUES(${link},${link},'Modbus',${endpoint}::jsonb,'enabled','edge',${node},${admin})`;
+        await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+            VALUES(${device},${device},${link},${model},'{"device_code":"1","slave_id":1}'::jsonb,${admin})`;
+        await redis.send('SET', [`iot:edge:auth:${serial}`, `${node}|approved`]);
+
+        const bootstrap = await connect(0n);
+        await until(() => bootstrap.commits.length > 0, 'initial snapshot not sent');
+        const original = bootstrap.commits[0];
+        assert.equal(original.revision, initial);
+        bootstrap.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
+        await applied(original.revision);
+        const [oldSnapshot] = await db`SELECT payload->>'epoch' AS epoch FROM edge_acquisition_snapshot
+            WHERE node_id=${node} AND revision=${initial.toString()}::bigint`;
+
+        const live = await connect(initial);
+        await live.heartbeat(initial, 1);
+        assert.deepEqual(live.commits, [], 'a current snapshot was replayed');
+        // Simulate a committed writer change whose configuration notification was missed.
+        await db`UPDATE device SET name=${`reconfigured ${device}`} WHERE id=${device}`;
+        const [epoch] = await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
+        assert(BigInt(epoch.epoch) > BigInt(oldSnapshot.epoch));
+        await applied(initial);
+
+        await live.heartbeat(initial, 2);
+        await until(() => live.commits.length > 0, 'heartbeat did not repair the stale applied snapshot');
+        const repaired = live.commits[0];
+        assert(repaired.revision > initial, 'stale revision was replayed rather than replaced');
+        assert.notDeepEqual(repaired.digest, original.digest);
+        const badDigest = Buffer.from(repaired.digest);
+        badDigest[0] ^= 1;
+        live.send(33, Buffer.concat([field(1, repaired.revision), field(2, badDigest)]));
+        await live.projectThrough('wrong digest');
+        const pending = [repaired.revision.toString(), initial.toString(), 'pending', '', 'pending'];
+        assert.deepEqual(await configuration(repaired.revision), pending, 'wrong digest changed configuration state');
+
+        live.send(33, Buffer.concat([field(1, repaired.revision + 1n), field(2, repaired.digest)]));
+        await live.projectThrough('unknown revision');
+        assert.deepEqual(await configuration(repaired.revision), pending, 'unknown revision changed configuration state');
+
+        live.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
+        await live.projectThrough('delayed receipt while pending');
+        assert.deepEqual(await configuration(repaired.revision), pending, 'delayed receipt replaced the pending revision');
+        live.send(33, Buffer.concat([field(1, repaired.revision), field(2, repaired.digest)]));
+        await applied(repaired.revision);
+        live.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
+        await live.projectThrough('delayed receipt after newer apply');
+        assert.deepEqual(await configuration(repaired.revision),
+            [repaired.revision.toString(), repaired.revision.toString(), 'applied', '', 'applied']);
+
+        const current = await connect(repaired.revision);
+        await current.heartbeat(repaired.revision, 3);
+        assert.deepEqual(current.commits, [], 'the repaired snapshot was replayed');
+
+        await db`UPDATE device SET name=${`rejected ${device}`} WHERE id=${device}`;
+        await current.heartbeat(repaired.revision, 4);
+        await until(() => current.commits.length > 0, 'updated snapshot not sent');
+        const rejected = current.commits[0];
+        assert(rejected.revision > repaired.revision);
+        current.send(34, Buffer.concat([field(1, rejected.revision), field(2, 'fixture'), field(3, 'rejected')]));
+        await current.projectThrough('configuration rejected');
+        const rejection = [rejected.revision.toString(), repaired.revision.toString(), 'rejected', 'fixture: rejected', 'rejected'];
+        assert.deepEqual(await configuration(rejected.revision), rejection);
+        const [rejectedEpoch] = await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
+
+        const retry = await connect(repaired.revision);
+        await retry.heartbeat(repaired.revision, 5);
+        assert.deepEqual(retry.commits, [], 'a rejected configuration was retried in the same epoch');
+        assert.deepEqual(await configuration(rejected.revision), rejection, 'same-epoch rejection was superseded');
+
+        await db`UPDATE device SET name=${`recovered ${device}`} WHERE id=${device}`;
+        const [recoveryEpoch] = await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
+        assert(BigInt(recoveryEpoch.epoch) > BigInt(rejectedEpoch.epoch));
+        await retry.heartbeat(repaired.revision, 6);
+        await until(() => retry.commits.length > 0, 'new epoch did not supersede a rejected snapshot');
+        const recovered = retry.commits[0];
+        assert(recovered.revision > rejected.revision, 'the rejected revision was replayed rather than replaced');
+        // A 0.3.70 node can still confirm the current revision with a version-only heartbeat.
+        await retry.heartbeat(recovered.revision, 7);
+        await until(async () => (await configuration(recovered.revision))[4] === 'applied', 'legacy heartbeat did not complete the revision');
+        await applied(recovered.revision);
+        const revisions = await db`SELECT revision.revision::text AS revision, snapshot.digest,
+            snapshot.payload->>'epoch' AS epoch, revision.created_by, revision.status
+            FROM edge_config_revision revision JOIN edge_acquisition_snapshot snapshot USING (node_id, revision)
+            WHERE revision.node_id=${node} ORDER BY revision.revision`;
+        assert.deepEqual(revisions.map(row => [row.revision, row.digest, row.epoch, row.created_by, row.status]), [
+            [initial.toString(), original.digest.toString('hex'), oldSnapshot.epoch, null, 'applied'],
+            [repaired.revision.toString(), repaired.digest.toString('hex'), epoch.epoch, null, 'applied'],
+            [rejected.revision.toString(), rejected.digest.toString('hex'), rejectedEpoch.epoch, null, 'rejected'],
+            [recovered.revision.toString(), recovered.digest.toString('hex'), recoveryEpoch.epoch, null, 'applied'],
+        ]);
+    } finally {
+        socket?.close();
+        await redis.send('DEL', [`iot:edge:auth:${serial}`, `iot:edge:config:${node}`,
+            `iot:edge:config-revision:${node}`, `iot:edge:metadata:${node}`, deviceStatusKey]);
+        await db`DELETE FROM device WHERE id=${device}`;
+        await db`DELETE FROM link WHERE id=${link}`;
+        await db`DELETE FROM protocol_config WHERE id=${model}`;
+        await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;
+        await db`DELETE FROM edge_node WHERE id=${node}`;
+    }
+}
+
 try {
     const revision = BigInt(Date.now());
     await reconnect(0n, revision, true);
     await reconnect(revision, revision, false);
     await reconnect(revision + 1n, revision, false);
     await reconnect(0n, revision, false, false);
-    console.log('PASS capability report after Hello reconciles stale config without heartbeat; current/newer and unsupported nodes do not replay');
+    await repairSnapshots(revision);
+    console.log('PASS configuration receipts, heartbeat fallback and epoch repair for applied and rejected snapshots');
 } finally {
     await db.close();
     redis.close();

@@ -26,7 +26,6 @@ std::string areaLabel(std::string_view area);
 std::string formatAddressRange(int address, std::string_view type);
 std::string toLowerAscii(std::string_view text);
 std::optional<std::pair<int, int>> matchRegisterForSourceType(std::string_view rawType, bool hasOperations);
-void recalculateAddresses(Json& slavePoints);
 Json makeDefaultSlave(int index, std::string address = "127.0.0.1", int port = 502, int unit = 1);
 
 struct SlaveDraft {
@@ -34,6 +33,13 @@ struct SlaveDraft {
     std::string address;
     int port = 502;
     int unit = 1;
+};
+
+struct SlaveDeviceBinding {
+    const std::string* deviceId = nullptr;
+    bool mixed = false;
+
+    bool allows(std::string_view id) const;
 };
 
 class ModbusViewModel {
@@ -49,6 +55,8 @@ class ModbusViewModel {
     const Json& activeSlave() const { return slaves_.at(static_cast<std::size_t>(activeSlave_)); }
 
     const Json& activePoints() const { return activeSlave().at("points"); }
+
+    SlaveDeviceBinding activeDeviceBinding() const;
 
     const Json& devices() const { return devices_; }
 
@@ -85,8 +93,8 @@ class ModbusViewModel {
     void removeActiveSlave();
     bool switchSlave(int index);
 
-    int nextAutoAddress(std::string_view area, int ignoreIndex = -1) const;
-    int savePoint(int editIndex, int pointIndex, int areaIndex, int typeIndex, bool writable, int operationIndex);
+    int nextAutoAddress(std::string_view area, bool readable, int editIndex = -1) const;
+    int savePoint(int editIndex, int pointIndex, int areaIndex, int typeIndex, bool readable, bool writable, int operationIndex);
     void removePoint(int index);
     int movePoint(int selectedIndex, int delta);
     void reorderPoints(const std::vector<int>& order);

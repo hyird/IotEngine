@@ -20,6 +20,7 @@
   </DirectoryRef>
   <Binary Id="ServiceHelper" SourceFile="$(var.PackageDir)\Service\IotVpn.ServiceControl.exe"/>
   <CustomAction Id="PrepareServices" BinaryRef="ServiceHelper" ExeCommand="--prepare --owner &quot;[OWNER]&quot;" Execute="deferred" Impersonate="no" Return="check"/>
+  <CustomAction Id="PrepareRemoveServices" BinaryRef="ServiceHelper" ExeCommand="--prepare-remove" Execute="deferred" Impersonate="no" Return="check"/>
   <CustomAction Id="InstallServicesNative" BinaryRef="ServiceHelper" ExeCommand="--install --owner &quot;[OWNER]&quot;" Execute="deferred" Impersonate="no" Return="check"/>
   <CustomAction Id="RemoveServicesNative" BinaryRef="ServiceHelper" ExeCommand="--remove" Execute="deferred" Impersonate="no" Return="check"/>
   <CustomAction Id="RestoreServices" BinaryRef="ServiceHelper" ExeCommand="--rollback" Execute="rollback" Impersonate="no" Return="ignore"/>
@@ -27,7 +28,8 @@
   <CustomAction Id="CommitServices" BinaryRef="ServiceHelper" ExeCommand="--commit" Execute="commit" Impersonate="no" Return="check"/>
   <InstallExecuteSequence>
    <Custom Action="RestoreServices" After="InstallInitialize" Condition="NOT UPGRADINGPRODUCTCODE"/>
-   <Custom Action="PrepareServices" After="RestoreServices" Condition="NOT UPGRADINGPRODUCTCODE"/>
+   <Custom Action="PrepareServices" After="RestoreServices" Condition="NOT REMOVE AND NOT UPGRADINGPRODUCTCODE"/>
+   <Custom Action="PrepareRemoveServices" After="RestoreServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
    <Custom Action="RemoveServicesNative" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
    <Custom Action="StopForRollback" After="InstallFiles" Condition="NOT UPGRADINGPRODUCTCODE"/>
    <Custom Action="InstallServicesNative" After="StopForRollback" Condition="NOT REMOVE"/>

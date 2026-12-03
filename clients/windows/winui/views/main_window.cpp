@@ -190,7 +190,7 @@ void MainWindow::bindEvents() {
         }
     });
     control<CheckBox>(L"Remember").Unchecked([this](auto const&, auto const&) {
-        if (viewModel_) {
+        if (!updating_ && viewModel_) {
             viewModel_->clearSavedCredentials();
             render();
         }
@@ -210,10 +210,14 @@ void MainWindow::loadInitialState() {
         return;
     }
     SavedCredentials credentials;
-    if (viewModel_->loadSavedCredentials(credentials)) {
+    const bool loaded = viewModel_->loadSavedCredentials(credentials);
+    if (loaded) {
         control<TextBox>(L"Username").Text(to_hstring(credentials.username));
         control<PasswordBox>(L"Password").Password(to_hstring(credentials.password));
     }
+    updating_ = true;
+    control<CheckBox>(L"Remember").IsChecked(loaded);
+    updating_ = false;
     viewModel_->initialize();
 }
 
@@ -235,7 +239,8 @@ void MainWindow::submitLogin() {
     }
     auto username = to_string(control<TextBox>(L"Username").Text());
     auto password = to_string(control<PasswordBox>(L"Password").Password());
-    const auto remember = control<CheckBox>(L"Remember").IsChecked().GetBoolean();
+    const auto rememberChecked = control<CheckBox>(L"Remember").IsChecked();
+    const bool remember = rememberChecked ? rememberChecked.GetBoolean() : false;
     if (viewModel_->login(std::move(username), std::move(password), remember) && !remember) {
         control<PasswordBox>(L"Password").Password(L"");
     }
@@ -320,11 +325,19 @@ void MainWindow::render() {
 }
 
 void MainWindow::renderDeviceList(const ClientViewState& state) {
-    if (state.deviceSignature == renderedDeviceSignature_) {
+    auto list = control<ListView>(L"DeviceList");
+    if (state.deviceSignature == renderedDeviceSignature_ && list.Items().Size() == state.devices.size()) {
+        for (uint32_t i = 0; i < state.devices.size(); ++i) {
+            if (auto row = list.Items().GetAt(i).try_as<CheckBox>()) {
+                const auto current = row.IsChecked();
+                if (!current || current.GetBoolean() != state.devices[i].selected) {
+                    row.IsChecked(state.devices[i].selected);
+                }
+            }
+        }
         return;
     }
     renderedDeviceSignature_ = state.deviceSignature;
-    auto list = control<ListView>(L"DeviceList");
     list.Items().Clear();
     for (const auto& device : state.devices) {
         CheckBox row;

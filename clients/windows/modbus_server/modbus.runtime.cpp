@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <objbase.h>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <windows.h>
@@ -39,6 +40,11 @@ std::string commandKey() {
         throw std::runtime_error("无法生成命令 ID");
     }
     return iotvpn::utf8(std::wstring_view(text + 1, 36));
+}
+
+bool isSessionInvalid(const PlatformHttpError& error) {
+    return error.httpStatus == 401 || error.httpStatus == 403 || error.isTokenExpired() ||
+        error.code == 11002 || error.code == 11007 || error.code == 11008;
 }
 
 bool terminal(std::string_view status) {
@@ -107,13 +113,23 @@ Json platformPoints(const PlatformAddress& address, std::string_view access, std
     return data;
 }
 
-ModbusRuntime::ModbusRuntime(Settings settings, Tokens tokens, SaveRefresh saveRefresh)
-    : settings_(std::move(settings)), saveRefresh_(std::move(saveRefresh)), tokens_(std::move(tokens)),
-      transport_(collectEndpoints(settings_)) {
+ModbusRuntime::ModbusRuntime(
+    Settings settings,
+    Tokens tokens,
+    SaveRefresh saveRefresh,
+    ClearRefresh clearRefresh,
+    std::chrono::milliseconds sessionRenewalInterval
+)
+    : settings_(std::move(settings)), saveRefresh_(std::move(saveRefresh)), clearRefresh_(std::move(clearRefresh)),
+      sessionRenewalInterval_(sessionRenewalInterval), tokens_(std::move(tokens)), transport_(collectEndpoints(settings_)) {
     for (const auto& slave : settings_.slaves) {
-        auto& table = slaves_[SlaveKey{ slave.tcp.address, slave.tcp.port, slave.unit }];
+        auto binding = bindings_.try_emplace(slave.deviceId).first;
+        auto& table = slaves_.try_emplace(SlaveKey{ slave.tcp.address, slave.tcp.port, slave.unit },
+                                          binding->first, binding->second).first->second.registers;
         for (const auto& point : slave.mappings) {
-            mappedElements_[point.deviceId].insert(point.elementId);
+            if (point.readable) {
+                binding->second.elements.emplace(point.elementId);
+            }
             auto& area = table[static_cast<std::size_t>(point.area)];
             for (unsigned n = 0; n < valueWidth(point.type); ++n) {
                 area.emplace(point.address + n, &point);
@@ -126,18 +142,32 @@ ModbusRuntime::ModbusRuntime(Settings settings, Tokens tokens, SaveRefresh saveR
     subscription_ = std::jthread([this](std::stop_token stop) {
         subscribe(stop);
     });
+    if (sessionRenewalInterval_ > std::chrono::milliseconds::zero()) {
+        sessionRenewal_ = std::jthread([this](std::stop_token stop) {
+            keepSessionAlive(stop);
+        });
+    }
     transport_.start([this](const std::string& address, unsigned short port, unsigned char unit, auto pdu, auto stop) {
         return reply(address, port, unit, pdu, stop);
     },
-                     [this](std::string error) {
+                     [this](std::string error, bool fatal) {
                          std::lock_guard lock(mutex_);
-                         transportError_ = std::move(error);
+                         if (fatal) {
+                             fatalTransportError_ = std::move(error);
+                         } else {
+                             transportError_ = std::move(error);
+                         }
                      });
 }
 
 ModbusRuntime::~ModbusRuntime() {
+    runtimeStop_.request_stop();
+    sessionRenewal_.request_stop();
     subscription_.request_stop();
     transport_.stop();
+    if (sessionRenewal_.joinable()) {
+        sessionRenewal_.join();
+    }
     if (subscription_.joinable()) {
         subscription_.join();
     }
@@ -145,7 +175,8 @@ ModbusRuntime::~ModbusRuntime() {
 
 Json ModbusRuntime::status() const {
     std::lock_guard lock(mutex_);
-    return { { "running", true }, { "ready", ready_ }, { "platform", platformStatus_ }, { "transportError", transportError_ }, { "writeError", writeError_ } };
+    const auto& transportMessage = !fatalTransportError_.empty() ? fatalTransportError_ : transportError_;
+    return { { "running", true }, { "ready", ready_ }, { "sessionExpired", sessionExpired_ }, { "platform", platformStatus_ }, { "transportError", transportMessage }, { "writeError", writeError_ } };
 }
 
 Json ModbusRuntime::request(std::string_view method, std::string_view path, std::string_view token, const Json& body, std::stop_token stop) const {
@@ -155,18 +186,108 @@ Json ModbusRuntime::request(std::string_view method, std::string_view path, std:
 
 void ModbusRuntime::disconnect(std::string message) {
     std::lock_guard lock(mutex_);
+    if (sessionExpired_) {
+        return;
+    }
     ready_ = false;
     devices_.clear();
     platformStatus_ = std::move(message);
 }
 
+void ModbusRuntime::markSessionExpired() {
+    {
+        std::lock_guard lock(mutex_);
+        sessionExpired_ = true;
+        ready_ = false;
+        devices_.clear();
+        tokens_.access.clear();
+        tokens_.refresh.clear();
+        platformStatus_ = "平台会话已过期，请重新登录";
+    }
+    if (clearRefresh_) {
+        try {
+            clearRefresh_();
+        } catch (...) {
+        }
+    }
+    sessionRenewal_.request_stop();
+    subscription_.request_stop();
+}
+
+void ModbusRuntime::keepSessionAlive(std::stop_token stop) {
+    while (retryDelay(stop, sessionRenewalInterval_)) {
+        std::string currentAccess;
+        {
+            std::lock_guard lock(mutex_);
+            if (sessionExpired_) {
+                return;
+            }
+            currentAccess = tokens_.access;
+        }
+        try {
+            (void)refreshAccessToken(currentAccess);
+        } catch (const PlatformHttpError& error) {
+            if (isSessionInvalid(error)) {
+                return;
+            }
+        } catch (const std::exception&) {
+            // Transient network/platform error: keep the active SSE connection undisturbed
+            // and let the next renewal cycle or SSE reconnect rotate the session token.
+        }
+    }
+}
+
+std::string ModbusRuntime::refreshAccessToken(std::string_view failedAccess) {
+    std::lock_guard refreshLock(refreshMutex_);
+    std::string refreshToken;
+    {
+        std::lock_guard lock(mutex_);
+        if (sessionExpired_) {
+            throw PlatformHttpError("平台会话已过期，请重新登录", 401, 11006);
+        }
+        if (!tokens_.access.empty() && tokens_.access != failedAccess) {
+            return tokens_.access;
+        }
+        refreshToken = tokens_.refresh;
+    }
+    if (refreshToken.empty()) {
+        markSessionExpired();
+        throw PlatformHttpError("平台会话已过期，请重新登录", 401, 11006);
+    }
+    try {
+        // Use the runtime-lifetime stop token so a short per-write timeout cannot abort
+        // an in-flight global refresh-token rotation and invalidate the whole gateway session.
+        auto renewed = renewSession(settings_.platform, refreshToken, runtimeStop_.get_token());
+        std::string refreshedAccess;
+        std::string refreshedToken = renewed.refresh;
+        {
+            std::lock_guard lock(mutex_);
+            tokens_ = std::move(renewed);
+            sessionExpired_ = false;
+            refreshedAccess = tokens_.access;
+        }
+        try {
+            saveRefresh_(refreshedToken);
+        } catch (...) {
+            // Keep the rotated token in memory even if persisting to registry transiently fails.
+        }
+        return refreshedAccess;
+    } catch (const PlatformHttpError& error) {
+        if (isSessionInvalid(error)) {
+            markSessionExpired();
+        }
+        throw;
+    }
+}
+
 void ModbusRuntime::subscribe(std::stop_token stop) {
     auto delay = 1s;
+    unsigned consecutiveRefreshRetries = 0;
     const auto& address = settings_.platform;
     std::string path(kEvents);
     path += "?deviceIds=";
     bool first = true;
-    for (const auto& [deviceId, points] : mappedElements_) {
+    for (const auto& [deviceId, binding] : bindings_) {
         if (!first) {
             path += "%2C";
         }
@@ -174,28 +295,26 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
         first = false;
     }
     while (!stop.stop_requested()) {
+        std::string accessToken;
         try {
-            Tokens tokens;
             {
                 std::lock_guard lock(mutex_);
-                tokens = tokens_;
-            }
-            if (tokens.access.empty()) {
-                auto renewed = renewSession(address, tokens.refresh, stop);
-                saveRefresh_(renewed.refresh);
-                {
-                    std::lock_guard lock(mutex_);
-                    tokens_ = renewed;
+                if (sessionExpired_) {
+                    return;
                 }
-                tokens = std::move(renewed);
+                accessToken = tokens_.access;
             }
-            iotvpn::stream(address.host, address.port, address.tls, path, tokens.access, [this, &delay](std::string_view event, std::string_view body) {
+            if (accessToken.empty()) {
+                accessToken = refreshAccessToken({});
+            }
+            iotvpn::stream(address.host, address.port, address.tls, path, accessToken, [this, &delay, &consecutiveRefreshRetries](std::string_view event, std::string_view body) {
                 if (event == "error") {
                     iotvpn::platformEnvelope(body, 200, true);
                 }
                 if (event == "realtime") {
                     updateRealtime(body);
                     delay = 1s;
+                    consecutiveRefreshRetries = 0;
                 }
                 return true;
             },
@@ -208,21 +327,33 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
                 return;
             }
             if (error.isTokenExpired()) {
-                std::lock_guard lock(mutex_);
-                if (tokens_.access.empty()) {
-                    ready_ = false;
-                    devices_.clear();
-                    platformStatus_ = "平台会话已过期，请重新登录";
-                    return;
+                try {
+                    (void)refreshAccessToken(accessToken);
+                    if (++consecutiveRefreshRetries == 1) {
+                        delay = 1s;
+                        continue;
+                    }
+                    disconnect("平台持续拒绝已续期会话，正在退避重连");
+                } catch (const PlatformHttpError& refreshError) {
+                    if (stop.stop_requested()) {
+                        return;
+                    }
+                    if (isSessionInvalid(refreshError)) {
+                        return;
+                    }
+                    disconnect("续期平台会话失败，正在重试（" + std::to_string(refreshError.code) + "）");
+                } catch (const std::exception&) {
+                    if (stop.stop_requested()) {
+                        return;
+                    }
+                    disconnect("续期平台会话异常，正在重试");
                 }
-                tokens_.access.clear();
-                ready_ = false;
-                devices_.clear();
-                platformStatus_ = "正在续期平台会话";
             } else {
+                consecutiveRefreshRetries = 0;
                 disconnect("平台拒绝实时数据或暂时不可用（" + std::to_string(error.code) + "）");
             }
         } catch (const std::exception&) {
+            consecutiveRefreshRetries = 0;
             if (!stop.stop_requested()) {
                 disconnect("平台连接或数据异常，正在重连");
             }
@@ -235,7 +366,7 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
 }
 
 void ModbusRuntime::updateRealtime(std::string_view raw) {
-    const auto frame = iotvpn::parseJson(raw);
+    const auto frame = iotvpn::parseJson(raw, iotvpn::MaxHttpMessageBytes);
     const bool delta = frame.contains("delta");
     iotvpn::requirePlatformSuccess(frame, 200);
     const auto& rows = delta ? frame.at("delta").at("upsert") : frame.at("data").at("list");
@@ -245,17 +376,18 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
     std::map<std::string, Device, std::less<>> changed;
     for (const auto& row : rows) {
         const auto device = row.at("id").get<std::string>();
-        const auto mapped = mappedElements_.find(device);
-        if (mapped == mappedElements_.end()) {
+        const auto mapped = bindings_.find(device);
+        if (mapped == bindings_.end()) {
             continue;
         }
         Device next;
-        next.online = row.value("connected", false);
+        const auto state = row.find("runtimeState");
+        next.online = state != row.end() && *state == "online";
         next.canWrite = row.value("can_command", false);
         if (next.online && row.contains("elements")) {
             for (const auto& element : row.at("elements")) {
                 const auto& id = element.at("id").get_ref<const std::string&>();
-                if (mapped->second.contains(id) && element.value("quality", "") == "good" &&
+                if (mapped->second.elements.contains(id) && element.value("quality", "") == "good" &&
                     element.value("visible", false) && element.contains("value") && element.at("value").is_string()) {
                     next.values.insert_or_assign(id, element.at("value").get<std::string>());
                 }
@@ -264,6 +396,9 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
         changed.insert_or_assign(device, std::move(next));
     }
     std::lock_guard lock(mutex_);
+    if (sessionExpired_) {
+        return;
+    }
     if (!delta) {
         devices_ = std::move(changed);
         ready_ = true;
@@ -282,36 +417,48 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
     }
 }
 
-ModbusRuntime::Result ModbusRuntime::read(const RegisterTable& table, const ModbusRequest& request, RegisterArea area) {
-    const auto& registers = table[static_cast<std::size_t>(area)];
+ModbusRuntime::Result ModbusRuntime::read(const SlaveMapping& slave, const ModbusRequest& request, RegisterArea area) {
+    const auto& registers = slave.registers[static_cast<std::size_t>(area)];
+    auto position = registers.find(request.address);
+    if (position == registers.end()) {
+        return ModbusError::illegalAddress;
+    }
+    std::lock_guard lock(mutex_);
+    const auto device = ready_ ? devices_.find(slave.deviceId) : devices_.end();
+    std::optional<ModbusError> sampleError;
+    if (!ready_) {
+        sampleError = ModbusError::gatewayUnavailable;
+    } else if (device == devices_.end() || !device->second.online) {
+        sampleError = ModbusError::gatewayTimeout;
+    }
     const bool bits = request.function <= 2;
     std::vector<unsigned char> bytes;
-    bytes.reserve(request.quantity * (bits ? 1U : 2U));
-    std::lock_guard lock(mutex_);
-    if (!ready_) {
-        return ModbusError::gatewayUnavailable;
+    if (!sampleError) {
+        bytes.reserve(request.quantity * (bits ? 1U : 2U));
     }
     const PointMapping* previous = nullptr;
     std::vector<unsigned char> encoded;
-    for (unsigned address = request.address; address < request.address + static_cast<unsigned>(request.quantity); ++address) {
-        const auto position = registers.find(address);
-        if (position == registers.end()) {
+    const unsigned end = request.address + static_cast<unsigned>(request.quantity);
+    for (unsigned address = request.address; address < end; ++address, ++position) {
+        if (position == registers.end() || position->first != address || !position->second->readable) {
             return ModbusError::illegalAddress;
+        }
+        // Validate the entire address range even if no sample can be returned.
+        if (sampleError) {
+            continue;
         }
         const auto& point = *position->second;
         if (previous != &point) {
-            const auto device = devices_.find(point.deviceId);
-            if (device == devices_.end() || !device->second.online) {
-                return ModbusError::gatewayTimeout;
-            }
             const auto value = device->second.values.find(point.elementId);
             if (value == device->second.values.end()) {
-                return ModbusError::gatewayTimeout;
+                sampleError = ModbusError::gatewayTimeout;
+                continue;
             }
             try {
                 encoded = encodeValue(point.type, value->second);
             } catch (const std::invalid_argument&) {
-                return ModbusError::deviceFailure;
+                sampleError = ModbusError::deviceFailure;
+                continue;
             }
             previous = &point;
         }
@@ -322,15 +469,18 @@ ModbusRuntime::Result ModbusRuntime::read(const RegisterTable& table, const Modb
             bytes.insert(bytes.end(), encoded.begin() + offset, encoded.begin() + offset + 2);
         }
     }
+    if (sampleError) {
+        return *sampleError;
+    }
     return readResponse(request, bytes);
 }
 
-ModbusRuntime::Result ModbusRuntime::write(const RegisterTable& table, const ModbusRequest& request, RegisterArea area, std::stop_token stop) {
-    const auto& registers = table[static_cast<std::size_t>(area)];
+ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const ModbusRequest& request, RegisterArea area, std::stop_token stop) {
+    const auto& registers = slave.registers[static_cast<std::size_t>(area)];
     const unsigned end = request.address + static_cast<unsigned>(request.quantity);
     const bool bits = area == RegisterArea::coil;
-    std::string device, operation;
-    std::set<std::string> seen;
+    std::string_view operation;
+    std::set<std::string_view> seen;
     Json elements = Json::array();
     for (unsigned address = request.address; address < end;) {
         const auto position = registers.find(address);
@@ -342,11 +492,10 @@ ModbusRuntime::Result ModbusRuntime::write(const RegisterTable& table, const Mod
         if (!point.writable || address != point.address || address + width > end) {
             return ModbusError::illegalAddress;
         }
-        if (device.empty()) {
-            device = point.deviceId;
+        if (address == request.address) {
             operation = point.mqttMessageId;
         }
-        if (point.deviceId != device || point.mqttMessageId != operation || !seen.insert(point.elementId).second ||
+        if (point.mqttMessageId != operation || !seen.insert(point.elementId).second ||
             elements.size() == 256) {
             return ModbusError::illegalAddress;
         }
@@ -360,22 +509,22 @@ ModbusRuntime::Result ModbusRuntime::write(const RegisterTable& table, const Mod
         address += width;
     }
 
-    std::unique_lock gate(writeGate_, std::try_to_lock);
-    if (!gate.owns_lock()) {
-        return ModbusError::deviceBusy;
-    }
+    std::unique_lock gate(slave.device.writeGate, std::defer_lock);
     std::string token;
     {
         std::lock_guard lock(mutex_);
         if (!ready_ || tokens_.access.empty()) {
             return ModbusError::gatewayUnavailable;
         }
-        const auto found = devices_.find(device);
+        const auto found = devices_.find(slave.deviceId);
         if (found == devices_.end() || !found->second.online) {
             return ModbusError::gatewayTimeout;
         }
         if (!found->second.canWrite) {
             return ModbusError::illegalAddress;
+        }
+        if (!gate.try_lock()) {
+            return ModbusError::deviceBusy;
         }
         token = tokens_.access;
     }
@@ -389,19 +538,40 @@ ModbusRuntime::Result ModbusRuntime::write(const RegisterTable& table, const Mod
             deadline.request_stop();
         }
     });
+    std::string executionFailure;
     try {
         Json body{ { "elements", std::move(elements) }, { "idempotency_key", commandKey() } };
         if (!operation.empty()) {
             body["mqttMessageId"] = operation;
         }
-        const auto accepted = this->request("POST", "/v1/modbus-server/devices/" + device + "/commands", token, body, deadline.get_token());
-        const bool succeeded = waitForExecution(accepted.at("command_ids"), device, token, deadline.get_token());
+        std::string path = "/v1/modbus-server/devices/";
+        path += slave.deviceId;
+        path += "/commands";
+        Json accepted;
+        try {
+            accepted = this->request("POST", path, token, body, deadline.get_token());
+        } catch (const PlatformHttpError& error) {
+            if (!error.isTokenExpired()) {
+                throw;
+            }
+            // Auth middleware rejected the expired token before command admission; safe to retry once with refreshed token.
+            token = refreshAccessToken(token);
+            if (deadline.stop_requested()) {
+                return ModbusError::gatewayTimeout;
+            }
+            accepted = this->request("POST", path, token, body, deadline.get_token());
+        }
+        const bool succeeded = waitForExecution(accepted.at("command_ids"), slave.deviceId, token, executionFailure, deadline.get_token());
         if (succeeded && !deadline.stop_requested()) {
             std::lock_guard lock(mutex_);
-            const auto current = devices_.find(device);
+            const auto current = devices_.find(slave.deviceId);
             if (!ready_ || current == devices_.end() || !current->second.canWrite) {
                 writeError_ = "平台连接或设备操作权限已变化，无法确认写入";
                 return ModbusError::deviceFailure;
+            }
+            if (!current->second.online) {
+                writeError_ = "设备已离线，无法确认写入";
+                return ModbusError::gatewayTimeout;
             }
             writeError_.clear();
             return writeResponse(request);
@@ -413,13 +583,13 @@ ModbusRuntime::Result ModbusRuntime::write(const RegisterTable& table, const Mod
         return deadline.stop_requested() ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
     }
     std::lock_guard lock(mutex_);
-    if (writeError_.empty() || deadline.stop_requested()) {
-        writeError_ = "未收到设备执行成功回执";
-    }
+    writeError_ = executionFailure.empty() || deadline.stop_requested()
+        ? "未收到设备执行成功回执"
+        : std::move(executionFailure);
     return deadline.stop_requested() ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
 }
 
-bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view device, std::string token, std::stop_token stop) {
+bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view deviceId, std::string token, std::string& failure, std::stop_token stop) {
     if (!commandIds.is_array() || commandIds.empty() || commandIds.size() > 256) {
         throw std::runtime_error("命令回执 ID 无效");
     }
@@ -439,6 +609,7 @@ bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view de
     bool complete = false;
     bool success = false;
     auto delay = 250ms;
+    unsigned consecutiveRefreshRetries = 0;
     while (!stop.stop_requested()) {
         try {
             iotvpn::stream(endpoint.host, endpoint.port, endpoint.tls, path, token, [&](std::string_view event, std::string_view body) {
@@ -449,11 +620,12 @@ bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view de
                     return true;
                 }
                 const auto data = iotvpn::platformEnvelope(body, 200);
+                consecutiveRefreshRetries = 0;
                 auto remaining = expected;
                 bool allSucceeded = true;
                 for (const auto& row : data.at("statuses")) {
                     const auto id = row.at("command_id").get<std::string>();
-                    if (!remaining.erase(id) || row.at("device_id").get_ref<const std::string&>() != device) {
+                    if (!remaining.erase(id) || row.at("device_id").get_ref<const std::string&>() != deviceId) {
                         throw std::runtime_error("命令回执身份不匹配");
                     }
                     const auto state = row.at("status").get<std::string>();
@@ -461,8 +633,7 @@ bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view de
                         allSucceeded = false;
                     }
                     if (terminal(state) && state != "SUCCEEDED") {
-                        std::lock_guard lock(mutex_);
-                        writeError_ = "设备命令状态：" + state;
+                        failure = "设备命令状态：" + state;
                         complete = true;
                         return false;
                     }
@@ -475,10 +646,26 @@ bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view de
             },
                            stop);
         } catch (const PlatformHttpError& error) {
-            if (error.httpStatus == 403 || error.httpStatus == 404 || (!error.isTokenExpired() && error.httpStatus < 500)) {
+            if (error.isTokenExpired()) {
+                try {
+                    token = refreshAccessToken(token);
+                    if (++consecutiveRefreshRetries == 1 && !stop.stop_requested()) {
+                        continue;
+                    }
+                } catch (const PlatformHttpError& refreshError) {
+                    if (isSessionInvalid(refreshError)) {
+                        throw;
+                    }
+                } catch (const std::exception&) {
+                    if (stop.stop_requested()) {
+                        return false;
+                    }
+                }
+            } else if (error.httpStatus == 403 || error.httpStatus == 404 || error.httpStatus < 500) {
                 throw;
             }
         } catch (const std::exception&) {
+            consecutiveRefreshRetries = 0;
             if (stop.stop_requested()) {
                 return false;
             }
@@ -522,6 +709,12 @@ std::vector<unsigned char> ModbusRuntime::reply(
         : write(slave->second, request, request.function == 5 || request.function == 15 ? RegisterArea::coil : RegisterArea::holding, stop);
     if (const auto* error = std::get_if<ModbusError>(&result)) {
         return errorResponse(pdu[0], *error);
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (!transportError_.empty()) {
+            transportError_.clear();
+        }
     }
     return std::get<std::vector<unsigned char>>(std::move(result));
 }

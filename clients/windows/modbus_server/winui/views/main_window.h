@@ -43,9 +43,7 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     }
 
     std::string textValue(const wchar_t* field) const;
-    bool isChecked(const wchar_t* field) const;
     int intValue(const wchar_t* field) const;
-    void setWritable(bool checked);
 
     void configureWindowFrame();
     void handleResize();
@@ -73,12 +71,14 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     void closePointDialog();
     void confirmPointDialog();
 
+    const Json* selectedSourcePoint() const;
     void applySourceTypeSuggestion();
-    void updateOperations();
+    void updateOperations(const Json* mappedPoint = nullptr);
     void selectMappedPoint();
     void fillDevices(Json catalog);
     void fillPoints(std::string deviceId, Json catalog);
     void deviceSelected();
+    void accessChanged();
     void areaChanged();
     void typeChanged();
     void handleDragReorder();

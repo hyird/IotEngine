@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(iot_engine_modbus_server VERSION 0.1.2 LANGUAGES CXX)
+project(iot_engine_modbus_server VERSION 0.1.5 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "The Windows Modbus server requires MSVC on Windows.")
@@ -29,10 +29,14 @@ set_target_properties(modbus_service PROPERTIES OUTPUT_NAME IotEngine.Modbus.Ser
 add_executable(modbus_config_tests ../tests/modbus_config_tests.cpp)
 target_link_libraries(modbus_config_tests PRIVATE modbus_runtime)
 add_test(NAME modbus-config COMMAND modbus_config_tests)
+add_executable(modbus_viewmodel_tests ../tests/modbus_viewmodel_tests.cpp winui/viewmodels/modbus_viewmodel.cpp ../common/json.cpp)
+add_test(NAME modbus-viewmodel COMMAND modbus_viewmodel_tests)
 add_executable(modbus_runtime_probe ../tests/modbus_runtime_probe.cpp)
 target_link_libraries(modbus_runtime_probe PRIVATE modbus_runtime)
-add_executable(modbus_ipc_probe ../tests/modbus_ipc_probe.cpp ../common/ipc.cpp)
-target_link_libraries(modbus_ipc_probe PRIVATE modbus_runtime advapi32)
+add_executable(modbus_service_probe ../tests/modbus_service_probe.cpp modbus.store.cpp)
+target_link_libraries(modbus_service_probe PRIVATE modbus_runtime advapi32 crypt32)
+add_executable(modbus_ipc_probe ../tests/modbus_ipc_probe.cpp modbus.store.cpp ../common/ipc.cpp)
+target_link_libraries(modbus_ipc_probe PRIVATE modbus_runtime advapi32 crypt32)
 
 get_filename_component(modbus_windows_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 get_filename_component(modbus_build_root "${modbus_windows_root}/../../build" ABSOLUTE)
@@ -40,9 +44,15 @@ find_program(MODBUS_BUN NAMES bun.exe bun REQUIRED)
 add_test(NAME modbus-platform-tcp COMMAND "${MODBUS_BUN}"
   "${modbus_build_root}/../tests/windows-modbus-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
 set_tests_properties(modbus-platform-tcp PROPERTIES TIMEOUT 30)
+add_test(NAME modbus-service COMMAND "${MODBUS_BUN}"
+  "${modbus_build_root}/../tests/windows-modbus-service-integration.ts" "$<TARGET_FILE:modbus_service_probe>")
+set_tests_properties(modbus-service PROPERTIES TIMEOUT 45)
+add_test(NAME modbus-platform-stress COMMAND "${MODBUS_BUN}"
+  "${modbus_build_root}/../tests/windows-modbus-stress-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
+set_tests_properties(modbus-platform-stress PROPERTIES TIMEOUT 45)
 add_custom_target(windows-modbus-tests
   COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_BINARY_DIR}" -C "$<CONFIG>" --output-on-failure
-  DEPENDS modbus_protocol_tests modbus_mapping_tests modbus_config_tests modbus_runtime_probe
+  DEPENDS modbus_protocol_tests modbus_mapping_tests modbus_config_tests modbus_viewmodel_tests modbus_runtime_probe modbus_service_probe
   VERBATIM)
 set(modbus_gui "${modbus_build_root}/windows-modbus-winui/Release")
 set(modbus_gui_stamp "${CMAKE_BINARY_DIR}/gui-built.stamp")

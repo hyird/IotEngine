@@ -55,6 +55,7 @@ class AsyncRequest {
     ~AsyncRequest() { close(); }
 
     void open(const std::wstring& host, unsigned short port, bool tls, std::string_view method, std::string_view path, std::string_view token, bool stream) {
+        stream_ = stream;
         session_.value = WinHttpOpen(L"IotEngine Windows", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
         if (!session_.value) {
             win32Error("Cannot initialize HTTPS transport");
@@ -174,7 +175,10 @@ class AsyncRequest {
             win32Error("HTTPS operation failed");
         }
         std::unique_lock lock(state_.mutex);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+        const auto timeout = (stream_ && (event == WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE || event == WINHTTP_CALLBACK_STATUS_READ_COMPLETE))
+            ? std::chrono::seconds(65)
+            : std::chrono::seconds(45);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         const bool ready = state_.ready.wait_until(lock, stop, deadline, [&] {
             return state_.done || state_.error;
         });
@@ -220,6 +224,7 @@ class AsyncRequest {
     InternetHandle session_, connection_;
     HINTERNET request_ = nullptr;
     bool registered_ = false;
+    bool stream_ = false;
     DWORD status_ = 0;
     std::wstring headers_;
 };
@@ -232,15 +237,25 @@ int statusForCode(int code) {
             return 401;
         case 11002:
         case 11007:
-        case 11008:
+        case 18005:
             return 403;
-        case 21004:
         case 10003:
+        case 11008:
+        case 18001:
+        case 18012:
+        case 21004:
             return 404;
+        case 18011:
+        case 18013:
+        case 21002:
         case 21003:
+            return 409;
+        case 21009:
             return 410;
         case 10001:
         case 10002:
+        case 18002:
+        case 18010:
         case 21001:
             return 400;
         default:
@@ -256,8 +271,8 @@ std::string readBody(AsyncRequest& request, std::stop_token stop) {
         if (!count) {
             return body;
         }
-        if (body.size() + count > MaxMessageBytes) {
-            throw std::runtime_error("平台响应超过 1 MiB。");
+        if (body.size() + count > MaxHttpMessageBytes) {
+            throw std::runtime_error("平台响应超过 8 MiB。");
         }
         body.append(buffer.data(), count);
     }
@@ -279,8 +294,8 @@ void requirePlatformSuccess(const Json& document, int status, bool errorEvent) {
 Json platformEnvelope(std::string_view body, int status, bool errorEvent) {
     Json document;
     try {
-        document = parseJson(body);
-    } catch (const std::exception&) {
+        document = parseJson(body, MaxHttpMessageBytes);
+    } catch (const Json::exception&) {
         // Preserve the HTTP status even when upstream returned a non-JSON body.
     }
     requirePlatformSuccess(document, status, errorEvent);
@@ -327,8 +342,8 @@ void stream(const std::wstring& host, unsigned short port, bool tls, std::string
 bool SseParser::feed(std::string_view bytes, const std::function<bool(std::string_view, std::string_view)>& callback) {
     for (const char character : bytes) {
         if (character != '\n') {
-            if (line_.size() == MaxMessageBytes) {
-                throw std::runtime_error("SSE 数据行超过 1 MiB。");
+            if (line_.size() == MaxHttpMessageBytes) {
+                throw std::runtime_error("SSE 数据行超过 8 MiB。");
             }
             line_ += character;
             continue;
@@ -357,8 +372,8 @@ bool SseParser::feed(std::string_view bytes, const std::function<bool(std::strin
             if (content.starts_with(' ')) {
                 content.remove_prefix(1);
             }
-            if (data_.size() + content.size() + 1 > MaxMessageBytes) {
-                throw std::runtime_error("SSE 消息超过 1 MiB。");
+            if (data_.size() + content.size() + 1 > MaxHttpMessageBytes) {
+                throw std::runtime_error("SSE 消息超过 8 MiB。");
             }
             data_.append(content);
             data_ += '\n';

@@ -524,6 +524,8 @@ export function buildEdgeNodeGroupView(
 }
 
 const platformVirtualInterfaces = new Set(['lo', 'wg']);
+const implicitApInterface = /^phy[0-9]+-ap[0-9]+$/;
+
 export function physicalNetworkInterfaces(interfaces: Edge.NetworkInterface[]) {
     const subinterfaceParents = new Set<string>();
     for (const item of interfaces) {
@@ -537,6 +539,7 @@ export function physicalNetworkInterfaces(interfaces: Edge.NetworkInterface[]) {
         (item) =>
             !item.bridge &&
             !subinterfaceParents.has(item.name) &&
+            !implicitApInterface.test(item.name) &&
             !platformVirtualInterfaces.has(item.name)
     );
 }
@@ -548,13 +551,16 @@ export function normalizeReportedNetwork(
         (candidate) => candidate.name === network.device && candidate.bridge
     );
     const bridge = network.bridge || Boolean(reportedBridge);
+    const ports = bridge
+        ? network.bridgePorts.length > 0
+            ? network.bridgePorts
+            : (reportedBridge?.bridgePorts ?? [])
+        : [];
     return {
         bridge,
-        bridgePorts: bridge
-            ? network.bridgePorts.length > 0
-                ? network.bridgePorts
-                : (reportedBridge?.bridgePorts ?? [])
-            : [],
+        bridgePorts: ports.some((port) => implicitApInterface.test(port))
+            ? ports.filter((port) => !implicitApInterface.test(port))
+            : ports,
         device: bridge ? '' : network.device,
     };
 }

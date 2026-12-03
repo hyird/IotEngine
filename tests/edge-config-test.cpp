@@ -71,7 +71,7 @@ void testRevisionSqlGuardsCorruptNodeJson() {
     using namespace service::edge::config::detail;
     constexpr std::string_view node = "019fd9f6-4be5-7272-a194-9e571bce848d";
     const auto queue = test::compileDatabaseStatement([node](auto& database) {
-        return queueSnapshotQuery(database, node);
+        return queueSnapshotQuery(database, node, std::uint64_t{ 12 });
     });
     const auto requeue = test::compileDatabaseStatement([node](auto& database) {
         return requeueDesiredQuery(database, node);
