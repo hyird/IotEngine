@@ -107,12 +107,14 @@ try {
     });
     await db.unsafe(`CREATE FUNCTION reject_sl651_position() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.name = 'position migration test' THEN RAISE EXCEPTION 'position migration injected failure'; END IF;
+  IF NEW.name = 'position migration test' THEN
+    RAISE EXCEPTION 'position migration injected failure' USING ERRCODE = 'ZX003';
+  END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER reject_sl651_position BEFORE UPDATE ON protocol_config
 FOR EACH ROW EXECUTE FUNCTION reject_sl651_position();`);
-    assert.match(await migrate(true, 168, false), /position migration injected failure/);
+    assert.match(await migrate(true, 168, false), /sqlstate=ZX003/);
     let [positionRow] = await db`SELECT config FROM protocol_config WHERE id=${positionId}`;
     assert.deepEqual(positionRow.config, oldPositionConfig, 'failed migration modified the legacy configuration');
     assert.equal((await db`SELECT migration_id FROM sys_schema_migrations WHERE migration_id='0003_sl651_position'`).length, 0);
