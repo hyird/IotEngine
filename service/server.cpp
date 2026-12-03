@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <app.h>
 #include <blocking_pool.h>
 #include <cstdint>
@@ -94,15 +95,14 @@ CommandLineOptions parseCommandLine(int argc, char* argv[]) {
 
 ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
     const auto storagePolicy = service::config::deviceDataStoragePolicy(env);
-    std::vector<ruvia::db_migration> migrations;
-    migrations.reserve(service::config::kSchemaMigrations.size() + 1);
-    migrations.insert(migrations.end(), service::config::kSchemaMigrations.begin(), service::config::kSchemaMigrations.end());
-    migrations.emplace_back(service::config::deviceDataStoragePolicyMigration(storagePolicy));
+    const std::array storageMigrations{ service::config::deviceDataStoragePolicyMigration(storagePolicy) };
     ruvia::db_migrator_options migrationOptions;
     migrationOptions.table_ = "sys_schema_migrations";
-    const auto report = ruvia::db_migrator::run(db, migrations, migrationOptions);
-    std::cout << "database migrations: applied=" << report.applied().size()
-              << ", skipped=" << report.skipped().size() << '\n';
+    // Runtime policy history must not block appending a schema migration.
+    const auto schemaReport = ruvia::db_migrator::run(db, service::config::kSchemaMigrations, migrationOptions);
+    const auto storageReport = ruvia::db_migrator::run(db, storageMigrations, migrationOptions);
+    std::cout << "database migrations: applied=" << schemaReport.applied().size() + storageReport.applied().size()
+              << ", skipped=" << schemaReport.skipped().size() + storageReport.skipped().size() << '\n';
     std::cout << "device_data storage policy: chunk="
               << storagePolicy.chunkIntervalHours << "h, compression="
               << (storagePolicy.compressionEnabled

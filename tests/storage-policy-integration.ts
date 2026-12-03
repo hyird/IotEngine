@@ -72,6 +72,18 @@ try {
     assert.equal(await policyState(), before, 'repeated migration was not skipped');
     console.log('PASS fresh schema and repeated migration');
 
+    // Match an installed database with 0003 and an existing runtime policy.
+    await db.begin(async tx => {
+        await tx`ALTER TABLE edge_node_network DROP COLUMN dhcp_server`;
+        await tx`DELETE FROM sys_schema_migrations WHERE migration_id = '0004_edge_node_network_dhcp_server'`;
+    });
+    await migrate(true, 168);
+    const [dhcpColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'edge_node_network' AND column_name = 'dhcp_server'`;
+    assert.deepEqual(dhcpColumn && [dhcpColumn.data_type, dhcpColumn.is_nullable], ['boolean', 'YES']);
+    assert.equal(await policyState(), before, 'schema upgrade reapplied the installed storage policy');
+    console.log('PASS schema upgrade with installed storage policy');
+
     // Exercise the actual upgrade, including rollback and retry, in this isolated database.
     const positionId = crypto.randomUUID();
     const oldPositionConfig = {
@@ -88,7 +100,11 @@ try {
     await db`INSERT INTO protocol_config (id, protocol, name, config, created_by)
         VALUES (${positionId}, 'SL651', 'position migration test', ${oldPositionConfig}::jsonb,
             '00000000-0000-7000-8000-000000000002')`;
-    await db`DELETE FROM sys_schema_migrations WHERE migration_id='0003_sl651_position'`;
+    await db.begin(async tx => {
+        await tx`ALTER TABLE edge_node_network DROP COLUMN dhcp_server`;
+        await tx`DELETE FROM sys_schema_migrations
+            WHERE migration_id IN ('0003_sl651_position', '0004_edge_node_network_dhcp_server')`;
+    });
     await db.unsafe(`CREATE FUNCTION reject_sl651_position() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.name = 'position migration test' THEN RAISE EXCEPTION 'position migration injected failure'; END IF;
@@ -96,7 +112,7 @@ BEGIN
 END $$;
 CREATE TRIGGER reject_sl651_position BEFORE UPDATE ON protocol_config
 FOR EACH ROW EXECUTE FUNCTION reject_sl651_position();`);
-    await migrate(true, 168, false);
+    assert.match(await migrate(true, 168, false), /position migration injected failure/);
     let [positionRow] = await db`SELECT config FROM protocol_config WHERE id=${positionId}`;
     assert.deepEqual(positionRow.config, oldPositionConfig, 'failed migration modified the legacy configuration');
     assert.equal((await db`SELECT migration_id FROM sys_schema_migrations WHERE migration_id='0003_sl651_position'`).length, 0);
