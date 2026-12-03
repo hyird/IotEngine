@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { networkSchema } from '../web/pages/edge_node/edge_node.schema';
 import {
     normalizeReportedNetwork,
     physicalNetworkInterfaces,
@@ -95,5 +96,60 @@ describe('edge network view', () => {
                 interfaces
             ).bridgePorts
         ).toEqual(['eth0.1', 'eth0.2']);
+    });
+});
+
+describe('edge network configuration', () => {
+    const lan = {
+        operation: 'upsert',
+        name: 'lan',
+        mode: 'static',
+        device: 'eth0.1',
+        ip: '192.168.1.1',
+        prefixLength: 24,
+    };
+    const wan = { operation: 'upsert', name: 'wan', mode: 'dhcp', device: 'eth0.2' };
+    const managedRequest = { interfaces: [], rollbackTimeoutSec: 60 };
+
+    test('supports either managed operation and queues both together without interface edits', () => {
+        for (const change of [
+            { uplinkPreference: '4g_first' },
+            { switchMode: true },
+            { uplinkPreference: 'wired_first', switchMode: true },
+        ]) {
+            const request = { ...managedRequest, ...change };
+            expect(networkSchema.parse(request)).toStrictEqual(request);
+        }
+    });
+
+    test('rejects empty, invalid, and mixed manual and managed requests', () => {
+        for (const request of [
+            managedRequest,
+            { ...managedRequest, interfaces: undefined, switchMode: true },
+            { ...managedRequest, switchMode: false },
+            { ...managedRequest, uplinkPreference: 'automatic' },
+            { ...managedRequest, interfaces: [wan], uplinkPreference: '4g_first' },
+            { ...managedRequest, interfaces: [wan], switchMode: true },
+        ]) {
+            expect(networkSchema.safeParse(request).success).toBe(false);
+        }
+    });
+
+    test('keeps DHCPv4 settings optional and retains explicit on and off values', () => {
+        const guest = { ...lan, name: 'guest', device: 'eth0.3', ip: '192.168.2.1' };
+        const interfaces = [{ ...lan, dhcpServer: true }, { ...wan, dhcpServer: false }, guest];
+        const parsed = networkSchema.parse({ interfaces, rollbackTimeoutSec: 60 });
+        expect(parsed.interfaces).toStrictEqual(interfaces);
+    });
+
+    test('rejects enabling a DHCPv4 server on a DHCP client interface', () => {
+        const result = networkSchema.safeParse({
+            interfaces: [{ ...wan, dhcpServer: true }],
+            rollbackTimeoutSec: 60,
+        });
+        expect(result.success).toBe(false);
+        if (!result.success) {
+            expect(result.error.issues[0]?.path).toEqual(['interfaces', 0, 'dhcpServer']);
+        }
     });
 });

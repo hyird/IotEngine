@@ -99,7 +99,8 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(prefix_length, std::int32_t, ruvia::db_column_options{ .nullable_ = true }),
     RUVIA_DB_COLUMN(gateway, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 15 }),
     RUVIA_DB_COLUMN(bridge_ports, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[]'::jsonb" } }),
-    RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
+    RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
+    RUVIA_DB_COLUMN(dhcp_server, bool, ruvia::db_column_options{ .nullable_ = true })
 );
 
 RUVIA_DB_ENTITY(

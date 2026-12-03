@@ -145,7 +145,8 @@ try {
         ['GET','/v1/edge?page=0',undefined], ['GET','/v1/edge?pageSize=101',undefined],
         ['GET','/v1/edge/invalid',undefined], ['PUT',`/v1/edge/${node}/name`,{name:42}],
         ['PUT',`/v1/edge/groups/${groups[0]}`,{name:`${tag}_a`,sortOrder:-1}],
-        ['POST',`/v1/edge/${node}/network`,{interfaces:[]}], ['GET',`/v1/edge/events?nodeId=${node}&logs=true&limit=49`,undefined],
+        ['POST',`/v1/edge/${node}/network`,{interfaces:[]}], ['POST',`/v1/edge/${node}/network`,{switchMode:true}],
+        ['GET',`/v1/edge/events?nodeId=${node}&logs=true&limit=49`,undefined],
         ['PUT',`/v1/edge/${node}/logs/level`,{level:'trace'}],
         ['PUT',`/v1/edge/${node}/modbus-gateway`,{enabled:true,port:0,interfaceName:'lan'}],
     ] as const) await request(method,path,data,10001);
@@ -251,31 +252,42 @@ try {
     const networks: Map<number, bigint | Buffer>[] = [];
     const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
     const envelope = (tag: number, body: Buffer) => Buffer.concat([field(1, 6), field(2, bytes(crypto.randomUUID())), field(3, bytes(node)), field(4, bytes(platform)), field(5, epoch), field(6, Date.now()), field(8, sequence++), field(tag, body)]);
-    const connect = async (supportsGatewayConfig: boolean) => {
+    const reportNetwork = (dhcpServer?: boolean, managed?: Buffer, serialDebug = false) => {
+        device!.send(envelope(26, Buffer.concat([
+            ...['br-lan', 'eth0', 'eth1'].map(name => field(1, Buffer.concat([field(1, name), field(4, 1)]))),
+            field(5, Buffer.concat([
+                field(1, 'lan'), field(2, 2), field(3, 'br-lan'), field(4, 1), field(5, 1),
+                field(7, '192.168.10.1'), field(8, 24),
+                ...(dhcpServer === undefined ? [] : [field(10, Number(dhcpServer))]),
+            ])),
+            ...(serialDebug ? [field(8, 1)] : []),
+            ...(managed === undefined ? [] : [field(14, managed)]),
+        ])));
+    };
+    const managedReport = (uplink: number, ports: string[], active = false) =>
+        Buffer.concat([field(1, uplink), ...ports.map(port => field(2, port)), field(3, Number(active))]);
+    const sendNetworkResult = (requestId: Buffer) =>
+        device!.send(envelope(61, Buffer.concat([field(1, requestId), field(2, 1)])));
+    const connect = async (networkConfigVersion: number, supportsGatewayConfig: boolean) => {
         device = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
         device.binaryType = 'arraybuffer';
         const {promise, resolve, reject} = Promise.withResolvers<void>();
         const timer = setTimeout(() => reject(Error('Device hello timeout')), 10000);
-        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, 3), field(32, 1), field(42, 1), field(43, 1), ...(supportsGatewayConfig ? [field(44, 1)] : [])])));
+        device!.onopen = () => device!.send(envelope(20, Buffer.concat([field(1, identity), field(2, 'fixture'), field(3, 'event-test'), field(12, 1), field(23, 1), field(24, networkConfigVersion), field(32, 1), field(42, 1), field(43, 1), ...(supportsGatewayConfig ? [field(44, 1)] : [])])));
         device!.onerror = () => reject(Error('Device WebSocket failed'));
         device!.onmessage = event => {
             const message = decode(Buffer.from(event.data as ArrayBuffer));
             assert.deepEqual(message.get(4), bytes(platform), 'Every outbound frame must retain the connected platform identity');
             if (message.has(21)) {
                 epoch = message.get(5) as bigint;
-                if (supportsGatewayConfig) {
-                    device!.send(envelope(26, Buffer.concat([
-                        ...['br-lan', 'eth0'].map(name => field(1, Buffer.concat([field(1, name), field(4, 1)]))),
-                        field(5, Buffer.concat([field(1, 'lan'), field(2, 1), field(3, 'br-lan'), field(4, 1), field(5, 1)])),
-                    ])));
-                }
                 clearTimeout(timer); resolve();
             }
             if (message.has(80)) device!.send(envelope(81, message.get(80) as Buffer));
             if (message.has(60)) {
                 const request = decode(message.get(60) as Buffer);
                 networks.push(request);
-                device!.send(envelope(61, Buffer.concat([field(1, request.get(1) as Buffer), field(2, 1)])));
+                // Managed requests below are completed explicitly, including after reconnect.
+                if (request.has(2)) sendNetworkResult(request.get(1) as Buffer);
             }
             if (message.has(68)) {
                 captures++;
@@ -334,9 +346,46 @@ try {
         };
         await promise;
     };
-    await connect(false);
+    const waitForSessionRelease = async () => {
+        await until(async () => !await redis.send('GET', [`iot:edge:session:${node}`]), 'Device session not removed');
+        epoch = 0n; sequence = 1n;
+    };
+    const disconnect = async () => {
+        const closed = Promise.withResolvers<void>();
+        device!.onclose = () => closed.resolve();
+        device!.close();
+        await closed.promise;
+        await waitForSessionRelease();
+    };
+    const detailPath = `/v1/edge/${node}`;
+    const networkPath = `${detailPath}/network`;
+    const lanNetwork = (detail: { networks: { name: string; dhcpServer?: boolean }[] }) =>
+        detail.networks.find(network => network.name === 'lan');
+    const dhcpClient = { operation: 'upsert', name: 'lan', mode: 'dhcp', device: 'eth1' };
+    const staticLan = { ...dhcpClient, mode: 'static', ip: '192.168.10.1', prefixLength: 24 };
+    const queueNetwork = async (config: object, code = 0) => {
+        await request('POST', networkPath, { interfaces: [config], rollbackTimeoutSec: 45 }, code);
+    };
+    await connect(3, false);
+    reportNetwork();
     await until(async () => Boolean(await redis.send('GET', [`iot:edge:session:${node}`])), 'Device session not registered');
     await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'networkConfigVersion'='3' AND capability->>'modbusGatewayConfig'='false'`).length > 0, 'Legacy Hello capabilities not projected');
+    await request('POST', networkPath, {interfaces: [], uplinkPreference: 'wired_first'}, 17004);
+    await until(async () => Boolean(lanNetwork(await request('GET', detailPath))), 'Legacy network report not projected');
+    assert.equal(Object.hasOwn(lanNetwork(await request('GET', detailPath))!, 'dhcpServer'), false);
+    for (const dhcpServer of [true, false]) {
+        await queueNetwork({ ...staticLan, dhcpServer }, 17004);
+    }
+    await queueNetwork(dhcpClient);
+    await until(async () => networks.length === 1, 'Legacy network command not sent to connected device');
+    assert.equal(networks[0].get(3), 45n);
+    assert.equal(networks[0].has(4), false);
+    assert.equal(networks[0].has(5), false);
+    const networkInterface = decode(networks[0].get(2) as Buffer);
+    assert.equal((networkInterface.get(10) as Buffer).toString(), 'lan');
+    assert.equal((networkInterface.get(11) as Buffer).toString(), 'eth1');
+    assert.equal(networkInterface.has(13), false, 'v3 network requests must omit the DHCP server field');
+    assert.equal((await db`SELECT created_by FROM edge_task WHERE node_id=${node} AND task_type='network'`)[0].created_by, admin);
     assert.equal((await request('GET', `/v1/edge/${node}`)).sortOrder, persistedCardRank, 'Hello must not reset the saved card order');
     const gatewayPath = `/v1/edge/${node}/modbus-gateway`;
     assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, false);
@@ -345,15 +394,45 @@ try {
     await request('PUT', gatewayPath, {enabled:true,port:502,interfaceName:'lan',unitId:17}, 17004);
     assert.equal(gatewayRequests.length, oldRequestCount, 'legacy firmware must not receive new configuration writes');
     assert.equal((await request('GET', gatewayPath+'/points')).total, 9, 'legacy mapping reads remain available');
-    const closed = Promise.withResolvers<void>();
-    device!.onclose = () => closed.resolve();
-    device!.close();
-    await closed.promise;
-    await until(async () => !await redis.send('GET', [`iot:edge:session:${node}`]), 'Legacy session not removed');
-    epoch = 0n; sequence = 1n;
-    await connect(true);
-    await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node} AND capability->>'modbusGatewayConfig'='true'`).length > 0, 'Config Hello capability not projected');
-    await until(async () => (await db`SELECT 1 FROM edge_node_network WHERE node_id=${node} AND name='lan'`).length > 0, 'Logical interface report not projected');
+    await disconnect();
+    await connect(4, true);
+    reportNetwork(true);
+    await until(async () => lanNetwork(await request('GET', detailPath))?.dhcpServer === true, 'Reported DHCP server enable not exposed');
+    await request('POST', networkPath, {interfaces: [], switchMode: true}, 17004);
+    const dhcpEvents = await subscribe(`/v1/edge/events?nodeId=${node}`, 'detail');
+    assert.equal(lanNetwork((await dhcpEvents.next()).data)?.dhcpServer, true);
+    reportNetwork(false);
+    for (;;) {
+        if (lanNetwork((await dhcpEvents.next()).data)?.dhcpServer === false) break;
+    }
+    assert.equal(lanNetwork(await request('GET', detailPath))?.dhcpServer, false);
+    await dhcpEvents.close();
+    reportNetwork();
+    await until(async () => {
+        const lan = lanNetwork(await request('GET', detailPath));
+        return lan !== undefined && !Object.hasOwn(lan, 'dhcpServer');
+    }, 'An omitted v4 DHCP server report must clear the previous reported value');
+
+    for (const dhcpServer of [null, 'false']) {
+        await queueNetwork({ ...staticLan, dhcpServer }, 10001);
+    }
+    await queueNetwork({ ...dhcpClient, dhcpServer: true }, 17003);
+    await queueNetwork({ ...staticLan, ip: '192.168.10.0', dhcpServer: true }, 17003);
+    await queueNetwork({ operation: 'delete', name: 'lan', dhcpServer: false }, 17003);
+    for (const [config, expected] of [
+        [{ ...staticLan, dhcpServer: true }, 1n],
+        [{ ...dhcpClient, dhcpServer: false }, 0n],
+        [staticLan, undefined],
+    ] as const) {
+        const index = networks.length;
+        await queueNetwork(config);
+        await until(async () => networks.length > index, 'v4 network command not sent to connected device');
+        assert.equal(decode(networks[index].get(2) as Buffer).get(13), expected);
+        assert.equal(networks[index].has(4), false);
+        assert.equal(networks[index].has(5), false);
+    }
+    assert.equal((await db`SELECT count(*)::int AS count FROM edge_task WHERE node_id=${node} AND task_type='network'`)[0].count, 4, 'Rejected requests must not create tasks');
+    assert.deepEqual((await db`SELECT DISTINCT request FROM edge_task WHERE node_id=${node} AND task_type='network'`).map(row => row.request), [{interfaceCount: 1}]);
     assert.equal((await request('GET', `/v1/edge/${node}`)).sortOrder, persistedCardRank, 'reconnect and interface reports must retain the saved card order');
     assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, true);
     await request('GET', gatewayPath, undefined, 17020);
@@ -422,14 +501,6 @@ try {
     assert.deepEqual(await request('PUT', gatewayPath, disabled), disabled);
     assert.equal(gatewayChanges, 4);
     console.log('PASS Modbus gateway HTTP/WS logical interfaces, Unit ID validation/default/wire reply, legacy capability reads, permissions and node rejection');
-    await db`INSERT INTO edge_node_interface(node_id,name) VALUES(${node},'eth1')`;
-    await request('POST', `/v1/edge/${node}/network`, { interfaces: [{ operation: 'upsert', name: 'lan', mode: 'dhcp', device: 'eth1' }], rollbackTimeoutSec: 45 });
-    await until(async () => networks.length > 0, 'Network command not sent to connected device');
-    assert.equal(networks[0].get(3), 45n);
-    const networkInterface = decode(networks[0].get(2) as Buffer);
-    assert.equal((networkInterface.get(10) as Buffer).toString(), 'lan');
-    assert.equal((networkInterface.get(11) as Buffer).toString(), 'eth1');
-    assert.equal((await db`SELECT created_by FROM edge_task WHERE node_id=${node} AND task_type='network'`)[0].created_by, admin);
     await request('PUT', `/v1/edge/${node}/enrollment`, { status: 'approved', name: `${tag}_approved` });
     assert.equal((await db`SELECT approved_by FROM edge_node WHERE id=${node}`)[0].approved_by, admin);
     assert.equal(await redis.send('GET', [`iot:edge:auth:${identity}`]), `${node}|approved`);
@@ -462,6 +533,128 @@ try {
         assert.equal(response.status, 200, path);
     }
     console.log('PASS ordinary Edge HTTP snapshots available');
+
+    await disconnect();
+    await connect(5, true);
+    const getManaged = async () => (await request('GET', detailPath)).capability.managedNetwork;
+    await until(async () => (await request('GET', detailPath)).capability.networkConfigVersion === 5, 'v5 Hello not projected');
+    const managedBody = {interfaces: [], rollbackTimeoutSec: 45, uplinkPreference: 'wired_first', switchMode: true};
+    const priorityOnly = {interfaces: [], uplinkPreference: 'wired_first'};
+    const switchOnly = {interfaces: [], switchMode: true};
+    await request('POST', networkPath, managedBody, 17004);
+    const ports = ['eth0', 'eth1'];
+    const previousManaged = {uplinkPreference: '4g_first', switchPorts: ports, switchModeActive: false};
+    reportNetwork(true, managedReport(1, ports));
+    await until(async () => (await getManaged())?.uplinkPreference === '4g_first', 'v5 managed capability not projected');
+    const managedEvents = await subscribe(`/v1/edge/events?nodeId=${node}`, 'detail');
+    assert.deepEqual((await managedEvents.next()).data.capability.managedNetwork, previousManaged);
+    await request('POST', networkPath, managedBody, 11004, '', 401);
+    await request('POST', networkPath, managedBody, 11007, user, 403);
+    for (const value of [false, null, 'true']) {
+        await request('POST', networkPath, {...priorityOnly, switchMode: value}, 10001);
+    }
+    for (const value of ['automatic', '', null, 2]) {
+        await request('POST', networkPath, {interfaces: [], uplinkPreference: value}, 10001);
+    }
+    await request('POST', networkPath, {interfaces: []}, 10001);
+    await request('POST', networkPath, {...switchOnly, interfaces: [dhcpClient]}, 17003);
+    await request('POST', networkPath, {...priorityOnly, interfaces: [dhcpClient]}, 17003);
+    assert.equal((await db`SELECT count(*)::int AS count FROM edge_task WHERE node_id=${node} AND task_type='network'`)[0].count, 4);
+
+    const submitManaged = async (body: object) => {
+        const index = networks.length;
+        await request('POST', networkPath, body);
+        await until(async () => networks.length > index, 'v5 managed request did not reach the device');
+        const sent = networks[index];
+        assert.equal(sent.has(2), false);
+        return sent;
+    };
+    const networkTask = async (requestId: Buffer) => {
+        const taskId = requestId.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+        return (await db`SELECT status, created_by, completed_at, request FROM edge_task WHERE id=${taskId}`)[0];
+    };
+    const networkRequest = await submitManaged(managedBody);
+    assert.equal(networkRequest.get(3), 45n);
+    assert.equal(networkRequest.get(4), 2n);
+    assert.equal(networkRequest.get(5), 1n);
+    const requestId = networkRequest.get(1) as Buffer;
+    const queued = await networkTask(requestId);
+    assert.equal(queued.created_by, admin);
+    assert.deepEqual(queued.request, {interfaceCount: 0, uplinkPreference: 'wired_first', switchMode: true});
+    assert.equal(queued.completed_at, null, 'queue acknowledgement must not finish the task');
+    assert.deepEqual(await getManaged(), previousManaged, 'queue acknowledgement must not update reported state');
+
+    await disconnect();
+    await connect(5, true);
+    sendNetworkResult(requestId);
+    await until(async () => (await networkTask(requestId)).status === 'succeeded', 'Reconnected device did not complete the network task');
+    assert.deepEqual(await getManaged(), previousManaged, 'Device must send a capability report to change reported state');
+    const appliedManaged = {uplinkPreference: 'wired_first', switchPorts: ports, switchModeActive: true};
+    reportNetwork(false, managedReport(2, ports, true));
+    for (;;) {
+        const detail = (await managedEvents.next()).data;
+        if (!detail.capability.managedNetwork?.switchModeActive) continue;
+        assert.deepEqual(detail.capability.managedNetwork, appliedManaged);
+        assert.equal(lanNetwork(detail)?.dhcpServer, false);
+        break;
+    }
+    assert.deepEqual(await getManaged(), appliedManaged);
+
+    reportNetwork(false, managedReport(0, ports));
+    await until(async () => {
+        const value = await getManaged();
+        return value?.switchModeActive === false && value.uplinkPreference === undefined;
+    }, 'Unspecified uplink must clear advertised preference');
+    await request('POST', networkPath, priorityOnly, 17004);
+    const switchRequest = await submitManaged(switchOnly);
+    assert.equal(switchRequest.has(4), false);
+    assert.equal(switchRequest.get(5), 1n);
+    const switchId = switchRequest.get(1) as Buffer;
+    assert.deepEqual((await networkTask(switchId)).request, {interfaceCount: 0, switchMode: true});
+    sendNetworkResult(switchId);
+    await until(async () => (await networkTask(switchId)).status === 'succeeded', 'Switch-only task did not complete');
+
+    reportNetwork(false, managedReport(2, []));
+    await until(async () => (await getManaged())?.switchPorts.length === 0, 'Empty port list must remove switch eligibility');
+    await request('POST', networkPath, switchOnly, 17004);
+    const priorityRequest = await submitManaged({interfaces: [], uplinkPreference: '4g_first'});
+    assert.equal(priorityRequest.get(4), 1n);
+    assert.equal(priorityRequest.has(5), false);
+    const priorityId = priorityRequest.get(1) as Buffer;
+    assert.deepEqual((await networkTask(priorityId)).request, {interfaceCount: 0, uplinkPreference: '4g_first'});
+    sendNetworkResult(priorityId);
+    await until(async () => (await networkTask(priorityId)).status === 'succeeded', 'Priority-only task did not complete');
+    for (const [kind, invalid] of [
+        ['unknown preference', managedReport(8, ports)],
+        ['empty port', managedReport(1, ['', 'eth1'])],
+        ['duplicate port', managedReport(1, ['eth0', 'eth0'])],
+        ['invalid port', managedReport(1, ['eth0/1'])],
+        ['omission', undefined],
+    ] as const) {
+        reportNetwork(false, managedReport(1, ports));
+        await until(async () => (await getManaged())?.switchPorts.length === ports.length, 'Valid managed support did not replace previous report');
+        reportNetwork(false, invalid);
+        await until(async () => await getManaged() === undefined, `Managed support must be cleared after ${kind}`);
+        await request('POST', networkPath, managedBody, 17004);
+    }
+    reportNetwork(false, managedReport(1, ports));
+    await until(async () => (await getManaged())?.uplinkPreference === '4g_first', 'Valid report not projected before the bounds checks');
+    for (const [kind, oversized] of [
+        ['too many ports', managedReport(1, Array.from({length: 9}, (_, i) => `eth${i}`))],
+        ['overlong port', managedReport(1, ['a'.repeat(33)])],
+    ] as const) {
+        let closeCode: number | undefined;
+        device!.onclose = event => { closeCode = event.code; };
+        reportNetwork(false, oversized);
+        await until(async () => closeCode !== undefined, `Gateway must reject ${kind} before projection`);
+        assert.equal(closeCode, 1002);
+        await waitForSessionRelease();
+        assert.deepEqual(await getManaged(), previousManaged, 'Rejected frames must not replace the last valid snapshot');
+        await connect(5, true);
+    }
+    await managedEvents.close();
+    console.log('PASS Edge v5 network authorization, wire fields, device reconfirmation, HTTP and SSE capability replacement');
+
     const restricted = await openSnapshotSubscription('/v1/edge/events',token(user)); streams.push(restricted);
     assert.equal((await restricted.next()).event,'nodes');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
@@ -469,6 +662,19 @@ try {
     assert.equal(revoked.event,'nodes'); assert.equal(JSON.parse(revoked.data).code,11007);
     await restricted.close();
     console.log('PASS established SSE loses access immediately after permission revocation');
+    reportNetwork(true, managedReport(1, ports));
+    await until(async () => lanNetwork(await request('GET', detailPath))?.dhcpServer === true && (await getManaged())?.switchPorts.length === ports.length, 'Network state not projected before downgrade');
+    await disconnect();
+    await connect(3, false);
+    await until(async () => (await request('GET', detailPath)).capability.networkConfigVersion === 3, 'Downgraded capability not projected');
+    assert.equal(Object.hasOwn(lanNetwork(await request('GET', detailPath))!, 'dhcpServer'), false, 'A v3 device must not expose stale DHCP server state');
+    assert.equal(await getManaged(), undefined, 'A downgraded device must not expose stale managed capability');
+    assert.equal((await db`SELECT capability ? 'managedNetwork' AS managed FROM edge_node WHERE id=${node}`)[0].managed, false);
+    reportNetwork(true, managedReport(1, ports), true);
+    await until(async () => (await request('GET', detailPath)).capability.serialDebug === true, 'Older device report not processed');
+    assert.equal(await getManaged(), undefined, 'A legacy Hello cannot negotiate a managed report');
+    assert.equal((await db`SELECT capability ? 'managedNetwork' AS managed FROM edge_node WHERE id=${node}`)[0].managed, false);
+    console.log('PASS Edge DHCP server version gating, optional request wire values, HTTP and SSE report projection');
 } finally {
     device?.close(); for(const stream of streams) await stream.close();
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;

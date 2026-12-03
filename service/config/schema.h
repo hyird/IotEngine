@@ -2380,6 +2380,12 @@ END;
 $sl651_position$;
 )sql"),
     }),
+    ruvia::db_migration({
+        .id_ = "0004_edge_node_network_dhcp_server",
+        .sql_ = std::string(R"sql(ALTER TABLE public.edge_node_network
+    ADD COLUMN dhcp_server boolean;
+)sql"),
+    }),
 };
 // clang-format on
 

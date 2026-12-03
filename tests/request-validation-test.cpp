@@ -129,7 +129,7 @@ int main() {
         expect(app, ruvia::test_request::post("/validation/debug").body(R"({"enabled":false})", "text/plain"), 415);
         expect(app, ruvia::test_request::post("/validation/debug").body(R"({"enabled":false})", "Application/JSON; charset=utf-8"), 200);
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[{"operation":"upsert","name":"lan"}]})"), 200);
-        expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[]})"), 400);
+        expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[],"uplinkPreference":"wired_first","switchMode":true})"), 200);
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[{"operation":"upsert","name":"bad-name"}]})"), 400, "interfaces[0].name");
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[{"operation":"upsert","name":"lan","prefixLength":31}]})"), 400, "interfaces[0].prefixLength");
         expect(app, ruvia::test_request::post("/validation/network").json(R"({"interfaces":[null]})"), 400);

@@ -1409,6 +1409,16 @@ inline EventPublication eventPublication(const RedisChannelScope& scope, std::st
 
 } // namespace service::message::access::stream
 
+namespace service::message::edge::managed_network {
+
+inline constexpr std::int64_t kConfigVersion = 5;
+inline constexpr std::string_view k4gFirst = "4g_first";
+inline constexpr std::string_view kWiredFirst = "wired_first";
+
+RUVIA_MODEL(Capability, RUVIA_OPTIONAL_FIELD(uplinkPreference, ruvia::string), RUVIA_REQUIRED_FIELD(switchPorts, ruvia::array<ruvia::string>), RUVIA_REQUIRED_FIELD(switchModeActive, bool));
+
+} // namespace service::message::edge::managed_network
+
 namespace service::message::edge::projector_stream {
 
 inline constexpr std::string_view kIngressKind{ "ingress" };

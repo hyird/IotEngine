@@ -992,7 +992,11 @@ class ProjectionService final {
                 text("vpn"), ruvia::db_expr::coalesce({ existingCapability.json_get("vpn"), Node::column<"capability">().excluded().json_get("vpn") })
             })
         );
-        const auto capabilityUpdate = ruvia::db_expr::binary(existingCapability, ruvia::db_binary_operator::json_concat, reportedCapabilities);
+        const auto currentCapabilities =
+            hello.supports_network_config() && hello.network_config_version() >= service::message::edge::managed_network::kConfigVersion
+            ? existingCapability
+            : ruvia::db_expr::binary(existingCapability, ruvia::db_binary_operator::subtract, text("managedNetwork"));
+        const auto capabilityUpdate = ruvia::db_expr::binary(currentCapabilities, ruvia::db_binary_operator::json_concat, reportedCapabilities);
         const auto statusWithLog = ruvia::db_expr::call(
             "jsonb_set",
             { existingStatus, config::detail::jsonPath("{log}"), ruvia::db_expr::coalesce({ existingStatus.json_get("log"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }), boolean(true) }
@@ -1346,6 +1350,40 @@ class ProjectionService final {
         }
     }
 
+    static std::optional<service::message::edge::managed_network::Capability> managedNetwork(const pb::ManagedNetworkCapability& report) {
+        service::message::edge::managed_network::Capability capability;
+        switch (report.uplink_preference()) {
+            case pb::NETWORK_UPLINK_4G_FIRST:
+                capability.set<"uplinkPreference">(service::message::edge::managed_network::k4gFirst);
+                break;
+            case pb::NETWORK_UPLINK_WIRED_FIRST:
+                capability.set<"uplinkPreference">(service::message::edge::managed_network::kWiredFirst);
+                break;
+            case pb::NETWORK_UPLINK_UNSPECIFIED:
+                break;
+            default:
+                return std::nullopt;
+        }
+        if (report.switch_ports_size() > 8) {
+            return std::nullopt;
+        }
+        ruvia::array<ruvia::string> ports;
+        std::array<std::string_view, 8> seen;
+        std::size_t count = 0;
+        for (const auto& port : report.switch_ports()) {
+            if (port.empty() || port.size() > 32 || !std::all_of(port.begin(), port.end(), [](char value) {
+                return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                    (value >= '0' && value <= '9') || value == '_' || value == '-' || value == '.' || value == ':';
+            }) || std::find(seen.begin(), seen.begin() + count, port) != seen.begin() + count) {
+                return std::nullopt;
+            }
+            seen[count++] = port;
+            ports.emplace_back(port);
+        }
+        capability.set<"switchPorts">(std::move(ports)).set<"switchModeActive">(report.switch_mode_active());
+        return capability;
+    }
+
     static ruvia::task<void> saveCapabilities(
         ruvia::web_worker_context& context,
         std::size_t workerIndex,
@@ -1389,7 +1427,7 @@ class ProjectionService final {
             const auto ports = jsonArray(item.bridge_ports());
             const auto mode = addressMode(item.mode());
             ruvia::db_query insert;
-            const std::array<std::string_view, 10> insertColumns{ Network::column<"node_id">().name(), Network::column<"name">().name(), Network::column<"address_mode">().name(), Network::column<"device">().name(), Network::column<"is_up">().name(), Network::column<"is_bridge">().name(), Network::column<"ipv4">().name(), Network::column<"prefix_length">().name(), Network::column<"gateway">().name(), Network::column<"bridge_ports">().name() };
+            const std::array<std::string_view, 11> insertColumns{ Network::column<"node_id">().name(), Network::column<"name">().name(), Network::column<"address_mode">().name(), Network::column<"device">().name(), Network::column<"is_up">().name(), Network::column<"is_bridge">().name(), Network::column<"ipv4">().name(), Network::column<"prefix_length">().name(), Network::column<"gateway">().name(), Network::column<"bridge_ports">().name(), Network::column<"dhcp_server">().name() };
             auto insertBuilder = context.db().template repository<Network>().insert_builder();
             ruvia::db_values_builder insertValues(insertColumns);
             insertValues.row({
@@ -1403,6 +1441,7 @@ class ProjectionService final {
                 ruvia::db_expr::value(item.prefix_length()),
                 ruvia::db_expr::null_if(ruvia::db_expr::value(std::string_view(item.gateway())), ruvia::db_expr::value(std::string_view{})),
                 (ruvia::db_expr::value(std::string_view(ports))).cast(ruvia::db_data_type::jsonb),
+                (item.has_dhcp_server() ? ruvia::db_expr::value(item.dhcp_server()) : ruvia::db_expr::null()).cast(ruvia::db_data_type::boolean),
             });
             insertBuilder.insert_from(insertColumns, insertValues.query());
             (void)co_await insertBuilder.execute();
@@ -1492,8 +1531,26 @@ class ProjectionService final {
                 text("publicKey"), text(vpnPublicKey)
             }));
         }
+        // The report replaces this section in full. Missing or invalid data no longer authorizes network presets.
+        const auto withoutManagedNetwork = ruvia::db_expr::binary(capabilityColumn, ruvia::db_binary_operator::subtract, text("managedNetwork"));
+        auto updatedCapability = withoutManagedNetwork;
+        if (const auto reported = report.has_managed_network() ? managedNetwork(report.managed_network()) : std::nullopt) {
+            using Type = ruvia::db_data_type;
+            const auto version = capabilityColumn.json_get("networkConfigVersion");
+            const auto minimum = ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(service::message::edge::managed_network::kConfigVersion).cast(Type::big_int) });
+            const auto negotiatedManagedNetwork = (capabilityColumn.json_get_text("networkConfig") == "true") &&
+                (ruvia::db_expr::call("jsonb_typeof", { version }) == "number") && (version >= minimum);
+            const auto managed = ruvia::db_expr::call("jsonb_build_object", {
+                text("managedNetwork"),
+                ruvia::db_expr::value(ruvia::to_json(*reported)).cast(Type::jsonb),
+            });
+            updatedCapability = ruvia::db_expr::case_when(
+                { { negotiatedManagedNetwork, withoutManagedNetwork.json_concat(managed) } },
+                withoutManagedNetwork
+            );
+        }
         auto capabilityBuilder = context.db().template repository<persistence::EdgeNodeEntity>().update_builder();
-        capabilityBuilder.set({ persistence::EdgeNodeEntity::column<"capability">().name(), ruvia::db_expr::binary(capabilityColumn, ruvia::db_binary_operator::json_concat, ruvia::db_expr::call("jsonb_build_object", capabilityFields)) })
+        capabilityBuilder.set({ persistence::EdgeNodeEntity::column<"capability">().name(), updatedCapability.json_concat(ruvia::db_expr::call("jsonb_build_object", capabilityFields)) })
             .set({ persistence::EdgeNodeEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") })
             .where((persistence::EdgeNodeEntity::column<"id">() == nodeId));
         (void)co_await capabilityBuilder.execute();

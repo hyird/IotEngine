@@ -86,6 +86,7 @@ export namespace Edge {
         ipv4: string;
         prefixLength: number;
         gateway: string;
+        dhcpServer?: boolean;
     }
     export interface SerialPort {
         path: string;
@@ -139,6 +140,12 @@ export namespace Edge {
         outbox: OutboxStatus;
         log: LogStatus;
     }
+    export type NetworkUplinkPreference = '4g_first' | 'wired_first';
+    export interface ManagedNetworkCapability {
+        uplinkPreference?: NetworkUplinkPreference;
+        switchPorts: string[];
+        switchModeActive: boolean;
+    }
     export interface Capability {
         protocols?: string[];
         nodeIoControl?: boolean;
@@ -155,6 +162,7 @@ export namespace Edge {
         networkConfig: boolean;
         modbusGatewayConfig?: boolean;
         networkConfigVersion: number;
+        managedNetwork?: ManagedNetworkCapability;
         firmwareUpdate: boolean;
         deviceConfig: boolean;
         modemControl: boolean;
@@ -310,10 +318,13 @@ export namespace Edge {
         ip?: string;
         prefixLength?: number;
         gateway?: string;
+        dhcpServer?: boolean;
     }
     export interface NetworkDto {
         interfaces: NetworkConfig[];
         rollbackTimeoutSec: number;
+        uplinkPreference?: NetworkUplinkPreference;
+        switchMode?: true;
     }
     export interface NameDto {
         name: string;

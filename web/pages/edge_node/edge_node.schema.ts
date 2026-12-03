@@ -109,6 +109,7 @@ export const networkInterfaceSchema = z
         ip: z.union([z.literal(''), ipv4TextSchema]).optional(),
         prefixLength: z.number().int().min(0).max(30).optional(),
         gateway: z.union([z.literal(''), ipv4TextSchema]).optional(),
+        dhcpServer: z.boolean().optional(),
     })
     .superRefine((value, context) => {
         if (value.previousName) {
@@ -121,6 +122,13 @@ export const networkInterfaceSchema = z
             }
         }
         if (value.operation === 'delete') return;
+        if (value.dhcpServer === true && value.mode !== 'static') {
+            context.addIssue({
+                code: 'custom',
+                path: ['dhcpServer'],
+                message: '仅静态 IPv4 接口可开启 DHCPv4 服务器',
+            });
+        }
         if (!value.mode) {
             context.addIssue({
                 code: 'custom',
@@ -204,10 +212,26 @@ export const networkInterfaceSchema = z
     });
 export const networkSchema = z
     .object({
-        interfaces: z.array(networkInterfaceSchema).min(1).max(8),
+        interfaces: z.array(networkInterfaceSchema).max(8),
         rollbackTimeoutSec: z.number().int().min(30).max(300),
+        uplinkPreference: z.enum(['4g_first', 'wired_first']).optional(),
+        switchMode: z.literal(true).optional(),
     })
     .superRefine((value, context) => {
+        if (!value.interfaces.length && !value.uplinkPreference && !value.switchMode) {
+            context.addIssue({
+                code: 'custom',
+                path: ['interfaces'],
+                message: '请至少修改一项网络配置',
+            });
+        }
+        if ((value.uplinkPreference || value.switchMode) && value.interfaces.length) {
+            context.addIssue({
+                code: 'custom',
+                path: ['interfaces'],
+                message: '上行优先级和交换机模式预设不能与手动接口修改同时下发',
+            });
+        }
         const names = new Set<string>();
         const previousNames = new Set<string>();
         const devices = new Set<string>();

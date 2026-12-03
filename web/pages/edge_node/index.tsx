@@ -108,6 +108,7 @@ import {
     windowsClientDownloadUrl,
 } from './edge_node.service';
 import type { Edge, EdgeVpn } from './edge_node.types';
+import { ManagedNetworkControls, SwitchModePreview } from './managed_network_controls';
 import '@xterm/xterm/css/xterm.css';
 import type { CSSProperties, ReactNode } from 'react';
 import { useRef } from 'react';
@@ -455,6 +456,13 @@ type NetworkDraftItem = Edge.NetworkConfig & {
     dirty: boolean;
     up?: boolean;
 };
+const DHCP_SERVER_LABEL = 'DHCPv4 服务器';
+const dhcpServerColumn = {
+    title: DHCP_SERVER_LABEL,
+    dataIndex: 'dhcpServer',
+    render: (value: boolean | undefined) =>
+        value === undefined ? '未上报' : value ? '已开启' : '已关闭',
+};
 const EDGE_CARD_GRID_CLASS =
     'grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
 const EDGE_DETAIL_DRAWER_Z_INDEX = 1000;
@@ -518,6 +526,7 @@ function networkDraftFromReported(
         ip: item.mode === 'static' ? item.ipv4 : '',
         prefixLength: item.mode === 'static' ? item.prefixLength : 0,
         gateway: item.mode === 'static' ? item.gateway : '',
+        dhcpServer: item.dhcpServer,
         original: true,
         dirty: false,
         up: item.up,
@@ -1577,6 +1586,9 @@ export function EdgeNodePage() {
     const [networkNode, setNetworkNode] = useState<Edge.Node>();
     const [networkManagerOpen, setNetworkManagerOpen] = useState(false);
     const [networkDraft, setNetworkDraft] = useState<NetworkDraftItem[]>([]);
+    const [networkUplinkPreference, setNetworkUplinkPreference] =
+        useState<Edge.NetworkUplinkPreference>();
+    const [networkSwitchMode, setNetworkSwitchMode] = useState(false);
     const [networkRollbackTimeoutSec, setNetworkRollbackTimeoutSec] = useState(60);
     const [editingNetwork, setEditingNetwork] = useState<NetworkDraftItem>();
     const [firmwareNode, setFirmwareNode] = useState<Edge.Node>();
@@ -1605,6 +1617,21 @@ export function EdgeNodePage() {
     const networkMode = Form.useWatch('mode', networkForm);
     const networkBridge = Form.useWatch('bridge', networkForm);
     const firmwareFile = Form.useWatch('file', firmwareForm);
+    const supportsDhcpServer = (networkNode?.capability.networkConfigVersion ?? 0) >= 4;
+    const managedNetwork =
+        (networkNode?.capability.networkConfigVersion ?? 0) >= 5
+            ? networkNode?.capability.managedNetwork
+            : undefined;
+    const reportedUplinkPreference = managedNetwork?.uplinkPreference;
+    const pendingUplinkPreference =
+        reportedUplinkPreference && networkUplinkPreference !== reportedUplinkPreference
+            ? networkUplinkPreference
+            : undefined;
+    const switchPorts = managedNetwork?.switchPorts;
+    const pendingSwitchMode = networkSwitchMode && Boolean(switchPorts?.length);
+    const hasManualNetworkChanges = networkDraft.some((item) => item.dirty);
+    const hasManagedNetworkChanges = Boolean(pendingUplinkPreference) || pendingSwitchMode;
+    const hasNetworkChanges = hasManualNetworkChanges || hasManagedNetworkChanges;
     const { message, modal } = App.useApp();
     const eventScope: Edge.EventScope = {
         dtu: Boolean(selectedId && detailTab === 'dtu'),
@@ -1795,6 +1822,8 @@ export function EdgeNodePage() {
                 networkDraftFromReported(item, current.interfaces ?? [])
             )
         );
+        setNetworkUplinkPreference(undefined);
+        setNetworkSwitchMode(false);
         setNetworkRollbackTimeoutSec(60);
         setEditingNetwork(undefined);
         setNetworkOpen(false);
@@ -1813,6 +1842,7 @@ export function EdgeNodePage() {
         const firstDevice = physicalNetworkInterfaces(interfaces).find(
             (iface) => !occupiedDevices.has(iface.name)
         )?.name;
+        networkForm.resetFields();
         networkForm.setFieldsValue(
             item
                 ? {
@@ -1825,6 +1855,7 @@ export function EdgeNodePage() {
                       ip: item.ip,
                       prefixLength: item.prefixLength,
                       gateway: item.gateway,
+                      dhcpServer: item.dhcpServer,
                   }
                 : {
                       operation: 'upsert',
@@ -1843,44 +1874,85 @@ export function EdgeNodePage() {
     };
     const submitNetworkDraft = () => {
         if (!networkNode) return;
-        const activeNames = new Set<string>();
-        const activeDevices = new Set<string>();
-        const pendingDeleteNames = new Set<string>(
-            networkDraft
-                .filter((item) => item.operation === 'delete')
-                .map((item) => item.sourceName ?? item.name)
-        );
-        for (const item of networkDraft) {
-            if (item.operation !== 'upsert') continue;
-            if (activeNames.has(item.name) || pendingDeleteNames.has(item.name)) {
-                void message.error(`逻辑接口名称「${item.name}」与现有或待删除接口冲突`);
-                return;
-            }
-            activeNames.add(item.name);
-            const ports = item.bridge ? (item.bridgePorts ?? []) : item.device ? [item.device] : [];
-            for (const port of ports) {
-                if (activeDevices.has(port)) {
-                    void message.error(`物理网卡「${port}」被多个接口重复占用`);
+        if (hasManualNetworkChanges) {
+            const activeNames = new Set<string>();
+            const activeDevices = new Set<string>();
+            const pendingDeleteNames = new Set<string>(
+                networkDraft
+                    .filter((item) => item.operation === 'delete')
+                    .map((item) => item.sourceName ?? item.name)
+            );
+            for (const item of networkDraft) {
+                if (item.operation !== 'upsert') continue;
+                if (activeNames.has(item.name) || pendingDeleteNames.has(item.name)) {
+                    void message.error(`逻辑接口名称「${item.name}」与现有或待删除接口冲突`);
                     return;
                 }
-                activeDevices.add(port);
+                activeNames.add(item.name);
+                const ports = item.bridge
+                    ? (item.bridgePorts ?? [])
+                    : item.device
+                      ? [item.device]
+                      : [];
+                for (const port of ports) {
+                    if (activeDevices.has(port)) {
+                        void message.error(`物理网卡「${port}」被多个接口重复占用`);
+                        return;
+                    }
+                    activeDevices.add(port);
+                }
             }
         }
         const parsed = networkSchema.safeParse({
             interfaces: networkDraft
                 .filter((item) => item.dirty)
-                .map(({ original, dirty, up, sourceName, ...item }): Edge.NetworkConfig => {
+                .map(({ original, dirty, up, sourceName, dhcpServer, ...item }) => {
                     if (item.operation === 'delete') {
                         return { ...item, name: sourceName ?? item.name };
                     }
+                    const dhcpServerChanged =
+                        supportsDhcpServer &&
+                        dhcpServer !== undefined &&
+                        dhcpServer !==
+                            networkNode.networks?.find((network) => network.name === sourceName)
+                                ?.dhcpServer;
+                    const config = dhcpServerChanged ? { ...item, dhcpServer } : item;
                     return sourceName && sourceName !== item.name
-                        ? { ...item, previousName: sourceName }
-                        : item;
+                        ? { ...config, previousName: sourceName }
+                        : config;
                 }),
             rollbackTimeoutSec: networkRollbackTimeoutSec,
+            ...(pendingUplinkPreference ? { uplinkPreference: pendingUplinkPreference } : {}),
+            ...(pendingSwitchMode ? { switchMode: true } : {}),
         });
         if (!parsed.success) {
             void message.error(parsed.error.issues[0]?.message ?? '网络配置校验失败');
+            return;
+        }
+        if (parsed.data.switchMode && switchPorts?.length) {
+            modal.confirm({
+                zIndex: EDGE_ACTION_MODAL_Z_INDEX + 1,
+                title: '确认下发交换机模式预设？',
+                content: (
+                    <>
+                        <SwitchModePreview ports={switchPorts} />
+                        <p>
+                            设备可能暂时失联。若 br-lan 未取得新的 DHCP IPv4
+                            地址，或下发此预设的平台未在 {parsed.data.rollbackTimeoutSec}{' '}
+                            秒内确认，节点会自动还原原配置。
+                        </p>
+                        {parsed.data.uplinkPreference && <p>待修改的上行优先级也将一同下发。</p>}
+                    </>
+                ),
+                okText: '确认下发',
+                cancelText: '返回检查',
+                okButtonProps: { danger: true },
+                focusable: { autoFocusButton: 'cancel' },
+                onOk: () =>
+                    network
+                        .mutateAsync({ id: networkNode.id, data: parsed.data })
+                        .then(() => setNetworkManagerOpen(false)),
+            });
             return;
         }
         network.mutate(
@@ -1951,6 +2023,7 @@ export function EdgeNodePage() {
             title: 'IPv4',
             render: (_, item) => (item.ipv4 ? `${item.ipv4}/${item.prefixLength}` : '-'),
         },
+        ...((detail?.capability.networkConfigVersion ?? 0) >= 4 ? [dhcpServerColumn] : []),
         {
             title: '状态',
             dataIndex: 'up',
@@ -1991,6 +2064,19 @@ export function EdgeNodePage() {
             render: (_, item) =>
                 item.operation !== 'delete' && item.ip ? `${item.ip}/${item.prefixLength}` : '-',
         },
+        ...(supportsDhcpServer
+            ? [
+                  {
+                      ...dhcpServerColumn,
+                      render: (value: boolean | undefined, item: NetworkDraftItem) =>
+                          item.operation === 'delete'
+                              ? '-'
+                              : !item.original && value === undefined
+                                ? '未设置'
+                                : dhcpServerColumn.render(value),
+                  },
+              ]
+            : []),
         {
             title: '修改状态',
             width: 100,
@@ -2035,11 +2121,13 @@ export function EdgeNodePage() {
                             <Button
                                 type="link"
                                 size="small"
+                                disabled={hasManagedNetworkChanges}
                                 onClick={() => showNetworkEditor(item)}
                             >
                                 编辑
                             </Button>
                             <Popconfirm
+                                disabled={hasManagedNetworkChanges}
                                 title={`将逻辑接口 ${item.name} 标记为待删除？`}
                                 description="这里只修改草稿，点击“保存并下发全部配置”后节点才会应用。"
                                 onConfirm={() =>
@@ -2063,7 +2151,12 @@ export function EdgeNodePage() {
                                     )
                                 }
                             >
-                                <Button type="link" size="small" danger>
+                                <Button
+                                    type="link"
+                                    size="small"
+                                    danger
+                                    disabled={hasManagedNetworkChanges}
+                                >
                                     删除
                                 </Button>
                             </Popconfirm>
@@ -3047,6 +3140,8 @@ export function EdgeNodePage() {
                 afterClose={() => {
                     setNetworkNode(undefined);
                     setNetworkDraft([]);
+                    setNetworkUplinkPreference(undefined);
+                    setNetworkSwitchMode(false);
                     setNetworkOpen(false);
                     setEditingNetwork(undefined);
                 }}
@@ -3055,7 +3150,7 @@ export function EdgeNodePage() {
                 cancelText={networkOpen ? '返回接口列表' : '取消'}
                 confirmLoading={!networkOpen && network.isPending}
                 okButtonProps={{
-                    disabled: !networkOpen && !networkDraft.some((item) => item.dirty),
+                    disabled: !networkOpen && !hasNetworkChanges,
                 }}
                 title={`${networkOpen ? (editingNetwork ? '编辑网络接口' : '添加网络接口') : '网络接口'}${networkNode ? ` · ${networkNode.name || networkNode.imei}` : ''}`}
                 forceRender
@@ -3069,7 +3164,15 @@ export function EdgeNodePage() {
                             const parsed = validateForm(
                                 networkForm,
                                 networkInterfaceSchema,
-                                values
+                                values.mode === 'dhcp' && supportsDhcpServer
+                                    ? {
+                                          ...values,
+                                          dhcpServer:
+                                              editingNetwork?.dhcpServer === undefined
+                                                  ? undefined
+                                                  : false,
+                                      }
+                                    : values
                             );
                             if (!parsed) return;
                             const editingKey = editingNetwork
@@ -3189,17 +3292,41 @@ export function EdgeNodePage() {
                                 <Form.Item label="网关（可选）" name="gateway">
                                     <Input placeholder="192.168.1.254" />
                                 </Form.Item>
+                                {supportsDhcpServer && (
+                                    <Form.Item
+                                        label={DHCP_SERVER_LABEL}
+                                        name="dhcpServer"
+                                        getValueProps={(value?: boolean) => ({
+                                            checked: value ?? false,
+                                        })}
+                                    >
+                                        <Switch />
+                                    </Form.Item>
+                                )}
                             </>
                         )}
                     </Form>
                 ) : (
                     <>
+                        {networkNode && (
+                            <ManagedNetworkControls
+                                capability={networkNode.capability}
+                                uplinkPreference={pendingUplinkPreference}
+                                switchMode={pendingSwitchMode}
+                                manualChanges={hasManualNetworkChanges}
+                                disabled={network.isPending}
+                                onUplinkPreferenceChange={setNetworkUplinkPreference}
+                                onSwitchModeChange={setNetworkSwitchMode}
+                            />
+                        )}
                         <Flex justify="space-between" align="center" gap={12} className="mb-3">
-                            <HelpTip title="仅下发已修改的接口，全部变更一次生效；无线 AP 由节点自动加入对应网桥。" />
+                            <HelpTip title="全部变更一次生效；手动修改网桥时，无线 AP 由节点自动加入对应网桥。" />
                             <Space>
                                 <Button
-                                    disabled={!networkDraft.some((item) => item.dirty)}
-                                    onClick={() =>
+                                    disabled={!hasNetworkChanges || network.isPending}
+                                    onClick={() => {
+                                        setNetworkUplinkPreference(undefined);
+                                        setNetworkSwitchMode(false);
                                         setNetworkDraft(
                                             (networkNode?.networks ?? []).map((item) =>
                                                 networkDraftFromReported(
@@ -3207,14 +3334,15 @@ export function EdgeNodePage() {
                                                     networkNode?.interfaces ?? []
                                                 )
                                             )
-                                        )
-                                    }
+                                        );
+                                    }}
                                 >
                                     撤销全部修改
                                 </Button>
                                 <Button
                                     type="primary"
                                     icon={<PlusOutlined />}
+                                    disabled={hasManagedNetworkChanges}
                                     onClick={() => showNetworkEditor()}
                                 >
                                     添加接口

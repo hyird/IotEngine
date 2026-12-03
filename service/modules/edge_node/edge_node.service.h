@@ -18,6 +18,7 @@
 #include <crypto.h>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1090,7 +1091,10 @@ class EdgeService {
         EdgeNodeDto node{};
         co_await fillNode(c, node, rows.front());
         node.template set<"interfaces">(co_await interfaces(c, id));
-        node.template set<"networks">(co_await networks(c, id));
+        const auto& capability = *node.template get<"capability">();
+        const bool supportsDhcpServer = capability.template get<"networkConfig">().value_or(false) &&
+            capability.template get<"networkConfigVersion">().value_or(0) >= kDhcpServerNetworkConfigVersion;
+        node.template set<"networks">(co_await networks(c, id, supportsDhcpServer));
         node.template set<"serialPorts">(co_await serialPorts(c, id));
         node.template set<"tasks">(co_await tasks(c, id));
         co_return node;
@@ -1258,14 +1262,20 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> queueNetwork(Context& c, std::string_view nodeId, const NetworkBody& body) {
-        (void)co_await requireNetworkManagement(c, nodeId);
         const auto& configs = body.get<"interfaces">();
-        if (configs.empty()) {
-            service::common::fail(17003, "至少配置一个网络接口", 400);
+        const auto& preference = body.get<"uplinkPreference">();
+        const bool switchMode = body.get<"switchMode">().value_or(false);
+        if (configs.empty() && !preference && !switchMode) {
+            service::common::fail(10001, "请至少选择一项网络配置", 400);
         }
-        const auto available = co_await manageableInterfaces(c, nodeId);
+        if ((preference || switchMode) && !configs.empty()) {
+            service::common::fail(17003, "网络预设不能与手动接口配置同时提交", 400);
+        }
+        const auto networkConfigVersion = co_await requireNetworkManagement(c, nodeId, preference.has_value(), switchMode);
+        std::unordered_set<std::string> available;
         std::unordered_map<std::string, std::vector<std::string>> existingNetworks;
-        {
+        if (!configs.empty()) {
+            available = co_await manageableInterfaces(c, nodeId);
             std::unordered_map<std::string, std::vector<std::string>> bridgeMembers;
             {
                 auto bridgeBuilder = c.db().template repository<entities::EdgeNodeInterfaceEntity>().query_builder();
@@ -1361,6 +1371,13 @@ class EdgeService {
             service::common::fail(17005, "边缘命令编码失败", 500);
         }
         request.set_request_id(binary(requestId, 16));
+        if (preference) {
+            request.set_uplink_preference(preference->view() == service::message::edge::managed_network::k4gFirst
+                ? module_pb::NETWORK_UPLINK_4G_FIRST : module_pb::NETWORK_UPLINK_WIRED_FIRST);
+        }
+        if (switchMode) {
+            request.set_switch_mode(true);
+        }
         for (const auto& config : configs) {
             if (config.get<"operation">().view().empty()) {
                 service::common::fail(17003, "网络接口操作不能为空", 400);
@@ -1398,6 +1415,15 @@ class EdgeService {
                     service::common::fail(17003, "逻辑接口 " + name + " 已存在", 400);
                 }
             }
+            const auto& dhcpServer = config.get<"dhcpServer">();
+            if (dhcpServer.has_value()) {
+                if (operation == "delete") {
+                    service::common::fail(17003, "删除接口时不能配置 DHCP 服务器", 400);
+                }
+                if (networkConfigVersion < kDhcpServerNetworkConfigVersion) {
+                    service::common::fail(17004, "节点代理版本过旧，请先升级后再配置 DHCP 服务器", 409);
+                }
+            }
 
             auto* item = request.add_interfaces();
             item->set_logical_name(name);
@@ -1408,6 +1434,9 @@ class EdgeService {
                 item->set_previous_logical_name(previousName);
                 const std::string mode =
                     config.get<"mode">() ? std::string(config.get<"mode">()->view()) : std::string{};
+                if (dhcpServer.value_or(false) && mode != "static") {
+                    service::common::fail(17003, "启用 DHCP 服务器需要静态 IPv4 地址", 400);
+                }
                 const std::string device = config.get<"device">()
                     ? std::string(config.get<"device">()->view())
                     : std::string{};
@@ -1432,6 +1461,9 @@ class EdgeService {
                 item->set_ip(ip);
                 item->set_prefix_length(prefix);
                 item->set_gateway(gateway);
+                if (dhcpServer.has_value()) {
+                    item->set_dhcp_server(*dhcpServer);
+                }
             }
         }
         const auto rollbackTimeoutSec = body.get<"rollbackTimeoutSec">();
@@ -1439,7 +1471,7 @@ class EdgeService {
             service::common::fail(17003, "回滚等待时间必须在 30 - 300 秒之间", 400);
         }
         request.set_rollback_timeout_sec(static_cast<std::uint32_t>(rollbackTimeoutSec));
-        co_await createNetworkTaskAndQueue(c, nodeId, taskId, configs.size(), request);
+        co_await createNetworkTaskAndQueue(c, nodeId, taskId, preference ? preference->view() : std::string_view{}, request);
     }
 
     template <typename Context>
@@ -2416,6 +2448,7 @@ class EdgeService {
 
     // PostgreSQL foreign_key_violation。
     static constexpr std::string_view kForeignKeyViolation = "23503";
+    static constexpr std::int64_t kDhcpServerNetworkConfigVersion = 4;
     // 恢复认领只需覆盖同一进程实例内各 Worker 的启动窗口；过期仅用于清理键。
     static constexpr std::chrono::milliseconds kUploadRecoveryClaimTtl = std::chrono::hours(24);
     // 上传目录锁被占用时重新认领恢复的间隔；共享锁只覆盖创建暂存文件的瞬间。
@@ -2707,6 +2740,7 @@ class EdgeService {
         };
         auto queryBuilder = database.template repository<entities::EdgeNodeEntity>().query_builder("node");
         queryBuilder.select({ { "value0", ruvia::db_expr(nodeId).cast(Type::text) }, { "imei", nodeColumn(entities::EdgeNodeEntity::column_name<"imei">()) }, { "name", textDefault(nodeColumn(entities::EdgeNodeEntity::column_name<"name">())) }, { "model", nodeColumn(entities::EdgeNodeEntity::column_name<"model">()) }, { "software_version", nodeColumn(entities::EdgeNodeEntity::column_name<"software_version">()) }, { "hostname", nodeColumn(entities::EdgeNodeEntity::column_name<"hostname">()) }, { "architecture", nodeColumn(entities::EdgeNodeEntity::column_name<"architecture">()) }, { "openwrt_release", nodeColumn(entities::EdgeNodeEntity::column_name<"openwrt_release">()) }, { "enrollment_status", nodeColumn(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "last_seen_at", textDefault(ruvia::db_expr::call("iot_utc_timestamp", { nodeColumn(entities::EdgeNodeEntity::column_name<"last_seen_at">()) })) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { nodeColumn(entities::EdgeNodeEntity::column_name<"created_at">()) }) }, { "value11", safeBigInt(config.json_get_text("activeVersion"), 0) }, { "value12", safeBigInt(config.json_get_text("desiredVersion"), 0) }, { "value13", textDefault(config.json_get_text("state"), "idle") }, { "value14", textDefault(config.json_get_text("message")) }, { "value15", safeBigInt(outbox.json_get_text("records"), 0) }, { "value16", safeBigInt(outbox.json_get_text("bytes"), 0) }, { "value17", textDefault(status.json_get("log").json_get_text("level"), "info") }, { "value18", booleanText(capability.json_get_text("networkConfig")) }, { "value19", safeBigInt(capability.json_get_text("networkConfigVersion"), 0) }, { "value20", booleanText(capability.json_get_text("firmwareUpdate")) }, { "value21", booleanText(capability.json_get_text("deviceConfig")) }, { "value22", booleanText(capability.json_get_text("modemControl")) }, { "value23", booleanText(capability.json_get_text("terminal")) }, { "value24", booleanText(capability.json_get_text("logs")) }, { "value25", booleanText(mobile.json_get_text("available")) }, { "value26", textDefault(mobile.json_get_text("simState"), "unknown") }, { "value27", textDefault(mobile.json_get_text("iccid")) }, { "value28", safeBigInt(signal.json_get_text("csq"), 99) }, { "value29", safeBigInt(signal.json_get_text("rssiDbm"), -1) }, { "value30", safeBigInt(signal.json_get_text("percent"), 0) }, { "value31", booleanText(mobile.json_get_text("registered")) }, { "value32", safeBigInt(mobile.json_get_text("registrationStatus"), -1) }, { "value33", textDefault(mobile.json_get_text("apn")) }, { "value34", textDefault(mobile.json_get_text("operator")) }, { "value35", booleanText(mobile.json_get_text("connected")) }, { "value36", textDefault(mobile.json_get_text("ipv4")) }, { "status", textDefault(firmwareColumn(entities::EdgeTaskEntity::column_name<"status">())) }, { "value38", safeBigInt(firmwareColumn(kProgressPercentColumn), 0) }, { "value39", safeBigInt(firmwareColumn(kDownloadedBytesColumn), 0) }, { "value40", safeBigInt(firmwareColumn(kTotalBytesColumn), 0) }, { "value41", textDefault(firmwareColumn(kMessageColumn)) }, { "value42", booleanText(vpnCapability.json_get_text("supportsVpn")) }, { "value43", textDefault(vpnCapability.json_get_text("wireguardVersion")) }, { "value44", textDefault(vpnCapability.json_get_text("agentVersion")) }, { "value45", textDefault(vpnCapability.json_get_text("publicKey")) }, { "group_id", textDefault(ruvia::db_expr(nodeColumn(entities::EdgeNodeEntity::column_name<"group_id">())).cast(Type::text)) }, { "value47", textDefault(ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"name">(), "group_item")) }, { "value48", textDefault(ruvia::db_expr::subquery(vpn)) }, { "value49", booleanText(capability.json_get_text("serialDebug")) }, { "value50", tcpTraffic.json_get_text("uploadBytes") }, { "value51", tcpTraffic.json_get_text("downloadBytes") }, { "value52", tcpTraffic.json_get_text("intervalMs") }, { "value53", tcpTraffic.json_get_text("sampleId") }, { "value54", tcpTraffic.json_get_text("month") }, { "value55", tcpTraffic.json_get_text("monthlyUploadBytes") }, { "value56", tcpTraffic.json_get_text("monthlyDownloadBytes") }, { "value57", tcpTraffic.json_get_text("day") }, { "value58", tcpTraffic.json_get_text("dailyUploadBytes") }, { "value59", tcpTraffic.json_get_text("dailyDownloadBytes") }, { "value60", vpnTraffic.json_get_text("uploadBytes") }, { "value61", vpnTraffic.json_get_text("downloadBytes") }, { "value62", vpnTraffic.json_get_text("intervalMs") }, { "value63", vpnTraffic.json_get_text("sampleId") }, { "value64", vpnTraffic.json_get_text("month") }, { "value65", vpnTraffic.json_get_text("monthlyUploadBytes") }, { "value66", vpnTraffic.json_get_text("monthlyDownloadBytes") }, { "value67", vpnTraffic.json_get_text("day") }, { "value68", vpnTraffic.json_get_text("dailyUploadBytes") }, { "value69", vpnTraffic.json_get_text("dailyDownloadBytes") }, { "value70", capability.json_get("externalIo") }, { "value71", booleanText(capability.json_get_text("nodeIoControl")) }, { "value72", capability.json_get("protocols") }, { "value73", booleanText(capability.json_get_text("modbusGatewayConfig")) }, { "derived_output_types", booleanText(capability.json_get_text("derivedOutputTypes")) }, { "sort_order", nodeColumn(entities::EdgeNodeEntity::column_name<"sort_order">()) } }).template join<entities::EdgeNodeGroupEntity>(ruvia::db_join_type::left, "group_item", (nodeColumn(entities::EdgeNodeEntity::column_name<"group_id">()) == ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"id">(), "group_item"))).join(ruvia::db_join_type::left, latestBuilder, "firmware", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true });
+        queryBuilder.add_select({ { "managed_network", capability.json_get("managedNetwork") } });
         return queryBuilder;
     }
 
@@ -2807,10 +2841,18 @@ class EdgeService {
         }
 
         CapabilityDto capability{};
-        capability.template set<"networkConfig">(row[18].value().value_or(std::string_view{}) == "t");
-        capability.template set<"networkConfigVersion">(
-            integer(row[19].value().value_or(std::string_view{}))
-        );
+        const bool networkConfig = row[18].value().value_or(std::string_view{}) == "t";
+        const auto networkConfigVersion = integer(row[19].value().value_or(std::string_view{}));
+        capability.template set<"networkConfig">(networkConfig);
+        capability.template set<"networkConfigVersion">(networkConfigVersion);
+        if (networkConfig && networkConfigVersion >= service::message::edge::managed_network::kConfigVersion) {
+            if (const auto json = row[76].value()) {
+                auto managed = ruvia::parse_json<service::message::edge::managed_network::Capability>(*json);
+                if (managed.has_value()) {
+                    capability.template set<"managedNetwork">(std::move(managed).take_value());
+                }
+            }
+        }
         capability.template set<"firmwareUpdate">(row[20].value().value_or(std::string_view{}) == "t");
         capability.template set<"deviceConfig">(row[21].value().value_or(std::string_view{}) == "t");
         capability.template set<"modemControl">(row[22].value().value_or(std::string_view{}) == "t");
@@ -2947,7 +2989,7 @@ class EdgeService {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::boxed_array<NetworkDto>> networks(Context& c, std::string_view id) {
+    static ruvia::task<ruvia::boxed_array<NetworkDto>> networks(Context& c, std::string_view id, bool supportsDhcpServer) {
         const auto name = ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"name">(), "network");
         const auto mode = ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"address_mode">(), "network");
         const auto device = ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"device">(), "network");
@@ -2956,6 +2998,7 @@ class EdgeService {
         const auto ipv4 = textDefault(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"ipv4">(), "network"));
         const auto prefixLength = ruvia::db_expr::coalesce({ ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"prefix_length">(), "network"), ruvia::db_expr::value(0).cast(Type::integer) });
         const auto gateway = textDefault(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"gateway">(), "network"));
+        const auto dhcpServer = ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"dhcp_server">(), "network");
         const auto bridgePortsJson = ruvia::db_expr::coalesce({ ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"bridge_ports">(), "network"), ruvia::db_expr::value("[]").cast(Type::jsonb) });
         const auto bridgeValue = ruvia::db_expr::column(kBridgePortColumn, "bridge_value");
         const std::array<ruvia::db_order_term, 1> bridgeOrder{ { { bridgeValue, ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
@@ -2963,7 +3006,11 @@ class EdgeService {
         auto queryBuilder = c.db().template repository<entities::EdgeNodeNetworkEntity>().query_builder("network");
 
         const std::array<ruvia::db_source_column, 1> sourceColumns5{ { { .name_ = kBridgePortColumn } } };
-        queryBuilder.select({ { "value0", name }, { "value1", mode }, { "value2", device }, { "value3", up }, { "value4", bridge }, { "value5", ipv4 }, { "value6", prefixLength }, { "value7", gateway }, { "value8", bridgePorts } }).join_function(ruvia::db_join_type::left, ruvia::db_expr::call("jsonb_array_elements_text", { bridgePortsJson }), "bridge_value", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true, .columns_ = sourceColumns5 }).where(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"node_id">(), "network") == ruvia::db_expr::value(id).cast(Type::uuid)).group_by({ name, mode, device, up, bridge, ipv4, prefixLength, gateway }).order_by(name);
+        queryBuilder.select({ { "value0", name }, { "value1", mode }, { "value2", device }, { "value3", up }, { "value4", bridge }, { "value5", ipv4 }, { "value6", prefixLength }, { "value7", gateway }, { "value8", bridgePorts }, { "dhcp_server", dhcpServer } })
+            .join_function(ruvia::db_join_type::left, ruvia::db_expr::call("jsonb_array_elements_text", { bridgePortsJson }), "bridge_value", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true, .columns_ = sourceColumns5 })
+            .where(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"node_id">(), "network") == ruvia::db_expr::value(id).cast(Type::uuid))
+            .group_by({ name, mode, device, up, bridge, ipv4, prefixLength, gateway, dhcpServer })
+            .order_by(name);
         const auto rows = co_await queryBuilder.get_raw_many();
         ruvia::boxed_array<NetworkDto> result{};
         for (const auto& row : rows) {
@@ -2983,6 +3030,11 @@ class EdgeService {
                 .template set<"prefixLength">(integer(row[6].value().value_or(std::string_view{})))
                 .template set<"gateway">(row[7].value().value_or(std::string_view{}))
                 .template set<"bridgePorts">(std::move(ports));
+            if (supportsDhcpServer) {
+                if (const auto enabled = row[9].template as<bool>()) {
+                    item.template set<"dhcpServer">(*enabled);
+                }
+            }
         }
         co_return result;
     }
@@ -3138,11 +3190,16 @@ class EdgeService {
     template <typename Context>
     static ruvia::task<std::int64_t> requireNetworkManagement(
         Context& c,
-        std::string_view nodeId
+        std::string_view nodeId,
+        bool requireUplink,
+        bool requireSwitch
     ) {
         const auto capability = ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">());
         auto queryBuilder = c.db().template repository<entities::EdgeNodeEntity>().query_builder();
         queryBuilder.select({ { "enrollment_status", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "value1", booleanText(capability.json_get_text("networkConfig")) }, { "value2", safeBigInt(capability.json_get_text("networkConfigVersion"), 0) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).limit(1);
+        if (requireUplink || requireSwitch) {
+            queryBuilder.add_select({ { "managed_network", capability.json_get("managedNetwork") } });
+        }
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(17001, "边缘节点不存在", 404);
@@ -3156,6 +3213,18 @@ class EdgeService {
         const auto version = rows.front()[2].template as<std::int64_t>().value_or(0);
         if (version < 3) {
             service::common::fail(17004, "节点代理版本过旧，请先升级后再管理网络", 409);
+        }
+        if (requireUplink || requireSwitch) {
+            if (version < service::message::edge::managed_network::kConfigVersion) {
+                service::common::fail(17004, "节点代理版本过旧，请先升级后再使用网络预设", 409);
+            }
+            const auto managed = ruvia::parse_json<service::message::edge::managed_network::Capability>(rows.front()[3].value().value_or("{}"));
+            if (requireUplink && (!managed.has_value() || !managed.value().template get<"uplinkPreference">())) {
+                service::common::fail(17004, "节点未报告上行优先级支持", 409);
+            }
+            if (requireSwitch && (!managed.has_value() || managed.value().template get<"switchPorts">().empty())) {
+                service::common::fail(17004, "节点未报告可用于交换机模式的端口", 409);
+            }
         }
         co_return version;
     }
@@ -3176,11 +3245,24 @@ class EdgeService {
         }
     }
 
-    template <typename Context, typename Request>
+    template <typename Context>
     static ruvia::task<void>
-    createNetworkTaskAndQueue(Context& c, std::string_view nodeId, std::string_view taskId, std::size_t interfaceCount, const Request& request) {
-        ruvia::db_query query;
-        const auto requestJson = ruvia::db_expr::jsonb_build_object({ ruvia::db_expr::value("interfaceCount").cast(Type::text), ruvia::db_expr::value(static_cast<std::int64_t>(interfaceCount)).cast(Type::big_int) });
+    createNetworkTaskAndQueue(Context& c, std::string_view nodeId, std::string_view taskId, std::string_view uplinkPreference, const module_pb::NetworkConfigRequest& request) {
+        using service::common::database::boolean;
+        using service::common::database::text;
+        std::array<ruvia::db_expr, 6> fields{
+            text("interfaceCount"), ruvia::db_expr::value(request.interfaces_size()).cast(Type::big_int),
+        };
+        std::size_t fieldCount = 2;
+        if (!uplinkPreference.empty()) {
+            fields[fieldCount++] = text("uplinkPreference");
+            fields[fieldCount++] = text(uplinkPreference);
+        }
+        if (request.switch_mode()) {
+            fields[fieldCount++] = text("switchMode");
+            fields[fieldCount++] = boolean(true);
+        }
+        const auto requestJson = ruvia::db_expr::jsonb_build_object(std::span(fields).first(fieldCount));
         const std::array<std::string_view, 5> queryColumns{ entities::EdgeTaskEntity::column_name<"id">(), entities::EdgeTaskEntity::column_name<"node_id">(), entities::EdgeTaskEntity::column_name<"task_type">(), entities::EdgeTaskEntity::column_name<"request">(), entities::EdgeTaskEntity::column_name<"created_by">() };
         auto queryBuilder = c.db().template repository<entities::EdgeTaskEntity>().insert_builder();
         ruvia::db_values_builder queryValues(queryColumns);
