@@ -143,8 +143,6 @@ export namespace Edge {
     export type NetworkUplinkPreference = '4g_first' | 'wired_first';
     export interface ManagedNetworkCapability {
         uplinkPreference?: NetworkUplinkPreference;
-        switchPorts: string[];
-        switchModeActive: boolean;
     }
     export interface Capability {
         protocols?: string[];
@@ -324,7 +322,6 @@ export namespace Edge {
         interfaces: NetworkConfig[];
         rollbackTimeoutSec: number;
         uplinkPreference?: NetworkUplinkPreference;
-        switchMode?: true;
     }
     export interface NameDto {
         name: string;

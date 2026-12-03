@@ -108,7 +108,7 @@ import {
     windowsClientDownloadUrl,
 } from './edge_node.service';
 import type { Edge, EdgeVpn } from './edge_node.types';
-import { ManagedNetworkControls, SwitchModePreview } from './managed_network_controls';
+import { ManagedNetworkControls } from './managed_network_controls';
 import '@xterm/xterm/css/xterm.css';
 import type { CSSProperties, ReactNode } from 'react';
 import { useRef } from 'react';
@@ -1588,7 +1588,6 @@ export function EdgeNodePage() {
     const [networkDraft, setNetworkDraft] = useState<NetworkDraftItem[]>([]);
     const [networkUplinkPreference, setNetworkUplinkPreference] =
         useState<Edge.NetworkUplinkPreference>();
-    const [networkSwitchMode, setNetworkSwitchMode] = useState(false);
     const [networkRollbackTimeoutSec, setNetworkRollbackTimeoutSec] = useState(60);
     const [editingNetwork, setEditingNetwork] = useState<NetworkDraftItem>();
     const [firmwareNode, setFirmwareNode] = useState<Edge.Node>();
@@ -1618,20 +1617,17 @@ export function EdgeNodePage() {
     const networkBridge = Form.useWatch('bridge', networkForm);
     const firmwareFile = Form.useWatch('file', firmwareForm);
     const supportsDhcpServer = (networkNode?.capability.networkConfigVersion ?? 0) >= 4;
-    const managedNetwork =
+    const reportedUplinkPreference =
         (networkNode?.capability.networkConfigVersion ?? 0) >= 5
-            ? networkNode?.capability.managedNetwork
+            ? networkNode?.capability.managedNetwork?.uplinkPreference
             : undefined;
-    const reportedUplinkPreference = managedNetwork?.uplinkPreference;
     const pendingUplinkPreference =
         reportedUplinkPreference && networkUplinkPreference !== reportedUplinkPreference
             ? networkUplinkPreference
             : undefined;
-    const switchPorts = managedNetwork?.switchPorts;
-    const pendingSwitchMode = networkSwitchMode && Boolean(switchPorts?.length);
     const hasManualNetworkChanges = networkDraft.some((item) => item.dirty);
-    const hasManagedNetworkChanges = Boolean(pendingUplinkPreference) || pendingSwitchMode;
-    const hasNetworkChanges = hasManualNetworkChanges || hasManagedNetworkChanges;
+    const hasUplinkPreferenceChange = Boolean(pendingUplinkPreference);
+    const hasNetworkChanges = hasManualNetworkChanges || hasUplinkPreferenceChange;
     const { message, modal } = App.useApp();
     const eventScope: Edge.EventScope = {
         dtu: Boolean(selectedId && detailTab === 'dtu'),
@@ -1823,7 +1819,6 @@ export function EdgeNodePage() {
             )
         );
         setNetworkUplinkPreference(undefined);
-        setNetworkSwitchMode(false);
         setNetworkRollbackTimeoutSec(60);
         setEditingNetwork(undefined);
         setNetworkOpen(false);
@@ -1923,36 +1918,9 @@ export function EdgeNodePage() {
                 }),
             rollbackTimeoutSec: networkRollbackTimeoutSec,
             ...(pendingUplinkPreference ? { uplinkPreference: pendingUplinkPreference } : {}),
-            ...(pendingSwitchMode ? { switchMode: true } : {}),
         });
         if (!parsed.success) {
             void message.error(parsed.error.issues[0]?.message ?? '网络配置校验失败');
-            return;
-        }
-        if (parsed.data.switchMode && switchPorts?.length) {
-            modal.confirm({
-                zIndex: EDGE_ACTION_MODAL_Z_INDEX + 1,
-                title: '确认下发交换机模式预设？',
-                content: (
-                    <>
-                        <SwitchModePreview ports={switchPorts} />
-                        <p>
-                            设备可能暂时失联。若 br-lan 未取得新的 DHCP IPv4
-                            地址，或下发此预设的平台未在 {parsed.data.rollbackTimeoutSec}{' '}
-                            秒内确认，节点会自动还原原配置。
-                        </p>
-                        {parsed.data.uplinkPreference && <p>待修改的上行优先级也将一同下发。</p>}
-                    </>
-                ),
-                okText: '确认下发',
-                cancelText: '返回检查',
-                okButtonProps: { danger: true },
-                focusable: { autoFocusButton: 'cancel' },
-                onOk: () =>
-                    network
-                        .mutateAsync({ id: networkNode.id, data: parsed.data })
-                        .then(() => setNetworkManagerOpen(false)),
-            });
             return;
         }
         network.mutate(
@@ -2121,13 +2089,13 @@ export function EdgeNodePage() {
                             <Button
                                 type="link"
                                 size="small"
-                                disabled={hasManagedNetworkChanges}
+                                disabled={hasUplinkPreferenceChange}
                                 onClick={() => showNetworkEditor(item)}
                             >
                                 编辑
                             </Button>
                             <Popconfirm
-                                disabled={hasManagedNetworkChanges}
+                                disabled={hasUplinkPreferenceChange}
                                 title={`将逻辑接口 ${item.name} 标记为待删除？`}
                                 description="这里只修改草稿，点击“保存并下发全部配置”后节点才会应用。"
                                 onConfirm={() =>
@@ -2155,7 +2123,7 @@ export function EdgeNodePage() {
                                     type="link"
                                     size="small"
                                     danger
-                                    disabled={hasManagedNetworkChanges}
+                                    disabled={hasUplinkPreferenceChange}
                                 >
                                     删除
                                 </Button>
@@ -3141,7 +3109,6 @@ export function EdgeNodePage() {
                     setNetworkNode(undefined);
                     setNetworkDraft([]);
                     setNetworkUplinkPreference(undefined);
-                    setNetworkSwitchMode(false);
                     setNetworkOpen(false);
                     setEditingNetwork(undefined);
                 }}
@@ -3308,17 +3275,13 @@ export function EdgeNodePage() {
                     </Form>
                 ) : (
                     <>
-                        {networkNode && (
-                            <ManagedNetworkControls
-                                capability={networkNode.capability}
-                                uplinkPreference={pendingUplinkPreference}
-                                switchMode={pendingSwitchMode}
-                                manualChanges={hasManualNetworkChanges}
-                                disabled={network.isPending}
-                                onUplinkPreferenceChange={setNetworkUplinkPreference}
-                                onSwitchModeChange={setNetworkSwitchMode}
-                            />
-                        )}
+                        <ManagedNetworkControls
+                            reportedPreference={reportedUplinkPreference}
+                            uplinkPreference={pendingUplinkPreference}
+                            manualChanges={hasManualNetworkChanges}
+                            disabled={network.isPending}
+                            onUplinkPreferenceChange={setNetworkUplinkPreference}
+                        />
                         <Flex justify="space-between" align="center" gap={12} className="mb-3">
                             <HelpTip title="全部变更一次生效；手动修改网桥时，无线 AP 由节点自动加入对应网桥。" />
                             <Space>
@@ -3326,7 +3289,6 @@ export function EdgeNodePage() {
                                     disabled={!hasNetworkChanges || network.isPending}
                                     onClick={() => {
                                         setNetworkUplinkPreference(undefined);
-                                        setNetworkSwitchMode(false);
                                         setNetworkDraft(
                                             (networkNode?.networks ?? []).map((item) =>
                                                 networkDraftFromReported(
@@ -3342,7 +3304,7 @@ export function EdgeNodePage() {
                                 <Button
                                     type="primary"
                                     icon={<PlusOutlined />}
-                                    disabled={hasManagedNetworkChanges}
+                                    disabled={hasUplinkPreferenceChange}
                                     onClick={() => showNetworkEditor()}
                                 >
                                     添加接口

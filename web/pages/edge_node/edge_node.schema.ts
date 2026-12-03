@@ -215,21 +215,20 @@ export const networkSchema = z
         interfaces: z.array(networkInterfaceSchema).max(8),
         rollbackTimeoutSec: z.number().int().min(30).max(300),
         uplinkPreference: z.enum(['4g_first', 'wired_first']).optional(),
-        switchMode: z.literal(true).optional(),
     })
     .superRefine((value, context) => {
-        if (!value.interfaces.length && !value.uplinkPreference && !value.switchMode) {
+        if (!value.interfaces.length && !value.uplinkPreference) {
             context.addIssue({
                 code: 'custom',
                 path: ['interfaces'],
                 message: '请至少修改一项网络配置',
             });
         }
-        if ((value.uplinkPreference || value.switchMode) && value.interfaces.length) {
+        if (value.uplinkPreference && value.interfaces.length) {
             context.addIssue({
                 code: 'custom',
                 path: ['interfaces'],
-                message: '上行优先级和交换机模式预设不能与手动接口修改同时下发',
+                message: '上行优先级不能与手动接口修改同时下发',
             });
         }
         const names = new Set<string>();

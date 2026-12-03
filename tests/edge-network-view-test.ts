@@ -111,25 +111,25 @@ describe('edge network configuration', () => {
     const wan = { operation: 'upsert', name: 'wan', mode: 'dhcp', device: 'eth0.2' };
     const managedRequest = { interfaces: [], rollbackTimeoutSec: 60 };
 
-    test('supports either managed operation and queues both together without interface edits', () => {
-        for (const change of [
-            { uplinkPreference: '4g_first' },
-            { switchMode: true },
-            { uplinkPreference: 'wired_first', switchMode: true },
-        ]) {
-            const request = { ...managedRequest, ...change };
+    test('submits either uplink preference without interface edits', () => {
+        for (const uplinkPreference of ['4g_first', 'wired_first']) {
+            const request = { ...managedRequest, uplinkPreference };
             expect(networkSchema.parse(request)).toStrictEqual(request);
         }
+    });
+
+    test('does not send the retired switch preset in a browser request', () => {
+        const request = { ...managedRequest, uplinkPreference: 'wired_first' };
+        expect(networkSchema.parse({ ...request, switchMode: true })).toStrictEqual(request);
+        expect(networkSchema.safeParse({ ...managedRequest, switchMode: true }).success).toBe(false);
     });
 
     test('rejects empty, invalid, and mixed manual and managed requests', () => {
         for (const request of [
             managedRequest,
-            { ...managedRequest, interfaces: undefined, switchMode: true },
-            { ...managedRequest, switchMode: false },
+            { ...managedRequest, interfaces: undefined, uplinkPreference: '4g_first' },
             { ...managedRequest, uplinkPreference: 'automatic' },
             { ...managedRequest, interfaces: [wan], uplinkPreference: '4g_first' },
-            { ...managedRequest, interfaces: [wan], switchMode: true },
         ]) {
             expect(networkSchema.safeParse(request).success).toBe(false);
         }
