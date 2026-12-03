@@ -35,9 +35,6 @@ export function ManagedNetworkControls({
                 />
             </fieldset>
             {manualChanges && <p role="status">请先保存或撤销手动接口修改，再调整上行优先级。</p>}
-            {uplinkPreference && (
-                <p role="status">有待下发的上行优先级变更。若要手动修改接口，请先保存或撤销。</p>
-            )}
         </Flex>
     );
 }

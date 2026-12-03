@@ -23,7 +23,6 @@ test('keeps reported and pending uplink preferences distinct', () => {
     const draft = render({ uplinkPreference: 'wired_first' });
     expect(draft).toContain('当前上报：4G优先');
     expect(draft).toMatch(/<input(?=[^>]*checked)(?=[^>]*value="wired_first")/);
-    expect(draft).toContain('有待下发的上行优先级变更');
 });
 
 test('pending manual changes disable uplink selection and explain how to proceed', () => {
