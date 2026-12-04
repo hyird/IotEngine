@@ -145,6 +145,17 @@ jobs:
   web_quality:
     name: Web quality and contract tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 127.0.0.1:26379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout iot-engine
         uses: actions/checkout@v7.0.1
@@ -168,13 +179,9 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      # terminal-state-test.ts runs Lua scripts against a real redis-server.
-      - name: Install Redis
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y redis-server
-
       - name: Frontend and contract tests
+        env:
+          IOT_TEST_REDIS_URL: redis://127.0.0.1:26379
         run: |
           shopt -s nullglob
           tests=(./tests/*-test.ts ./tests/*-test.tsx)

@@ -84,7 +84,7 @@ Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L in
 `windows-native-backend-integration` 仅在本地 Windows 构建中注册，
 需 `IOT_ENGINE_WINDOWS_CLIENT_PROBE` 指向 Windows 客户端构建的 `vpn_platform_http_probe.exe`；
 `windows-http-sse-integration` 由 `clients/windows` 的 `windows-native-tests` 运行。
-前端与契约测试在仓库根执行 `bun test ./tests/*-test.ts ./tests/*-test.tsx`，其中 `terminal-state-test.ts` 需要 `PATH` 中的 `redis-server`。
+前端与契约测试在仓库根执行 `bun test ./tests/*-test.ts ./tests/*-test.tsx`。`terminal-state-test.ts` 默认从 `PATH` 启动临时 `redis-server`；也可设置 `IOT_TEST_REDIS_URL` 指向专用于测试的 Redis，CI 使用该方式连接独立服务容器。
 
 前端样式按 `theme → antd → utilities` 分层，仅加载 Ant Design reset 和 Tailwind 主题、工具类，不加载 Tailwind preflight。面包屑中的原生下拉按钮显式清除默认边框、背景和内边距；自定义内联内容统一顶端对齐，避免浏览器默认外观和基线空隙影响顶部导航对齐。
 

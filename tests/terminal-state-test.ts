@@ -27,9 +27,16 @@ let redis: InstanceType<typeof Bun.RedisClient>;
 let redisAddress: string;
 
 beforeAll(async () => {
+    const configuredRedis = Bun.env.IOT_TEST_REDIS_URL;
+    if (configuredRedis !== undefined) {
+        redisAddress = configuredRedis;
+        redis = new Bun.RedisClient(redisAddress, { autoReconnect: false });
+        await redis.send('PING', []);
+        return;
+    }
+
     const executable = Bun.which('redis-server');
-    if (!executable)
-        throw new Error('redis-server is required for the isolated terminal state test');
+    if (!executable) throw new Error('Set IOT_TEST_REDIS_URL to an isolated Redis or install redis-server');
     const listener = createServer();
     await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
     const address = listener.address();
@@ -49,8 +56,8 @@ beforeAll(async () => {
         ],
         { stdout: 'ignore', stderr: 'pipe' }
     );
+    redisAddress = `redis://127.0.0.1:${address.port}`;
     for (let attempt = 0; attempt < 50; attempt++) {
-        redisAddress = `redis://127.0.0.1:${address.port}`;
         redis = new Bun.RedisClient(redisAddress, { autoReconnect: false });
         try {
             await redis.send('PING', []);
