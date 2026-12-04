@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cwctype>
@@ -50,20 +51,39 @@ void CALLBACK callback(HINTERNET, DWORD_PTR context, DWORD event, LPVOID informa
     state.ready.notify_all();
 }
 
+HINTERNET sharedSession(bool stream) {
+    static std::mutex sessionGate;
+    static HINTERNET requestSession = nullptr;
+    static HINTERNET streamSession = nullptr;
+    std::lock_guard lock(sessionGate);
+    HINTERNET& target = stream ? streamSession : requestSession;
+    if (!target) {
+        HINTERNET handle = WinHttpOpen(
+            L"IotEngine Windows",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            WINHTTP_FLAG_ASYNC);
+        if (!handle) {
+            win32Error("Cannot initialize HTTPS transport");
+        }
+        if (!WinHttpSetTimeouts(handle, 10000, 15000, 15000, stream ? 65000 : 45000)) {
+            WinHttpCloseHandle(handle);
+            win32Error("Cannot configure HTTPS timeouts");
+        }
+        target = handle;
+    }
+    return target;
+}
+
 class AsyncRequest {
   public:
     ~AsyncRequest() { close(); }
 
     void open(const std::wstring& host, unsigned short port, bool tls, std::string_view method, std::string_view path, std::string_view token, bool stream) {
         stream_ = stream;
-        session_.value = WinHttpOpen(L"IotEngine Windows", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
-        if (!session_.value) {
-            win32Error("Cannot initialize HTTPS transport");
-        }
-        if (!WinHttpSetTimeouts(session_.value, 10000, 15000, 15000, stream ? 65000 : 45000)) {
-            win32Error("Cannot configure HTTPS timeouts");
-        }
-        connection_.value = WinHttpConnect(session_.value, host.c_str(), port, 0);
+        HINTERNET session = sharedSession(stream);
+        connection_.value = WinHttpConnect(session, host.c_str(), port, 0);
         if (!connection_.value) {
             win32Error("Cannot connect to platform");
         }
@@ -221,7 +241,7 @@ class AsyncRequest {
     }
 
     AsyncState state_;
-    InternetHandle session_, connection_;
+    InternetHandle connection_;
     HINTERNET request_ = nullptr;
     bool registered_ = false;
     bool stream_ = false;
@@ -238,26 +258,46 @@ int statusForCode(int code) {
         case 11002:
         case 11007:
         case 18005:
+        case 21011:
             return 403;
         case 10003:
         case 11008:
         case 18001:
         case 18012:
         case 21004:
+        case 24002:
             return 404;
+        case 10005:
+            return 406;
         case 18011:
         case 18013:
         case 21002:
         case 21003:
+        case 21010:
+        case 24003:
+        case 24004:
+        case 24005:
             return 409;
         case 21009:
             return 410;
+        case 10006:
+            return 413;
+        case 10007:
+            return 415;
         case 10001:
         case 10002:
         case 18002:
         case 18010:
         case 21001:
+        case 24001:
             return 400;
+        case 10008:
+            return 502;
+        case 10009:
+        case 21005:
+            return 503;
+        case 10010:
+            return 504;
         default:
             return 500;
     }
@@ -366,6 +406,24 @@ bool SseParser::feed(std::string_view bytes, const std::function<bool(std::strin
             event_ = line_.substr(6);
             if (event_.starts_with(' ')) {
                 event_.erase(0, 1);
+            }
+        } else if (line_.starts_with("id:")) {
+            auto value = std::string_view(line_).substr(3);
+            if (value.starts_with(' ')) {
+                value.remove_prefix(1);
+            }
+            if (value.find('\0') == std::string_view::npos) {
+                lastEventId_.assign(value);
+            }
+        } else if (line_.starts_with("retry:")) {
+            auto value = std::string_view(line_).substr(6);
+            if (value.starts_with(' ')) {
+                value.remove_prefix(1);
+            }
+            std::uint32_t parsed = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (result.ec == std::errc{} && result.ptr == value.data() + value.size()) {
+                retryMs_ = parsed;
             }
         } else if (line_.starts_with("data:")) {
             auto content = std::string_view(line_).substr(5);

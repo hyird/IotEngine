@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
 
@@ -19,9 +21,12 @@ struct PlatformHttpError : std::runtime_error {
 class SseParser {
   public:
     bool feed(std::string_view bytes, const std::function<bool(std::string_view, std::string_view)>& callback);
+    const std::string& lastEventId() const noexcept { return lastEventId_; }
+    std::optional<std::uint32_t> retryMs() const noexcept { return retryMs_; }
 
   private:
-    std::string line_, data_, event_ = "message";
+    std::string line_, data_, event_ = "message", lastEventId_;
+    std::optional<std::uint32_t> retryMs_;
 };
 
 using SseReceiver = std::function<bool(std::string_view event, std::string_view data)>;

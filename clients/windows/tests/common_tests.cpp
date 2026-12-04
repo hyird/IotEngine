@@ -6,6 +6,7 @@
 
 #include "../common/data_protection.h"
 #include "../common/json.h"
+#include "../common/platform_http.h"
 #include "../service/wireguard_tunnel.h"
 using namespace iotvpn;
 
@@ -59,6 +60,22 @@ int main() {
     } catch (const std::exception& e) {
         ++bad;
         std::cout << "FAIL route validation: " << e.what() << "\n";
+    }
+    try {
+        SseParser parser;
+        std::vector<std::pair<std::string, std::string>> events;
+        ok(parser.feed("id: evt-1\r\nretry: 1500\r\nevent: snapshot\r\ndata: line1\r\ndata: line2\r\n\r\n", [&](std::string_view event, std::string_view data) {
+            events.emplace_back(std::string(event), std::string(data));
+            return true;
+        }), "sse feed");
+        ok(events.size() == 1 && events[0].first == "snapshot" && events[0].second == "line1\nline2", "sse multiline event");
+        ok(parser.lastEventId() == "evt-1" && parser.retryMs() == 1500U, "sse id and retry");
+        ok(parser.feed(std::string_view("retry: invalid\nid: has\0null\n", 28), [](std::string_view, std::string_view) { return true; }), "sse invalid metadata ignored");
+        ok(parser.lastEventId() == "evt-1" && parser.retryMs() == 1500U, "sse metadata preserved on invalid input");
+        std::cout << "PASS sse parser\n";
+    } catch (const std::exception& e) {
+        ++bad;
+        std::cout << "FAIL sse parser: " << e.what() << "\n";
     }
     return bad ? 1 : 0;
 }

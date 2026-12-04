@@ -1,4 +1,5 @@
 #include "files.h"
+#include "product.h"
 #include "win32.h"
 #include <sddl.h>
 #include <shlobj.h>
@@ -20,7 +21,7 @@ std::filesystem::path productInstallRoot() {
     PWSTR value = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &value))) throw std::runtime_error("Cannot locate Program Files");
     std::filesystem::path result(value); CoTaskMemFree(value);
-    return result / L"iot-egine";
+    return result / ProductFolder;
 }
 std::filesystem::path moduleDirectory() {
     std::wstring path(32768, L'\0');

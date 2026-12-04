@@ -13,12 +13,14 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <thread>
 
 #include "../common/files.h"
+#include "../common/product.h"
 #include "../common/text.h"
 #include "../common/win32.h"
 #include "../vendor/wireguard.h"
@@ -66,9 +68,41 @@ bool ipv4(std::string_view text, std::uint32_t& value) {
     if (!InetNtopA(AF_INET, &address, canonical, sizeof(canonical)) || text != canonical) return false;
     value = ntohl(address.s_addr); return true;
 }
-bool overlay(std::uint32_t address) { return (address & 0xffe00000U) == 0x64600000U; }
-constexpr std::uint32_t HubAddress = 0x64600001U;
-constexpr std::string_view HubRoute = "100.96.0.1/32";
+struct CidrBlock {
+    std::uint32_t network = 0;
+    int prefix = 0;
+    std::uint32_t mask = 0;
+    bool contains(std::uint32_t address) const noexcept { return (address & mask) == network; }
+};
+CidrBlock parseCidr(std::string_view cidr) {
+    const auto slash = cidr.find('/');
+    std::uint32_t address = 0;
+    int prefix = -1;
+    if (slash == std::string_view::npos || !ipv4(cidr.substr(0, slash), address)) {
+        throw std::runtime_error("VPN CIDR 配置无效。");
+    }
+    const auto parsed = std::from_chars(cidr.data() + slash + 1, cidr.data() + cidr.size(), prefix);
+    if (parsed.ec != std::errc{} || parsed.ptr != cidr.data() + cidr.size() || prefix < 0 || prefix > 32) {
+        throw std::runtime_error("VPN CIDR 前缀无效。");
+    }
+    const std::uint32_t mask = prefix == 0 ? 0U : 0xffffffffU << (32 - prefix);
+    if ((address & mask) != address) {
+        throw std::runtime_error("VPN CIDR 须使用网络地址。");
+    }
+    return { address, prefix, mask };
+}
+const CidrBlock& overlayBlock() {
+    static const CidrBlock block = parseCidr(VpnOverlayCidr);
+    return block;
+}
+const CidrBlock& virtualLanBlock() {
+    static const CidrBlock block = parseCidr(VpnVirtualLanCidr);
+    return block;
+}
+std::uint32_t hubAddress() {
+    static const std::uint32_t address = parseCidr(VpnHubRoute).network;
+    return address;
+}
 bool reclaimUnicastAddresses(const NET_LUID& luid, const IN_ADDR* keep) {
     MIB_UNICASTIPADDRESS_TABLE* table = nullptr;
     if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR || !table) return false;
@@ -175,7 +209,7 @@ public:
         if (routes.empty()) { stop(); return; }
         const std::set<std::string> nextRoutes = [&] {
             std::set<std::string> unique(routes.begin(), routes.end());
-            unique.emplace(HubRoute);
+            unique.emplace(VpnHubRoute);
             return unique;
         }();
         routes.assign(nextRoutes.begin(), nextRoutes.end());
@@ -204,7 +238,7 @@ public:
         if(!reuse) stop();
         try {
             static constexpr GUID id{0x2a79d553,0xf678,0x4ac5,{0x86,0x34,0xd4,0x57,0x63,0xce,0xae,0xa1}};
-            if(!adapter_) adapter_=api().create(L"iot-egine",L"iot-egine",&id);
+            if(!adapter_) adapter_=api().create(ProductFolder,ProductFolder,&id);
             if (!adapter_) win32Error("Cannot create tunnel adapter");
             if (!api().configure(adapter_,interface,size)) win32Error("Cannot configure tunnel adapter");
             NET_LUID luid{}; api().luid(adapter_,&luid);
@@ -283,9 +317,17 @@ public:
         if(!CryptStringToBinaryA(text.data(),static_cast<DWORD>(text.size()),CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,output,&size,nullptr,nullptr)||size!=32)
             throw std::runtime_error("Invalid WireGuard key");
     }
+    static void ensureWinsock() {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            WSADATA data{};
+            if (WSAStartup(MAKEWORD(2, 2), &data)) {
+                throw std::runtime_error("Cannot initialize networking");
+            }
+        });
+    }
     static SOCKADDR_INET resolve(std::string host,int port) {
-        struct Winsock { Winsock(){WSADATA data{}; if(WSAStartup(MAKEWORD(2,2),&data)) throw std::runtime_error("Cannot initialize networking");} ~Winsock(){WSACleanup();} };
-        static Winsock winsock;
+        ensureWinsock();
         if(host.starts_with('[')&&host.ends_with(']')) host=host.substr(1,host.size()-2);
         ADDRINFOA hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_DGRAM; hints.ai_protocol=IPPROTO_UDP;
         ADDRINFOA* result{};
@@ -308,8 +350,11 @@ public:
 void validateTunnelConfig(const Json& config, std::string_view privateKey) {
     if (!keyValid(privateKey) || !keyValid(field(config, "publicKey")) || !keyValid(field(config, "hubPublicKey")))
         throw std::runtime_error("WireGuard 密钥格式无效。");
+    const auto overlayNet = overlayBlock();
+    const auto virtualLanNet = virtualLanBlock();
+    const auto hub = hubAddress();
     std::uint32_t assigned = 0;
-    if (!ipv4(field(config, "assignedIpv4"), assigned) || !overlay(assigned) || assigned == HubAddress) throw std::runtime_error("客户端地址不在 VPN 地址池中。");
+    if (!ipv4(field(config, "assignedIpv4"), assigned) || !overlayNet.contains(assigned) || assigned == hub) throw std::runtime_error("客户端地址不在 VPN 地址池中。");
     integer(config, "mtu", 576, 9000); integer(config, "persistentKeepalive", 0, 65535); integer(config, "hubListenPort", 1, 65535);
     endpoint(field(config, "hubEndpoint"));
     if (!uuid(field(config, "peerId"))) throw std::runtime_error("VPN 客户端编号无效。");
@@ -320,7 +365,7 @@ void validateTunnelConfig(const Json& config, std::string_view privateKey) {
     std::set<std::string> edgeRoutes;
     for (const auto& address : array(config, "edgeAddresses", 512)) {
         std::uint32_t value;
-        if (!ipv4(address, value) || !overlay(value) || value == HubAddress) throw std::runtime_error("设备虚拟地址无效。");
+        if (!ipv4(address, value) || !overlayNet.contains(value) || value == hub) throw std::runtime_error("设备虚拟地址无效。");
         edgeRoutes.insert(address + "/32");
     }
     for (const auto& route : routes) {
@@ -330,7 +375,7 @@ void validateTunnelConfig(const Json& config, std::string_view privateKey) {
         const auto parsed = std::from_chars(route.data() + slash + 1, route.data() + route.size(), prefix);
         if (parsed.ec != std::errc{} || parsed.ptr != route.data() + route.size() || prefix < 0 || prefix > 32) throw std::runtime_error("VPN 路由前缀无效。");
         const std::uint32_t mask = prefix == 0 ? 0 : 0xffffffffU << (32 - prefix);
-        if ((address & mask) != address || (overlay(address) ? prefix != 32 || (route != HubRoute && !edgeRoutes.contains(route)) : prefix < 12 || (address & 0xfff00000U) != 0xac100000U))
+        if ((address & mask) != address || (overlayNet.contains(address) ? prefix != 32 || (route != VpnHubRoute && !edgeRoutes.contains(route)) : prefix < virtualLanNet.prefix || !virtualLanNet.contains(address)))
             throw std::runtime_error("VPN 路由超出允许的虚拟网段或设备地址。");
     }
     for (const auto& route : edgeRoutes) if (std::find(routes.begin(), routes.end(), route) == routes.end()) throw std::runtime_error("平台缺少必要设备路由。");
@@ -340,7 +385,7 @@ std::string renderTunnelConfig(const Json& config, std::string_view privateKey) 
     validateTunnelConfig(config, privateKey);
     const auto routes = array(config, "allowedRoutes", 8192);
     std::set<std::string> uniqueRoutes(routes.begin(), routes.end());
-    if (!uniqueRoutes.empty()) uniqueRoutes.emplace(HubRoute);
+    if (!uniqueRoutes.empty()) uniqueRoutes.emplace(VpnHubRoute);
     std::ostringstream out;
     out << "[Interface]\nPrivateKey = " << privateKey << "\nAddress = " << field(config, "assignedIpv4") << "/32\nMTU = " << config["mtu"]
         << "\n\n[Peer]\nPublicKey = " << field(config, "hubPublicKey") << "\nEndpoint = " << endpoint(field(config, "hubEndpoint")) << ':' << config["hubListenPort"] << "\nAllowedIPs = ";

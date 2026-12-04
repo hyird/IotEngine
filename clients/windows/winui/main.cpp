@@ -80,7 +80,7 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             std::ofstream(gStartupOptions.report) << "FAIL " << message;
         }
         if (!gStartupOptions.selfTest) {
-            MessageBoxW(nullptr, to_hstring(message).c_str(), L"iot-egine", MB_OK | MB_ICONERROR);
+            MessageBoxW(nullptr, to_hstring(message).c_str(), L"IotEngine", MB_OK | MB_ICONERROR);
         }
         if (mainWindow && !mainWindow->isClosed()) {
             mainWindow->close();

@@ -3,7 +3,9 @@
 #include <sddl.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
 #include <thread>
 
 namespace iotvpn {
@@ -137,18 +139,42 @@ void runPipeServer(PipeEndpoint endpoint, std::wstring_view owner, std::stop_tok
     const auto sddl = L"D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;" + wideOwner + L")";
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) win32Error("Cannot secure local service");
+    struct DescriptorGuard {
+        PSECURITY_DESCRIPTOR ptr{};
+        ~DescriptorGuard() { if (ptr) LocalFree(ptr); }
+    } descriptorGuard{descriptor};
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    Handle pipe(CreateNamedPipeW(endpoint.pipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, &security));
-    LocalFree(descriptor);
+    constexpr DWORD kPipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    auto createPipe = [&](bool firstInstance) {
+        return Handle(CreateNamedPipeW(
+            endpoint.pipe,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+            kPipeMode,
+            4,
+            65536,
+            65536,
+            0,
+            &security));
+    };
+    Handle pipe = createPipe(true);
     if (!pipe) win32Error("Cannot create protected local service pipe");
     while (!stop.stop_requested()) {
-        Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!ready) win32Error("Cannot create pipe event");
-        OVERLAPPED operation{}; operation.hEvent = ready.value;
-        const BOOL connected = ConnectNamedPipe(pipe.value, &operation);
-        const auto error = connected ? ERROR_SUCCESS : GetLastError();
+        if (!pipe) {
+            pipe = createPipe(false);
+            if (!pipe) {
+                std::mutex waitMutex;
+                std::unique_lock waitLock(waitMutex);
+                std::condition_variable_any waitCv;
+                waitCv.wait_for(waitLock, stop, std::chrono::milliseconds(50), [] { return false; });
+                continue;
+            }
+        }
         try {
+            Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+            if (!ready) win32Error("Cannot create pipe event");
+            OVERLAPPED operation{}; operation.hEvent = ready.value;
+            const BOOL connected = ConnectNamedPipe(pipe.value, &operation);
+            const auto error = connected ? ERROR_SUCCESS : GetLastError();
             if (!connected && error == ERROR_IO_PENDING) waitIo(pipe.value, operation, Deadline::max(), stop);
             else if (!connected && error != ERROR_PIPE_CONNECTED) win32Error("Cannot accept local client", error);
             const auto readDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(85);
@@ -162,7 +188,15 @@ void runPipeServer(PipeEndpoint endpoint, std::wstring_view owner, std::stop_tok
             char acknowledged = 0;
             const auto ackDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             transfer(pipe.value, &acknowledged, 1, false, ackDeadline, stop);
-        } catch (...) { if (stop.stop_requested()) break; }
+        } catch (...) {
+            if (stop.stop_requested()) break;
+            DisconnectNamedPipe(pipe.value);
+            std::mutex waitMutex;
+            std::unique_lock waitLock(waitMutex);
+            std::condition_variable_any waitCv;
+            waitCv.wait_for(waitLock, stop, std::chrono::milliseconds(50), [] { return false; });
+            continue;
+        }
         DisconnectNamedPipe(pipe.value);
     }
 }

@@ -17,6 +17,7 @@
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.System.h>
 
+#include "../../../common/win32.h"
 #include "../../modbus.ipc.h"
 
 namespace modbus_server::gui {
@@ -780,6 +781,7 @@ void MainWindow::submitLogin() {
     const auto user = textValue(L"Username");
     auto passwordBox = control<PasswordBox>(L"Password");
     auto pass = to_string(passwordBox.Password());
+    iotvpn::SecretStringGuard passwordGuard{ pass };
     if (user.empty() || pass.empty()) {
         showStatus("请输入平台账号和密码", InfoBarSeverity::Warning);
         return;
@@ -789,6 +791,9 @@ void MainWindow::submitLogin() {
 }
 
 fire_and_forget MainWindow::send(Json request) {
+    if (busy_ || closed_) {
+        co_return;
+    }
     const auto keepAlive = shared_from_this();
     const apartment_context ui;
     const auto stop = closing_.get_token();

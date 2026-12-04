@@ -15,9 +15,9 @@
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
-        <Image x:Name="ProductIcon" Width="40" Height="40" AutomationProperties.Name="iot-egine" />
+        <Image x:Name="ProductIcon" Width="40" Height="40" AutomationProperties.Name="IotEngine" />
         <StackPanel Grid.Column="1" VerticalAlignment="Center">
-            <TextBlock Text="iot-egine" Style="{ThemeResource SubtitleTextBlockStyle}" />
+            <TextBlock Text="IotEngine" Style="{ThemeResource SubtitleTextBlockStyle}" />
             <TextBlock
                 Text="设备网络"
                 Style="{ThemeResource CaptionTextBlockStyle}"

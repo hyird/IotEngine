@@ -11,10 +11,10 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "CompanyName", "iot-egine\0"
-   VALUE "FileDescription", "iot-egine device network\0"
+   VALUE "CompanyName", "IotEngine\0"
+   VALUE "FileDescription", "IotEngine device network\0"
    VALUE "FileVersion", "0.7.4\0"
-   VALUE "ProductName", "iot-egine\0"
+   VALUE "ProductName", "IotEngine\0"
    VALUE "ProductVersion", "0.7.4\0"
   END
  END

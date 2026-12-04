@@ -22,12 +22,18 @@ for (const file of files) {
 test('Windows UI and shared primitives never depend on the service implementation', () => {
     const violations: string[] = [];
     for (const file of files) {
-        if (!/\/(common|winui)\//.test(label(file))) continue;
+        const path = label(file);
+        if (!/\/(common|winui)\//.test(path)) continue;
+        const isModbusWinui = path.includes('/modbus_server/winui/');
         const visited = new Set<string>();
         const visit = (node: string) => {
             if (visited.has(node)) return;
             visited.add(node);
-            if (label(node).includes('/windows/service/')) violations.push(`${label(file)} -> ${label(node)}`);
+            const nodePath = label(node);
+            if (nodePath.includes('/windows/service/')) violations.push(`${path} -> ${nodePath}`);
+            if (isModbusWinui && /\/modbus_server\/modbus\.(runtime|service|store|transport)\.h$/.test(nodePath)) {
+                violations.push(`${path} -> ${nodePath}`);
+            }
             for (const target of edges.get(node) ?? []) visit(target);
         };
         visit(file);

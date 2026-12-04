@@ -38,6 +38,8 @@ struct DeviceItemView {
     std::string title;
     std::string subtitle;
     bool selected = false;
+
+    bool operator==(const DeviceItemView&) const = default;
 };
 
 struct ClientViewState {
@@ -63,6 +65,8 @@ struct ClientViewState {
     std::string emptyText;
     std::string deviceSignature;
     std::vector<DeviceItemView> devices;
+
+    bool operator==(const ClientViewState&) const = default;
 };
 
 struct ClientDependencies {

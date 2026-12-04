@@ -62,10 +62,10 @@ runs:
         [[ "$TOOLCHAIN_RELEASE" =~ ^[A-Za-z0-9._-]+$ ]]
         [[ "$TOOLCHAIN_SHA256" =~ ^[[:xdigit:]]{64}$ ]]
         mise use --global \
-          cmake@latest \
-          ninja@latest \
-          ccache@latest \
-          upx@latest \
+          cmake@4.5.1 \
+          ninja@1.13.2 \
+          ccache@4.14.3 \
+          upx@5.3.0 \
           bun@${{ env.BUN_VERSION }} \
           "github:cross-tools/clang-cross[asset_pattern=x86_64-unknown-linux-musl.tar.xz,strip_components=0,bin_path=x86_64-unknown-linux-musl/bin,checksum=sha256:$TOOLCHAIN_SHA256]@$TOOLCHAIN_RELEASE"
         root="$(mise where github:cross-tools/clang-cross)/x86_64-unknown-linux-musl"

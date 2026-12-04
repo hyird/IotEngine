@@ -4,6 +4,7 @@
 #include "../common/json.h"
 #include "../common/text.h"
 #include "../common/files.h"
+#include "../common/product.h"
 #include "../common/win32.h"
 #include <windows.h>
 #include <shellapi.h>
@@ -24,7 +25,9 @@
 namespace fs = std::filesystem;
 namespace sc = iotvpn::service_control;
 namespace {
-constexpr wchar_t Agent[] = L"iot-egine.tunnel";
+constexpr const wchar_t* Agent = iotvpn::AgentService;
+// Used strictly to stop and remove legacy iot-egine.tunnel installations during upgrade/uninstall.
+constexpr const wchar_t* LegacyAgent = iotvpn::LegacyAgentService;
 
 struct Options { std::wstring command, owner, root, report; };
 struct SessionOwner { std::wstring sid; DWORD session{}; };
@@ -33,15 +36,21 @@ void fail(const char* message) { throw std::runtime_error(message); }
 bool equalInsensitive(const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; }
 fs::path installRoot() {
     PWSTR value{}; if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &value))) fail("Cannot locate Program Files");
-    fs::path result(value); CoTaskMemFree(value); return result / L"iot-egine";
+    fs::path result(value); CoTaskMemFree(value); return result / iotvpn::ProductFolder;
+}
+fs::path legacyInstallRoot() {
+    PWSTR value{}; if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &value))) fail("Cannot locate Program Files");
+    fs::path result(value); CoTaskMemFree(value); return result / iotvpn::LegacyProductFolder;
 }
 fs::path stateRoot() {
     PWSTR value{}; if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &value))) fail("Cannot locate ProgramData");
     fs::path result(value); CoTaskMemFree(value); return result / L"IotEngineVpn";
 }
 fs::path serviceExe() { return installRoot()/L"Service/IotVpn.Service.exe"; }
+fs::path legacyServiceExe() { return legacyInstallRoot()/L"Service/IotVpn.Service.exe"; }
 std::wstring quoted(fs::path path) { return L"\"" + path.make_preferred().wstring() + L"\""; }
 std::wstring agentCommand() { return quoted(serviceExe()) + L" --service"; }
+std::wstring legacyAgentCommand() { return quoted(legacyServiceExe()) + L" --service"; }
 
 void requireAdmin() {
     BOOL member = FALSE; SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY; PSID administrators{};
@@ -110,15 +119,21 @@ void validateRoots() {
 }
 void validateServices() {
     sc::services::validateExisting(Agent, agentCommand());
+    sc::services::validateExisting(LegacyAgent, legacyAgentCommand());
 }
 void ensureGuiClosed() {
     iotvpn::Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)); if (!snapshot) fail("Cannot inspect running applications");
     PROCESSENTRY32W entry{sizeof(entry)}; if (!Process32FirstW(snapshot.value, &entry)) fail("Cannot inspect running applications");
+    const auto currentGui = installRoot()/L"Gui";
+    const auto legacyGui = legacyInstallRoot()/L"Gui";
     do {
         iotvpn::Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID)); if (!process) continue;
         wchar_t name[32768]{}; DWORD size = 32768;
-        if (QueryFullProcessImageNameW(process.value, 0, name, &size) && _wcsicmp(fs::path(name).parent_path().c_str(), (installRoot()/L"Gui").c_str()) == 0)
-            fail("Close iot-egine before changing services");
+        if (QueryFullProcessImageNameW(process.value, 0, name, &size)) {
+            const auto parent = fs::path(name).parent_path();
+            if (_wcsicmp(parent.c_str(), currentGui.c_str()) == 0 || _wcsicmp(parent.c_str(), legacyGui.c_str()) == 0)
+                fail("Close IotEngine before changing services");
+        }
     } while (Process32NextW(snapshot.value, &entry));
 }
 void verifySignature(const fs::path& file) {
@@ -132,7 +147,7 @@ void verifySignature(const fs::path& file) {
 void verifyFiles(const fs::path& root) {
     sc::safe_files::checkTree(root);
     const auto driver = root / L"Service/wireguard.dll";
-    const std::array<fs::path, 4> files{ root / L"Gui/iot-egine.exe", root / L"Service/IotVpn.Service.exe", driver, root / L"Service/IotVpn.ServiceControl.exe" };
+    const std::array<fs::path, 4> files{ root / L"Gui/IotEngine.exe", root / L"Service/IotVpn.Service.exe", driver, root / L"Service/IotVpn.ServiceControl.exe" };
     for (const auto& file : files) { if (!fs::is_regular_file(file)) fail("Package is missing a required file"); }
     verifySignature(driver);
 }
@@ -178,7 +193,7 @@ Options parse(int argc, wchar_t** argv) {
     if (result.command != L"--prepare" && result.command != L"--install" && result.command != L"--repair" && !result.owner.empty()) fail("--owner is only valid with --prepare, --install or --repair");
     return result;
 }
-const std::array<std::wstring, 1> ServiceNames{Agent};
+const std::array<std::wstring, 2> ServiceNames{Agent, LegacyAgent};
 void saveSnapshot() {
     sc::safe_files::createProtectedDirectory(stateRoot(), false);
     iotvpn::Json j;
@@ -196,8 +211,16 @@ void rollback() {
     const auto bytes = iotvpn::readFile(path);
     const auto j = iotvpn::Json::parse(bytes);
     stopAll();
-    for (const auto& name : ServiceNames) sc::services::restore(name, sc::services::decodeServiceSnapshot(j.at(iotvpn::utf8(name))));
-    for (const auto& name : ServiceNames) if (sc::services::decodeServiceSnapshot(j.at(iotvpn::utf8(name))).running) sc::services::start(name);
+    for (const auto& name : ServiceNames) {
+        const auto key = iotvpn::utf8(name);
+        if (!j.contains(key)) continue;
+        sc::services::restore(name, sc::services::decodeServiceSnapshot(j.at(key)));
+    }
+    for (const auto& name : ServiceNames) {
+        const auto key = iotvpn::utf8(name);
+        if (!j.contains(key)) continue;
+        if (sc::services::decodeServiceSnapshot(j.at(key)).running) sc::services::start(name);
+    }
     fs::remove(path);
 }
 void commit() {
@@ -229,14 +252,22 @@ void install(const std::wstring& owner) {
     verifySignature(installRoot()/L"Service/wireguard.dll");
     validateServices();
     const auto oldAgent = sc::services::capture(Agent);
+    const auto oldLegacy = sc::services::capture(LegacyAgent);
     try {
         sc::safe_files::createProtectedDirectory(installRoot(), true);
         sc::safe_files::createProtectedDirectory(stateRoot(), false);
         if (!fs::exists(stateRoot()/L"owner.sid")) { const auto text = iotvpn::utf8(owner); iotvpn::atomicWrite(stateRoot()/L"owner.sid", {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}); }
-        sc::services::installOrUpdate(Agent, L"iot-egine", agentCommand(), true, {L"Nsi", L"TcpIp"});
+        sc::services::remove(LegacyAgent);
+        sc::services::installOrUpdate(Agent, L"IotEngine", agentCommand(), true, {L"Nsi", L"TcpIp"});
         sc::services::start(Agent);
     } catch (...) {
-        try { sc::services::ensureStopped(Agent); sc::services::restore(Agent, oldAgent); } catch (...) {}
+        try {
+            sc::services::ensureStopped(Agent);
+            sc::services::restore(Agent, oldAgent);
+            sc::services::restore(LegacyAgent, oldLegacy);
+            if (oldAgent.running) sc::services::start(Agent);
+            else if (oldLegacy.running) sc::services::start(LegacyAgent);
+        } catch (...) {}
         throw;
     }
 }
@@ -246,18 +277,22 @@ void repair(const std::wstring& owner) {
     verifySignature(installRoot()/L"Service/wireguard.dll");
     validateServices();
     const auto oldAgent = sc::services::capture(Agent);
+    const auto oldLegacy = sc::services::capture(LegacyAgent);
     try {
         if (oldAgent.present) sc::services::ensureStopped(Agent);
         sc::safe_files::createProtectedDirectory(installRoot(), true);
         sc::safe_files::createProtectedDirectory(stateRoot(), false);
         if (!fs::exists(stateRoot()/L"owner.sid")) { const auto text = iotvpn::utf8(owner); iotvpn::atomicWrite(stateRoot()/L"owner.sid", {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}); }
-        sc::services::installOrUpdate(Agent, L"iot-egine", agentCommand(), true, {L"Nsi", L"TcpIp"});
+        sc::services::remove(LegacyAgent);
+        sc::services::installOrUpdate(Agent, L"IotEngine", agentCommand(), true, {L"Nsi", L"TcpIp"});
         sc::services::start(Agent);
     } catch (...) {
         try {
             sc::services::ensureStopped(Agent);
             sc::services::restore(Agent, oldAgent);
+            sc::services::restore(LegacyAgent, oldLegacy);
             if (oldAgent.running) sc::services::start(Agent);
+            else if (oldLegacy.running) sc::services::start(LegacyAgent);
         } catch (...) {}
         throw;
     }

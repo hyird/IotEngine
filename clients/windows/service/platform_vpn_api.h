@@ -1,5 +1,6 @@
 #pragma once
 #include "../common/platform_http.h"
+#include "../common/product.h"
 #include <functional>
 #include <stop_token>
 #include <mutex>
@@ -26,7 +27,7 @@ struct IPlatformVpnApi {
 };
 class WinHttpPlatformVpnApi final : public IPlatformVpnApi {
 public:
-    explicit WinHttpPlatformVpnApi(std::wstring host = L"i.a-z.xin", unsigned short port = 443, bool tls = true);
+    explicit WinHttpPlatformVpnApi(std::wstring host = PlatformHost, unsigned short port = PlatformPort, bool tls = PlatformTls);
     ~WinHttpPlatformVpnApi();
     void closeSession() noexcept override;
     Json login(std::string_view, std::string_view, std::stop_token) override;

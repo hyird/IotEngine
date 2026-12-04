@@ -2,11 +2,30 @@
 #include "client_state_store.h"
 #include "platform_vpn_api.h"
 #include "wireguard_tunnel.h"
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <string>
 
 namespace iotvpn::service {
+enum class ConnectionState {
+    LoggedOut,
+    Authenticated,
+    AuthorizationRequired,
+    Connecting,
+    Connected,
+    Disconnected,
+    Retrying,
+    Revoked,
+    Error,
+    Stopped,
+};
+struct RetryTiming {
+    std::chrono::milliseconds baseDelay{std::chrono::seconds(1)};
+    std::chrono::milliseconds maxDelay{std::chrono::seconds(30)};
+    std::chrono::milliseconds stableWindow{std::chrono::seconds(30)};
+};
 struct VpnServiceStatus {
     std::string state = "LoggedOut", username, peerId, assignedIpv4, error, lastSyncAt;
     std::vector<std::string> edgeNodeIds, allowedRoutes;
@@ -16,7 +35,7 @@ struct VpnServiceStatus {
 };
 class VpnConnectionService {
 public:
-    VpnConnectionService(std::shared_ptr<IClientStateStore>, std::shared_ptr<IPlatformVpnApi>, std::unique_ptr<WireGuardTunnel>);
+    VpnConnectionService(std::shared_ptr<IClientStateStore>, std::shared_ptr<IPlatformVpnApi>, std::unique_ptr<WireGuardTunnel>, RetryTiming retryTiming = {});
     Json executeCommand(const Json& request, std::stop_token stop = {});
     void run(std::stop_token stop);
     void stop();
@@ -40,11 +59,12 @@ private:
     Json logoutLocked(std::stop_token stop);
     void acceptConfig(const Json& config, std::stop_token stop);
     void apiFailure(const PlatformHttpError& error);
-    void setStatus(std::string name, std::string error = {}, bool synced = false);
+    void setStatus(ConnectionState state, std::string error = {}, bool synced = false);
     Json success() const;
     std::shared_ptr<IClientStateStore> store_;
     std::shared_ptr<IPlatformVpnApi> api_;
     std::unique_ptr<WireGuardTunnel> tunnel_;
+    RetryTiming retryTiming_;
     Json state_;
     mutable std::mutex gate_, statusGate_, watchGate_;
     std::condition_variable_any changes_;

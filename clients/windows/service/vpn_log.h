@@ -41,7 +41,7 @@ inline void writeVpnLog(std::string_view event, std::string_view detail = {}) no
             throw std::runtime_error("Cannot write VPN service log");
         }
     } catch (...) {
-        OutputDebugStringW(L"iot-egine: cannot write vpn-service.log\n");
+        OutputDebugStringW(L"IotEngine: cannot write vpn-service.log\n");
     }
 }
 } // namespace iotvpn::service

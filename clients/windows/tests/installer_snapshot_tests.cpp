@@ -7,8 +7,8 @@ int main() {
         s.present=true; s.running=true; s.delayed=true; s.failureNonCrash=true;
         s.type=SERVICE_WIN32_OWN_PROCESS; s.startType=SERVICE_AUTO_START; s.errorControl=SERVICE_ERROR_NORMAL;
         s.sidType=SERVICE_SID_TYPE_UNRESTRICTED; s.resetPeriod=86400;
-        s.binary=L"\"C:\\Program Files\\iot-egine\\Service\\IotVpn.Service.exe\" --service";
-        s.display=L"iot-egine 隧道"; s.account=L"LocalSystem";
+        s.binary=L"\"C:\\Program Files\\IotEngine\\Service\\IotVpn.Service.exe\" --service";
+        s.display=L"IotEngine 隧道"; s.account=L"LocalSystem";
         s.dependencies=std::wstring(L"Nsi\0TcpIp\0\0",11);
         s.actions={{SC_ACTION_RESTART,5000},{SC_ACTION_NONE,0}};
         const auto serialized=encodeServiceSnapshot(s).dump();

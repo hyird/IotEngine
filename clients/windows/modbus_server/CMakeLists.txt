@@ -39,16 +39,18 @@ add_executable(modbus_ipc_probe ../tests/modbus_ipc_probe.cpp modbus.store.cpp .
 target_link_libraries(modbus_ipc_probe PRIVATE modbus_runtime advapi32 crypt32)
 
 get_filename_component(modbus_windows_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-get_filename_component(modbus_build_root "${modbus_windows_root}/../../build" ABSOLUTE)
+get_filename_component(MODBUS_REPOSITORY_ROOT "${modbus_windows_root}/../.." ABSOLUTE)
+set(IOT_ENGINE_MODBUS_BUILD_ROOT "${MODBUS_REPOSITORY_ROOT}/build" CACHE PATH "Shared build root for Modbus gateway and WinUI")
+get_filename_component(modbus_build_root "${IOT_ENGINE_MODBUS_BUILD_ROOT}" ABSOLUTE)
 find_program(MODBUS_BUN NAMES bun.exe bun REQUIRED)
 add_test(NAME modbus-platform-tcp COMMAND "${MODBUS_BUN}"
-  "${modbus_build_root}/../tests/windows-modbus-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
+  "${MODBUS_REPOSITORY_ROOT}/tests/windows-modbus-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
 set_tests_properties(modbus-platform-tcp PROPERTIES TIMEOUT 30)
 add_test(NAME modbus-service COMMAND "${MODBUS_BUN}"
-  "${modbus_build_root}/../tests/windows-modbus-service-integration.ts" "$<TARGET_FILE:modbus_service_probe>")
+  "${MODBUS_REPOSITORY_ROOT}/tests/windows-modbus-service-integration.ts" "$<TARGET_FILE:modbus_service_probe>")
 set_tests_properties(modbus-service PROPERTIES TIMEOUT 45)
 add_test(NAME modbus-platform-stress COMMAND "${MODBUS_BUN}"
-  "${modbus_build_root}/../tests/windows-modbus-stress-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
+  "${MODBUS_REPOSITORY_ROOT}/tests/windows-modbus-stress-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
 set_tests_properties(modbus-platform-stress PROPERTIES TIMEOUT 45)
 add_custom_target(windows-modbus-tests
   COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_BINARY_DIR}" -C "$<CONFIG>" --output-on-failure

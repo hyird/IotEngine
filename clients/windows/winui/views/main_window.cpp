@@ -1,6 +1,7 @@
 #include "main_window.h"
 
 #include "../../common/files.h"
+#include "../../common/win32.h"
 
 #include <microsoft.ui.xaml.window.h>
 #include <winrt/Microsoft.UI.Interop.h>
@@ -111,7 +112,7 @@ void MainWindow::close() {
 
 void MainWindow::configureWindowFrame() {
     window_ = Window();
-    window_.Title(L"iot-egine");
+    window_.Title(L"IotEngine");
     window_.Content(root_);
     const auto icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
     if (!icon) {
@@ -186,6 +187,7 @@ void MainWindow::bindEvents() {
         if (viewModel_) {
             viewModel_->setSearchQuery(to_string(control<TextBox>(L"Search").Text()));
             renderedDeviceSignature_.clear();
+            lastRenderedState_.reset();
             render();
         }
     });
@@ -239,6 +241,7 @@ void MainWindow::submitLogin() {
     }
     auto username = to_string(control<TextBox>(L"Username").Text());
     auto password = to_string(control<PasswordBox>(L"Password").Password());
+    SecretStringGuard passwordGuard{password};
     const auto rememberChecked = control<CheckBox>(L"Remember").IsChecked();
     const bool remember = rememberChecked ? rememberChecked.GetBoolean() : false;
     if (viewModel_->login(std::move(username), std::move(password), remember) && !remember) {
@@ -287,6 +290,9 @@ void MainWindow::render() {
     } guard{updating_};
 
     const auto state = viewModel_->viewState();
+    if (lastRenderedState_ && *lastRenderedState_ == state) {
+        return;
+    }
     control<ScrollViewer>(L"LoginPanel").Visibility(state.loggedIn ? Visibility::Collapsed : Visibility::Visible);
     control<Grid>(L"DevicesPanel").Visibility(state.loggedIn ? Visibility::Visible : Visibility::Collapsed);
     control<StackPanel>(L"Account").Visibility(state.loggedIn ? Visibility::Visible : Visibility::Collapsed);
@@ -322,6 +328,7 @@ void MainWindow::render() {
     renderDeviceList(state);
     control<TextBlock>(L"Empty").Visibility(state.showEmpty ? Visibility::Visible : Visibility::Collapsed);
     control<TextBlock>(L"Empty").Text(to_hstring(state.emptyText));
+    lastRenderedState_ = state;
 }
 
 void MainWindow::renderDeviceList(const ClientViewState& state) {

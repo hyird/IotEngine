@@ -39,6 +39,12 @@ struct Handle {
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     Handle(Handle&& other) noexcept : value(std::exchange(other.value, INVALID_HANDLE_VALUE)) {}
+    Handle& operator=(Handle&& other) noexcept {
+        if (this != &other) {
+            reset(std::exchange(other.value, INVALID_HANDLE_VALUE));
+        }
+        return *this;
+    }
     void reset(HANDLE handle = INVALID_HANDLE_VALUE) noexcept {
         if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
         value = handle;
@@ -52,5 +58,11 @@ struct ServiceHandle {
     ServiceHandle(const ServiceHandle&) = delete;
     ServiceHandle& operator=(const ServiceHandle&) = delete;
     explicit operator bool() const { return value != nullptr; }
+};
+struct SecretStringGuard {
+    std::string& value;
+    ~SecretStringGuard() {
+        if (!value.empty()) SecureZeroMemory(value.data(), value.size());
+    }
 };
 }

@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace iotvpn::gui {
@@ -68,6 +69,7 @@ private:
     winrt::Microsoft::UI::Xaml::DispatcherTimer timer_{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::ContentDialog logoutDialog_{nullptr};
     std::string renderedDeviceSignature_;
+    std::optional<ClientViewState> lastRenderedState_;
     bool updating_ = false;
     bool closed_ = false;
     bool logoutConfirming_ = false;

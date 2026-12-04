@@ -113,9 +113,9 @@ struct Fixture {
     std::shared_ptr<Api> api = std::make_shared<Api>();
     std::shared_ptr<TunnelLog> tunnel = std::make_shared<TunnelLog>();
     std::unique_ptr<VpnConnectionService> connectionService;
-    explicit Fixture(Json state = initialState()) {
+    explicit Fixture(Json state = initialState(), RetryTiming retryTiming = {}) {
         if (state.contains("publicKey")) tunnel->keys = 1;
-        store->state = std::move(state); connectionService = std::make_unique<VpnConnectionService>(store, api, std::make_unique<FakeTunnel>(tunnel));
+        store->state = std::move(state); connectionService = std::make_unique<VpnConnectionService>(store, api, std::make_unique<FakeTunnel>(tunnel), retryTiming);
     }
     Json command(const char* name) { return connectionService->executeCommand({{"command", name}}); }
 };
@@ -136,7 +136,8 @@ template<class Test> void test(const char* name, Test body) {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--retry-boundary") {
         test("flapping SSE exhausts retries and manual sync resumes without polling", [] {
-            auto state = initialState(); state["connectRequested"] = true; Fixture fixture(state);
+            auto state = initialState(); state["connectRequested"] = true;
+            Fixture fixture(state, {std::chrono::milliseconds(5), std::chrono::milliseconds(20), std::chrono::milliseconds(50)});
             std::atomic<int> attempts{0};
             std::atomic<bool> recover{false};
             fixture.api->watch = [&](const auto& receive, std::stop_token stop) {
@@ -145,13 +146,13 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("fixture connection dropped after initial snapshot");
             };
             std::jthread worker([&](std::stop_token stop) { fixture.connectionService->run(stop); });
-            const auto deadline = std::chrono::steady_clock::now() + 170s;
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
             while (fixture.connectionService->status().state != "Error") {
                 require(std::chrono::steady_clock::now() < deadline, "retry limit was not reached");
-                std::this_thread::sleep_for(25ms);
+                std::this_thread::sleep_for(5ms);
             }
             require(attempts == 9 && !fixture.tunnel->on, "exhausted subscription retained tunnel or wrong retry count");
-            std::this_thread::sleep_for(31s);
+            std::this_thread::sleep_for(150ms);
             require(attempts == 9 && fixture.api->deviceCalls == 0, "exhausted subscription retried or polled");
             recover = true;
             require(fixture.command("sync").value("success",false), "manual sync failed");

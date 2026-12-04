@@ -1,4 +1,4 @@
-# iot-egine Windows 客户端
+# IotEngine Windows 客户端
 
 独立网关的安装和配置见 [Windows Modbus Server](modbus_server/README.md)。
 
@@ -6,13 +6,13 @@ Windows 10/11 x64，C++20 / C++/WinRT + WinUI 3 原生 Fluent 控件，WiX 7.0.1
 
 界面支持 Per-Monitor V2、高分屏缩放、紧凑窗口布局、系统主题。平台地址不显示在界面。勾选“记住账号密码”后，成功登录的凭据存入当前用户 Windows 凭据管理器；取消勾选会清除保存项。
 
-仅注册一个后台服务 iot-egine.tunnel，显示名称 iot-egine。该 C++ 服务直接调用官方 WireGuardNT 驱动 API 管理网卡、地址、路由和隧道，同时订阅平台配置、刷新令牌并恢复连接。GUI 仅用于配置和查看状态，关闭 GUI 不影响隧道或配置同步。服务运行于 LocalSystem，程序安装到 Program Files/iot-egine。不包含独立隧道宿主或第二个隧道服务。内部状态保存在 ProgramData/IotEngineVpn，凭据键沿用已有标识以保留用户数据。
+仅注册一个后台服务 IotEngine.tunnel，显示名称 IotEngine。该 C++ 服务直接调用官方 WireGuardNT 驱动 API 管理网卡、地址、路由和隧道，同时订阅平台配置、刷新令牌并恢复连接。GUI 仅用于配置和查看状态，关闭 GUI 不影响隧道或配置同步。服务运行于 LocalSystem，程序安装到 Program Files/IotEngine（安装或修复时自动停止并移除旧版 `iot-egine.tunnel` 服务）。不包含独立隧道宿主或第二个隧道服务。内部状态保存在 ProgramData/IotEngineVpn，凭据键沿用已有标识以保留用户数据。
 
 从桌面或开始菜单启动，登录后选择设备并应用。VPN 开关独立控制连接：关闭时仍可保存设备选择，再次开启使用当前选择；关闭窗口不停止已开启的后台连接。平台 Web 开启的是节点 VPN 能力并预分配地址和虚拟网段，客户端开启 VPN 且选中节点才产生隧道需求。最后一个客户端停止使用后，节点隧道停止，节点地址与虚拟映射保留；Windows 客户端自身的 Peer 地址按原规则回收。
 
 IPC 状态新增 `vpnEnabled` 表示用户开启意图，`tunnelRunning` 表示实际运行状态。`apply` 请求传 `vpnEnabled=false` 时只保存选择并断开，不注册 Peer 或创建隧道；省略该字段保留原有启用行为。GUI 始终显式传入开关状态。
 
-本机服务未安装、未启动或管道不可用时，界面显示「修复服务」；确认管理员权限后重新注册并启动 `iot-egine.tunnel`，不必关闭窗口或重跑安装包。登录、设备查询与写操作使用 WinHTTP HTTP/JSON，配置变化通过 SSE 推送，不轮询业务数据。取消订阅不影响其他请求；注销或停止服务时取消会话内仍在进行的请求与订阅。
+本机服务未安装、未启动或管道不可用时，界面显示「修复服务」；确认管理员权限后重新注册并启动 `IotEngine.tunnel`，不必关闭窗口或重跑安装包。登录、设备查询与写操作使用 WinHTTP HTTP/JSON，配置变化通过 SSE 推送，不轮询业务数据。取消订阅不影响其他请求；注销或停止服务时取消会话内仍在进行的请求与订阅。
 
 ## 目录结构
 
@@ -47,7 +47,7 @@ mise exec -- cmake --build build/windows-client-cmake --config Release --target 
 mise exec -- cmake --build build/windows-client-cmake --config Release --target windows-installer --parallel 4
 ```
 
-`windows-client` 会构建 WinUI、后台服务、WireGuardNT 驱动 DLL，运行 native CTest、生成自包含包并执行打包 GUI 自测；`windows-installer` 在此基础上生成 `build/iot-egine-Setup-0.7.4-x64.exe`。已验证的包可以直接运行 `cmake --build build/windows-client-cmake --config Release --target windows-installer-from-package` 重新生成 WiX 安装包。
+`windows-client` 会构建 WinUI、后台服务、WireGuardNT 驱动 DLL，运行 native CTest、生成自包含包并执行打包 GUI 自测；`windows-installer` 在此基础上生成 `build/IotEngine-Setup-0.7.4-x64.exe`。已验证的包可以直接运行 `cmake --build build/windows-client-cmake --config Release --target windows-installer-from-package` 重新生成 WiX 安装包。
 
 WinUI NuGet 依赖版本和 SHA256 固定在 winui/packages.lock.json；WireGuardNT SDK 固定在 wireguard.lock.json。安装时要求管理员权限，日常 GUI 不需要提升权限。安装会绑定发起安装的用户 SID，可通过 MSI OWNER 属性指定用户。
 
@@ -55,7 +55,7 @@ WinUI NuGet 依赖版本和 SHA256 固定在 winui/packages.lock.json；WireGuar
 
 `.github/workflows/build.yml` 的 `Windows client installer` 任务通过 CMake 构建 `windows-installer`，执行原生测试和打包自测后上传独立客户端制品。依赖下载与校验仍由 CMake 入口完成。
 
-`build/windows-client-downloads/` 包含固定下载名 `iot-egine-Setup-x64.exe`、SHA256 校验文件和 `windows-client.json`（版本、源码提交、大小和哈希）。Linux 和 Windows 部署制品都将同一提交的客户端放入 `web/downloads/`，边缘节点页通过源站 `/downloads/iot-egine-Setup-x64.exe` 下载。
+`build/windows-client-downloads/` 包含固定下载名 `IotEngine-Setup-x64.exe`、SHA256 校验文件和 `windows-client.json`（版本、源码提交、大小和哈希）。Linux 和 Windows 部署制品都将同一提交的客户端放入 `web/downloads/`，边缘节点页通过源站 `/downloads/IotEngine-Setup-x64.exe` 下载。
 
 部署时必须保留完整 `web/downloads/`；仅更新前端时也需带上已发布的客户端文件。在源站 HTTPS 的 Nginx `server` 块中引入 `ports/nginx/windows-client-downloads.conf`，由 Nginx 直接提供下载、支持范围请求并让缺失文件返回 404。后端默认静态类型不包含 EXE，不应将下载请求转发给 SPA。部署后核对下载内容与 SHA256。前端页面仍由后端提供，替换页面后需重启服务刷新静态缓存。
 

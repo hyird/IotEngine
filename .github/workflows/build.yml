@@ -30,36 +30,40 @@ env:
 
 jobs:
   vcpkg_revision:
-    name: Resolve vcpkg revision
+    name: Resolve pinned vcpkg revision
     runs-on: ubuntu-24.04
     outputs:
       commit: ${{ steps.resolve.outputs.commit }}
     steps:
-      # Both platform builds and both packages use this one vcpkg commit.
-      - name: Resolve latest vcpkg commit
+      - name: Checkout manifest
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: vcpkg.json
+      # Both platform builds and both packages use this pinned vcpkg baseline.
+      - name: Read pinned vcpkg baseline
         id: resolve
         run: |
           set -euo pipefail
-          commit=$(git ls-remote https://github.com/microsoft/vcpkg.git HEAD | cut -f1)
+          commit=$(jq -er '.["builtin-baseline"]' vcpkg.json)
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
   resolve_toolchain:
-    name: Resolve latest LLVM musl toolchain
+    name: Resolve pinned LLVM musl toolchain
     runs-on: ubuntu-24.04
     outputs:
       release: ${{ steps.resolve.outputs.release }}
       sha256: ${{ steps.resolve.outputs.sha256 }}
     steps:
-      - name: Resolve latest release and official checksum
+      - name: Resolve pinned release and official checksum
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          release_json="$(gh api repos/cross-tools/clang-cross/releases/latest)"
-          release="$(jq -er '.tag_name' <<< "$release_json")"
-          [[ "$release" =~ ^[A-Za-z0-9._-]+$ ]]
+          release="20261007"
+          release_json="$(gh api "repos/cross-tools/clang-cross/releases/tags/$release")"
           asset=x86_64-unknown-linux-musl.tar.xz
           jq -e --arg name "$asset" '.assets | any(.name == $name)' <<< "$release_json" > /dev/null
           jq -e --arg name "$asset.sha256" '.assets | any(.name == $name)' <<< "$release_json" > /dev/null
@@ -85,7 +89,7 @@ jobs:
       - name: Configure Windows client
         run: |
           $bun = (Get-Command bun).Source
-          mise exec -- cmake -S clients/windows -B build/ci/windows-client -A x64 "-DIOT_EGINE_WINDOWS_BUN=$bun"
+          mise exec -- cmake -S clients/windows -B build/ci/windows-client -A x64 "-DIOT_ENGINE_WINDOWS_BUN=$bun"
 
       # This target runs native CTest and packaged GUI/service self-tests before WiX.
       # Dependency preparation and checksum verification remain in CMake.
@@ -369,7 +373,7 @@ jobs:
 
       - name: Include Windows client in deployment archive
         run: |
-          (cd build/artifact/web/downloads && sha256sum --check iot-egine-Setup-x64.exe.sha256)
+          (cd build/artifact/web/downloads && sha256sum --check IotEngine-Setup-x64.exe.sha256)
           tar -C build/artifact -czf "build/iot-engine-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" .
 
       - name: Upload artifact

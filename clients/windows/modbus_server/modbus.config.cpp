@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <ws2tcpip.h>
 
+#include "../common/product.h"
 #include "../common/text.h"
 #include "../common/win32.h"
 #include "modbus.ipc.h"
@@ -153,13 +154,12 @@ bool uuid(std::string_view id) {
 }
 
 PlatformAddress platformAddress() {
-    constexpr auto host = kPlatformOrigin.substr(std::string_view("https://").size());
-    return { iotvpn::utf16(host.substr(0, host.size() - 1)), 443, true };
+    return { iotvpn::PlatformHost, iotvpn::PlatformPort, iotvpn::PlatformTls };
 }
 
 bool isPlatformOrigin(std::string_view origin) {
     if (!origin.ends_with('/')) {
-        return origin == kPlatformOrigin.substr(0, kPlatformOrigin.size() - 1);
+        return origin == iotvpn::PlatformUrl;
     }
     return origin == kPlatformOrigin;
 }

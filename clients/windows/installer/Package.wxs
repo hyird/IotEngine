@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
- <Package Name="iot-egine" Manufacturer="iot-egine" Version="$(var.Version)" UpgradeCode="CBC5AE35-AEF4-4969-89F3-EDE9967F3115" Scope="perMachine" Language="2052" Codepage="936">
+ <Package Name="IotEngine" Manufacturer="IotEngine" Version="$(var.Version)" UpgradeCode="CBC5AE35-AEF4-4969-89F3-EDE9967F3115" Scope="perMachine" Language="2052" Codepage="936">
   <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已安装较新版本。" Schedule="afterInstallExecute" />
   <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
   <Property Id="ARPPRODUCTICON" Value="ProductIcon"/><Icon Id="ProductIcon" SourceFile="$(var.SourceRoot)\assets\product.ico"/>
@@ -8,14 +8,14 @@
   <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="both" Condition="NOT REMOVE"/>
   <SetProperty Id="OWNER" Value="[UserSID]" Before="InstallInitialize" Sequence="execute" Condition="NOT OWNER"/>
   <Launch Condition="VersionNT64 AND Privileged" Message="请在 Windows 10/11 x64 上以管理员权限安装。"/>
-  <StandardDirectory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="iot-egine"/></StandardDirectory>
+  <StandardDirectory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="IotEngine"/></StandardDirectory>
   <StandardDirectory Id="ProgramMenuFolder"/>
   <StandardDirectory Id="DesktopFolder"/>
   <DirectoryRef Id="INSTALLFOLDER">
    <Component Id="Integration" Guid="A579DAB9-CA72-41B4-85F2-7A31E1821961" Bitness="always64">
-    <RegistryValue Root="HKLM" Key="Software\iot-egine" Name="InstalledVersion" Value="$(var.Version)" Type="string" KeyPath="yes"/>
-    <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="iot-egine" Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="ProductIcon"/>
-    <Shortcut Id="Desktop" Directory="DesktopFolder" Name="iot-egine" Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="ProductIcon"/>
+    <RegistryValue Root="HKLM" Key="Software\IotEngine" Name="InstalledVersion" Value="$(var.Version)" Type="string" KeyPath="yes"/>
+    <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="IotEngine" Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="ProductIcon"/>
+    <Shortcut Id="Desktop" Directory="DesktopFolder" Name="IotEngine" Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="ProductIcon"/>
    </Component>
   </DirectoryRef>
   <Binary Id="ServiceHelper" SourceFile="$(var.PackageDir)\Service\IotVpn.ServiceControl.exe"/>
@@ -34,6 +34,6 @@
    <Custom Action="StopForRollback" After="InstallFiles" Condition="NOT UPGRADINGPRODUCTCODE"/>
    <Custom Action="InstallServicesNative" After="StopForRollback" Condition="NOT REMOVE"/>
    <Custom Action="CommitServices" After="InstallServicesNative" Condition="NOT UPGRADINGPRODUCTCODE"/>
-  </InstallExecuteSequence>  <Feature Id="Main" Title="iot-egine" Level="1"><ComponentGroupRef Id="Payload"/><ComponentRef Id="Integration"/></Feature>
+  </InstallExecuteSequence>  <Feature Id="Main" Title="IotEngine" Level="1"><ComponentGroupRef Id="Payload"/><ComponentRef Id="Integration"/></Feature>
  </Package>
 </Wix>

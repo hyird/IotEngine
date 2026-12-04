@@ -26,7 +26,7 @@ ServiceRepairResult repairLocalService(std::stop_token stop) {
     if (SUCCEEDED(CoCreateGuid(&nonce)) && StringFromGUID2(nonce, guidText, 40) == 39) {
         suffix.assign(guidText + 1, 36);
     }
-    const auto report = (std::filesystem::path(tempDirectory) / (L"iot-egine-repair-" + suffix + L".txt")).wstring();
+    const auto report = (std::filesystem::path(tempDirectory) / (L"IotEngine-repair-" + suffix + L".txt")).wstring();
     DeleteFileW(report.c_str());
     const auto parameters = L"--repair --report \"" + report + L"\"";
     SHELLEXECUTEINFOW info{};

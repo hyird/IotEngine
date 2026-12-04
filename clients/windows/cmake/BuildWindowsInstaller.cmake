@@ -157,7 +157,7 @@ foreach(_file IN LISTS _files)
     endforeach()
   endif()
   stable_id(_component_id "component/${_relative}")
-  if(_relative STREQUAL "Gui/iot-egine.exe")
+  if(_relative STREQUAL "Gui/IotEngine.exe")
     set(_file_id "AppExe")
   else()
     stable_id(_file_id "file/${_relative}")
@@ -175,7 +175,7 @@ endforeach()
 string(APPEND _xml "</ComponentGroup></Fragment></Wix>\n")
 file(WRITE "${_payload}" "${_xml}")
 
-set(_msi "${_work}/iot-egine-${VERSION}-x64.msi")
+set(_msi "${_work}/IotEngine-${VERSION}-x64.msi")
 run_checked("${_wix}" build -acceptEula wix7 -arch x64
   -d "Version=${VERSION}"
   -d "PackageDir=${_package}"
@@ -212,10 +212,10 @@ execute_process(COMMAND git -C "${SOURCE_ROOT}" rev-parse --verify "${_source_re
   COMMAND_ERROR_IS_FATAL ANY)
 set(_downloads "${BUILD_ROOT}/windows-client-downloads")
 file(MAKE_DIRECTORY "${_downloads}")
-file(COPY_FILE "${_output}" "${_downloads}/iot-egine-Setup-x64.exe" ONLY_IF_DIFFERENT)
-file(WRITE "${_downloads}/iot-egine-Setup-x64.exe.sha256"
-  "${_installer_hash}  iot-egine-Setup-x64.exe\n")
+file(COPY_FILE "${_output}" "${_downloads}/IotEngine-Setup-x64.exe" ONLY_IF_DIFFERENT)
+file(WRITE "${_downloads}/IotEngine-Setup-x64.exe.sha256"
+  "${_installer_hash}  IotEngine-Setup-x64.exe\n")
 file(WRITE "${_downloads}/windows-client.json"
-  "{\"version\":\"${VERSION}\",\"commit\":\"${_source_commit}\",\"file\":\"iot-egine-Setup-x64.exe\",\"sha256\":\"${_installer_hash}\",\"bytes\":${_installer_bytes}}\n")
+  "{\"version\":\"${VERSION}\",\"commit\":\"${_source_commit}\",\"file\":\"IotEngine-Setup-x64.exe\",\"sha256\":\"${_installer_hash}\",\"bytes\":${_installer_bytes}}\n")
 message(STATUS "Installer: ${_output}")
 message(STATUS "Installer SHA256: ${_installer_hash}")

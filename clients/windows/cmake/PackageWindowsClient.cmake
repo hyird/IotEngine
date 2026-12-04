@@ -163,13 +163,16 @@ if(_package_count GREATER 0)
   endforeach()
 endif()
 
+if(NOT DEFINED PLATFORM_URL OR PLATFORM_URL STREQUAL "")
+  set(PLATFORM_URL "https://i.a-z.xin")
+endif()
 set(_manifest "{\n")
 string(APPEND _manifest "  \"version\": \"${VERSION}\",\n")
 string(APPEND _manifest "  \"platform\": \"win-x64\",\n")
 string(APPEND _manifest "  \"language\": \"C++20\",\n")
 string(APPEND _manifest "  \"ui\": \"C++/WinRT WinUI 3 Fluent\",\n")
 string(APPEND _manifest "  \"installer\": \"WiX 7.0.1 Burn + MSI\",\n")
-string(APPEND _manifest "  \"platformUrl\": \"https://i.a-z.xin\",\n")
+string(APPEND _manifest "  \"platformUrl\": \"${PLATFORM_URL}\",\n")
 string(APPEND _manifest "  \"wireguardDriverSha256\": \"${_wireguard_driver_hash}\",\n  \"files\": [\n")
 
 file(GLOB_RECURSE _payload_files LIST_DIRECTORIES false "${_package}/*")
@@ -200,7 +203,7 @@ file(WRITE "${_package}/manifest.json" "${_manifest}")
 set(_gui_report "${NATIVE_BUILD_DIRECTORY}/gui-package-check.txt")
 file(REMOVE "${_gui_report}")
 execute_process(
-  COMMAND "${_package}/Gui/iot-egine.exe" --self-test --report "${_gui_report}"
+  COMMAND "${_package}/Gui/IotEngine.exe" --self-test --report "${_gui_report}"
   WORKING_DIRECTORY "${_package}/Gui"
   RESULT_VARIABLE _gui_result
   OUTPUT_VARIABLE _gui_output
