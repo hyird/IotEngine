@@ -323,9 +323,10 @@ class GatewayRuntime final {
     }
 
     static ruvia::task<void> maintainSession(std::shared_ptr<LiveSession> live) {
+        const auto interval = live->socket->probeInterval();
         try {
             while (live->active && !live->scope->stop_requested()) {
-                (void)co_await ruvia::sleep_for(live->context->worker(), std::chrono::seconds(300), live->scope->token());
+                (void)co_await ruvia::sleep_for(live->context->worker(), interval, live->scope->token());
                 if (!live->active || live->scope->stop_requested()) {
                     break;
                 }

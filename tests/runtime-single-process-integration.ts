@@ -19,6 +19,16 @@ for (const path of ['/v1/device', '/v1/gb28181/health', '/v1/vpn/networks']) {
 }
 console.log('PASS single-process readiness and shared API/media/VPN listener');
 
+async function stopChild(child: Subprocess): Promise<number> {
+    child.kill('SIGTERM');
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 10000);
+    try {
+        return await child.exited;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
 // A real advisory-lock barrier must hold every Worker before any new reader
 // can observe the configuration projection. No Worker index is privileged.
 const engine = Bun.env.IOT_TEST_ENGINE;
@@ -30,7 +40,6 @@ const lock = 5282804697543808076n;
 let child: Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
 let output: Promise<string> | undefined;
 let locked = false;
-let shutdownExitCode: number | null = null;
 try {
     const socket = createServer();
     await new Promise<void>((resolve, reject) => {
@@ -102,17 +111,23 @@ try {
         assert(Number(await redis.send('TTL', [key])) > 0, 'startup metadata must expire');
     }
     console.log('PASS two Workers wait for claimed projections before readiness');
+
+    const collectors = [0, 1].map(index => `iot:runtime:collector:${instance}:${index}`);
+    const snapshotsObservedAt = performance.now();
+    const ttl = await Promise.all(collectors.map(key => redis.send('PTTL', [key])));
+    const minTtl = Math.min(...ttl.map(Number));
+    assert(minTtl > 0, 'Both Collector Workers must publish their own snapshot');
+    assert.equal(child.exitCode, null, 'Startup child exited before SIGTERM');
+    const exitCode = await stopChild(child);
+    assert.equal(exitCode, 0, `Service and Collector Workers must retire before graceful SIGTERM exit:\n${await output}`);
+    assert.equal(await redis.send('EXISTS', collectors), 0, 'Both Collector Workers must retire their snapshots before exit');
+    assert(performance.now() - snapshotsObservedAt < minTtl, 'Collector snapshots must be removed, not expire');
+    console.log('PASS graceful SIGTERM joins Service and Collector Workers');
 } finally {
     if (locked) await coordinator`SELECT pg_advisory_unlock(${String(lock)}::bigint)`;
-    if (child && child.exitCode === null) {
-        child.kill('SIGTERM');
-        const timeout = setTimeout(() => child?.kill('SIGKILL'), 10000);
-        shutdownExitCode = await child.exited;
-        clearTimeout(timeout);
-    }
+    if (child && child.exitCode === null) await stopChild(child);
     await output;
     redis.close();
     await coordinator.close();
     await rm(directory, {recursive: true, force: true});
 }
-assert.equal(shutdownExitCode, 0, 'Service and Collector Workers must retire before graceful SIGTERM exit');

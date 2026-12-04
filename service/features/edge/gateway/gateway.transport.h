@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -15,7 +14,7 @@ namespace service::edge::gateway::transport {
 // socket never leaves this adapter or moves to another Worker.
 class Connection final {
   public:
-    explicit Connection(ruvia::websocket& socket) : socket_(socket) {}
+    explicit Connection(ruvia::websocket& socket);
 
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -34,8 +33,11 @@ class Connection final {
 
     void abort() noexcept { socket_.abort(); }
 
+    [[nodiscard]] std::chrono::milliseconds probeInterval() const noexcept { return probeInterval_; }
+
   private:
     ruvia::websocket& socket_;
+    const std::chrono::milliseconds probeInterval_;
 };
 
 // The assembly binds exactly this connection entry, not a component plugin or
@@ -50,6 +52,8 @@ struct ConnectionDriver final {
     }
 };
 
+ruvia::websocket_route_config webSocketOptions();
+
 } // namespace service::edge::gateway::transport
 
 namespace service::edge {
@@ -58,21 +62,8 @@ class GatewayTransport final {
   public:
     RUVIA_CONTROLLER_GROUP("/edge/v1")
     RUVIA_ROUTES_BEGIN(GatewayTransport)
-    const auto webSocketOptions = ruvia::websocket_route_config{
-        .lifecycle_ = {
-            .heartbeat_ = {
-                .ping_interval_ = std::chrono::seconds(300),
-                .pong_timeout_ = std::chrono::seconds(60),
-            },
-            .close_handshake_timeout_ = std::chrono::seconds(5),
-        },
-        .deflate_ = {
-            .enabled_ = true,
-            .context_takeover_ = true,
-            .deflater_ = { .compression_level_ = 9 },
-        },
-    };
-    RUVIA_GET_WS("/connect", connect, webSocketOptions);
+    const auto options = gateway::transport::webSocketOptions();
+    RUVIA_GET_WS("/connect", connect, options);
     RUVIA_ROUTES_END
 
   private:

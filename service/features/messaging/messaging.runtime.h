@@ -153,6 +153,8 @@ class OutboxRuntime final : private OutboxService {
             const auto notification = co_await wakeChannel_->receiver.receive({ .timeout_ = delay, .stop_token_ = stop });
             if (notification.has_value()) {
                 nextDispatch = Clock::now();
+            } else if (notification.status() == ruvia::wait_status::worker_stopping) {
+                break;
             }
         }
         try {

@@ -14,6 +14,7 @@
 #include <stop_token.h>
 #include <string>
 #include <string_view>
+#include <task_scope.h>
 #include <vector>
 #include <web_worker.h>
 #include <worker_timer.h>
@@ -43,7 +44,6 @@ class RpcConsumerRuntime final {
     }
 
     void start(ruvia::web_worker_ref worker) {
-        worker_ = worker;
         stop_ = std::make_unique<ruvia::stop_source>();
         try {
             service::utils::startWorkerTask(worker, stop_->token(), cancellationsStopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
@@ -86,7 +86,13 @@ class RpcConsumerRuntime final {
         ruvia::channel_receiver<int> receiver;
     };
 
-    ruvia::task<void> process(ruvia::web_worker_context& context, service::message::StreamMessage message, std::shared_ptr<Pending> pending) {
+    ruvia::task<void> process(
+        ruvia::web_worker_context& context,
+        service::message::StreamMessage message,
+        std::shared_ptr<Pending> pending,
+        ruvia::stop_token stop,
+        const ruvia::channel_sender<int>& available
+    ) {
         const auto id = std::string(message.get("id"));
         std::string result;
         try {
@@ -105,7 +111,7 @@ class RpcConsumerRuntime final {
                 if (handler == handlers_.end()) {
                     service::common::fail(10004, "Background component is unavailable", 503);
                 }
-                const ruvia::stop_group handlerStop{ context.stop_token(), pending->stop.token() };
+                const ruvia::stop_group handlerStop{ stop, pending->stop.token() };
                 result = service::message::rpc::Contract::success(co_await handler->second(context, message.get("operation"), message.get("payload"), handlerStop.token()));
             }
         } catch (const ruvia::http_error& error) {
@@ -122,16 +128,20 @@ class RpcConsumerRuntime final {
                 co_await RpcReceiptService::saveAndAcknowledge(context.redis(), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, id, stream_, kGroup, message.id, RpcReplyRecord{ result });
             } catch (const std::exception& error) {
                 failed = true;
-                if (!stop_->token().stop_requested()) {
+                if (!stop.stop_requested()) {
                     LOG_ERROR << "RPC reply persistence: " << error.what();
                 }
             }
-            if (!failed || stop_->token().stop_requested()) {
+            if (!failed || stop.stop_requested()) {
                 break;
             }
-            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(1), stop_->token());
+            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(1), stop);
         }
+        const bool wasFull = pending_.size() >= kMaxPending;
         pending_.erase(message.id);
+        if (wasFull) {
+            (void)available.send(1);
+        }
         if (wake_) {
             (void)wake_->sender.send(1);
         }
@@ -236,7 +246,10 @@ class RpcConsumerRuntime final {
                     next = std::min(next, pending->deadline);
                 }
             }
-            (void)co_await wake_->receiver.receive({ .timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(1, next - now)), .stop_token_ = stop });
+            const auto notification = co_await wake_->receiver.receive({ .timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(1, next - now)), .stop_token_ = stop });
+            if (notification.status() == ruvia::wait_status::worker_stopping) {
+                break;
+            }
         }
         for (const auto& [entry, pending] : pending_) {
             pending->stop.request_stop();
@@ -245,6 +258,10 @@ class RpcConsumerRuntime final {
     }
 
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+        auto [available, capacity] = ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 });
+        ruvia::task_scope requests(context.worker());
+        const ruvia::stop_group lifetime{ stop, requests.token() };
+        stop = lifetime.token();
         const auto redis = context.redis().with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ stream_ };
         std::exception_ptr failure;
@@ -262,8 +279,10 @@ class RpcConsumerRuntime final {
                     while (!stop.stop_requested()) {
                         bool failed = false;
                         try {
-                            if (pending_.size() >= 128) {
-                                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(10), stop);
+                            if (pending_.size() >= kMaxPending) {
+                                if (!(co_await capacity.receive({ .stop_token_ = stop })).has_value()) {
+                                    co_return;
+                                }
                                 continue;
                             }
                             auto batches = co_await service::utils::redis::consumeGroup(
@@ -276,30 +295,31 @@ class RpcConsumerRuntime final {
                                 notifications,
                                 stop,
                                 std::nullopt,
-                                32,
+                                std::min<std::size_t>(32, kMaxPending - pending_.size()),
                                 std::chrono::minutes(1),
                                 false,
                                 kStreamLifetime
                             );
                             for (auto& batch : batches) {
                                 for (auto& message : batch.messages) {
+                                    if (stop.stop_requested()) {
+                                        co_return;
+                                    }
                                     if (pending_.contains(message.id)) {
                                         continue;
                                     }
                                     auto pending = std::make_shared<Pending>();
                                     pending->deadline = service::utils::parseInt64(message.get("deadline")).value_or(0);
                                     pending->requestId = std::string(message.get("id"));
-                                    const auto entry = message.id;
-                                    pending_[entry] = pending;
-                                    if (wake_) {
-                                        (void)wake_->sender.send(1);
-                                    }
-                                    if (!worker_.post([this, message = std::move(message), pending](ruvia::web_worker_context& current) mutable {
-                                                    return process(current, std::move(message), pending);
-                                                })
-                                             .accepted()) {
+                                    const auto entry = pending_.emplace(message.id, pending).first;
+                                    try {
+                                        if (wake_) {
+                                            (void)wake_->sender.send(1);
+                                        }
+                                        requests.spawn(process(context, std::move(message), std::move(pending), stop, available));
+                                    } catch (...) {
                                         pending_.erase(entry);
-                                        throw std::runtime_error("RPC operation rejected");
+                                        throw;
                                     }
                                 }
                             }
@@ -320,24 +340,20 @@ class RpcConsumerRuntime final {
         } catch (...) {
             failure = std::current_exception();
         }
-        for (const auto& [entry, pending] : pending_) {
-            pending->stop.request_stop();
-        }
-        while (!pending_.empty()) {
-            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(10));
-        }
+        requests.request_stop();
+        co_await requests.join();
         if (failure) {
             std::rethrow_exception(failure);
         }
     }
 
+    static constexpr std::size_t kMaxPending = 128;
     static constexpr std::string_view kGroup = "control";
     static constexpr auto kStreamLifetime = std::chrono::seconds(86400);
     std::string stream_;
     std::map<std::string, Handler> handlers_;
     std::map<std::string, std::shared_ptr<Pending>> pending_;
     std::optional<Wake> wake_;
-    ruvia::web_worker_ref worker_;
     std::unique_ptr<ruvia::stop_source> stop_;
     std::optional<ruvia::root_task<void>> stopped_;
     std::optional<ruvia::root_task<void>> cancellationsStopped_;

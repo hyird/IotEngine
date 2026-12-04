@@ -44,7 +44,7 @@ void startWorkerTask(const ruvia::web_worker_ref& worker, ruvia::stop_token stop
     auto startup = ready.get_future();
     auto started = worker.submit([ready = std::move(ready), ownerStop = std::move(stop), run = std::move(run)](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
         WorkerReady signal(ready);
-        const ruvia::stop_group combined({ context.stop_token(), std::move(ownerStop) });
+        const ruvia::stop_group combined({ context.worker_state<ruvia::stop_token>(), std::move(ownerStop) });
         const auto cancellation = combined.token();
         try {
             co_await run(context, signal, cancellation);

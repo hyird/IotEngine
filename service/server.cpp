@@ -15,10 +15,12 @@
 #include <one_shot.h>
 #include <optional>
 #include <redis_executor.h>
+#include <stop_token.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <worker_ref.h>
 
 #include "service/common/http.h"
 #include "service/common/worker.h"
@@ -113,6 +115,13 @@ ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
 }
 
 struct ServiceWorkerComponents {
+    ruvia::worker_shutdown_registration shutdownRegistration;
+    ruvia::stop_source backgroundStop;
+
+    // The dispatcher closes channels before the Web Worker stop hook runs.
+    // Cancel business tasks before the dispatcher terminates their waits.
+    void worker_stopping() noexcept { backgroundStop.request_stop(); }
+
     std::shared_ptr<service::edge::DispatcherRuntime> sessionDispatcherRuntime;
     std::shared_ptr<service::observability::RuntimeDiagnostics> observability;
     std::shared_ptr<service::observability::ComponentLifecycle> componentLifecycle;
@@ -501,12 +510,17 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                     readiness.push_back(postServiceWorkerInitialization(
                                         workers[index],
                                         [worker = workers[index],
+                                         owner = components.workers[index],
                                          identity = service::common::WorkerIdentity{
                                              components.instanceId,
                                              index,
                                              workers.size(),
                                              service::message::RedisChannelScope{ components.serviceRedis.database_ } },
                                          directory = components.edge.firmwareDirectory](ruvia::web_worker_context& context) -> ruvia::task<void> {
+                                            if (!context.worker().register_shutdown(owner, &ServiceWorkerComponents::shutdownRegistration)) {
+                                                throw std::runtime_error("service worker stopped during initialization");
+                                            }
+                                            context.worker_state<ruvia::stop_token>() = owner->backgroundStop.token();
                                             context.worker_state<ruvia::web_worker_ref>() = worker;
                                             context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
                                             (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
@@ -620,6 +634,7 @@ void configureServer(
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
+        .use_worker_state<ruvia::stop_token>()
         .use_worker_state<service::common::UuidV7State>()
         .use_worker_state<service::edge::config::PlatformIdentity>(
             [platformId = components.edge.platformId] {

@@ -303,7 +303,7 @@ target_link_libraries(edgenode-protocol PUBLIC protobuf::libprotobuf)
 iot_engine_configure_target(edgenode-protocol)
 
 
-add_executable(iot-engine
+add_library(iot-engine-runtime OBJECT
     service/server.cpp
     service/features/messaging/postgres_notifier/postgres_notifier.transport.cpp
     service/features/packet_log/packet_log.transport.cpp
@@ -313,10 +313,10 @@ add_executable(iot-engine
     service/features/gb28181/gb28181.runtime.cpp
     service/features/gb28181/sip/sip.protocol.cpp
     service/features/gb28181/sip/sip.transport.cpp)
-target_include_directories(iot-engine PRIVATE
+target_include_directories(iot-engine-runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${EDGENODE_GENERATED_DIR}")
-target_link_libraries(iot-engine PRIVATE
+target_link_libraries(iot-engine-runtime PUBLIC
     ruvia::web
     PostgreSQL::PostgreSQL
     pugixml::pugixml
@@ -324,13 +324,20 @@ target_link_libraries(iot-engine PRIVATE
     edgenode-protocol
     mk_api
     OpenSSL::Crypto)
-iot_engine_configure_target(iot-engine)
+iot_engine_configure_target(iot-engine-runtime)
 if(MSVC)
-    target_compile_definitions(iot-engine PRIVATE
+    target_compile_definitions(iot-engine-runtime PUBLIC
         NOMINMAX
         WIN32_LEAN_AND_MEAN)
-    target_compile_options(iot-engine PRIVATE /bigobj /FS)
+    target_compile_options(iot-engine-runtime PRIVATE /bigobj /FS)
 endif()
+
+foreach(engine_target iot-engine iot-engine-edge-liveness-fixture)
+    add_executable(${engine_target} service/features/edge/gateway/gateway.transport.cpp)
+    target_link_libraries(${engine_target} PRIVATE iot-engine-runtime)
+    iot_engine_configure_target(${engine_target})
+endforeach()
+target_compile_definitions(iot-engine-edge-liveness-fixture PRIVATE IOT_ENGINE_TESTING)
 
 enable_testing()
 iot_engine_add_test(base64
@@ -632,10 +639,10 @@ foreach(test_name
     iot_engine_add_integration("${test_name}" FIXTURE api)
 endforeach()
 iot_engine_add_integration(open-access-mqtt-integration FIXTURE api MQTT)
-# Crosses the real 300s probe and 900s status-reporting intervals (~905s of
-# sleeps); its own fixture keeps the serialized `api` fixture tests running.
-iot_engine_add_integration_fixture(edge-liveness)
-iot_engine_add_integration(edge-liveness-integration FIXTURE edge-liveness TIMEOUT 1200)
+# Use the same engine runtime with short native probe deadlines. The production
+# executable and its negotiated protocol and Redis lease lifetimes stay unchanged.
+iot_engine_add_integration_fixture(edge-liveness ENGINE iot-engine-edge-liveness-fixture)
+iot_engine_add_integration(edge-liveness-integration FIXTURE edge-liveness TIMEOUT 30)
 
 # Asserts that an idle process performs no outbox dispatch; delayed work left
 # by earlier tests in the shared `api` fixture (e.g. command updates at attempt

@@ -132,17 +132,82 @@ try {
     assert.equal((await fetch(`${apiBase}/v1/gb28181/health`)).status,401);
     console.log('PASS HTTP rename routes to connection owner and returns after persistence; SSE change is visible');
 
-    // Keep a real control operation pending while dropping this operation's
-    // nested RPC/control subscriptions, without disturbing other live clients.
+    const ownerControl = `iot:gb28181:control:worker:${ownerMatch[1]}:${ownerMatch[2]}`;
+    const projectionStream = 'iot:gb28181:projection';
+    // These receipt topics are unique to the operation or Collector incarnation;
+    // unlike shared wake topics, they are not prefixed by the Redis DB.
+    const projectionTopic = `iot:gb28181:projection-receipt:worker:${ownerMatch[1]}:${ownerMatch[2]}`;
+    const rpcStreams = await redis.send('KEYS', [`iot:rpc:requests:${ownerMatch[1]}:worker:*`]) as string[];
+    type StreamEntry = [string, string[]];
+    type BlockedRename = {
+        controlEntry: string;
+        projectionEntry: string;
+        replyTopic: string;
+        resultKey: string;
+        cancelKey: string;
+        topics: string[];
+    };
+    function field(fields: string[], name: string) {
+        for (let index = 0; index < fields.length; index += 2) {
+            if (fields[index] === name) return fields[index + 1];
+        }
+    }
+    async function renameEntries(stream: string, name: string) {
+        const entries = await redis.send('XRANGE', [stream, '-', '+']) as StreamEntry[];
+        return entries.filter(([, fields]) => {
+            const payload = field(fields, 'payload');
+            return field(fields, 'operation') === 'rename_device' && payload !== undefined && JSON.parse(payload).name === name;
+        });
+    }
+    const subscriberCounts = async (topics: string[]) => {
+        const counts = await redis.send('PUBSUB', ['NUMSUB', ...topics]) as Array<string | number>;
+        return topics.map((_, index) => Number(counts[2 * index + 1]));
+    };
+    async function blockedRename(name: string): Promise<BlockedRename> {
+        const controls = await until(async () => {
+            const entries = await renameEntries(ownerControl, name);
+            return entries.length ? entries : undefined;
+        }, 'pending rename control must remain durable while its projection is blocked');
+        assert.equal(controls.length, 1, 'the rename must publish exactly one GB control');
+        const [controlEntry, fields] = controls[0]!;
+        const replyTopic = field(fields, 'reply_stream');
+        const resultKey = field(fields, 'result_key');
+        const cancelKey = field(fields, 'cancel_key');
+        assert(replyTopic && resultKey && cancelKey, 'the rename control must identify its reply, result and cancellation keys');
+        assert.deepEqual(await subscriberCounts([replyTopic]), [1], 'the caller confirms its own subscription before publishing control');
+
+        // XADD of the control does not imply the Collector has reached its
+        // receipt wait. It confirms that subscription before publishing the projection.
+        const [projectionEntry] = await until(async () => {
+            const entries = await redis.send('XRANGE', [projectionStream, '-', '+']) as StreamEntry[];
+            return entries.find(([, fields]) => field(fields, 'device_id') === device && field(fields, 'custom_name') === name);
+        }, 'blocked metadata projection must be published');
+        const rpcs = (await Promise.all(rpcStreams.map(stream => renameEntries(stream, name)))).flat();
+        assert.equal(rpcs.length, 1, 'the blocked rename must have one pending HTTP RPC');
+        const rpcId = field(rpcs[0]![1], 'id');
+        assert(rpcId, 'the pending HTTP RPC must identify its reply');
+        return { controlEntry, projectionEntry, replyTopic, resultKey, cancelKey, topics: [`iot:rpc:reply:${rpcId}`, replyTopic, projectionTopic] };
+    }
+
+    // CLIENT LIST is server-wide, even when the connection has selected a DB.
+    // Take the delta only in this fixture's DB so KILL cannot affect other tests.
+    const fixtureDb = Number(new URL(redisUrl).pathname.slice(1));
     const pubsubClients = async () => {
         const listing = await redis.send('CLIENT', ['LIST', 'TYPE', 'pubsub']) as string;
-        return new Set(listing.trim().split('\n').filter(Boolean).map(line => {
+        return listing.split('\n').filter(line => line.includes(` db=${fixtureDb} `)).map(line => {
             const id = /(?:^| )id=(\d+)(?: |$)/.exec(line)?.[1];
-            assert(id, `Pub/Sub client is missing its ID: ${line}`);
-            return id;
-        }));
+            const subscriptions = /(?:^| )sub=(\d+)(?: |$)/.exec(line)?.[1];
+            assert(id && subscriptions, `Pub/Sub client is missing its ID or subscription count: ${line}`);
+            return { id, subscriptions: Number(subscriptions) };
+        });
     };
-    const previousSubscribers = await pubsubClients();
+    const previousSubscribers = new Set((await pubsubClients()).map(client => client.id));
+    async function renameSubscribers() {
+        const subscribers = (await pubsubClients()).filter(client => !previousSubscribers.has(client.id));
+        assert.deepEqual(subscribers.map(client => client.subscriptions), [1, 1, 1],
+            'the HTTP RPC, GB control and projection waiters each own an independent subscription');
+        return subscribers.map(client => client.id);
+    }
     const receiptLockReady = Promise.withResolvers<void>();
     const releaseReceiptLock = Promise.withResolvers<void>();
     const receiptBlocker = db.begin(async transaction => {
@@ -151,49 +216,40 @@ try {
         await releaseReceiptLock.promise;
     });
     await receiptLockReady.promise;
-    const receiptRename = request('PUT', `/v1/gb28181/devices/${device}/name`, { name: 'Recovered receipt name' });
+    const receiptName = 'Recovered receipt name';
+    const receiptRename = request('PUT', `/v1/gb28181/devices/${device}/name`, { name: receiptName });
     // Observe rejection immediately; assertions below still await the original.
     void receiptRename.catch(() => undefined);
-    let receiptResultKey = '';
-    let receiptReplyTopic = '';
+    let receipt: BlockedRename;
+    let recoveredSubscribers: string[];
     try {
-        const ownerControl = `iot:gb28181:control:worker:${ownerMatch[1]}:${ownerMatch[2]}`;
-        const controlFields = await until(async () => {
-            const entries = await redis.send('XRANGE', [ownerControl, '-', '+']) as Array<[string, string[]]>;
-            return entries.find(([, fields]) => fields.some(field => field.includes('Recovered receipt name')))?.[1];
-        }, 'pending rename control must remain durable while its projection is blocked');
-        const field = (name: string) => {
-            const index = controlFields.indexOf(name);
-            assert(index >= 0 && index + 1 < controlFields.length, `missing control field ${name}`);
-            return controlFields[index + 1];
-        };
-        const replyTopic = field('reply_stream');
-        receiptReplyTopic = replyTopic;
-        receiptResultKey = field('result_key');
-        const subscriberCount = async () => Number((await redis.send('PUBSUB', ['NUMSUB', replyTopic]) as unknown[])[1]);
-        assert.equal(await subscriberCount(), 1, 'the caller confirms its own subscription before publishing control');
-        assert.equal(await redis.get(receiptResultKey), null, 'the blocked control cannot return an early result');
-        const subscribers = [...await pubsubClients()].filter(id => !previousSubscribers.has(id));
-        assert(subscribers.length >= 2 && subscribers.length <= 3, 'the HTTP RPC, GB control and projection waiters each own an independent subscription');
+        receipt = await blockedRename(receiptName);
+        assert.equal(await redis.get(receipt.resultKey), null, 'the blocked control cannot return an early result');
+        assert.deepEqual(await subscriberCounts(receipt.topics), [1, 1, 1], 'all three receipt topics must be subscribed while the projection is blocked');
+        const subscribers = await renameSubscribers();
         for (const id of subscribers) {
             assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', id])), 1);
         }
-        await until(async () => await subscriberCount() === 1 ? true : undefined, 'control caller must recreate its lost reply subscription', 5000);
-        const recoveredSubscribers = await pubsubClients();
-        assert(subscribers.every(id => !recoveredSubscribers.has(id)), 'disconnected subscriptions are not reused');
-        const pendingControls = await redis.send('XRANGE', [ownerControl, '-', '+']) as Array<[string, string[]]>;
-        assert.equal(pendingControls.filter(([, fields]) => fields.some(value => value.includes('Recovered receipt name'))).length, 1,
+        await until(async () => (await subscriberCounts(receipt.topics)).every(count => count === 1) ? true : undefined,
+            'all three waiters must recreate their lost receipt subscriptions', 5000);
+        recoveredSubscribers = await renameSubscribers();
+        assert(recoveredSubscribers.every(id => !subscribers.includes(id)), 'disconnected subscriptions are not reused');
+        assert.deepEqual((await renameEntries(ownerControl, receiptName)).map(([id]) => id), [receipt.controlEntry],
             'recovering a reply subscription must not publish the device command again');
     } finally {
         releaseReceiptLock.resolve();
         await receiptBlocker;
     }
     await receiptRename;
-    assert.equal((await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name, 'Recovered receipt name');
-    assert.match((await redis.get(receiptResultKey))!, /^ok\n/, 'successful control retains its authoritative durable result');
-    assert.equal(Number(await redis.send('EXISTS', [receiptReplyTopic])), 0, 'the reply topic is not a duplicate data stream');
+    await until(async () => {
+        const clients = await redis.send('CLIENT', ['LIST', 'ID', ...recoveredSubscribers]) as string;
+        return !clients && (await subscriberCounts(receipt.topics)).every(count => count === 0) ? true : undefined;
+    }, 'returning the committed result must release all three receipt subscriptions', 5000);
+    assert.equal((await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name, receiptName);
+    assert.match((await redis.get(receipt.resultKey))!, /^ok\n/, 'successful control retains its authoritative durable result');
+    assert.equal(Number(await redis.send('EXISTS', [receipt.replyTopic])), 0, 'the reply topic is not a duplicate data stream');
     assert.equal(await redis.get(ownerKey), owner, 'subscription recovery must not change connection ownership');
-    console.log('PASS real GB control caller recreates its dedicated reply subscription and returns the committed result');
+    console.log('PASS real GB control recreates independent receipt subscriptions, returns the committed result and releases its waiters');
     const preview = await request('POST',`/v1/gb28181/devices/${device}/channels/${device}/preview/start`);
     assert(preview.sent && preview.session_id && preview.stream_id);
     assert(preview.lease_timeout_seconds > 0);
@@ -240,7 +296,7 @@ try {
         'retired records projection must be acknowledged'), '0', 'retired records projection must not be applied');
     console.log('PASS nonempty catalog projections commit, remove stale channels and preserve operator names; retired change kinds are dropped');
 
-    const wrongStream = controls.find(key => key !== `iot:gb28181:control:worker:${ownerMatch[1]}:${ownerMatch[2]}`);
+    const wrongStream = controls.find(key => key !== ownerControl);
     assert(wrongStream);
     const requestId = randomUUID();
     await redis.send('EVAL', [
@@ -253,7 +309,7 @@ try {
     ]);
     const result = await until(async () => (await redis.get(`iot:gb28181:result:${requestId}`)) ?? undefined, 'wrong Collector must reject command');
     assert.match(result, /^error\n.*409/);
-    assert.equal((await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name, 'Recovered receipt name');
+    assert.equal((await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name, receiptName);
     console.log('PASS another Collector rejects the original connection token');
 
     let unlock: (() => void) | undefined;
@@ -266,18 +322,20 @@ try {
         await releaseLock;
     });
     await locked;
-    const delayedRename = request('PUT',`/v1/gb28181/devices/${device}/name`,{name:'Delayed committed name'}).catch(error => String(error));
+    const delayedName = 'Delayed committed name';
+    const delayedRename = request('PUT', `/v1/gb28181/devices/${device}/name`, { name: delayedName }, 10004);
+    void delayedRename.catch(() => undefined);
     let heartbeat: Promise<string> | undefined;
     try {
-        const pendingId = await until(async () => {
-            const entries = await redis.send('XRANGE',['iot:gb28181:projection','-','+']) as Array<[string,string[]]>;
-            return entries.find(([,fields]) => fields.includes('Delayed committed name'))?.[0];
-        }, 'blocked metadata projection must be published');
+        const delayed = await blockedRename(delayedName);
         // Cross the former 30-second producer timeout while DB commit is blocked.
         await Bun.sleep(31000);
+        assert.equal(await redis.get(delayed.cancelKey), '1', 'the GB control deadline must cancel the caller while the projection is blocked');
+        assert.deepEqual(await subscriberCounts(delayed.topics), [0, 0, 1],
+            'cancellation must release both reply waiters without abandoning the blocked projection');
         heartbeat = exchange('MESSAGE', keepalive);
         await Bun.sleep(500);
-        const later = await redis.send('XRANGE',['iot:gb28181:projection',`(${pendingId}`,'+']) as Array<[string,string[]]>;
+        const later = await redis.send('XRANGE', [projectionStream, `(${delayed.projectionEntry}`, '+']) as StreamEntry[];
         assert(!later.some(([,fields]) => fields.includes(device) && fields.includes('status')),
             'Collector published a newer Status before the preceding increment was committed');
     } finally {
@@ -286,7 +344,7 @@ try {
     }
     if (heartbeat) assert.match(await heartbeat, /^SIP\/2\.0 200 /);
     await delayedRename;
-    assert.equal((await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name, 'Delayed committed name');
+    assert.equal((await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name, delayedName);
     console.log('PASS DB stall cannot let a later Status overtake an uncommitted metadata change');
 
     const projectionId = randomUUID();
