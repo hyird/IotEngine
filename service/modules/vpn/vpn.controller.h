@@ -7,6 +7,7 @@
 #include <ruvia/task_scope.h>
 
 #include "service/common/http.h"
+#include "service/common/message_live.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"

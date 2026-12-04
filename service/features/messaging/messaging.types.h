@@ -5,7 +5,8 @@
 #include <span>
 #include <string_view>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
 
 namespace service::messaging::stream {
 

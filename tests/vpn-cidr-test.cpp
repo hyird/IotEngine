@@ -9,7 +9,7 @@
 #include <unistd.h>
 #endif
 
-#include "service/common/message.h"
+#include "service/common/message_vpn.h"
 #include "service/features/vpn/firewall/firewall.transport.h"
 #include "service/features/vpn/vpn.service.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"

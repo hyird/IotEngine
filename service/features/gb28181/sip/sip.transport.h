@@ -148,6 +148,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         bool established{ false };
         bool mediaOnline{ false };
         unsigned int viewerCount{ 0 };
+        std::chrono::steady_clock::time_point inviteExpiresAt{};
     };
 
     service::common::UuidV7State& uuidState_;
@@ -162,6 +163,8 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     std::unique_ptr<asio::ip::udp::socket> udpSocket_;
     std::unique_ptr<asio::ip::tcp::acceptor> tcpAcceptor_;
     std::unique_ptr<asio::steady_timer> deadlineTimer_;
+    std::unique_ptr<asio::steady_timer> udpRetryTimer_;
+    std::unique_ptr<asio::steady_timer> tcpRetryTimer_;
     std::array<char, 8192> udpBuffer_{};
     asio::ip::udp::endpoint udpRemote_;
     SipUnsupportedRequestGuard unsupportedRequestGuard_;

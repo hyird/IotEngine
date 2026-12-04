@@ -1,4 +1,5 @@
 #include <iostream>
+#include "service/common/message_envelope.h"
 
 #include "service/features/collector/engine/engine.runtime.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"

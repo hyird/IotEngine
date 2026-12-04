@@ -1,4 +1,8 @@
 #include <array>
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>

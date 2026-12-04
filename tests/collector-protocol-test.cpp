@@ -29,6 +29,11 @@
 
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
+#include "service/common/message_access.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
 #include "service/features/access/access.entity.h"
 #include "service/features/access/access.service.h"
 #include "service/features/alert/alert.service.h"

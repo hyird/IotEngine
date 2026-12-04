@@ -1,5 +1,8 @@
 #pragma once
 
+#include <chrono>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,10 +22,12 @@ enum class AccessTokenState { valid,
 struct AccessTokenCheck {
     AccessTokenState state = AccessTokenState::invalid;
     std::string userId;
+    std::optional<std::chrono::system_clock::time_point> expiresAt{};
 };
 
 struct AuthenticatedUser {
     std::string userId;
+    std::optional<std::chrono::system_clock::time_point> expiresAt{};
 };
 
 // 认证与权限能力由应用入口按 Worker 注入，middleware 不依赖业务模块。
@@ -45,7 +50,7 @@ const AuthPort& authPort(Context& c) {
     return port;
 }
 
-inline AuthenticatedUser requireAuth(ruvia::context& c) {
+inline AuthenticatedUser verifyAuth(ruvia::context& c) {
     const auto token = ruvia::extract_bearer_token(c.request().header("Authorization").value_or(""));
     if (!token) {
         service::common::fail(service::common::kUnauthorizedErrorCode, "未登录", 401);
@@ -53,7 +58,7 @@ inline AuthenticatedUser requireAuth(ruvia::context& c) {
     auto check = authPort(c).verifyAccessToken(c, *token);
     switch (check.state) {
         case AccessTokenState::valid:
-            return AuthenticatedUser{ std::move(check.userId) };
+            return AuthenticatedUser{ std::move(check.userId), check.expiresAt };
         case AccessTokenState::expired:
             service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
         case AccessTokenState::invalid:
@@ -62,10 +67,25 @@ inline AuthenticatedUser requireAuth(ruvia::context& c) {
     service::common::fail(service::common::kTokenInvalidErrorCode, "Token 无效", 401);
 }
 
+inline AuthenticatedUser requireAuth(ruvia::context& c) {
+    try {
+        const auto& cached = c.request_state<AuthenticatedUser>();
+        if (cached.expiresAt) {
+            if (std::chrono::system_clock::now() >= *cached.expiresAt) {
+                service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
+            }
+            return cached;
+        }
+    } catch (const std::logic_error&) {
+    }
+    return verifyAuth(c);
+}
+
 class AuthMiddleware final {
   public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
-        (void)requireAuth(c);
+        const auto user = verifyAuth(c);
+        const auto userBinding = c.bind_request_state(user);
         const AuthenticatedUserSnapshot snapshot{
             c.request().header("X-SSE-User").value_or("") == "1" ? authPort(c).currentUserSnapshot : nullptr
         };

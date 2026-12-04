@@ -8,7 +8,8 @@
 
 #include <ruvia/json_value.h>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/utils/json.h"
 
 namespace service::telemetry::contract {

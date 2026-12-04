@@ -14,6 +14,7 @@
 #include "service/common/http.h"
 #include "service/common/uuid.h"
 #include "service/modules/system/role/role.entity.h"
+#include "service/modules/system/role/role.error.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
 #include "service/utils/uuid.h"

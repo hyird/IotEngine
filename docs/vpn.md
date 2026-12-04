@@ -6,7 +6,7 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 - `vpn.service.h` 中的 `VpnHubService` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的 service/runtime，runtime 借用 service，RPC 直接调用该 service，不通过 runtime 转发。
 - `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享任何内核句柄或可变对象。
-- 模块（`modules/vpn`）不直接触碰内核。它通过 RPC 组件 `vpn` 请求修改：`reconcile`、`wireguard-remove-peer`、`sync-edge-routes`、`queue-edge-config`。Edge 投影提交自身变更后，通过 `edge-capability` 和 `edge-config-result` 发出通知。追加通知失败时投影条目不确认，重试会按已持久化的状态再次发送（`edge-config-result` 取已终态的 `edge_task`），所以两个处理器都是幂等的。操作名和载荷定义在 `common/message.h` 的 `service::message::vpn` 段。
+- 模块（`modules/vpn`）不直接触碰内核。它通过 RPC 组件 `vpn` 请求修改：`reconcile`、`wireguard-remove-peer`、`sync-edge-routes`、`queue-edge-config`。Edge 投影提交自身变更后，通过 `edge-capability` 和 `edge-config-result` 发出通知。追加通知失败时投影条目不确认，重试会按已持久化的状态再次发送（`edge-config-result` 取已终态的 `edge_task`），所以两个处理器都是幂等的。操作名和载荷定义在 `common/message_vpn.h` 的 `service::message::vpn` 段。
 
 ## 如何串行
 

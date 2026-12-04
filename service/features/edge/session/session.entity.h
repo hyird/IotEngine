@@ -7,7 +7,8 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
 #include <ruvia/model_value.h>
 
 namespace service::edge::session_state {

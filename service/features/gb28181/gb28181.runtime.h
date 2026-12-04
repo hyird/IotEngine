@@ -22,7 +22,7 @@
 #include <vector>
 #include <ruvia/web_worker.h>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/gb28181/device/device.protocol.h"
@@ -94,6 +94,7 @@ class CollectorRuntime final {
     std::unordered_map<std::string, std::string> previewOwners_;
     ProjectionQueue projectionQueue_{ kProjectionBarrierCapacity };
     bool projectionDrainRunning_{ false };
+    std::optional<ruvia::stop_source> drainWaitStop_;
     bool acceptingProjection_{ true };
     bool projectionBackpressure_{ false };
     std::uint64_t lastSipBarrierSequence_{ 0 };

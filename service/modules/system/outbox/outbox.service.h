@@ -20,7 +20,7 @@ class OutboxService final {
         event.set<"id">(eventId);
         event.set<"event_type">("query.changed");
         event.set<"aggregate_type">(topic);
-        event.set<"aggregate_id">(aggregateId == "link" ? std::string_view{} : aggregateId);
+        event.set<"aggregate_id">(topic == "link" ? std::string_view{} : aggregateId);
         event.set<"action">("UPDATE");
         event.set<"schema_version">(2);
         (void)co_await database.template repository<OutboxEventEntity>().insert(event);

@@ -3,7 +3,6 @@
 #include <ruvia/event_loop.h>
 #include <exception>
 #include <future>
-#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <ruvia/stop_token.h>
@@ -11,6 +10,8 @@
 #include <ruvia/task.h>
 #include <utility>
 #include <ruvia/web_worker.h>
+
+#include "service/utils/log.h"
 
 namespace service::utils {
 
@@ -58,9 +59,9 @@ void startWorkerTask(const ruvia::web_worker_ref& worker, ruvia::stop_token stop
             try {
                 throw;
             } catch (const std::exception& error) {
-                std::cerr << "Worker task failed: " << error.what() << '\n';
+                LOG_WARN << "Worker task failed: " << error.what();
             } catch (...) {
-                std::cerr << "Worker task failed: unknown exception\n";
+                LOG_WARN << "Worker task failed: unknown exception";
             }
         }
         if (!signal.signalled() && !cancellation.stop_requested()) {

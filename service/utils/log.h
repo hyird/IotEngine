@@ -33,10 +33,17 @@ class LogLine final {
     std::ostringstream output_;
 };
 
+struct LogVoidify final {
+    void operator&(const LogLine&) const noexcept {}
+};
+
 } // namespace service::utils
 
-#define LOG_TRACE ::service::utils::LogLine(spdlog::level::trace)
-#define LOG_DEBUG ::service::utils::LogLine(spdlog::level::debug)
-#define LOG_INFO ::service::utils::LogLine(spdlog::level::info)
-#define LOG_WARN ::service::utils::LogLine(spdlog::level::warn)
-#define LOG_ERROR ::service::utils::LogLine(spdlog::level::err)
+#define LOG_AT_LEVEL(level) \
+    !::spdlog::should_log(level) ? (void)0 : ::service::utils::LogVoidify() & ::service::utils::LogLine(level)
+
+#define LOG_TRACE LOG_AT_LEVEL(::spdlog::level::trace)
+#define LOG_DEBUG LOG_AT_LEVEL(::spdlog::level::debug)
+#define LOG_INFO LOG_AT_LEVEL(::spdlog::level::info)
+#define LOG_WARN LOG_AT_LEVEL(::spdlog::level::warn)
+#define LOG_ERROR LOG_AT_LEVEL(::spdlog::level::err)

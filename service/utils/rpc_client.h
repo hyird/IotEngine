@@ -3,23 +3,31 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <exception>
+#include <map>
+#include <memory>
 #include <optional>
+#include <ruvia/channel.h>
 #include <ruvia/redis_executor.h>
-#include <spdlog/spdlog.h>
+#include <set>
 #include <string>
 #include <string_view>
 #include <ruvia/task_scope.h>
 #include <vector>
+#include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_rpc.h"
+#include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
+#include "service/utils/log.h"
 #include "service/utils/number.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
+#include "service/utils/worker_task.h"
 
 namespace service::utils {
 
@@ -52,7 +60,7 @@ inline std::string decodeReply(std::string_view reply) {
             }
         }
     }
-    service::common::fail(10004, "Invalid background operation response", 502);
+    service::common::fail(service::common::kBadGatewayErrorCode, "Invalid background operation response", 502);
 }
 
 inline ruvia::task<void> expireAtDeadline(const ruvia::worker_ref& worker, std::int64_t deadline, ruvia::stop_source& expired, ruvia::stop_token stop) {
@@ -64,7 +72,7 @@ inline ruvia::task<void> expireAtDeadline(const ruvia::worker_ref& worker, std::
 }
 
 template <typename Context>
-ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruvia::worker_ref& worker, const std::string& requestStream, const std::string& id, const std::string& replyKey, std::string_view component, std::string_view operation, std::string payload, std::int64_t deadline, ruvia::stop_token stop) {
+ruvia::task<std::optional<std::string>> waitForReplyDirect(Context& context, const ruvia::worker_ref& worker, const std::string& requestStream, const std::string& id, const std::string& replyKey, const std::string& replyChannel, std::string_view component, std::string_view operation, std::string payload, std::int64_t deadline, ruvia::stop_token stop) {
     using ruvia::redis;
     const auto storage = redis(context).with_options({ .stop_token_ = stop });
     bool enqueued = false;
@@ -72,11 +80,11 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
         bool sendingRequest = false;
         try {
             auto notifications = storage.subscription();
-            const std::string_view channels[]{ replyKey };
+            const std::string_view channels[]{ replyChannel };
             co_await notifications.subscribe(channels);
             bool confirmed = false;
             while (const auto event = co_await notifications.read()) {
-                if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == replyKey) {
+                if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && confirmation->name() == replyChannel) {
                     confirmed = true;
                     break;
                 }
@@ -126,13 +134,267 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
                  error.code() != ruvia::backend_error_code::timeout)) {
                 throw;
             }
-            spdlog::warn("RPC {}.{} subscription reconnecting: {}", component, operation, error.what());
+            LOG_WARN << "RPC " << component << '.' << operation << " subscription reconnecting: " << error.what();
         }
         if (!stop.stop_requested()) {
             (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(100), stop);
         }
     }
     co_return std::nullopt;
+}
+
+} // namespace rpc_detail
+
+// Multiplexes all active RPC reply channels on one Service Worker over a single
+// Redis Pub/Sub connection while closing immediately when idle.
+class RpcReplyMultiplexer final {
+  public:
+    struct Waiter final {
+        std::string channel;
+        bool subscribeSent{ false };
+        bool confirmed{ false };
+        bool removed{ false };
+        std::pair<ruvia::channel_sender<int>, ruvia::channel_receiver<int>> wake;
+    };
+
+    void start(ruvia::web_worker_ref worker) {
+        stop_ = std::make_unique<ruvia::stop_source>();
+        try {
+            service::utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+                return run(context, ready, stop);
+            });
+        } catch (...) {
+            this->stop();
+            throw;
+        }
+    }
+
+    void stop() {
+        if (!stop_) {
+            return;
+        }
+        stop_->request_stop();
+        if (idleWake_) {
+            (void)idleWake_->first.send(1);
+        }
+        if (commandWake_) {
+            (void)commandWake_->first.send(1);
+        }
+        for (const auto& [_, waiter] : waiters_) {
+            (void)waiter->wake.first.send(1);
+        }
+        service::utils::joinWorkerTask(stopped_);
+        stop_.reset();
+    }
+
+    ~RpcReplyMultiplexer() { stop(); }
+
+    std::shared_ptr<Waiter> acquire(const ruvia::worker_ref& worker, std::string channel) {
+        auto waiter = std::make_shared<Waiter>(Waiter{
+            .channel = channel,
+            .wake = ruvia::make_channel<int>(worker, { .capacity_ = 1 }),
+        });
+        waiters_.insert_or_assign(std::move(channel), waiter);
+        if (idleWake_) {
+            (void)idleWake_->first.send(1);
+        }
+        if (commandWake_) {
+            (void)commandWake_->first.send(1);
+        }
+        return waiter;
+    }
+
+    void release(const std::string& channel, const std::shared_ptr<Waiter>& waiter) {
+        waiter->removed = true;
+        const auto found = waiters_.find(channel);
+        if (found != waiters_.end() && found->second == waiter) {
+            waiters_.erase(found);
+        }
+        if (waiter->subscribeSent && !waiters_.empty()) {
+            pendingUnsubscribes_.push_back(channel);
+        }
+        if (commandWake_) {
+            (void)commandWake_->first.send(1);
+        }
+    }
+
+  private:
+    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+        idleWake_.emplace(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 }));
+        ready.set_value();
+        while (!stop.stop_requested()) {
+            if (waiters_.empty()) {
+                pendingUnsubscribes_.clear();
+                (void)co_await idleWake_->second.receive({ .stop_token_ = stop });
+                continue;
+            }
+            pendingUnsubscribes_.clear();
+            for (const auto& [_, waiter] : waiters_) {
+                waiter->subscribeSent = false;
+                waiter->confirmed = false;
+            }
+            bool disconnected = false;
+            try {
+                ruvia::stop_source sessionStop;
+                const ruvia::stop_group subStop({ stop, sessionStop.token() });
+                auto subscription = ruvia::redis(context).with_options({ .stop_token_ = subStop.token() }).subscription();
+                ruvia::task_scope sessionScope(context.worker());
+                commandWake_.emplace(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 }));
+                sessionScope.spawn(readSession(subscription, sessionStop, subStop.token()));
+                sessionScope.spawn(driveCommands(subscription, sessionStop, subStop.token()));
+                co_await sessionScope.join();
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    LOG_WARN << "RPC reply multiplexer reconnecting: " << error.what();
+                    disconnected = true;
+                }
+            }
+            commandWake_.reset();
+            for (const auto& [_, waiter] : waiters_) {
+                waiter->subscribeSent = false;
+                waiter->confirmed = false;
+                (void)waiter->wake.first.send(1);
+            }
+            if (!waiters_.empty() && !stop.stop_requested() && disconnected) {
+                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(100), stop);
+            }
+        }
+        idleWake_.reset();
+    }
+
+    ruvia::task<void> readSession(ruvia::redis_subscription& subscription, ruvia::stop_source& sessionStop, ruvia::stop_token stop) {
+        while (!stop.stop_requested()) {
+            const auto event = co_await subscription.read();
+            if (!event) {
+                if (stop.stop_requested() || waiters_.empty()) {
+                    sessionStop.request_stop();
+                    co_return;
+                }
+                throw ruvia::redis_error(ruvia::backend_error_code::io_error, "RPC multiplexer subscription closed");
+            }
+            if (const auto* confirmation = event->confirmation()) {
+                const auto name = confirmation->name();
+                if (!name.has_value()) {
+                    continue;
+                }
+                if (confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
+                    if (const auto found = waiters_.find(std::string(*name)); found != waiters_.end()) {
+                        found->second->confirmed = true;
+                        (void)found->second->wake.first.send(1);
+                    }
+                } else if (confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
+                    if (const auto found = waiters_.find(std::string(*name)); found != waiters_.end() && !found->second->removed) {
+                        sessionStop.request_stop();
+                        throw ruvia::redis_error(ruvia::backend_error_code::io_error, "RPC multiplexer subscription unexpectedly removed");
+                    }
+                }
+            } else if (const auto* message = event->message()) {
+                if (const auto found = waiters_.find(std::string(message->channel())); found != waiters_.end()) {
+                    (void)found->second->wake.first.send(1);
+                }
+            }
+        }
+    }
+
+    ruvia::task<void> driveCommands(ruvia::redis_subscription& subscription, ruvia::stop_source& sessionStop, ruvia::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (waiters_.empty()) {
+                sessionStop.request_stop();
+                co_return;
+            }
+            if (!pendingUnsubscribes_.empty()) {
+                auto unsub = std::exchange(pendingUnsubscribes_, {});
+                std::vector<std::string_view> views;
+                views.reserve(unsub.size());
+                for (const auto& name : unsub) {
+                    views.push_back(name);
+                }
+                co_await subscription.unsubscribe(views);
+                continue;
+            }
+            std::vector<std::shared_ptr<Waiter>> toSubscribe;
+            for (const auto& [_, waiter] : waiters_) {
+                if (!waiter->subscribeSent && !waiter->removed) {
+                    waiter->subscribeSent = true;
+                    toSubscribe.push_back(waiter);
+                }
+            }
+            if (!toSubscribe.empty()) {
+                std::vector<std::string_view> views;
+                views.reserve(toSubscribe.size());
+                for (const auto& waiter : toSubscribe) {
+                    views.push_back(waiter->channel);
+                }
+                co_await subscription.subscribe(views);
+                continue;
+            }
+            (void)co_await commandWake_->second.receive({ .stop_token_ = stop });
+        }
+    }
+
+    std::map<std::string, std::shared_ptr<Waiter>, std::less<>> waiters_;
+    std::vector<std::string> pendingUnsubscribes_;
+    std::optional<std::pair<ruvia::channel_sender<int>, ruvia::channel_receiver<int>>> idleWake_;
+    std::optional<std::pair<ruvia::channel_sender<int>, ruvia::channel_receiver<int>>> commandWake_;
+    std::unique_ptr<ruvia::stop_source> stop_;
+    std::optional<ruvia::root_task<void>> stopped_;
+};
+
+namespace rpc_detail {
+
+template <typename Context>
+ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruvia::worker_ref& worker, const std::string& requestStream, const std::string& id, const std::string& replyKey, const std::string& replyChannel, std::string_view component, std::string_view operation, std::string payload, std::int64_t deadline, ruvia::stop_token stop) {
+    const auto& mux = context.template worker_state<std::shared_ptr<RpcReplyMultiplexer>>();
+    if (!mux) {
+        co_return co_await waitForReplyDirect(context, worker, requestStream, id, replyKey, replyChannel, component, operation, std::move(payload), deadline, stop);
+    }
+    using ruvia::redis;
+    const auto storage = redis(context).with_options({ .stop_token_ = stop });
+    const auto waiter = mux->acquire(worker, replyChannel);
+    std::optional<std::string> reply;
+    std::exception_ptr failure;
+    bool enqueued = false;
+    try {
+        while (!stop.stop_requested()) {
+            while (!stop.stop_requested() && !waiter->confirmed) {
+                const auto woke = co_await waiter->wake.second.receive({ .stop_token_ = stop });
+                if (!woke.has_value() && stop.stop_requested()) {
+                    break;
+                }
+            }
+            if (stop.stop_requested()) {
+                break;
+            }
+            if (!enqueued) {
+                const auto requestArguments = service::message::rpc::Contract::requestArguments(requestStream, id, component, operation, std::move(payload), deadline);
+                const auto inputChannel = service::message::consumer::inputChannel(context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestStream);
+                const std::string_view keys[]{ requestStream, inputChannel };
+                const std::vector<std::string_view> arguments(requestArguments.begin() + 3, requestArguments.end());
+                const auto result = co_await storage.eval(kEnqueueRpcScript, keys, arguments);
+                if (result.kind() != ruvia::redis_value::kind_type::string) {
+                    service::utils::redis::throwValue("RPC enqueue", result);
+                }
+                enqueued = true;
+            }
+            while (!stop.stop_requested() && waiter->confirmed) {
+                if (const auto persisted = co_await storage.get(replyKey)) {
+                    reply = std::string(*persisted);
+                    break;
+                }
+                (void)co_await waiter->wake.second.receive({ .stop_token_ = stop });
+            }
+            if (reply) {
+                break;
+            }
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    mux->release(replyChannel, waiter);
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    co_return reply;
 }
 
 } // namespace rpc_detail
@@ -144,12 +406,14 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     using ruvia::redis;
     using Contract = service::message::rpc::Contract;
     if (payload.size() > Contract::maximumPayload) {
-        service::common::fail(10002, "RPC payload exceeds limit", 413);
+        service::common::fail(service::common::kPayloadTooLargeErrorCode, "RPC payload exceeds limit", 413);
     }
     const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto id = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
     const auto replyKey = Contract::reply(id);
+    const auto replyChannel = Contract::replyChannel(identity.channels, id);
     const auto requestStream = Contract::requests(identity.instanceId, identity.index);
+    const auto cancelChannel = Contract::cancellationChannel(identity.channels, identity.instanceId, identity.index);
     const auto deadline = Contract::now() + std::chrono::duration_cast<std::chrono::milliseconds>(Contract::timeout).count();
     // Keep the public capability address-stable until the deadline task is joined.
     const auto& worker = context.worker();
@@ -161,7 +425,7 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     std::optional<std::string> response;
     std::exception_ptr failure;
     try {
-        response = co_await rpc_detail::waitForReply(context, worker, requestStream, id, replyKey, component, operation, std::move(payload), deadline, stop.token());
+        response = co_await rpc_detail::waitForReply(context, worker, requestStream, id, replyKey, replyChannel, component, operation, std::move(payload), deadline, stop.token());
     } catch (...) {
         failure = std::current_exception();
     }
@@ -182,7 +446,7 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     }
     try {
         const auto cancelledKey = Contract::cancelled(id);
-        const std::string_view keys[]{ cancelledKey, requestStream };
+        const std::string_view keys[]{ cancelledKey, cancelChannel };
         const std::string_view args[]{ Contract::replyLifetime, id };
         const auto cancelled = co_await redis(context).eval(kCancelRpcScript, keys, args);
         if (cancelled.kind() != ruvia::redis_value::kind_type::integer) {
@@ -194,7 +458,10 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     if (failure) {
         std::rethrow_exception(failure);
     }
-    service::common::fail(10004, context.stop_token().stop_requested() ? "Background operation cancelled" : "Background operation timed out", context.stop_token().stop_requested() ? 503 : 504);
+    if (context.stop_token().stop_requested()) {
+        service::common::fail(service::common::kServiceUnavailableErrorCode, "Background operation cancelled", 503);
+    }
+    service::common::fail(service::common::kGatewayTimeoutErrorCode, "Background operation timed out", 504);
 }
 
 } // namespace service::utils

@@ -24,7 +24,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_live.h"
 #include "service/common/worker.h"
 #include "service/middleware/request_context.h"
 #include "service/utils/json.h"
@@ -38,7 +38,7 @@ inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "
 struct EventStreamRequest final {
     explicit EventStreamRequest(ruvia::context& source) : context(source) {
         if (!source.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "text/event-stream" })) {
-            service::common::fail(10002, "此接口需要 text/event-stream", 406);
+            service::common::fail(service::common::kNotAcceptableErrorCode, "此接口需要 text/event-stream", 406);
         }
     }
 
@@ -90,10 +90,12 @@ struct LiveChannel {
     // Close the SSE stream after writing a 403/404 error event (only for dedicated single-channel streams).
     bool closeOnDenied = false;
     bool closeOnNotFound = false;
+    // Identifies this channel's current filter/entity parameters across dynamic scope updates.
+    std::string scopeKey{};
 };
 
 // Entity membership of one collection channel (protocol state, no I/O). The
-// channel records the rows of its last snapshot (id and content digest);
+// channel records the rows of its last snapshot (id and canonical JSON);
 // re-queried rows of changed ids become a delta while the visible set stays
 // expressible by rows alone, and rows whose content did not change are omitted.
 class LiveCollection final {
@@ -122,7 +124,7 @@ class LiveCollection final {
     void assign(const std::vector<Row>& rows) {
         visible_.clear();
         for (const auto& row : rows) {
-            visible_.insert_or_assign(row.id, digest(row.json));
+            visible_.insert_or_assign(row.id, row.json);
         }
     }
 
@@ -150,11 +152,10 @@ class LiveCollection final {
         std::string upsert = "[";
         for (const auto& row : rows) {
             auto& current = visible_.find(row.id)->second;
-            const auto next = digest(row.json);
-            if (current == next) {
+            if (current == row.json) {
                 continue;
             }
-            current = next;
+            current = row.json;
             if (upsert.size() > 1) {
                 upsert.push_back(',');
             }
@@ -171,10 +172,8 @@ class LiveCollection final {
     }
 
   private:
-    static std::size_t digest(std::string_view json) { return std::hash<std::string_view>{}(json); }
-
     bool paginated_;
-    std::map<std::string, std::size_t, std::less<>> visible_;
+    std::map<std::string, std::string, std::less<>> visible_;
 };
 
 enum class LiveWait {
@@ -187,12 +186,16 @@ enum class LiveWait {
 // I/O is the dedicated subscription; modules retain all query/scope decisions.
 class LiveSubscription final {
   public:
-    LiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation)
-        : context_(context), stop_(std::move(cancellation)), topics_(std::move(topics)), wake_(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 })) {
+    LiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, std::optional<std::string> sessionChannel = std::nullopt)
+        : context_(context), stop_(std::move(cancellation)), topics_(std::move(topics)), sessionChannel_(std::move(sessionChannel)), wake_(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 })) {
         std::sort(topics_.begin(), topics_.end());
         topics_.erase(std::unique(topics_.begin(), topics_.end()), topics_.end());
+        const auto& scope = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
         for (const auto& topic : topics_) {
-            channels_.push_back(service::message::live::channel(context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, topic));
+            channels_.push_back(service::message::live::channel(scope, topic));
+        }
+        if (sessionChannel_) {
+            channels_.push_back(*sessionChannel_);
         }
     }
 
@@ -203,7 +206,7 @@ class LiveSubscription final {
     [[nodiscard]] auto generation() const { return authorization.generation(); }
 
     ruvia::task<LiveWait> wait(std::chrono::milliseconds timeout) {
-        if (ready_ && !pending_.empty()) {
+        if (ready_ && (!pending_.empty() || scopeChanged_)) {
             co_return LiveWait::Changed;
         }
         const auto result = co_await wake_.second.receive({ .timeout_ = timeout, .stop_token_ = stop_ });
@@ -217,6 +220,8 @@ class LiveSubscription final {
     }
 
     [[nodiscard]] service::message::live::ChangeSet take() { return std::exchange(pending_, {}); }
+
+    [[nodiscard]] bool takeScopeChanged() noexcept { return std::exchange(scopeChanged_, false); }
 
     ruvia::task<void> read(ruvia::stop_token stop) {
         using namespace std::chrono_literals;
@@ -263,7 +268,7 @@ class LiveSubscription final {
                     while (const auto event = co_await subscription.read()) {
                         if (const auto* message = event->message()) {
                             accept(*message);
-                        } else if (event->confirmation()->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
+                        } else if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
                             throw std::runtime_error("SSE subscription was removed");
                         }
                     }
@@ -300,11 +305,20 @@ class LiveSubscription final {
     void notify() { (void)wake_.first.send(1); }
 
     void accept(const ruvia::redis_pubsub_message& message) {
+        if (sessionChannel_ && message.channel() == *sessionChannel_) {
+            scopeChanged_ = true;
+            notify();
+            return;
+        }
         const auto found = std::find(channels_.begin(), channels_.end(), message.channel());
         if (found == channels_.end()) {
             return;
         }
-        const auto& topic = topics_[static_cast<std::size_t>(found - channels_.begin())];
+        const auto index = static_cast<std::size_t>(found - channels_.begin());
+        if (index >= topics_.size()) {
+            return;
+        }
+        const auto& topic = topics_[index];
         if (topic == service::message::live::topic::kAuth || topic == service::message::live::topic::kAccess) {
             authorization.invalidate();
         }
@@ -315,9 +329,11 @@ class LiveSubscription final {
     ruvia::context& context_;
     ruvia::stop_token stop_;
     std::vector<std::string> topics_;
+    std::optional<std::string> sessionChannel_;
     std::vector<std::string> channels_;
     std::pair<ruvia::channel_sender<int>, ruvia::channel_receiver<int>> wake_;
     service::message::live::ChangeSet pending_;
+    bool scopeChanged_ = false;
     std::exception_ptr failure_;
     bool ready_ = false;
 };
@@ -325,8 +341,8 @@ class LiveSubscription final {
 // Always stop and join the reader before its subscription, pending values and
 // request context are destroyed, including when a query or socket write fails.
 template <typename Serve>
-ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve) {
-    LiveSubscription subscription(context, std::move(topics), std::move(cancellation));
+ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve, std::optional<std::string> sessionChannel = std::nullopt) {
+    LiveSubscription subscription(context, std::move(topics), std::move(cancellation), std::move(sessionChannel));
     const auto stop = subscription.stop_token();
     ruvia::task_scope reader(context.worker());
     const ruvia::stop_group readerStop({ reader.token(), stop });
@@ -383,19 +399,62 @@ inline service::message::live::ChangeSet relevant(const service::message::live::
 
 } // namespace live_detail
 
+template <typename Redis>
+ruvia::task<bool> publishLiveScope(
+    const Redis& redis,
+    const service::message::RedisChannelScope& scope,
+    std::string_view sessionId,
+    std::string_view userId,
+    std::string_view endpointName,
+    std::string_view scopeJson,
+    std::chrono::seconds ttl = std::chrono::hours(24)
+) {
+    static constexpr std::string_view kPublishScopeScript = R"lua(
+local owner = redis.call('HGET', KEYS[1], 'owner')
+local endpoint = redis.call('HGET', KEYS[1], 'endpoint')
+if owner ~= ARGV[1] or endpoint ~= ARGV[2] then
+    return 0
+end
+redis.call('HSET', KEYS[1], 'scope', ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return redis.call('PUBLISH', KEYS[2], '')
+)lua";
+    const auto key = service::message::live::sessionKey(sessionId);
+    const auto channel = service::message::live::sessionChannel(scope, sessionId);
+    const auto ttlText = std::to_string(std::max<std::int64_t>(1, ttl.count()));
+    const std::string_view keys[]{ key, channel };
+    const std::string_view args[]{ userId, endpointName, scopeJson, ttlText };
+    const auto reply = co_await redis.eval(kPublishScopeScript, keys, args);
+    co_return reply.kind() == ruvia::redis_value::kind_type::integer && reply.integer() >= 1;
+}
+
 // Serves the page SSE connection. Each channel sends one snapshot on subscription
 // and on recovery; afterwards only committed changes of its declared topics reach
 // it, answered by `update` with the affected entities. Authorization changes
 // (topic auth) re-run every channel because they may change the visible scope.
 // Authorization facts are cached only by this connection and invalidated as
 // soon as an auth notification or subscription interruption is observed.
-template <typename CheckToken, typename OnKeepalive>
-ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken, OnKeepalive onKeepalive) {
+template <typename CheckToken, typename OnKeepalive, typename ResolveChannels>
+ruvia::task<void> serveLiveImpl(
+    EventStreamRequest live,
+    std::string userId,
+    std::vector<LiveChannel> channels,
+    std::optional<std::string> sessionId,
+    std::string_view endpointName,
+    std::vector<std::string> extraTopics,
+    ResolveChannels resolveChannels,
+    CheckToken checkToken,
+    OnKeepalive onKeepalive
+) {
     using namespace std::chrono_literals;
     auto& context = live.context;
-    if (const auto& user = context.request_state<AuthenticatedUserSnapshot>(); user.query) {
-        channels.push_back({ "user", {}, user.query, {} });
-    }
+    const auto userSnapshot = context.request_state<AuthenticatedUserSnapshot>();
+    auto appendUserChannel = [&userSnapshot](std::vector<LiveChannel>& list) {
+        if (userSnapshot.query) {
+            list.push_back({ "user", {}, userSnapshot.query, {} });
+        }
+    };
+    appendUserChannel(channels);
     std::vector<std::string> topics{ std::string(service::message::live::topic::kAuth) };
     for (const auto& channel : channels) {
         for (const auto& topic : channel.topics) {
@@ -403,6 +462,16 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
                 topics.push_back(topic);
             }
         }
+    }
+    for (const auto& topic : extraTopics) {
+        if (std::find(topics.begin(), topics.end(), topic) == topics.end()) {
+            topics.push_back(topic);
+        }
+    }
+    std::optional<std::string> sessionChannel;
+    if (sessionId) {
+        const auto& scope = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        sessionChannel = service::message::live::sessionChannel(scope, *sessionId);
     }
     co_await withLiveSubscription(context, std::move(topics), context.stop_token(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
         struct ChannelResult final {
@@ -450,16 +519,32 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
             }
         };
         checkToken();
-        auto stream = context.stream_sse({ .headers_ = kSseHeaders });
+        if (sessionId) {
+            static constexpr std::string_view kInitSessionScript = R"lua(
+redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'endpoint', ARGV[2], 'scope', '{}')
+return redis.call('EXPIRE', KEYS[1], ARGV[3])
+)lua";
+            const auto key = service::message::live::sessionKey(*sessionId);
+            const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
+            const std::string_view keys[]{ key };
+            const std::string_view args[]{ userId, endpointName, ttlText };
+            (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).eval(kInitSessionScript, keys, args);
+        }
+        std::vector<ruvia::http_header_view> headers(std::begin(kSseHeaders), std::end(kSseHeaders));
+        if (sessionId) {
+            headers.push_back({ "X-SSE-Session", *sessionId });
+        }
+        auto stream = context.stream_sse({ .headers_ = headers });
         if (co_await stream.commit() == ruvia::stream_commit_result::completed) {
             co_return;
         }
-        std::vector<std::optional<std::size_t>> sent(channels.size());
+        std::map<std::string, std::pair<std::string, std::string>, std::less<>> sent;
         bool initial = true;
         bool refresh = true;
         bool recoveryPending = false;
         while (!stream.aborted() && !subscription.stop_token().stop_requested()) {
             auto changes = subscription.take();
+            const bool scopeUpdated = subscription.takeScopeChanged();
             if (!subscription.ready()) {
                 refresh = true;
                 const auto woke = co_await subscription.wait(15s);
@@ -481,21 +566,43 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
                 }
                 continue;
             }
+            if (sessionId && scopeUpdated) {
+                const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("HGET", service::message::live::sessionKey(*sessionId), "scope");
+                if (reply.kind() == ruvia::redis_value::kind_type::string) {
+                    channels = co_await resolveChannels(context, reply.string());
+                    appendUserChannel(channels);
+                    std::set<std::string_view> activeEvents;
+                    for (const auto& channel : channels) {
+                        activeEvents.insert(channel.event);
+                    }
+                    for (auto it = sent.begin(); it != sent.end();) {
+                        if (!activeEvents.contains(it->first)) {
+                            it = sent.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+            }
             recoveryPending = recoveryPending || changes.recovered;
             const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
             refresh = false;
             const auto generation = subscription.generation();
             std::vector<ChannelResult> payloads(channels.size());
+            std::vector<bool> channelScopeChanged(channels.size(), false);
             for (std::size_t index = 0; index < channels.size(); ++index) {
                 if (subscription.stop_token().stop_requested()) {
                     co_return;
                 }
                 const auto& channel = channels[index];
+                const auto prev = sent.find(channel.event);
+                const bool scopeDiffers = prev == sent.end() || prev->second.first != channel.scopeKey;
+                channelScopeChanged[index] = scopeDiffers;
                 const auto relevant = live_detail::relevant(changes, channel);
-                if (!resend && relevant.topics.empty()) {
+                if (!resend && !scopeDiffers && relevant.topics.empty()) {
                     continue;
                 }
-                if (resend || !channel.update) {
+                if (resend || scopeDiffers || !channel.update) {
                     payloads[index] = co_await snapshot(channel);
                 } else {
                     payloads[index] = co_await update(channel, relevant);
@@ -516,19 +623,22 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
                     refresh = true;
                     break;
                 }
+                const auto& channel = channels[index];
                 const auto& result = payloads[index];
                 const auto& payload = result.payload;
                 if (!payload) {
                     continue;
                 }
-                const auto digest = std::hash<std::string>{}(*payload);
                 // Recovery is observable even when the persisted state is
-                // identical; ordinary/auth duplicates remain suppressed.
-                if (!result.terminal && !initial && !recoveryPending && sent[index] == digest) {
+                // identical; ordinary/auth duplicates remain suppressed unless
+                // the channel was newly added or its scopeKey changed.
+                const auto prev = sent.find(channel.event);
+                if (!result.terminal && !initial && !recoveryPending && !channelScopeChanged[index] &&
+                    prev != sent.end() && prev->second.second == *payload) {
                     continue;
                 }
-                sent[index] = digest;
-                co_await stream.write({ .data_ = *payload, .event_ = channels[index].event });
+                sent.insert_or_assign(channel.event, std::pair<std::string, std::string>{ channel.scopeKey, *payload });
+                co_await stream.write({ .data_ = *payload, .event_ = channel.event });
                 if (result.terminal) {
                     closeStream = true;
                 }
@@ -556,6 +666,10 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
                 co_return;
             }
             if (woke == LiveWait::TimedOut && subscription.ready()) {
+                if (sessionId) {
+                    const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
+                    (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("EXPIRE", service::message::live::sessionKey(*sessionId), ttlText);
+                }
                 if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive>) {
                     co_await onKeepalive();
                 } else {
@@ -564,7 +678,79 @@ ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::ve
                 co_await context.stream().write(": keepalive\n\n");
             }
         }
-    });
+    }, std::move(sessionChannel));
+    if (sessionId) {
+        try {
+            (void)co_await ruvia::redis(context).with_options({ .timeout_ = 1s }).del(service::message::live::sessionKey(*sessionId));
+        } catch (const std::exception&) {
+        }
+    }
+}
+
+template <typename CheckToken, typename OnKeepalive>
+ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken, OnKeepalive onKeepalive) {
+    co_await serveLiveImpl(
+        live,
+        std::move(userId),
+        std::move(channels),
+        std::nullopt,
+        std::string_view{},
+        {},
+        [](ruvia::context&, std::string_view) -> ruvia::task<std::vector<LiveChannel>> {
+            co_return std::vector<LiveChannel>{};
+        },
+        std::move(checkToken),
+        std::move(onKeepalive)
+    );
+}
+
+template <typename CheckToken, typename ResolveChannels, typename OnKeepalive>
+ruvia::task<void> serveLiveDynamic(
+    EventStreamRequest live,
+    std::string userId,
+    std::string sessionId,
+    std::string_view endpointName,
+    std::vector<std::string> extraTopics,
+    std::vector<LiveChannel> initialChannels,
+    ResolveChannels resolveChannels,
+    CheckToken checkToken,
+    OnKeepalive onKeepalive
+) {
+    co_await serveLiveImpl(
+        live,
+        std::move(userId),
+        std::move(initialChannels),
+        std::move(sessionId),
+        endpointName,
+        std::move(extraTopics),
+        std::move(resolveChannels),
+        std::move(checkToken),
+        std::move(onKeepalive)
+    );
+}
+
+template <typename CheckToken, typename ResolveChannels>
+ruvia::task<void> serveLiveDynamic(
+    EventStreamRequest live,
+    std::string userId,
+    std::string sessionId,
+    std::string_view endpointName,
+    std::vector<std::string> extraTopics,
+    std::vector<LiveChannel> initialChannels,
+    ResolveChannels resolveChannels,
+    CheckToken checkToken
+) {
+    co_await serveLiveDynamic(
+        live,
+        std::move(userId),
+        std::move(sessionId),
+        endpointName,
+        std::move(extraTopics),
+        std::move(initialChannels),
+        std::move(resolveChannels),
+        std::move(checkToken),
+        [] {}
+    );
 }
 
 template <typename CheckToken>

@@ -13,7 +13,9 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_rpc.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
@@ -85,7 +87,7 @@ class Service final {
   public:
     static ruvia::task<std::string> executeBrowserOperation(ruvia::web_worker_context& c, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
         if (stop.stop_requested()) {
-            service::common::fail(10004, "串口操作已取消", 503);
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "串口操作已取消", 503);
         }
         const auto parsedInput = ruvia::parse_json<service::message::serial_debug::Request>(payload);
         if (!parsedInput.has_value()) {
@@ -110,7 +112,7 @@ class Service final {
             const auto& path = input.get<"path">();
             auto ticket = SerialTargetRecord::decode(node + "\n" + std::string(*current) + "\n" + (path ? std::string(path->view()) : std::string{}));
             if (!ticket || !co_await registerSession(c, *ticket, id)) {
-                service::common::fail(17021, "节点不支持串口调试或已重新连接", 409);
+                service::common::fail(17028, "节点不支持串口调试或已重新连接", 409);
             }
             const BrowserBindingRecord binding{ user, connection, *ticket };
             co_await ruvia::redis(c).set(BrowserBindingRecord::key(id), binding.encode(), { .expiration_ = ruvia::redis_set_expiration::expires_after(kBrowserLifetime) });
@@ -122,7 +124,7 @@ class Service final {
             if (!co_await enqueue(c, *ticket, id, std::move(request))) {
                 co_await release(c, *ticket, id);
                 co_await deleteKeys(c, std::array<std::string_view, 2>{ BrowserBindingRecord::key(id), BrowserBindingRecord::sequenceKey(id) });
-                service::common::fail(17021, "串口打开指令未入队", 409);
+                service::common::fail(17028, "串口打开指令未入队", 409);
             }
             service::message::serial_debug::OpenReply reply;
             reply.set<"id">(id);
@@ -136,7 +138,7 @@ class Service final {
             co_return "{}";
         }
         if (!binding || binding->userId != user || binding->connectionId != connection || binding->ticket.nodeId != node) {
-            service::common::fail(17021, "串口会话已结束或不属于当前连接", 409);
+            service::common::fail(17028, "串口会话已结束或不属于当前连接", 409);
         }
         const auto& ticket = binding->ticket;
         if (operation == "serial-events") {
@@ -162,7 +164,7 @@ class Service final {
                 }
                 const auto sequence = event.get<"sequence">();
                 if (sequence != cursor + 1) {
-                    service::common::fail(17021, "串口接收缓冲区已溢出，请重新打开调试", 409);
+                    service::common::fail(17028, "串口接收缓冲区已溢出，请重新打开调试", 409);
                 }
                 events.emplace_back(std::move(event));
                 cursor = sequence;
@@ -185,7 +187,7 @@ class Service final {
                 if (current && owner && std::string_view(*current) == ticket.nodeSession && std::string_view(*owner) == ticket.nodeSession) {
                     // Preserve the owner and binding so cleanup can retry after
                     // backpressure subsides. A ended node connection needs no command.
-                    service::common::fail(17021, "串口关闭指令暂未入队，将重试清理", 409);
+                    service::common::fail(17028, "串口关闭指令暂未入队，将重试清理", 409);
                 }
             }
             co_await release(c, ticket, id);
@@ -206,10 +208,10 @@ class Service final {
         const std::string_view args[]{ *stored, sequence, ticket.nodeSession };
         const auto accepted = co_await ruvia::redis(c).eval(kAcceptCommandScript, keys, args);
         if (accepted.kind() != ruvia::redis_value::kind_type::integer || accepted.integer() != 1) {
-            service::common::fail(17021, "串口指令重复或会话已结束", 409);
+            service::common::fail(17028, "串口指令重复或会话已结束", 409);
         }
         if (!co_await enqueue(c, ticket, id, std::move(*request))) {
-            service::common::fail(17021, "串口指令未入队，请检查节点连接", 409);
+            service::common::fail(17028, "串口指令未入队，请检查节点连接", 409);
         }
         co_return "{}";
     }
@@ -265,11 +267,12 @@ class Service final {
             co_return;
         }
         const auto id = service::common::uuidText(event.session_id());
+        const auto& scope = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
         const auto ownerKey = SessionRecord::key(nodeId, id);
         const auto outputKey = service::message::serial_debug::outputKey(nodeId, id);
         const auto currentKey = service::message::edge::sessionKey(nodeId);
         const auto json = eventJson(event);
-        const auto topic = service::message::serial_debug::eventTopic(nodeId, id);
+        const auto topic = service::message::serial_debug::eventTopic(scope, nodeId, id);
         const std::string_view keys[]{ ownerKey, outputKey, currentKey };
         const std::string_view args[]{ nodeSession, json, topic };
         const auto reply = co_await ruvia::redis(c).eval(kSaveSerialEventScript, keys, args);

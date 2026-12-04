@@ -5,6 +5,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/http.h"
+#include "service/common/message_live.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
@@ -156,7 +157,7 @@ class MediaProxyController final {
   private:
     ruvia::task<void> proxy(ruvia::context& c) {
         if (!(co_await MediaProxyService::mediaStarted(c))) {
-            service::common::fail(10002, "GB28181 媒体服务未启用", 503);
+            service::common::fail(23005, "GB28181 媒体服务未启用", 503);
         }
         co_await MediaProxyService::forward(c);
     }

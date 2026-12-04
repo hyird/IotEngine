@@ -1,4 +1,5 @@
 #include <ruvia/controller.h>
+#include "service/common/message_edge.h"
 #include <ruvia/model_binding.h>
 #include <iostream>
 #include <stdexcept>

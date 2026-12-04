@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/gateway/gateway.types.h"
@@ -36,7 +36,12 @@ class GatewayProtocol final {
         std::uint64_t inboundSequence{};
         std::uint64_t outboundSequence{};
         std::uint64_t configSentAtMs{};
-        std::deque<std::string> outbound;
+        struct OutboundFrame {
+            std::string wire;
+            bool needsDatabaseTime{ false };
+        };
+
+        std::deque<OutboundFrame> outbound;
         std::array<TelemetryReceipt, 64> telemetryReceipts{};
         std::size_t nextTelemetryReceipt{};
         gateway::FirmwareTransfer firmwareTransfer;
@@ -109,20 +114,17 @@ class GatewayProtocol final {
     }
 
     static void enqueue(Session& session, const pb::Envelope& envelope) {
-        session.outbound.emplace_back(serialize(envelope));
+        const bool needsDbTime = envelope.has_heartbeat_ack() && envelope.heartbeat_ack().has_nonce();
+        session.outbound.push_back({ serialize(envelope), needsDbTime });
     }
 
-    static std::optional<pb::Envelope> nextOutbound(Session& session) {
+    static std::optional<Session::OutboundFrame> nextOutboundFrame(Session& session) {
         if (session.outbound.empty()) {
             return std::nullopt;
         }
-        auto wire = std::move(session.outbound.front());
+        auto frame = std::move(session.outbound.front());
         session.outbound.pop_front();
-        pb::Envelope envelope;
-        if (!protocol::decode(wire, envelope)) {
-            throw std::runtime_error("edge envelope decode failed");
-        }
-        return envelope;
+        return frame;
     }
 
     static Session approveSession(const Session& pending, std::string nodeId, std::uint64_t epoch) {

@@ -20,7 +20,13 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_access.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/message_rpc.h"
+#include "service/common/redis_scope.h"
 #include <ruvia/model_value.h>
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
@@ -60,7 +66,7 @@ inline std::string consumerStream(Consumer consumer) {
 // KEYS[1..5]: history、latest、alerts、delivery、sync 消费者流；KEYS[6]: 本实例共享唤醒流；KEYS[7..12]: 对应流的输入通知频道；KEYS[13..]: 每条遥测的复制回执键。
 // ARGV[1]: 唤醒流容量；ARGV[2]: 告警消费者的唤醒任务名；之后按条目顺序依次为 <字段名值个数> <name> <value> ...
 // 回执已存在时不重复复制；若重复投递携带原始帧身份（raw_packet_ids 非空），只向 history 追加以补记原始帧关联。
-// 每次实际追加后在同一脚本发布新条目 ID；无副本追加的重复投递不通知。返回新复制的条目数。
+// 每条遥测只解析、规范化与修复 UTF-8 一次，整批一次 EVAL 复制到全部消费者流；每条受影响流在整批结束时至多 PUBLISH 一次最新条目 ID。
 inline constexpr std::string_view kFanoutScript = R"lua(
 for i=1,5 do
  local kind = redis.call('TYPE',KEYS[i]).ok
@@ -69,6 +75,7 @@ for i=1,5 do
  end
 end
 local copied = 0
+local published = {}
 local cursor = 3
 for entry=13,#KEYS do
  local count = tonumber(ARGV[cursor])
@@ -85,17 +92,20 @@ for entry=13,#KEYS do
  cursor = cursor + count + 1
  if redis.call('EXISTS',KEYS[entry]) ~= 0 then
   if replay then
-   local id = redis.call('XADD',KEYS[1],unpack(fields))
-   redis.call('PUBLISH',KEYS[7],id)
+   published[1] = redis.call('XADD',KEYS[1],unpack(fields))
   end
  else
   local last = history_only and 1 or 5
   for i=1,last do
-   local id = redis.call('XADD',KEYS[i],unpack(fields))
-   redis.call('PUBLISH',KEYS[i+6],id)
+   published[i] = redis.call('XADD',KEYS[i],unpack(fields))
   end
   redis.call('SET',KEYS[entry],'1','EX',604800)
   copied = copied + 1
+ end
+end
+for i=1,5 do
+ if published[i] then
+  redis.call('PUBLISH',KEYS[i+6],published[i])
  end
 end
 if copied > 0 then
@@ -173,7 +183,7 @@ class TelemetryService {
 
     static ruvia::task<std::string> executeProjection(ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
         if (stop.stop_requested()) {
-            service::common::fail(10004, "Telemetry operation cancelled", 503);
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "Telemetry operation cancelled", 503);
         }
         const auto pair = service::message::rpc::decodeLinePair(payload);
         const auto id = pair ? pair->first : payload;
@@ -381,14 +391,12 @@ class TelemetryService {
         const auto model = ruvia::pg_expr::json_get(ruvia::db_expr::column("data"), "model");
         records.add_select((ruvia::pg_expr::json_get_text(model, "id")).cast(Type::uuid)).add_select(ruvia::db_expr::column("configuration_digest")).from("filtered").and_where(ruvia::db_expr::column("accepted")).and_where(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_expr::column("journal_derived")));
         using Data = service::telemetry::persistence::DeviceDataEntity;
-        ruvia::db_query inserted;
         auto insertedBuilder = database.template repository<service::telemetry::persistence::DeviceDataEntity>().insert_builder();
         const std::array<std::string_view, 12> insertedColumns{ Data::column<"report_time">().name(), Data::column<"id">().name(), Data::column<"device_id">().name(), Data::column<"link_id">().name(), Data::column<"connection_id">().name(), Data::column<"protocol">().name(), Data::column<"source">().name(), Data::column<"occurred_at">().name(), Data::column<"data">().name(), Data::column<"raw_payload_hex">().name(), Data::column<"model_id">().name(), Data::column<"configuration_digest">().name() };
         const std::array<ruvia::borrowed_text, 2> sourceColumns3{ { Data::column<"id">().name(), Data::column<"report_time">().name() } };
         insertedBuilder.insert_from(insertedColumns, records).on_conflict({ .conflict_target_ = sourceColumns3, .do_nothing_ = true }).returning({ { "device_id", ruvia::db_expr::column(Data::column<"device_id">().name()) } });
         ruvia::db_query anchors;
         anchors.select({ ruvia::db_expr::column("device_id"), ruvia::db_expr::column("stream"), ruvia::db_expr::aggregate("max", { ruvia::db_expr::column("anchor") }) }).from("storage_scan").and_where(ruvia::db_expr::column("kept")).group_by({ ruvia::db_expr::column("device_id"), ruvia::db_expr::column("stream") });
-        ruvia::db_query storedAnchors;
         auto storedAnchorsBuilder = database.template repository<StorageState>().insert_builder();
         const std::array<std::string_view, 3> anchorColumns{ StorageState::column<"device_id">().name(), StorageState::column<"stream">().name(), StorageState::column<"last_stored_at">().name() };
         const std::array<ruvia::borrowed_text, 2> anchorKeys{ { StorageState::column<"device_id">().name(), StorageState::column<"stream">().name() } };
@@ -427,7 +435,6 @@ class TelemetryService {
         selectColumns(latestRows, { "device_id", "element_id", "value", "observed_at", "record_id" });
         latestRows.add_select(ruvia::db_expr::call("now")).from("latest_elements");
         using Latest = service::telemetry::latest::persistence::DeviceLatestValueEntity;
-        ruvia::db_query latestValues;
         auto latestValuesBuilder = database.template repository<Latest>().insert_builder();
         const std::array<std::string_view, 6> latestValuesColumns{ Latest::column<"device_id">().name(), Latest::column<"element_id">().name(), Latest::column<"value">().name(), Latest::column<"observed_at">().name(), Latest::column<"record_id">().name(), Latest::column<"updated_at">().name() };
 
@@ -441,7 +448,6 @@ class TelemetryService {
             return query;
         };
         auto insertedBarrier = barrier("inserted", "inserted_count");
-        ruvia::db_query stateUpdated;
         auto stateUpdatedBuilder = database.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().update_builder("state");
         stateUpdatedBuilder.set({ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"last_observed_at">().name(), ruvia::db_expr::coalesce({ ruvia::db_expr::column("last_observed_at", "observed"), ruvia::db_expr::column(service::telemetry::persistence::DeviceDataIngestStateEntity::column<"last_observed_at">().name(), "state") }) }).set({ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"last_observed_id">().name(), ruvia::db_expr::coalesce({ ruvia::db_expr::column("last_observed_id", "observed"), ruvia::db_expr::column(service::telemetry::persistence::DeviceDataIngestStateEntity::column<"last_observed_id">().name(), "state") }) }).set({ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"last_data">().name(), ruvia::db_expr::coalesce({ ruvia::db_expr::column("last_data", "observed"), ruvia::db_expr::column(service::telemetry::persistence::DeviceDataIngestStateEntity::column<"last_data">().name(), "state") }) }).set({ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"previous_data">().name(), ruvia::db_expr::case_when({ { ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column("device_id", "observed")), ruvia::db_expr::column(service::telemetry::persistence::DeviceDataIngestStateEntity::column<"previous_data">().name(), "state") } }, ruvia::db_expr::column("previous_data", "observed")) }).set({ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") }).update_from_cte("requested", "storage").join_cte(ruvia::db_join_type::left, "observed_summary", "observed", ruvia::db_expr::column("device_id", "storage") == ruvia::db_expr::column("device_id", "observed")).join(ruvia::db_join_type::cross, insertedBarrier, "inserted_barrier", {}).and_where(ruvia::db_expr::column(service::telemetry::persistence::DeviceDataIngestStateEntity::column<"device_id">().name(), "state") == ruvia::db_expr::column("device_id", "storage")).and_where(ruvia::db_expr::column("inserted_count", "inserted_barrier") >= ruvia::db_expr::value(0)).returning({ { "device_id", ruvia::db_expr::column(service::telemetry::persistence::DeviceDataIngestStateEntity::column<"device_id">().name(), "state") } });
         auto updateBarrier = barrier("state_updated", "updated_count");
@@ -461,7 +467,7 @@ class TelemetryService {
         if (messages.empty()) {
             co_return;
         }
-        auto transaction = co_await ruvia::db(context, "telemetry-history").begin_transaction();
+        auto transaction = co_await ruvia::db(context, "background").begin_transaction();
         co_await persistTransaction(context, transaction, messages);
         co_await transaction.commit();
     }
@@ -470,7 +476,6 @@ class TelemetryService {
     static ruvia::task<void> persistSnapshotDerived(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace = false) {
         using Data = persistence::DeviceDataEntity;
         if (replace) {
-            ruvia::db_query q;
             auto remove = transaction.template repository<Data>().delete_builder();
             remove.where(((Data::column<"connection_id">() == nodeId) && (Data::column<"device_id">() == deviceId) && (Data::column<"configuration_digest">() == digest) && (Data::column<"source">() == "derived")));
             (void)co_await remove.execute();
@@ -496,7 +501,6 @@ class TelemetryService {
         for (const auto deviceId : deviceIds) {
             requestedDevices.values({ (ruvia::db_expr::value(deviceId)).cast(Type::uuid) });
         }
-        ruvia::db_query locks;
         auto locksBuilder = transaction.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().query_builder("requested");
 
         const std::array<ruvia::borrowed_text, 1> sourceColumns9{ { "device_id" } };

@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <iostream>
 #include <ruvia/one_shot.h>
 #include <optional>
 #include <ruvia/redis_executor.h>
@@ -21,7 +20,9 @@
 #include <vector>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
+#include "service/utils/log.h"
 
 namespace service::utils::redis {
 
@@ -197,6 +198,7 @@ local idle = tonumber(ARGV[4])
 local count = tonumber(ARGV[3])
 local batches = {}
 local function record(offset, entries)
+  local previous = redis.call('ZRANGE', KEYS[offset + 1], 0, 0, 'WITHSCORES')
   local kept = {}
   for _, entry in ipairs(entries) do
     if type(entry[2]) == 'table' then
@@ -208,7 +210,10 @@ local function record(offset, entries)
     end
   end
   if #kept > 0 then
-    redis.call('PUBLISH', KEYS[offset + 2], tostring(now + idle))
+    local current = redis.call('ZRANGE', KEYS[offset + 1], 0, 0, 'WITHSCORES')
+    if #current == 2 and (#previous == 0 or current[1] ~= previous[1] or tonumber(current[2]) < tonumber(previous[2])) then
+      redis.call('PUBLISH', KEYS[offset + 2], current[2])
+    end
     batches[#batches + 1] = {KEYS[offset], kept}
   end
 end
@@ -329,9 +334,9 @@ ruvia::task<void> forwardConsumerNotifications(
                 try {
                     throw;
                 } catch (const std::exception& error) {
-                    std::cerr << "consumer subscription failed: " << error.what() << '\n';
+                    LOG_WARN << "consumer subscription failed: " << error.what();
                 } catch (...) {
-                    std::cerr << "consumer subscription failed: unknown exception\n";
+                    LOG_WARN << "consumer subscription failed: unknown exception";
                 }
                 failed = true;
             }
@@ -440,7 +445,7 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
                 co_return batches;
             }
             std::optional<std::chrono::milliseconds> wait;
-            if (!reply.array()[1].is_null()) {
+            if (!newOnly && !reply.array()[1].is_null()) {
                 if (reply.array()[1].kind() != ruvia::redis_value::kind_type::integer ||
                     reply.array()[2].kind() != ruvia::redis_value::kind_type::integer) {
                     throwValue("consumer pending deadline", reply);
@@ -470,12 +475,12 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
             recovering = true;
             if (retried || error.code() != ruvia::backend_error_code::command_failed || stop.stop_requested()) {
                 if (!firstFailure.empty()) {
-                    std::cerr << "Redis consumer retry failed after: " << firstFailure << "; retry: " << error.what() << '\n';
+                    LOG_WARN << "Redis consumer retry failed after: " << firstFailure << "; retry: " << error.what();
                 }
                 throw;
             }
             firstFailure = error.what();
-            std::cerr << "Redis consumer command failed before group recovery: " << firstFailure << '\n';
+            LOG_WARN << "Redis consumer command failed before group recovery: " << firstFailure;
             retried = true;
             restoreGroups = true;
         }
@@ -485,7 +490,7 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
                     co_await ensureGroup(redis, stream, group, streamTtl);
                 }
             } catch (const std::exception& error) {
-                std::cerr << "Redis consumer group recovery failed after: " << firstFailure << "; recovery: " << error.what() << '\n';
+                LOG_WARN << "Redis consumer group recovery failed after: " << firstFailure << "; recovery: " << error.what();
                 throw;
             }
         }
@@ -494,9 +499,14 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
 }
 
 inline constexpr std::string_view kAcknowledgeScript = R"lua(
+local before = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-redis.call('ZREM', KEYS[2], ARGV[2])
-redis.call('PUBLISH', KEYS[3], '')
+if redis.call('ZREM', KEYS[2], ARGV[2]) > 0 and #before == 2 then
+  local after = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if #after == 0 or before[1] ~= after[1] or before[2] ~= after[2] then
+    redis.call('PUBLISH', KEYS[3], after[2] or '')
+  end
+end
 return acknowledged
 )lua";
 
@@ -521,9 +531,6 @@ void requirePipelineSuccess(std::string_view operation, const Replies& replies) 
     }
 }
 
-} // namespace service::utils::redis
-
-namespace service::utils::redis {
 using ruvia::redis_value;
 
 inline constexpr std::string_view kAddStreamScript = R"lua(
@@ -556,10 +563,15 @@ ruvia::task<std::string> add(const Redis& redis, const service::message::RedisCh
 }
 
 inline constexpr std::string_view kAcknowledgeDeleteScript = R"lua(
+local before = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 redis.call('XDEL', KEYS[1], ARGV[2])
-redis.call('ZREM', KEYS[2], ARGV[2])
-redis.call('PUBLISH', KEYS[3], '')
+if redis.call('ZREM', KEYS[2], ARGV[2]) > 0 and #before == 2 then
+  local after = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if #after == 0 or before[1] ~= after[1] or before[2] ~= after[2] then
+    redis.call('PUBLISH', KEYS[3], after[2] or '')
+  end
+end
 return acknowledged
 )lua";
 
@@ -576,12 +588,17 @@ ruvia::task<void> acknowledgeAndDelete(const Redis& redis, const service::messag
 }
 
 inline constexpr std::string_view kAcknowledgeDeleteManyScript = R"lua(
+local before = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
 local ids = {}
 for index = 2, #ARGV do ids[#ids + 1] = ARGV[index] end
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], unpack(ids))
 redis.call('XDEL', KEYS[1], unpack(ids))
-redis.call('ZREM', KEYS[2], unpack(ids))
-redis.call('PUBLISH', KEYS[3], '')
+if redis.call('ZREM', KEYS[2], unpack(ids)) > 0 and #before == 2 then
+  local after = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if #after == 0 or before[1] ~= after[1] or before[2] ~= after[2] then
+    redis.call('PUBLISH', KEYS[3], after[2] or '')
+  end
+end
 return acknowledged
 )lua";
 
@@ -665,5 +682,144 @@ ruvia::task<std::vector<std::string>> keysMatching(const Redis& redis, std::stri
     } while (options.cursor_);
     co_return result;
 }
+
+// ---- Reusable EVALSHA Pipeline, ZSET Deadline Scheduler & Lease Set ----
+
+template <typename Redis, typename PrepareBatch>
+ruvia::task<std::vector<redis_value>> evalShaPipeline(
+    const Redis& redis,
+    std::string& cachedSha1,
+    std::string_view script,
+    std::string_view operation,
+    PrepareBatch&& prepareBatch
+) {
+    auto isNoScript = [](const redis_value& reply) {
+        return reply.kind() == redis_value::kind_type::error &&
+            std::string_view(reply.error()).starts_with("NOSCRIPT");
+    };
+    if (cachedSha1.empty()) {
+        cachedSha1 = co_await redis.script_load(script);
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto batch = redis.pipeline();
+        prepareBatch(batch, std::string_view(cachedSha1));
+        auto replies = co_await std::move(batch).exec();
+        const bool needsReload = attempt == 0 &&
+            std::any_of(replies.begin(), replies.end(), isNoScript);
+        if (needsReload) {
+            cachedSha1 = co_await redis.script_load(script);
+            continue;
+        }
+        requirePipelineSuccess(operation, replies);
+        co_return replies;
+    }
+    throw std::runtime_error(std::string(operation) + " script reload exhausted");
+}
+
+class ZsetDeadlineScheduler final {
+  public:
+    static inline constexpr std::string_view kScheduleIfEarlierScript = R"lua(
+local current = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if current and tonumber(current) <= tonumber(ARGV[2]) then
+  return 0
+end
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+if #first == 2 and first[1] == ARGV[1] and KEYS[2] ~= '' then
+  redis.call('PUBLISH', KEYS[2], first[2])
+end
+return 1
+)lua";
+
+    template <typename Redis>
+    static ruvia::task<bool> scheduleIfEarlier(
+        const Redis& redis,
+        std::string_view key,
+        std::string_view wakeChannel,
+        std::string_view member,
+        std::int64_t deadlineMs
+    ) {
+        const auto score = std::to_string(deadlineMs);
+        const std::string_view keys[]{ key, wakeChannel };
+        const std::string_view args[]{ member, score };
+        const auto reply = co_await redis.eval(kScheduleIfEarlierScript, keys, args);
+        if (reply.kind() != redis_value::kind_type::integer) {
+            throwValue("ZSET deadline schedule", reply);
+        }
+        co_return reply.integer() != 0;
+    }
+
+    template <typename Redis>
+    static ruvia::task<void> remove(const Redis& redis, std::string_view key, std::string_view member) {
+        const std::string_view args[]{ "ZREM", key, member };
+        const auto reply = co_await redis.command(args);
+        if (reply.kind() != redis_value::kind_type::integer) {
+            throwValue("ZSET deadline remove", reply);
+        }
+    }
+};
+
+class RedisLeaseSet final {
+  public:
+    static inline constexpr std::string_view kRenewIfOwnedScript = R"lua(
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+)lua";
+
+    static inline constexpr std::string_view kReleaseIfOwnedScript = R"lua(
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+)lua";
+
+    template <typename Redis>
+    static ruvia::task<bool> acquire(
+        const Redis& redis,
+        std::string_view key,
+        std::string_view ownerToken,
+        std::chrono::milliseconds ttl
+    ) {
+        const auto status = co_await redis.set(
+            key,
+            ownerToken,
+            {
+                .condition_ = ruvia::redis_set_condition::if_absent,
+                .expiration_ = ruvia::redis_set_expiration::expires_after(ttl),
+            }
+        );
+        co_return status.applied();
+    }
+
+    template <typename Redis>
+    static ruvia::task<bool> renewIfOwned(
+        const Redis& redis,
+        std::string_view key,
+        std::string_view ownerToken,
+        std::chrono::milliseconds ttl
+    ) {
+        const auto ttlText = std::to_string(std::max<std::int64_t>(1, ttl.count()));
+        const std::string_view keys[]{ key };
+        const std::string_view args[]{ ownerToken, ttlText };
+        const auto reply = co_await redis.eval(kRenewIfOwnedScript, keys, args);
+        if (reply.kind() != redis_value::kind_type::integer) {
+            throwValue("lease renew", reply);
+        }
+        co_return reply.integer() != 0;
+    }
+
+    template <typename Redis>
+    static ruvia::task<bool> releaseIfOwned(const Redis& redis, std::string_view key, std::string_view ownerToken) {
+        const std::string_view keys[]{ key };
+        const std::string_view args[]{ ownerToken };
+        const auto reply = co_await redis.eval(kReleaseIfOwnedScript, keys, args);
+        if (reply.kind() != redis_value::kind_type::integer) {
+            throwValue("lease release", reply);
+        }
+        co_return reply.integer() != 0;
+    }
+};
 
 } // namespace service::utils::redis

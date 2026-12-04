@@ -12,7 +12,8 @@
 #include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
+#include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/edge/edge.service.h"
 #include "service/features/edge/session/session.service.h"

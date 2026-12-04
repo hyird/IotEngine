@@ -31,6 +31,8 @@
 #endif
 
 #include "service/common/wireguard.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_vpn.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
 #include "service/utils/network.h"
@@ -227,22 +229,12 @@ struct Reply final {
 
 class NetlinkClient final {
   public:
-    explicit NetlinkClient(int protocol) : fd_(::socket(AF_NETLINK, SOCK_RAW, protocol)) {
-        if (fd_ < 0) {
-            return;
-        }
-        sockaddr_nl address{};
-        address.nl_family = AF_NETLINK;
-        if (::bind(fd_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
+    explicit NetlinkClient(int protocol) : protocol_(protocol) {
+        reopen();
     }
 
     ~NetlinkClient() {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
+        close();
     }
 
     NetlinkClient(const NetlinkClient&) = delete;
@@ -250,21 +242,39 @@ class NetlinkClient final {
 
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
 
-    Reply request(const std::vector<std::uint8_t>& message, bool dump = false) const {
-        if (!valid()) {
-            return { .ok = false, .errorCode = errno != 0 ? errno : ENOTSOCK };
+    [[nodiscard]] int lastOpenError() const noexcept { return openError_; }
+
+    bool ensureOpen() noexcept {
+        if (fd_ >= 0) {
+            return true;
         }
+        return reopen();
+    }
+
+    Reply request(std::vector<std::uint8_t> message, bool dump = false) {
+        if (!ensureOpen()) {
+            return { .ok = false, .errorCode = openError_ != 0 ? openError_ : ENOTSOCK };
+        }
+        if (message.size() < NLMSG_HDRLEN) {
+            return { .ok = false, .errorCode = EINVAL };
+        }
+        const auto sequence = nextSequence();
+        reinterpret_cast<nlmsghdr*>(message.data())->nlmsg_seq = sequence;
 
         sockaddr_nl destination{};
         destination.nl_family = AF_NETLINK;
-        iovec vector{ const_cast<std::uint8_t*>(message.data()), message.size() };
+        iovec vector{ message.data(), message.size() };
         msghdr outgoing{};
         outgoing.msg_name = &destination;
         outgoing.msg_namelen = sizeof(destination);
         outgoing.msg_iov = &vector;
         outgoing.msg_iovlen = 1;
         if (::sendmsg(fd_, &outgoing, 0) < 0) {
-            return { .ok = false, .errorCode = errno };
+            const int error = errno;
+            if (isFatalSocketError(error)) {
+                close();
+            }
+            return { .ok = false, .errorCode = error };
         }
 
         std::array<std::uint8_t, 65536> buffer{};
@@ -275,9 +285,14 @@ class NetlinkClient final {
                 if (errno == EINTR) {
                     continue;
                 }
-                return { .ok = false, .errorCode = errno };
+                const int error = errno;
+                if (isFatalSocketError(error)) {
+                    close();
+                }
+                return { .ok = false, .errorCode = error };
             }
             if (length == 0) {
+                close();
                 return { .ok = false, .errorCode = EIO };
             }
 
@@ -287,9 +302,10 @@ class NetlinkClient final {
                 const auto* header = reinterpret_cast<const nlmsghdr*>(buffer.data() + offset);
                 if (header->nlmsg_len < NLMSG_HDRLEN ||
                     offset + header->nlmsg_len > static_cast<std::size_t>(length)) {
+                    close();
                     return { .ok = false, .errorCode = EPROTO };
                 }
-                if (header->nlmsg_seq != reinterpret_cast<const nlmsghdr*>(message.data())->nlmsg_seq) {
+                if (header->nlmsg_seq != sequence) {
                     offset += NLMSG_ALIGN(header->nlmsg_len);
                     continue;
                 }
@@ -315,8 +331,8 @@ class NetlinkClient final {
         }
     }
 
-    [[nodiscard]] std::optional<std::uint16_t> resolveFamily(std::string_view name) const {
-        MessageBuilder request(GENL_ID_CTRL, NLM_F_REQUEST | NLM_F_ACK, 1);
+    [[nodiscard]] std::optional<std::uint16_t> resolveFamily(std::string_view name) {
+        MessageBuilder request(GENL_ID_CTRL, NLM_F_REQUEST | NLM_F_ACK, 0);
         genlmsghdr generic{ CTRL_CMD_GETFAMILY, 1, 0 };
         request.append(generic);
         request.stringAttribute(CTRL_ATTR_FAMILY_NAME, name);
@@ -344,8 +360,8 @@ class NetlinkClient final {
         return std::nullopt;
     }
 
-    Reply requestMessage(std::vector<std::uint8_t> message, bool dump = false) const {
-        return request(message, dump);
+    Reply requestMessage(std::vector<std::uint8_t> message, bool dump = false) {
+        return request(std::move(message), dump);
     }
 
   public:
@@ -369,20 +385,73 @@ class NetlinkClient final {
     }
 
   private:
+    static bool isFatalSocketError(int error) noexcept {
+        return error == EBADF || error == ENOTSOCK || error == EPIPE || error == ECONNRESET ||
+            error == ECONNREFUSED || error == ENOTCONN;
+    }
+
+    std::uint32_t nextSequence() noexcept {
+        ++sequence_;
+        if (sequence_ == 0) {
+            sequence_ = 1;
+        }
+        return sequence_;
+    }
+
+    void close() noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    bool reopen() noexcept {
+        close();
+        openError_ = 0;
+        fd_ = ::socket(AF_NETLINK, SOCK_RAW, protocol_);
+        if (fd_ < 0) {
+            openError_ = errno != 0 ? errno : EIO;
+            return false;
+        }
+        sockaddr_nl address{};
+        address.nl_family = AF_NETLINK;
+        if (::bind(fd_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+            openError_ = errno != 0 ? errno : EIO;
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    int protocol_{ 0 };
     int fd_{ -1 };
+    int openError_{ 0 };
+    std::uint32_t sequence_{ 0 };
 };
 
-inline std::string errorText(int errorCode) {
-    return std::strerror(errorCode > 0 ? errorCode : EIO);
+inline std::string formatErrnoText(int errorCode) {
+    char buffer[256]{};
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char* message = ::strerror_r(errorCode, buffer, sizeof(buffer));
+    return message != nullptr ? std::string(message) : std::string("unknown error");
+#else
+    if (::strerror_r(errorCode, buffer, sizeof(buffer)) == 0) {
+        return std::string(buffer);
+    }
+    return "unknown error";
+#endif
 }
 
-inline bool addWireGuardInterface(std::string_view interfaceName, int& errorCode) {
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+inline std::string errorText(int errorCode) {
+    return formatErrnoText(errorCode > 0 ? errorCode : EIO);
+}
+
+inline bool addWireGuardInterface(NetlinkClient& client, std::string_view interfaceName, int& errorCode) {
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return false;
     }
-    MessageBuilder request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1);
+    MessageBuilder request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 0);
     ifinfomsg link{};
     link.ifi_family = AF_UNSPEC;
     request.append(link);
@@ -395,19 +464,18 @@ inline bool addWireGuardInterface(std::string_view interfaceName, int& errorCode
     return reply.ok;
 }
 
-inline bool replaceAddress(std::string_view interfaceName, std::string_view address, int& errorCode) {
+inline bool replaceAddress(NetlinkClient& client, std::string_view interfaceName, std::string_view address, int& errorCode) {
     const auto cidr = parseCidr(address, 1, 32);
     const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
     if (!cidr || ifindex == 0) {
         errorCode = ifindex == 0 ? (errno != 0 ? errno : ENODEV) : EINVAL;
         return false;
     }
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return false;
     }
-    MessageBuilder request(RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, 1);
+    MessageBuilder request(RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, 0);
     ifaddrmsg addressMessage{};
     addressMessage.ifa_family = AF_INET;
     addressMessage.ifa_prefixlen = cidr->prefix;
@@ -422,18 +490,17 @@ inline bool replaceAddress(std::string_view interfaceName, std::string_view addr
     return reply.ok;
 }
 
-inline bool setInterfaceUp(std::string_view interfaceName, int& errorCode) {
+inline bool setInterfaceUp(NetlinkClient& client, std::string_view interfaceName, int& errorCode) {
     const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
     if (ifindex == 0) {
         errorCode = errno != 0 ? errno : ENODEV;
         return false;
     }
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return false;
     }
-    MessageBuilder request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, 1);
+    MessageBuilder request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, 0);
     ifinfomsg link{};
     link.ifi_family = AF_UNSPEC;
     link.ifi_index = static_cast<int>(ifindex);
@@ -445,14 +512,13 @@ inline bool setInterfaceUp(std::string_view interfaceName, int& errorCode) {
     return reply.ok;
 }
 
-inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+inline bool ensurePolicyRules(NetlinkClient& client, std::uint16_t listenPort, int& errorCode) {
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return false;
     }
     const auto addDstRule = [&](const Ipv4Cidr& cidr, std::uint32_t priority, std::uint32_t tableId) {
-        MessageBuilder request(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1);
+        MessageBuilder request(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 0);
         rtmsg rule{};
         rule.rtm_family = AF_INET;
         rule.rtm_dst_len = cidr.prefix;
@@ -474,7 +540,7 @@ inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
         !addDstRule(service::message::vpn::kVirtualLanPool, kVirtualLanRulePriority, kVpnRouteTable)) {
         return false;
     }
-    MessageBuilder sportRequest(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1);
+    MessageBuilder sportRequest(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 0);
     rtmsg sportRule{};
     sportRule.rtm_family = AF_INET;
     sportRule.rtm_table = RT_TABLE_MAIN;
@@ -495,6 +561,7 @@ inline bool ensurePolicyRules(std::uint16_t listenPort, int& errorCode) {
 }
 
 inline bool replaceRoute(
+    NetlinkClient& client,
     std::string_view interfaceName,
     std::string_view destination,
     int& errorCode,
@@ -506,12 +573,11 @@ inline bool replaceRoute(
         errorCode = ifindex == 0 ? (errno != 0 ? errno : ENODEV) : EINVAL;
         return false;
     }
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return false;
     }
-    MessageBuilder request(RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, 1);
+    MessageBuilder request(RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, 0);
     rtmsg route{};
     route.rtm_family = AF_INET;
     route.rtm_dst_len = cidr->prefix;
@@ -532,6 +598,7 @@ inline bool replaceRoute(
 }
 
 inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
+    NetlinkClient& client,
     std::string_view interfaceName,
     int& errorCode,
     std::uint32_t tableId = kVpnRouteTable
@@ -541,12 +608,11 @@ inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
         errorCode = errno != 0 ? errno : ENODEV;
         return std::nullopt;
     }
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return std::nullopt;
     }
-    MessageBuilder request(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 1);
+    MessageBuilder request(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 0);
     rtmsg filter{};
     filter.rtm_family = AF_INET;
     request.append(filter);
@@ -600,6 +666,7 @@ inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
 }
 
 inline bool deleteRoute(
+    NetlinkClient& client,
     std::string_view interfaceName,
     const Ipv4Cidr& destination,
     int& errorCode,
@@ -610,12 +677,11 @@ inline bool deleteRoute(
         errorCode = errno != 0 ? errno : ENODEV;
         return false;
     }
-    NetlinkClient client(NETLINK_ROUTE);
-    if (!client.valid()) {
-        errorCode = errno;
+    if (!client.ensureOpen()) {
+        errorCode = client.lastOpenError();
         return false;
     }
-    MessageBuilder request(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 1);
+    MessageBuilder request(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 0);
     rtmsg route{};
     route.rtm_family = AF_INET;
     route.rtm_dst_len = destination.prefix;
@@ -642,8 +708,8 @@ struct Device final {
 
 inline void parsePeer(const std::uint8_t* data, std::size_t length, Device& device);
 
-inline std::optional<Device> getDevice(const NetlinkClient& client, std::uint16_t family, std::string_view interfaceName, int& errorCode) {
-    MessageBuilder request(family, NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP, 1);
+inline std::optional<Device> getDevice(NetlinkClient& client, std::uint16_t family, std::string_view interfaceName, int& errorCode) {
+    MessageBuilder request(family, NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP, 0);
     genlmsghdr generic{ kWgCmdGetDevice, kWireGuardVersion, 0 };
     request.append(generic);
     request.stringAttribute(kWgDeviceIfname, interfaceName);
@@ -715,33 +781,30 @@ class Controller final : public IWireGuardController {
         if (!validConfig(config)) {
             return failure("invalid_config", "WireGuard hub configuration is invalid");
         }
-        NetlinkClient generic(NETLINK_GENERIC);
-        if (!generic.valid()) {
-            return failure("netlink_unavailable", errorText(errno));
-        }
-        const auto family = generic.resolveFamily(kWireGuardFamily);
-        if (!family) {
-            return failure("wireguard_family_unavailable", "WireGuard Generic Netlink family is unavailable");
-        }
-
         if (::if_nametoindex(config.interfaceName.c_str()) == 0) {
             int errorCode = 0;
-            if (!addWireGuardInterface(config.interfaceName, errorCode) && errorCode != EEXIST) {
+            if (!addWireGuardInterface(routeClient_, config.interfaceName, errorCode) && errorCode != EEXIST) {
                 return failure("interface_create_failed", errorText(errorCode));
             }
         }
+        const auto family = wireguardFamily();
+        if (!family) {
+            return !genericClient_.valid()
+                ? failure("netlink_unavailable", errorText(genericClient_.lastOpenError()))
+                : failure("wireguard_family_unavailable", "WireGuard Generic Netlink family is unavailable");
+        }
         std::string errorMessage;
-        if (!setDevice(generic, *family, config, nullptr, errorMessage)) {
+        if (!setDevice(genericClient_, *family, config, nullptr, errorMessage)) {
             return failure("private_key_configure_failed", std::move(errorMessage));
         }
         int errorCode = 0;
-        if (!replaceAddress(config.interfaceName, config.address, errorCode)) {
+        if (!replaceAddress(routeClient_, config.interfaceName, config.address, errorCode)) {
             return failure("address_configure_failed", errorText(errorCode));
         }
-        if (!setInterfaceUp(config.interfaceName, errorCode)) {
+        if (!setInterfaceUp(routeClient_, config.interfaceName, errorCode)) {
             return failure("interface_up_failed", errorText(errorCode));
         }
-        if (!ensurePolicyRules(config.listenPort, errorCode) &&
+        if (!ensurePolicyRules(routeClient_, config.listenPort, errorCode) &&
             errorCode != EOPNOTSUPP && errorCode != EAFNOSUPPORT) {
             return failure("policy_rule_configure_failed", errorText(errorCode));
         }
@@ -752,21 +815,19 @@ class Controller final : public IWireGuardController {
         if (!validConfig(config) || !service::common::wireguard::validKey(peer.publicKey) || peer.allowedIps.empty()) {
             return failure("invalid_peer", "WireGuard peer configuration is invalid");
         }
-        NetlinkClient generic(NETLINK_GENERIC);
-        if (!generic.valid()) {
-            return failure("netlink_unavailable", errorText(errno));
-        }
-        const auto family = generic.resolveFamily(kWireGuardFamily);
+        const auto family = wireguardFamily();
         if (!family) {
-            return failure("wireguard_family_unavailable", "WireGuard Generic Netlink family is unavailable");
+            return !genericClient_.valid()
+                ? failure("netlink_unavailable", errorText(genericClient_.lastOpenError()))
+                : failure("wireguard_family_unavailable", "WireGuard Generic Netlink family is unavailable");
         }
         std::string errorMessage;
-        if (!setDevice(generic, *family, config, &peer, errorMessage)) {
+        if (!setDevice(genericClient_, *family, config, &peer, errorMessage)) {
             return failure("peer_configure_failed", std::move(errorMessage));
         }
         for (const auto& route : peer.allowedIps) {
             int errorCode = 0;
-            if (!replaceRoute(config.interfaceName, route, errorCode)) {
+            if (!replaceRoute(routeClient_, config.interfaceName, route, errorCode)) {
                 return failure("peer_route_failed", errorText(errorCode));
             }
         }
@@ -786,15 +847,13 @@ class Controller final : public IWireGuardController {
             }
             return failure("interface_lookup_failed", errorText(errorCode != 0 ? errorCode : EIO));
         }
-        NetlinkClient generic(NETLINK_GENERIC);
-        if (!generic.valid()) {
-            return failure("netlink_unavailable", errorText(errno));
-        }
-        const auto family = generic.resolveFamily(kWireGuardFamily);
+        const auto family = wireguardFamily();
         if (!family) {
-            return failure("wireguard_family_unavailable", "WireGuard Generic Netlink family is unavailable");
+            return !genericClient_.valid()
+                ? failure("netlink_unavailable", errorText(genericClient_.lastOpenError()))
+                : failure("wireguard_family_unavailable", "WireGuard Generic Netlink family is unavailable");
         }
-        MessageBuilder request(*family, NLM_F_REQUEST | NLM_F_ACK, 1);
+        MessageBuilder request(*family, NLM_F_REQUEST | NLM_F_ACK, 0);
         genlmsghdr genericHeader{ kWgCmdSetDevice, kWireGuardVersion, 0 };
         request.append(genericHeader);
         request.stringAttribute(kWgDeviceIfname, config.interfaceName);
@@ -805,7 +864,7 @@ class Controller final : public IWireGuardController {
         request.attribute(kWgPeerFlags, flags);
         request.endNested(peer);
         request.endNested(peers);
-        const auto reply = generic.request(request.finish());
+        const auto reply = genericClient_.request(request.finish());
         if (!reply.ok) {
             if (reply.errorCode == ENODEV || reply.errorCode == ENOENT) {
                 return success();
@@ -834,7 +893,7 @@ class Controller final : public IWireGuardController {
             }
         }
         int errorCode = 0;
-        const auto current = managedRoutes(config.interfaceName, errorCode, kVpnRouteTable);
+        const auto current = managedRoutes(routeClient_, config.interfaceName, errorCode, kVpnRouteTable);
         if (!current) {
             return failure("route_list_failed", errorText(errorCode));
         }
@@ -842,13 +901,13 @@ class Controller final : public IWireGuardController {
             if (std::find(expected.begin(), expected.end(), route) != expected.end()) {
                 continue;
             }
-            if (!deleteRoute(config.interfaceName, route, errorCode, kVpnRouteTable) && errorCode != ESRCH) {
+            if (!deleteRoute(routeClient_, config.interfaceName, route, errorCode, kVpnRouteTable) && errorCode != ESRCH) {
                 return failure("route_remove_failed", errorText(errorCode));
             }
         }
-        if (const auto legacyMain = managedRoutes(config.interfaceName, errorCode, RT_TABLE_MAIN)) {
+        if (const auto legacyMain = managedRoutes(routeClient_, config.interfaceName, errorCode, RT_TABLE_MAIN)) {
             for (const auto& route : *legacyMain) {
-                (void)deleteRoute(config.interfaceName, route, errorCode, RT_TABLE_MAIN);
+                (void)deleteRoute(routeClient_, config.interfaceName, route, errorCode, RT_TABLE_MAIN);
             }
         }
         return success();
@@ -872,8 +931,19 @@ class Controller final : public IWireGuardController {
     }
 
   private:
-    bool setDevice(const NetlinkClient& client, std::uint16_t family, const HubConfig& config, const Peer* peer, std::string& errorMessage) {
-        MessageBuilder request(family, NLM_F_REQUEST | NLM_F_ACK, 1);
+    std::optional<std::uint16_t> wireguardFamily() {
+        if (wireguardFamily_) {
+            return wireguardFamily_;
+        }
+        if (!genericClient_.ensureOpen()) {
+            return std::nullopt;
+        }
+        wireguardFamily_ = genericClient_.resolveFamily(kWireGuardFamily);
+        return wireguardFamily_;
+    }
+
+    bool setDevice(NetlinkClient& client, std::uint16_t family, const HubConfig& config, const Peer* peer, std::string& errorMessage) {
+        MessageBuilder request(family, NLM_F_REQUEST | NLM_F_ACK, 0);
         genlmsghdr genericHeader{ kWgCmdSetDevice, kWireGuardVersion, 0 };
         request.append(genericHeader);
         request.stringAttribute(kWgDeviceIfname, config.interfaceName);
@@ -927,16 +997,12 @@ class Controller final : public IWireGuardController {
         if (!validConfig(config)) {
             return std::nullopt;
         }
-        NetlinkClient generic(NETLINK_GENERIC);
-        if (!generic.valid()) {
-            return std::nullopt;
-        }
-        const auto family = generic.resolveFamily(kWireGuardFamily);
+        const auto family = wireguardFamily();
         if (!family) {
             return std::nullopt;
         }
         int errorCode = 0;
-        return getDevice(generic, *family, config.interfaceName, errorCode);
+        return getDevice(genericClient_, *family, config.interfaceName, errorCode);
     }
 
     static bool validConfig(const HubConfig& config) noexcept {
@@ -944,6 +1010,10 @@ class Controller final : public IWireGuardController {
             service::common::wireguard::validKey(config.privateKey) && parseCidr(config.address, 1, 32).has_value() &&
             config.listenPort != 0;
     }
+
+    NetlinkClient routeClient_{ NETLINK_ROUTE };
+    NetlinkClient genericClient_{ NETLINK_GENERIC };
+    std::optional<std::uint16_t> wireguardFamily_;
 };
 
 } // namespace linux_detail

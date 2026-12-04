@@ -1,4 +1,5 @@
 #include <iostream>
+#include "service/common/message_envelope.h"
 #include <stdexcept>
 
 #include "service/features/telemetry/telemetry.protocol.h"

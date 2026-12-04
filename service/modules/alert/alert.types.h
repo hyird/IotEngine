@@ -69,14 +69,14 @@ inline std::optional<std::string> scalarText(const ruvia::json_value& object, st
         const auto decoded = object.get<ruvia::string>(field).take_value();
         auto text = service::utils::trim(decoded->view());
         if (text.size() > 128) {
-            service::common::fail(17002, "告警条件值过长", 400);
+            service::common::fail(20001, "告警条件值过长", 400);
         }
         return text;
     }
     if (value->is_number() || value->is_boolean()) {
         return service::utils::trim(value->view());
     }
-    service::common::fail(17002, "告警条件值必须是标量", 400);
+    service::common::fail(20001, "告警条件值必须是标量", 400);
 }
 
 inline std::optional<std::int64_t> integerValue(const ruvia::json_value& object, std::string_view field) {
@@ -86,7 +86,7 @@ inline std::optional<std::int64_t> integerValue(const ruvia::json_value& object,
     }
     const auto result = service::utils::parseInt64(*text);
     if (!result) {
-        service::common::fail(17002, "告警条件值必须是整数", 400);
+        service::common::fail(20001, "告警条件值必须是整数", 400);
     }
     return result;
 }
@@ -94,13 +94,13 @@ inline std::optional<std::int64_t> integerValue(const ruvia::json_value& object,
 inline void validateConditions(std::string_view raw) {
     const auto parsed = ruvia::json_value::parse(raw);
     if (!parsed.has_value()) {
-        service::common::fail(17002, "至少配置一个告警条件", 400);
+        service::common::fail(20001, "至少配置一个告警条件", 400);
     }
     std::size_t count = 0;
     const bool valid = parsed.value().for_each_element([&](const ruvia::json_value& value) {
         const auto condition = value.get<AlertCondition>();
         if (!condition) {
-            service::common::fail(17002, "告警条件字段类型无效", 400);
+            service::common::fail(20001, "告警条件字段类型无效", 400);
         }
 
         ++count;
@@ -108,48 +108,48 @@ inline void validateConditions(std::string_view raw) {
         if (type == "offline") {
             const auto duration = integerValue(value, "duration");
             if (duration && (*duration < 1 || *duration > 86400)) {
-                service::common::fail(17002, "离线检测时长超出允许范围", 400);
+                service::common::fail(20001, "离线检测时长超出允许范围", 400);
             }
             return true;
         }
         const auto& element = condition->get<"elementKey">();
         if (!element || service::utils::trim(element->view()).empty() || service::utils::trim(element->view()).size() > 128) {
-            service::common::fail(17002, "请选择告警要素", 400);
+            service::common::fail(20001, "请选择告警要素", 400);
         }
         if (type == "threshold") {
             const auto& comparison = condition->get<"comparison">();
             const auto op = comparison ? service::utils::trim(comparison->view()) : "";
             if (op != ">" && op != ">=" && op != "<" && op != "<=" && op != "==" && op != "!=") {
-                service::common::fail(17002, "告警比较符无效", 400);
+                service::common::fail(20001, "告警比较符无效", 400);
             }
             const auto threshold = scalarText(value, "value");
             if (!threshold || threshold->empty()) {
-                service::common::fail(17002, "告警阈值不能为空", 400);
+                service::common::fail(20001, "告警阈值不能为空", 400);
             }
             if (op != "==" && op != "!=" && !decimalText(*threshold, true)) {
-                service::common::fail(17002, "告警阈值必须是数字", 400);
+                service::common::fail(20001, "告警阈值必须是数字", 400);
             }
         } else if (type == "rate_of_change") {
             const auto& requested = condition->get<"changeDirection">();
             const auto direction = requested ? service::utils::trim(requested->view()) : "any";
             if (direction != "any" && direction != "rise" && direction != "fall") {
-                service::common::fail(17002, "变化方向无效", 400);
+                service::common::fail(20001, "变化方向无效", 400);
             }
             const auto rate = scalarText(value, "changeRate");
             if (rate && !rate->empty() && !decimalText(*rate, false)) {
-                service::common::fail(17002, "变化率必须是非负数字", 400);
+                service::common::fail(20001, "变化率必须是非负数字", 400);
             }
         } else {
-            service::common::fail(17002, "告警条件类型无效", 400);
+            service::common::fail(20001, "告警条件类型无效", 400);
         }
         const auto bit = integerValue(value, "bitIndex");
         if (bit && (*bit < 0 || *bit > 62)) {
-            service::common::fail(17002, "位索引超出允许范围", 400);
+            service::common::fail(20001, "位索引超出允许范围", 400);
         }
         return true;
     });
     if (!valid || count == 0) {
-        service::common::fail(17002, "至少配置一个告警条件", 400);
+        service::common::fail(20001, "至少配置一个告警条件", 400);
     }
 }
 } // namespace alertRequest

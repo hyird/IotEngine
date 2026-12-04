@@ -24,7 +24,7 @@
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
 #include <sys/socket.h>
 #endif
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/engine/engine.types.h"
 #include "service/features/collector/tcp/tcp.types.h"
@@ -54,113 +54,17 @@ class TcpTransport final {
 
     ~TcpTransport() { stop(); }
 
-    void reload(const RuntimeSnapshot& snapshot) {
-        stopTransports();
-        stopped_ = false;
-        definitions_.clear();
-        for (const auto& link : snapshot.links) {
-            definitions_.emplace(link.id, link);
-            startDefinition(link);
-        }
-    }
+    void reload(const RuntimeSnapshot& snapshot);
 
-    void stopLinks(const std::set<std::string, std::less<>>& linkIds) {
-        for (auto current = listeners_.begin(); current != listeners_.end();) {
-            if (!linkIds.contains(current->first)) {
-                ++current;
-                continue;
-            }
-            current->second->stop();
-            current = listeners_.erase(current);
-        }
-        for (auto current = clients_.begin(); current != clients_.end();) {
-            if (!linkIds.contains(current->second->link.id)) {
-                ++current;
-                continue;
-            }
-            current->second->stop();
-            current = clients_.erase(current);
-        }
-        std::vector<std::string> closing;
-        for (const auto& [connectionId, linkId] : connectionLinks_) {
-            if (linkIds.contains(linkId)) {
-                closing.push_back(connectionId);
-            }
-        }
-        for (const auto& connectionId : closing) {
-            const auto current = connections_.find(connectionId);
-            if (current != connections_.end()) {
-                current->second->close("config_reloaded");
-            }
-        }
-        for (const auto& linkId : linkIds) {
-            lastActivity_.erase(linkId);
-        }
-    }
+    void stopLinks(const std::set<std::string, std::less<>>& linkIds);
 
-    void reconcile(const RuntimeSnapshot& snapshot, const RuntimeReconcilePlan& plan) {
-        stopped_ = false;
-        std::map<std::string, const LinkDefinition*, std::less<>> nextLinks;
-        for (const auto& link : snapshot.links) {
-            if (plan.affectedLinks.contains(link.id)) {
-                nextLinks.emplace(link.id, &link);
-            }
-        }
+    void reconcile(const RuntimeSnapshot& snapshot, const RuntimeReconcilePlan& plan);
 
-        for (const auto& linkId : plan.affectedLinks) {
-            const auto old = definitions_.find(linkId);
-            const auto next = nextLinks.find(linkId);
-            const auto* nextLink = next == nextLinks.end() ? nullptr : next->second;
-            const bool incrementalClient =
-                !plan.restartLinks.contains(linkId) &&
-                old != definitions_.end() && nextLink &&
-                old->second.mode == "TCP Client" &&
-                nextLink->mode == "TCP Client" &&
-                old->second.protocol == nextLink->protocol;
+    void stop() noexcept;
 
-            if (incrementalClient) {
-                definitions_.insert_or_assign(linkId, *nextLink);
-                reconcileClientTargets(*nextLink, plan.restartClientTargets);
-                continue;
-            }
+    void close(std::string_view connectionId, std::string reason = "local_closed");
 
-            stopLinks({ linkId });
-            definitions_.erase(linkId);
-            if (nextLink) {
-                definitions_.emplace(linkId, *nextLink);
-                startDefinition(*nextLink);
-            }
-        }
-    }
-
-    void stop() noexcept {
-        if (stopped_) {
-            return;
-        }
-        stopped_ = true;
-        stopTransports();
-        definitions_.clear();
-    }
-
-    void close(std::string_view connectionId, std::string reason = "local_closed") {
-        const auto current = connections_.find(connectionId);
-        if (current != connections_.end()) {
-            auto connection = current->second;
-            connection->close(std::move(reason));
-        }
-    }
-
-    [[nodiscard]] std::uint64_t advanceSessionEpoch(std::string_view connectionId) {
-        if (!connections_.contains(connectionId)) {
-            return 0;
-        }
-        const auto current = connectionEpochs_.find(connectionId);
-        if (current == connectionEpochs_.end()) {
-            return 0;
-        }
-        current->second = ++sessionEpoch_;
-        return current->second;
-    }
+    [[nodiscard]] std::uint64_t advanceSessionEpoch(std::string_view connectionId);
 
     void send(std::string_view connectionId, std::vector<std::uint8_t> bytes, WriteHandler onDone = {}) {
         const auto current = connections_.find(connectionId);
@@ -173,15 +77,7 @@ class TcpTransport final {
         current->second->send(std::move(bytes), std::move(onDone));
     }
 
-    [[nodiscard]] std::vector<std::string> connectionIds(std::string_view linkId) const {
-        std::vector<std::string> result;
-        for (const auto& [connectionId, ownerLinkId] : connectionLinks_) {
-            if (ownerLinkId == linkId) {
-                result.push_back(connectionId);
-            }
-        }
-        return result;
-    }
+    [[nodiscard]] std::vector<std::string> connectionIds(std::string_view linkId) const;
 
     [[nodiscard]] std::string connectionId(std::string_view linkId, std::string_view targetId) const {
         const auto current = clients_.find(std::string(linkId) + ':' + std::string(targetId));
@@ -192,16 +88,7 @@ class TcpTransport final {
     // connectionId.  The token is also used while a lease claim is pending,
     // so lease loss cannot leave a physical socket connected or allow a late
     // callback from this generation to affect a replacement.
-    bool revokeTarget(std::string_view connectionId, std::string reason = "target_ownership_lost") {
-        for (const auto& [key, client] : clients_) {
-            (void)key;
-            if (client->connectionId == connectionId) {
-                client->revoke(std::move(reason));
-                return true;
-            }
-        }
-        return false;
-    }
+    bool revokeTarget(std::string_view connectionId, std::string reason = "target_ownership_lost");
 
   private:
     struct Failure {
@@ -210,33 +97,7 @@ class TcpTransport final {
         bool retry = true;
     };
 
-    static Failure classify(const std::error_code& error) {
-        if (error == asio::error::eof) {
-            return { "remote_closed", "远端已关闭连接", true };
-        }
-        if (error == asio::error::connection_refused) {
-            return { "connection_refused", "目标拒绝连接", true };
-        }
-        if (error == asio::error::connection_reset) {
-            return { "connection_reset", "连接被远端重置", true };
-        }
-        if (error == asio::error::timed_out) {
-            return { "timed_out", "连接超时", true };
-        }
-        if (error == asio::error::host_unreachable) {
-            return { "host_unreachable", "目标主机不可达", true };
-        }
-        if (error == asio::error::network_unreachable) {
-            return { "network_unreachable", "目标网络不可达", true };
-        }
-        if (error == asio::error::invalid_argument) {
-            return { "invalid_address", "目标地址无效", false };
-        }
-        if (error == asio::error::operation_aborted) {
-            return { "local_closed", "本地已关闭连接", false };
-        }
-        return { "transport_error", "链路传输异常", true };
-    }
+    static Failure classify(const std::error_code& error);
 
     class Connection final : public std::enable_shared_from_this<Connection> {
       public:
@@ -257,9 +118,13 @@ class TcpTransport final {
         void close(std::string reason) { finish(std::move(reason)); }
 
         void send(std::vector<std::uint8_t> bytes, WriteHandler handler) {
-            if (closed_) {
+            constexpr std::size_t kMaxWriteQueueSize = 512;
+            if (closed_ || writes_.size() >= kMaxWriteQueueSize) {
                 if (handler) {
                     handler(false);
+                }
+                if (!closed_ && writes_.size() >= kMaxWriteQueueSize) {
+                    finish("write_queue_overflow");
                 }
                 return;
             }
@@ -360,8 +225,9 @@ class TcpTransport final {
         using AcceptHandler = std::function<void(asio::ip::tcp::socket, std::string)>;
 
         Listener(asio::io_context& ioContext, const LinkDefinition& link, AcceptHandler onAccept)
-            : acceptor_(ioContext), onAccept_(std::move(onAccept)) {
-            const auto address = asio::ip::make_address("0.0.0.0");
+            : acceptor_(ioContext), retryTimer_(ioContext), onAccept_(std::move(onAccept)) {
+            const auto bindIp = link.ip.empty() ? std::string_view("0.0.0.0") : std::string_view(link.ip);
+            const auto address = asio::ip::make_address(bindIp);
             const asio::ip::tcp::endpoint endpoint(address, link.port);
             acceptor_.open(endpoint.protocol());
             acceptor_.set_option(asio::socket_base::reuse_address(true));
@@ -379,6 +245,7 @@ class TcpTransport final {
 
         void stop() noexcept {
             std::error_code ignored;
+            retryTimer_.cancel();
             acceptor_.cancel(ignored);
             acceptor_.close(ignored);
         }
@@ -395,14 +262,25 @@ class TcpTransport final {
                             std::to_string(endpoint.port());
                     }
                     self->onAccept_(std::move(socket), std::move(remote));
+                    if (self->acceptor_.is_open()) {
+                        self->accept();
+                    }
+                    return;
                 }
-                if (self->acceptor_.is_open()) {
-                    self->accept();
+                if (error == asio::error::operation_aborted || !self->acceptor_.is_open()) {
+                    return;
                 }
+                self->retryTimer_.expires_after(std::chrono::milliseconds(50));
+                self->retryTimer_.async_wait([self](const std::error_code& retryError) {
+                    if (!retryError && self->acceptor_.is_open()) {
+                        self->accept();
+                    }
+                });
             });
         }
 
         asio::ip::tcp::acceptor acceptor_;
+        asio::steady_timer retryTimer_;
         AcceptHandler onAccept_;
     };
 
@@ -411,6 +289,7 @@ class TcpTransport final {
             std::string token;
             std::shared_ptr<asio::ip::tcp::socket> socket;
             std::shared_ptr<asio::ip::tcp::resolver> resolver;
+            std::shared_ptr<asio::steady_timer> connectTimer;
             bool claimResponseReceived = false;
             bool leaseHeld = false;
             bool releaseRequested = false;
@@ -421,6 +300,7 @@ class TcpTransport final {
         LinkDefinition link;
         LinkTargetDefinition target;
         TcpDeadlineCallbacks::Token reconnectToken = 0;
+        std::chrono::seconds ownedBackoff{ 2 };
         std::string connectionId;
         std::shared_ptr<Attempt> attempt;
         bool stopped = false;
@@ -519,14 +399,24 @@ class TcpTransport final {
                 reason = "target_owned";
                 error = "目标已由其他 Collector Worker 持有";
                 owner.publish(link.id, "reconnecting", reason, error);
-                scheduleReconnect();
+                const auto wait = ownedBackoff;
+                ownedBackoff = std::min(std::chrono::seconds(15), ownedBackoff * 2);
+                scheduleReconnect(wait);
                 return;
             }
+            ownedBackoff = std::chrono::seconds(2);
 
             state = "connecting";
             reason.clear();
             error.clear();
             currentAttempt->socket = std::make_shared<asio::ip::tcp::socket>(owner.ioContext_);
+            currentAttempt->connectTimer = std::make_shared<asio::steady_timer>(owner.ioContext_);
+            currentAttempt->connectTimer->expires_after(std::chrono::seconds(10));
+            currentAttempt->connectTimer->async_wait([self = shared_from_this(), currentAttempt](const std::error_code& timerError) {
+                if (!timerError && self->attempt == currentAttempt && !self->stopped && !currentAttempt->cancelled) {
+                    self->fail(currentAttempt, asio::error::timed_out);
+                }
+            });
             std::error_code addressError;
             const auto address = asio::ip::make_address(target.ip, addressError);
             if (addressError && link.protocol != "MQTT") {
@@ -534,6 +424,9 @@ class TcpTransport final {
                 return;
             }
             const auto connected = [self = shared_from_this(), currentAttempt](const std::error_code& connectError) {
+                if (currentAttempt->connectTimer) {
+                    currentAttempt->connectTimer->cancel();
+                }
                 if (self->attempt != currentAttempt || self->connectionId != currentAttempt->token) {
                     self->closeSocket(currentAttempt);
                     if (currentAttempt->leaseHeld) {
@@ -627,6 +520,9 @@ class TcpTransport final {
 
       private:
         static void closeSocket(const std::shared_ptr<Attempt>& currentAttempt) noexcept {
+            if (currentAttempt && currentAttempt->connectTimer) {
+                currentAttempt->connectTimer->cancel();
+            }
             if (currentAttempt && currentAttempt->resolver) {
                 currentAttempt->resolver->cancel();
             }
@@ -656,78 +552,22 @@ class TcpTransport final {
             connectionId.clear();
         }
 
-        void scheduleReconnect() {
+        void scheduleReconnect(std::chrono::seconds delay = std::chrono::seconds(2)) {
             if (stopped || reconnectToken != 0) {
                 return;
             }
-            reconnectToken = owner.deadlines_.scheduleAfter(std::chrono::seconds(2), [self = shared_from_this()] {
+            reconnectToken = owner.deadlines_.scheduleAfter(delay, [self = shared_from_this()] {
                 self->reconnectToken = 0;
                 self->connect();
             });
         }
     };
 
-    void startServer(const LinkDefinition& link) {
-        try {
-            auto listener = std::make_shared<Listener>(
-                ioContext_,
-                link,
-                [this, link](asio::ip::tcp::socket socket, std::string remote) {
-                    const auto definition = definitions_.find(link.id);
-                    if (stopped_ || definition == definitions_.end() ||
-                        definition->second.mode != "TCP Server" ||
-                        definition->second.status != "enabled") {
-                        return;
-                    }
-                    addConnection(definition->second, {}, service::utils::nextUuid(uuidState_), std::move(remote), std::move(socket));
-                }
-            );
-            listeners_.emplace(link.id, listener);
-            listener->start();
-            publish(link.id, "listening");
-        } catch (const std::system_error& error) {
-            std::string_view reason = "listener_start_failed";
-#if defined(_WIN32)
-            // Windows has no SO_REUSEPORT equivalent. Every worker still attempts to
-            // own its listener, and workers that cannot bind report the platform limit
-            // instead of silently becoming idle.
-            if (workerCount_ > 1 && error.code() == asio::error::address_in_use) {
-                reason = "listener_port_reuse_unavailable";
-            }
-#endif
-            publish(link.id, "error", reason, error.what());
-        } catch (const std::exception& error) {
-            publish(link.id, "error", "listener_start_failed", error.what());
-        }
-    }
+    void startServer(const LinkDefinition& link);
 
-    void startDefinition(const LinkDefinition& link) {
-        if (link.status != "enabled") {
-            publish(link.id, "stopped");
-            return;
-        }
-        if (link.mode == "TCP Server") {
-            startServer(link);
-        } else if (link.mode == "TCP Client") {
-            startClients(link);
-        } else {
-            publish(link.id, "error", "unsupported_link_mode", "不支持的链路模式");
-        }
-    }
+    void startDefinition(const LinkDefinition& link);
 
-    void startClients(const LinkDefinition& link) {
-        bool started = false;
-        for (const auto& target : link.targets) {
-            if (target.status != "enabled") {
-                continue;
-            }
-            started = true;
-            startClient(link, target);
-        }
-        if (!started) {
-            publish(link.id, "idle");
-        }
-    }
+    void startClients(const LinkDefinition& link);
 
     void startClient(const LinkDefinition& link, const LinkTargetDefinition& target) {
         auto client = std::make_shared<ClientTarget>(*this, link, target);
@@ -738,152 +578,11 @@ class TcpTransport final {
     void reconcileClientTargets(
         const LinkDefinition& link,
         const std::set<ClientTargetKey>& restartClientTargets
-    ) {
-        std::map<std::string, LinkTargetDefinition, std::less<>> desired;
-        if (link.status == "enabled") {
-            for (const auto& target : link.targets) {
-                if (target.status != "enabled") {
-                    continue;
-                }
-                desired.insert_or_assign(target.id, target);
-            }
-        }
+    );
 
-        for (auto current = clients_.begin(); current != clients_.end();) {
-            auto& client = current->second;
-            if (client->link.id != link.id) {
-                ++current;
-                continue;
-            }
-            const auto target = desired.find(client->target.id);
-            const bool forced =
-                restartClientTargets.contains({ link.id, client->target.id });
-            const bool endpointUnchanged =
-                target != desired.end() &&
-                target->second.ip == client->target.ip &&
-                target->second.port == client->target.port;
-            if (forced || !endpointUnchanged) {
-                client->stop();
-                current = clients_.erase(current);
-                continue;
-            }
+    void addConnection(const LinkDefinition& link, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket);
 
-            client->link = link;
-            client->target = target->second;
-            desired.erase(target);
-            ++current;
-        }
-
-        for (const auto& [targetId, target] : desired) {
-            (void)targetId;
-            startClient(link, target);
-        }
-
-        bool hasAssignedTarget = false;
-        bool hasConnectedTarget = false;
-        bool hasFailedTarget = false;
-        for (const auto& [key, client] : clients_) {
-            (void)key;
-            if (client->link.id != link.id) {
-                continue;
-            }
-            hasAssignedTarget = true;
-            hasConnectedTarget = hasConnectedTarget || connections_.contains(client->connectionId);
-            hasFailedTarget = hasFailedTarget || client->failed;
-        }
-        if (link.status != "enabled") {
-            publish(link.id, "stopped");
-        } else if (!hasAssignedTarget) {
-            publish(link.id, "idle");
-        } else if (hasConnectedTarget) {
-            publish(link.id, "connected");
-        } else {
-            publish(link.id, hasFailedTarget ? "reconnecting" : "connecting");
-        }
-    }
-
-    void addConnection(const LinkDefinition& link, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket) {
-        const auto connectionId = id;
-        const auto sessionEpoch = ++sessionEpoch_;
-        connectionEpochs_[connectionId] = sessionEpoch;
-        auto connection = std::make_shared<Connection>(
-            std::move(socket),
-            id,
-            remote,
-            [this, linkId = link.id](std::string_view currentId, std::string_view currentRemote, std::vector<std::uint8_t> bytes) {
-                auto& activity = lastActivity_[linkId];
-                activity = message::utcNowMilliseconds();
-                const auto targetId = connectionTargets_.find(std::string(currentId));
-                if (targetId != connectionTargets_.end() && !targetId->second.empty()) {
-                    const auto client = clients_.find(linkId + ':' + targetId->second);
-                    if (client != clients_.end()) {
-                        client->second->lastActivityAtMs = activity;
-                    }
-                }
-                IngressPacket packet{ .messageId = service::utils::nextUuid(uuidState_),
-                                      .linkId = linkId,
-                                      .connectionId = std::string(currentId),
-                                      .remoteAddress = std::string(currentRemote),
-                                      .sessionEpoch = connectionEpochs_.at(
-                                          std::string(currentId)
-                                      ),
-                                      .occurredAtMs = activity,
-                                      .payload = std::move(bytes) };
-                onPacket_(std::move(packet));
-                publish(linkId, definitions_[linkId].mode == "TCP Server" ? "listening" : "connected");
-            },
-            [this](std::string_view currentId, std::string_view reason) {
-                removeConnection(currentId, reason, true);
-            }
-        );
-        connections_.emplace(connectionId, connection);
-        connectionLinks_[connectionId] = link.id;
-        connectionTargets_[connectionId] = targetId;
-        onConnected_({ .connectionId = connectionId, .linkId = link.id, .remoteAddress = remote, .targetId = std::move(targetId), .sessionEpoch = sessionEpoch });
-        publish(link.id, link.mode == "TCP Server" ? "listening" : "connected");
-        connection->start();
-    }
-
-    void removeConnection(std::string_view id, std::string_view reason, bool notifyClient) {
-        const auto current = connections_.find(id);
-        if (current == connections_.end()) {
-            return;
-        }
-        const auto linkId = connectionLinks_[current->first];
-        const auto targetId = connectionTargets_[current->first];
-        connections_.erase(current);
-        connectionLinks_.erase(std::string(id));
-        connectionTargets_.erase(std::string(id));
-        onDisconnected_(std::string(id), std::string(reason));
-        connectionEpochs_.erase(std::string(id));
-        publish(linkId, definitions_[linkId].mode == "TCP Server" ? "listening" : "reconnecting", reason);
-        if (notifyClient && !targetId.empty()) {
-            const auto client = clients_.find(linkId + ':' + targetId);
-            if (client != clients_.end()) {
-                if (client->second->attempt && client->second->attempt->token == id) {
-                    client->second->attempt->cancelled = true;
-                    if (!client->second->attempt->releaseRequested) {
-                        client->second->attempt->releaseRequested = true;
-                        if (onTargetRelease_) {
-                            onTargetRelease_(linkId, targetId, std::string(id));
-                        }
-                    }
-                    client->second->attempt.reset();
-                }
-                client->second->connectionId.clear();
-                client->second->failed = true;
-                if (!client->second->stopped && client->second->reconnectToken == 0) {
-                    client->second->reconnectToken = deadlines_.scheduleAfter(
-                        std::chrono::seconds(2),
-                        [target = client->second] {
-                            target->reconnectToken = 0;
-                            target->connect();
-                        }
-                    );
-                }
-            }
-        }
-    }
+    void removeConnection(std::string_view id, std::string_view reason, bool notifyClient);
 
     void publish(std::string_view linkId, std::string state, std::string_view reason = {}, std::string_view error = {}) {
         if (!onState_) {
@@ -911,23 +610,7 @@ class TcpTransport final {
         onState_(std::move(status));
     }
 
-    void stopTransports() noexcept {
-        for (auto& [id, listener] : listeners_) {
-            (void)id;
-            listener->stop();
-        }
-        listeners_.clear();
-        for (auto& [id, client] : clients_) {
-            (void)id;
-            client->stop();
-        }
-        clients_.clear();
-        while (!connections_.empty()) {
-            connections_.begin()->second->close("local_closed");
-        }
-        connectionLinks_.clear();
-        connectionTargets_.clear();
-    }
+    void stopTransports() noexcept;
 
     service::common::UuidV7State& uuidState_;
     asio::io_context& ioContext_;

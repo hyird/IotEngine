@@ -21,19 +21,24 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
+#include "service/utils/redis.h"
 #include "service/utils/startup.h"
 
 namespace service::telemetry::latest {
 
 inline constexpr std::string_view kOnlineDeadlinesBase =
-    "iot:v2:schedule:device:online-deadlines";
+    service::message::telemetry::kOnlineDeadlinesBase;
 
 // Publishes realtime changes of the given devices; empty ids mean every device.
 template <typename Redis>
@@ -126,8 +131,31 @@ ruvia::task<bool> executeProjectionPipeline(Pipeline pipeline, std::string_view 
 }
 
 template <typename Redis>
+ruvia::task<std::int64_t> deadlineTimeMilliseconds(const Redis& redis) {
+    const auto clock = co_await redis.command("TIME");
+    if (clock.kind() != ruvia::redis_value::kind_type::array ||
+        clock.array().size() != 2 ||
+        clock.array()[0].kind() != ruvia::redis_value::kind_type::string ||
+        clock.array()[1].kind() != ruvia::redis_value::kind_type::string) {
+        service::utils::redis::throwValue("read device deadline clock", clock);
+    }
+    const auto seconds = service::utils::parseInt64(
+        std::optional<std::string_view>{ clock.array()[0].string() }
+    );
+    const auto microseconds = service::utils::parseInt64(
+        std::optional<std::string_view>{ clock.array()[1].string() }
+    );
+    if (!seconds || !microseconds || *seconds < 0 || *microseconds < 0 ||
+        *microseconds >= 1000000 ||
+        *seconds > (std::numeric_limits<std::int64_t>::max() - 999) / 1000) {
+        throw std::runtime_error("invalid device deadline clock");
+    }
+    co_return *seconds * 1000 + *microseconds / 1000;
+}
+
+template <typename Redis>
 ruvia::task<void> initializeDevice(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deviceId, std::string_view deviceCode) {
-    const auto now = std::to_string(service::message::utcNowMilliseconds());
+    const auto now = std::to_string(co_await deadlineTimeMilliseconds(redis));
     const std::vector<message::StreamField> runtimeFields{
         { "device_id", std::string(deviceId) },
         { "device_code", std::string(deviceCode) },
@@ -318,10 +346,11 @@ ruvia::task<void> update(const Redis& redis, const service::message::RedisChanne
     const auto deadlinesKey = onlineDeadlinesKey();
     const auto wakeStream = service::message::workerWakeStream(std::nullopt, instance);
     const auto inputChannel = service::message::consumer::inputChannel(scope, wakeStream);
+    const auto nowText = std::to_string(co_await deadlineTimeMilliseconds(redis));
     std::vector<std::vector<std::string>> calls;
     calls.reserve(messages.size());
     for (const auto& parsed : messages) {
-        calls.push_back({ deadlinesKey, wakeStream, inputChannel, parsed.deviceId, parsed.deviceCode, parsed.protocol, std::to_string(parsed.observedAtMs), std::to_string(service::message::utcNowMilliseconds()), parsed.source, std::to_string(parsed.onlineWindowMs), parsed.valuesJson });
+        calls.push_back({ deadlinesKey, wakeStream, inputChannel, parsed.deviceId, parsed.deviceCode, parsed.protocol, std::to_string(parsed.observedAtMs), nowText, parsed.source, std::to_string(parsed.onlineWindowMs), parsed.valuesJson });
     }
     const auto touched = co_await evalBatch(redis, kUpdateLatestScript, sha, 3, calls, "device latest update");
     std::set<std::string, std::less<>> deviceIds;
@@ -337,28 +366,7 @@ ruvia::task<void> update(const Redis& redis, const service::message::RedisChanne
     co_await publishRealtimeChange(redis, scope, ids);
 }
 
-template <typename Redis>
-ruvia::task<std::int64_t> deadlineTimeMilliseconds(const Redis& redis) {
-    const auto clock = co_await redis.command("TIME");
-    if (clock.kind() != ruvia::redis_value::kind_type::array ||
-        clock.array().size() != 2 ||
-        clock.array()[0].kind() != ruvia::redis_value::kind_type::string ||
-        clock.array()[1].kind() != ruvia::redis_value::kind_type::string) {
-        service::utils::redis::throwValue("read device deadline clock", clock);
-    }
-    const auto seconds = service::utils::parseInt64(
-        std::optional<std::string_view>{ clock.array()[0].string() }
-    );
-    const auto microseconds = service::utils::parseInt64(
-        std::optional<std::string_view>{ clock.array()[1].string() }
-    );
-    if (!seconds || !microseconds || *seconds < 0 || *microseconds < 0 ||
-        *microseconds >= 1000000 ||
-        *seconds > (std::numeric_limits<std::int64_t>::max() - 999) / 1000) {
-        throw std::runtime_error("invalid device deadline clock");
-    }
-    co_return *seconds * 1000 + *microseconds / 1000;
-}
+// Reads Redis TIME in milliseconds for consistent deadline comparisons.
 
 // Claims one due online deadline (the atomic ZREM) and marks the device stale.
 // KEYS: online deadlines. ARGV: device id, now (ms). Returns 1 when the
@@ -537,7 +545,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         return ruvia::db_expr::binary(match, Op::or_, ruvia::db_expr::binary(Device::column<"id">("d").to_expr(), Op::in, ruvia::db_expr::subquery(sources)));
     };
     const auto redisExecutor = redis(context);
-    const auto nowMs = service::message::utcNowMilliseconds();
+    const auto nowMs = co_await deadlineTimeMilliseconds(redisExecutor);
     const auto now = std::to_string(nowMs);
     const auto timeout = ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "online_timeout");
     const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^-?[0-9]{1,18}$"), (timeout).cast(Type::big_int) } });
@@ -754,7 +762,6 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         .order_by_ = windowOrder5
     };
     numbered.select({ ruvia::db_expr::star("configured"), (ruvia::db_expr::binary((ruvia::db_expr::call("row_number")).over(order), Op::subtract, ruvia::db_expr::value(1))).as("sort_order") }).from("configured");
-    ruvia::db_query points;
     const auto elementText = [&](std::string_view key) {
         return ruvia::pg_expr::json_get_text(ruvia::db_expr::column("element", "numbered"), key);
     };
@@ -803,15 +810,23 @@ end
 redis.call('HSET', KEYS[1], element_id, cjson.encode(incoming))
 return 1
 )lua";
-    auto pipeline = redisExecutor.pipeline();
-    bool hasElementCommands = false;
     std::map<std::string, std::int64_t, std::less<>> lastReports;
+    struct ElementRefreshItem final {
+        std::string key;
+        std::string elementId;
+        std::string payload;
+    };
+    std::vector<ElementRefreshItem> refreshItems;
+    refreshItems.reserve(elements.size());
     for (const auto& row : elements) {
         const std::string deviceId(row[0].value().value_or(std::string_view{}));
         const std::string elementId(row[3].value().value_or(std::string_view{}));
         elementIds[deviceId].push_back(elementId);
-        pipeline.command("EVAL", kRefreshElementMetadataScript, "1", service::message::telemetry::latestKey(deviceId), elementId, row[13].value().value_or(std::string_view{}));
-        hasElementCommands = true;
+        refreshItems.push_back({
+            service::message::telemetry::latestKey(deviceId),
+            elementId,
+            std::string(row[13].value().value_or(std::string_view{})),
+        });
         if (!row[7].value().value_or(std::string_view{}).empty()) {
             const auto parsed = service::utils::parseInt64(
                 std::optional<std::string_view>{ row[7].value().value_or(std::string_view{}) }
@@ -822,12 +837,28 @@ return 1
             }
         }
     }
-    for (const auto& [deviceId, ids] : elementIds) {
-        pipeline.command("HSET", service::message::telemetry::latestKey(deviceId), "_element_ids", jsonKeySet(ids));
-        hasElementCommands = true;
+    if (!refreshItems.empty()) {
+        thread_local std::string refreshElementSha1;
+        (void)co_await service::utils::redis::evalShaPipeline(
+            redisExecutor,
+            refreshElementSha1,
+            kRefreshElementMetadataScript,
+            "project latest elements",
+            [&](auto& pipeline, std::string_view sha) {
+                for (const auto& item : refreshItems) {
+                    const std::string_view keys[]{ item.key };
+                    const std::string_view args[]{ item.elementId, item.payload };
+                    pipeline.eval_sha(sha, keys, args);
+                }
+            }
+        );
     }
-    if (hasElementCommands) {
-        co_await executeProjectionPipeline(std::move(pipeline), "project latest elements");
+    if (!elementIds.empty()) {
+        auto pipeline = redisExecutor.pipeline();
+        for (const auto& [deviceId, ids] : elementIds) {
+            pipeline.command("HSET", service::message::telemetry::latestKey(deviceId), "_element_ids", jsonKeySet(ids));
+        }
+        co_await executeProjectionPipeline(std::move(pipeline), "project latest element ids");
     }
 
     if (!lastReports.empty()) {
@@ -881,7 +912,6 @@ inline ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context) {
     std::string cursor = "00000000-0000-0000-0000-000000000000";
     bool projected = false;
     for (;;) {
-        ruvia::db_query page;
         auto pageBuilder = ruvia::db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder();
         pageBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name()) > (ruvia::db_expr::value(cursor)).cast(ruvia::db_data_type::uuid)).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name())).limit(kHydrationBatchSize);
         const auto devices = co_await pageBuilder.get_raw_many();

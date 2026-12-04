@@ -1,4 +1,5 @@
 #include <array>
+#include "service/common/message_envelope.h"
 #include <iostream>
 #include <limits>
 #include <optional>

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "service/common/message_envelope.h"
 #include <array>
 #include <cstdint>
 #include <google/protobuf/io/coded_stream.h>

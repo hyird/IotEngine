@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <ruvia/blocking_pool.h>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -28,7 +29,11 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/command/command.entity.h"
@@ -170,9 +175,6 @@ class GatewayService final {
         bool freshTelemetry
     ) {
         const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        if (!co_await renewSession(c, identity)) {
-            co_return IngressStatus::SessionReplaced;
-        }
         if (freshTelemetry && projectedPayload(envelope) &&
             !co_await projector_stream::publishIngress(
                 ruvia::redis(c),
@@ -249,7 +251,7 @@ class GatewayService final {
                 break;
             case pb::Envelope::kLogLevelResult:
                 if (input.log_level_result().request_id().size() == 16) {
-                    co_await saveNodeResult(c, service::message::edge::logLevelResultKey(service::common::uuidText(input.log_level_result().request_id())), input.log_level_result());
+                    co_await saveNodeResult(c, service::message::edge::logLevelResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::common::uuidText(input.log_level_result().request_id())), input.log_level_result());
                 }
                 break;
             default:
@@ -356,7 +358,14 @@ class GatewayService final {
             chunk.set_error("firmware transfer source is unavailable");
             co_return chunk;
         }
-        auto value = readFirmwareChunk(transfer.path, transfer.size, request.offset());
+        auto value = (co_await ruvia::run_blocking_joined(
+                        c.worker(),
+                        [path = transfer.path, size = transfer.size, offset = request.offset()]() {
+                            return readFirmwareChunk(path, size, offset);
+                        },
+                        { .stop_token_ = c.stop_token() }
+                    ))
+                         .take_value();
         if (!value.error.empty()) {
             chunk.set_error(value.error);
         } else {
@@ -386,9 +395,10 @@ class GatewayService final {
             co_return;
         }
         const auto id = service::common::uuidText(result.request_id());
-        const auto key = service::message::edge::logResultKey(id);
+        const auto& scope = c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        const auto key = service::message::edge::logResultKey(scope, id);
         const auto snapshot = service::message::edge::logSnapshotKey(nodeId);
-        const auto channel = service::message::live::channel(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kEdgeLogs);
+        const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdgeLogs);
         const std::string_view keys[]{ key, snapshot, channel };
         const std::string_view args[]{ record.protobufBytes, result.success() ? "1" : "0", nodeId };
         const auto saved = co_await ruvia::redis(c).eval(kSaveLogResultScript, keys, args);
@@ -441,7 +451,6 @@ class GatewayService final {
     ) {
         using Attempt = service::command::persistence::CommandAttemptEntity;
         using Operation = service::command::persistence::CommandOperationEntity;
-        ruvia::db_query claim;
         using Binary = ruvia::db_binary_operator;
         const auto deadlineMs = (ruvia::db_expr::call("floor", { ruvia::db_expr::binary((ruvia::db_expr::column(Attempt::column<"deadline">().name(), "a")).extract(ruvia::db_date_part::epoch), Binary::multiply, ruvia::db_expr::value(1000)) })).cast(ruvia::db_data_type::big_int);
         auto claimBuilder = db(context).template repository<Attempt>().update_builder("a");
@@ -650,20 +659,46 @@ class GatewayService final {
         // 先提交删除记录；提交结果不确定时不删除文件，下一次按孤立文件回收。
         co_await transaction.commit();
         result.removedRecords = removedPaths.size();
-        for (const auto& path : removedPaths) {
-            std::error_code error;
-            const auto status = std::filesystem::symlink_status(path, error);
-            if (error == std::errc::no_such_file_or_directory) {
-                continue;
+        const bool hasRemovedPaths = !removedPaths.empty();
+        auto removeExpiredFiles = [paths = std::move(removedPaths)]() {
+            for (const auto& path : paths) {
+                std::error_code error;
+                const auto status = std::filesystem::symlink_status(path, error);
+                if (error == std::errc::no_such_file_or_directory) {
+                    continue;
+                }
+                if (error) {
+                    throw std::filesystem::filesystem_error("inspect expired firmware", path, error);
+                }
+                if (std::filesystem::is_regular_file(status)) {
+                    std::filesystem::remove(path);
+                }
             }
-            if (error) {
-                throw std::filesystem::filesystem_error("inspect expired firmware", path, error);
-            }
-            if (std::filesystem::is_regular_file(status)) {
-                std::filesystem::remove(path);
+        };
+        if (hasRemovedPaths) {
+            if constexpr (requires { context.worker(); }) {
+                (co_await ruvia::run_blocking_joined(
+                     context.worker(),
+                     std::move(removeExpiredFiles),
+                     { .stop_token_ = context.stop_token() }
+                 ))
+                    .take_value();
+            } else {
+                removeExpiredFiles();
             }
         }
-        if (!firmwareDirectoryExists(directory)) {
+        bool dirExists = false;
+        if constexpr (requires { context.worker(); }) {
+            dirExists = (co_await ruvia::run_blocking_joined(
+                             context.worker(),
+                             [directory]() { return firmwareDirectoryExists(directory); },
+                             { .stop_token_ = context.stop_token() }
+                         ))
+                            .take_value();
+        } else {
+            dirExists = firmwareDirectoryExists(directory);
+        }
+        if (!dirExists) {
             co_return result;
         }
         // 数据库未引用的最终文件来自中断/不确定的上传提交。只回收自有命名、
@@ -678,19 +713,33 @@ class GatewayService final {
         for (const auto& row : referenced) {
             paths.insert(storedFirmwarePath(row[0].value()).string());
         }
-        const auto oldest = std::filesystem::file_time_type::clock::now() - kFirmwareRetention;
-        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            const auto path = entry.path().lexically_normal();
-            if (!managedFirmwareFile(path, directory) || paths.contains(path.string()) ||
-                !std::filesystem::is_regular_file(entry.symlink_status()) || entry.last_write_time() >= oldest) {
-                continue;
-            }
-            std::filesystem::remove(path);
-            if (++result.removedFiles == kFirmwareCleanupBatch) {
-                break;
-            }
-        }
         co_await orphanTransaction.commit();
+        const auto oldest = std::filesystem::file_time_type::clock::now() - kFirmwareRetention;
+        auto removeOrphanFiles = [directory, paths = std::move(paths), oldest]() -> std::size_t {
+            std::size_t removedFiles = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+                const auto path = entry.path().lexically_normal();
+                if (!managedFirmwareFile(path, directory) || paths.contains(path.string()) ||
+                    !std::filesystem::is_regular_file(entry.symlink_status()) || entry.last_write_time() >= oldest) {
+                    continue;
+                }
+                std::filesystem::remove(path);
+                if (++removedFiles == kFirmwareCleanupBatch) {
+                    break;
+                }
+            }
+            return removedFiles;
+        };
+        if constexpr (requires { context.worker(); }) {
+            result.removedFiles = (co_await ruvia::run_blocking_joined(
+                                       context.worker(),
+                                       std::move(removeOrphanFiles),
+                                       { .stop_token_ = context.stop_token() }
+                                   ))
+                                      .take_value();
+        } else {
+            result.removedFiles = removeOrphanFiles();
+        }
         co_return result;
     }
 

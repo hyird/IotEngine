@@ -29,6 +29,15 @@ RUVIA_MODEL(LinkEndpointBody, RUVIA_OPTIONAL_FIELD(transport, ruvia::string), RU
 RUVIA_MODEL(SaveLinkBody, RUVIA_OPTIONAL_FIELD(execution, ruvia::string, RUVIA_ONE_OF("采集位置无效", "collector", "edge")), RUVIA_OPTIONAL_FIELD_NAME("edge_node_id", edgeNodeId, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(1, "链路名称不能为空"), RUVIA_MAX_BYTES(100, "链路名称不能超过 100 个字符")), RUVIA_REQUIRED_FIELD(protocol, ruvia::string, RUVIA_ONE_OF("协议无效", "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT", "ExternalIO")), RUVIA_REQUIRED_FIELD(endpoint, LinkEndpointBody), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")));
 
 RUVIA_MODEL(LinkEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugLinkId", debugLinkId, ruvia::string, RUVIA_UUID("调试链路 ID 必须是 UUID")));
+RUVIA_MODEL(LinkSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::string, RUVIA_UUID("sessionId 必须是 UUID")));
+RUVIA_MODEL(LinkEventsScopeBody,
+    RUVIA_OPTIONAL_FIELD(page, std::int64_t, RUVIA_NULLABLE, RUVIA_MIN(1, "page 必须大于 0")),
+    RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, RUVIA_NULLABLE, RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")),
+    RUVIA_OPTIONAL_FIELD(keyword, ruvia::string, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(mode, ruvia::string, RUVIA_NULLABLE, RUVIA_ONE_OF("链路模式无效", "TCP Server", "TCP Client")),
+    RUVIA_OPTIONAL_FIELD(protocol, ruvia::string, RUVIA_NULLABLE, RUVIA_ONE_OF("协议无效", "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT")),
+    RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_NULLABLE, RUVIA_ONE_OF("状态无效", "enabled", "disabled")),
+    RUVIA_OPTIONAL_FIELD_NAME("debugLinkId", debugLinkId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("调试链路 ID 必须是 UUID")));
 
 RUVIA_MODEL(LinkListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(mode, ruvia::string, RUVIA_ONE_OF("链路模式无效", "TCP Server", "TCP Client")), RUVIA_OPTIONAL_FIELD(protocol, ruvia::string, RUVIA_ONE_OF("协议无效", "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")));
 

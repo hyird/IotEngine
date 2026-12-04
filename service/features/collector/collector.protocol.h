@@ -22,7 +22,8 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/mqtt/mqtt.types.h"

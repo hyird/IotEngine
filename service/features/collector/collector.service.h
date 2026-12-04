@@ -20,7 +20,10 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/collector.types.h"
@@ -696,8 +699,22 @@ template <typename Redis>
 ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
     RuntimeSnapshot snapshot;
 
-    for (const auto& linkId : co_await detail::members(redis, prefix(version) + ":links")) {
-        const auto fields = co_await service::utils::redis::hashEntries(redis, linkKey(version, linkId));
+    const auto resolvedLinkIds = co_await detail::members(redis, prefix(version) + ":links");
+    std::vector<std::vector<std::string>> linkCommands;
+    linkCommands.reserve(resolvedLinkIds.size() * 2);
+    for (const auto& linkId : resolvedLinkIds) {
+        linkCommands.push_back({ "HGETALL", linkKey(version, linkId) });
+        linkCommands.push_back({ "SMEMBERS", linkKey(version, linkId) + ":targets" });
+    }
+    const auto linkReplies = linkCommands.empty() ? std::vector<ruvia::redis_value>{} : co_await detail::execute(redis, linkCommands);
+    struct TargetLoad {
+        std::size_t linkIndex;
+        std::string key;
+    };
+    std::vector<TargetLoad> targetLoads;
+    snapshot.links.reserve(resolvedLinkIds.size());
+    for (std::size_t index = 0; index < resolvedLinkIds.size(); ++index) {
+        const auto fields = detail::hashFields(linkReplies[index * 2], "link config");
         LinkDefinition link;
         link.id = detail::field(fields, "id");
         link.name = detail::field(fields, "name");
@@ -707,10 +724,23 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
         link.port = static_cast<std::uint16_t>(detail::integer(fields, "port"));
         link.status = detail::field(fields, "status");
         link.debugEnabled = detail::field(fields, "debug_enabled") == "1";
-        for (const auto& targetId :
-             co_await detail::members(redis, linkKey(version, linkId) + ":targets")) {
-            const auto targetFields =
-                co_await service::utils::redis::hashEntries(redis, targetKey(version, linkId, targetId));
+        auto targets = detail::stringArray(linkReplies[index * 2 + 1], "link targets");
+        std::sort(targets.begin(), targets.end());
+        const auto linkIndex = snapshot.links.size();
+        for (const auto& targetId : targets) {
+            targetLoads.push_back({ linkIndex, targetKey(version, link.id, targetId) });
+        }
+        snapshot.links.push_back(std::move(link));
+    }
+    if (!targetLoads.empty()) {
+        std::vector<std::vector<std::string>> targetCommands;
+        targetCommands.reserve(targetLoads.size());
+        for (const auto& load : targetLoads) {
+            targetCommands.push_back({ "HGETALL", load.key });
+        }
+        const auto targetReplies = co_await detail::execute(redis, targetCommands);
+        for (std::size_t index = 0; index < targetLoads.size(); ++index) {
+            const auto targetFields = detail::hashFields(targetReplies[index], "target config");
             LinkTargetDefinition target;
             target.id = detail::field(targetFields, "id");
             target.name = detail::field(targetFields, "name");
@@ -719,9 +749,8 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
             target.status = detail::field(targetFields, "status");
             const auto mqttConfig = detail::field(targetFields, "mqtt_config");
             target.mqttConfig = mqttConfig.empty() ? "{}" : std::string(mqttConfig);
-            link.targets.push_back(std::move(target));
+            snapshot.links[targetLoads[index].linkIndex].targets.push_back(std::move(target));
         }
-        snapshot.links.push_back(std::move(link));
     }
 
     const auto deviceIds = detail::stringArray(
@@ -810,7 +839,7 @@ inline std::string key(std::string_view linkId) {
 }
 
 inline std::string targetKey(std::string_view linkId, std::string_view targetId) {
-    return "iot:v2:owner:target:" + std::string(linkId) + ":" + std::string(targetId);
+    return message::collector::targetOwnerKey(linkId, targetId);
 }
 
 template <typename Redis>
@@ -864,6 +893,45 @@ if redis.call('GET',KEYS[1])==ARGV[1] then
 end
 return 0
 )lua";
+
+template <typename Redis>
+ruvia::task<std::vector<bool>> renewTargetsBatch(
+    const Redis& redis,
+    std::string& cachedSha1,
+    const std::vector<std::tuple<std::string, std::string, std::string>>& items
+) {
+    if (items.empty()) {
+        co_return std::vector<bool>{};
+    }
+    std::vector<std::string> keys;
+    keys.reserve(items.size());
+    for (const auto& [linkId, targetId, owner] : items) {
+        (void)owner;
+        keys.push_back(targetKey(linkId, targetId));
+    }
+    const auto replies = co_await service::utils::redis::evalShaPipeline(
+        redis,
+        cachedSha1,
+        kRenewTargetScript,
+        "renew target ownership batch",
+        [&](auto& batch, std::string_view sha1) {
+            for (std::size_t index = 0; index < items.size(); ++index) {
+                const std::string_view k[]{ keys[index] };
+                const std::string_view a[]{ std::get<2>(items[index]) };
+                batch.eval_sha(sha1, k, a);
+            }
+        }
+    );
+    std::vector<bool> results;
+    results.reserve(replies.size());
+    for (const auto& reply : replies) {
+        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+            utils::redis::throwValue("renew target ownership batch", reply);
+        }
+        results.push_back(reply.integer() == 1);
+    }
+    co_return results;
+}
 
 template <typename Redis>
 ruvia::task<void> releaseTarget(const Redis& redis, std::string_view linkId, std::string_view targetId, std::string_view owner) {
@@ -998,7 +1066,7 @@ class CollectorCommandService final {
             co_return TransmissionReservation::Expired;
         }
         // 发送前的幂等认领锁：保留一天，避免同一命令被重复发送。
-        const auto key = "iot:v2:command:sent:" + task.messageId;
+        const auto key = message::collector::commandSentKey(task.messageId);
         const std::array<std::string_view, 6> claimedArgs{ "SET", key, "1", "NX", "EX", "86400" };
         const auto claimed = co_await redis.command(claimedArgs);
         if (claimed.kind() == ruvia::redis_value::kind_type::null) {
@@ -1466,6 +1534,106 @@ class CollectorStateService final {
         const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
         const auto key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
         co_await retainSnapshot(redis, key, event.get("worker_instance_id"), record.fields);
+    }
+
+    template <typename Redis>
+    static ruvia::task<void> retainLinkSnapshotsBatch(const Redis& redis, std::string& cachedSha1, const std::vector<message::StreamMessage>& events, std::size_t workerIndex, std::string_view instanceId) {
+        if (events.empty()) {
+            co_return;
+        }
+        const auto now = message::utcNowMilliseconds();
+        const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
+        struct Prepared {
+            std::string key;
+            std::string owner;
+            CollectorLinkRecord record;
+            std::vector<std::string_view> views;
+        };
+        std::vector<Prepared> prepared;
+        prepared.reserve(events.size());
+        for (const auto& event : events) {
+            Prepared item{
+                .key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId),
+                .owner = std::string(event.get("worker_instance_id")),
+                .record = CollectorLinkRecord::fromEvent(event, now),
+                .views = {}
+            };
+            item.views.reserve(2 + item.record.fields.size() * 2);
+            item.views.push_back(ttl);
+            item.views.push_back(item.owner);
+            for (const auto& field : item.record.fields) {
+                item.views.push_back(field.name);
+                item.views.push_back(field.value);
+            }
+            prepared.push_back(std::move(item));
+        }
+        const auto replies = co_await service::utils::redis::evalShaPipeline(
+            redis,
+            cachedSha1,
+            CollectorWorkerRecord::retainScript,
+            "retain collector link snapshots",
+            [&](auto& batch, std::string_view sha1) {
+                for (const auto& item : prepared) {
+                    const std::string_view keys[]{ item.key };
+                    batch.eval_sha(sha1, keys, item.views);
+                }
+            }
+        );
+        for (const auto& reply : replies) {
+            if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+                utils::redis::throwValue("retain collector snapshot batch", reply);
+            }
+        }
+    }
+
+    template <typename Redis>
+    static ruvia::task<std::vector<bool>> renewRoutesBatch(
+        const Redis& redis,
+        std::string& cachedSha1,
+        const std::vector<std::tuple<std::string, std::string, std::uint64_t>>& items,
+        std::size_t workerIndex,
+        std::string_view workerInstanceId,
+        std::string_view instanceId
+    ) {
+        if (items.empty()) {
+            co_return std::vector<bool>{};
+        }
+        const auto worker = std::to_string(workerIndex);
+        const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
+        struct Prepared {
+            std::string key;
+            std::string epoch;
+        };
+        std::vector<Prepared> prepared;
+        prepared.reserve(items.size());
+        for (const auto& [connectionId, deviceId, epoch] : items) {
+            (void)connectionId;
+            prepared.push_back({ message::collector::connectionKey(deviceId), std::to_string(epoch) });
+        }
+        const auto replies = co_await service::utils::redis::evalShaPipeline(
+            redis,
+            cachedSha1,
+            CollectorDeviceRouteRecord::renewScript,
+            "renew device routes batch",
+            [&](auto& batch, std::string_view sha1) {
+                for (std::size_t index = 0; index < items.size(); ++index) {
+                    const auto& [connectionId, deviceId, epoch] = items[index];
+                    (void)epoch;
+                    const std::string_view keys[]{ prepared[index].key, message::collector::kConnectionDeadlinesKey };
+                    const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, prepared[index].epoch, ttl, message::collector::kLinkOwnerPrefix, deviceId };
+                    batch.eval_sha(sha1, keys, args);
+                }
+            }
+        );
+        std::vector<bool> results;
+        results.reserve(replies.size());
+        for (const auto& reply : replies) {
+            if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+                utils::redis::throwValue("renew device routes batch", reply);
+            }
+            results.push_back(reply.integer() == 1);
+        }
+        co_return results;
     }
 
     template <typename Redis>

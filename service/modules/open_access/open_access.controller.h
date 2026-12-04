@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "service/common/http.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
 #include "service/middleware/validation.h"
@@ -176,7 +178,7 @@ class AccessController final {
         using namespace std::chrono_literals;
         const auto mediaType = context.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "application/json", "text/event-stream" });
         if (!mediaType) {
-            service::common::fail(10002, "This query requires text/event-stream", 406);
+            service::common::fail(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406);
         }
         if (*mediaType == "application/json") {
             co_await authorize();

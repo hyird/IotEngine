@@ -16,8 +16,11 @@
 #include <vector>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
+#include "service/common/message_rpc.h"
 #include "service/common/timestamp.h"
+#include "service/common/redis_scope.h"
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"
 #include "service/features/gb28181/sip/sip.types.h"
@@ -29,17 +32,16 @@ namespace stream {
 
 // Control streams are scoped to a process incarnation.  This prevents two
 // processes with the same worker index from consuming each other's commands.
-inline constexpr std::string_view kProjection{ "iot:gb28181:projection" };
-inline constexpr std::string_view kProjectionGroup{ "iot-engine:gb28181-projector" };
-inline constexpr std::string_view kControlPrefix{ "iot:gb28181:control:worker:" };
-inline constexpr std::string_view kControlGroup{ "iot-engine:gb28181-control" };
-inline constexpr std::string_view kReceiptPrefix{ "iot:gb28181:projection-receipt:worker:" };
+inline constexpr std::string_view kProjection = service::message::gb28181::kProjectionStream;
+inline constexpr std::string_view kProjectionGroup = service::message::gb28181::kProjectionGroup;
+inline constexpr std::string_view kControlPrefix = service::message::gb28181::kControlPrefix;
+inline constexpr std::string_view kControlGroup = service::message::gb28181::kControlGroup;
 // Sorted set of owned aggregates scored by their Redis owner lease expiry in
 // Redis milliseconds.  Members are `device:<id>` or `stream:<app:schema:stream>`.
-inline constexpr std::string_view kOwnerDeadlines{ "iot:gb28181:owner-deadlines" };
-inline constexpr std::string_view kOwnerDeadlineSeedPrefix{ "iot:gb28181:owner-deadlines:seed:" };
-inline constexpr std::string_view kDeviceDeadlineKind{ "device" };
-inline constexpr std::string_view kStreamDeadlineKind{ "stream" };
+inline constexpr std::string_view kOwnerDeadlines = service::message::gb28181::kOwnerDeadlines;
+inline constexpr std::string_view kOwnerDeadlineSeedPrefix = service::message::gb28181::kOwnerDeadlineSeedPrefix;
+inline constexpr std::string_view kDeviceDeadlineKind = service::message::gb28181::kDeviceDeadlineKind;
+inline constexpr std::string_view kStreamDeadlineKind = service::message::gb28181::kStreamDeadlineKind;
 
 // New control entries always carry request_id, owner_key, owner_token,
 // operation, payload, reply_stream, result_key, deadline_ms and cancel_key.
@@ -50,26 +52,25 @@ inline std::string control(
     std::size_t workerIndex,
     std::string_view instance
 ) {
-    return std::string(kControlPrefix) + std::string(instance) + ":" +
-        std::to_string(workerIndex);
+    return service::message::gb28181::controlStream(workerIndex, instance);
 }
 
 // Projection receipts are directed to the Collector Worker that published the
-// projection.  The stream is scoped to that worker's process incarnation.
+// projection.  The channel is scoped by the Redis channel scope and process incarnation.
 inline std::string projectionReceipts(
+    const service::message::RedisChannelScope& scope,
     std::size_t workerIndex,
     std::string_view instance
 ) {
-    return std::string(kReceiptPrefix) + std::string(instance) + ":" +
-        std::to_string(workerIndex);
+    return service::message::gb28181::projectionReceiptsChannel(scope, workerIndex, instance);
 }
 
 inline std::string ownerDeadlineSeed(std::string_view instance) {
-    return std::string(kOwnerDeadlineSeedPrefix) + std::string(instance);
+    return service::message::gb28181::ownerDeadlineSeedKey(instance);
 }
 
 inline std::string ownerDeadlineMember(std::string_view kind, std::string_view aggregateId) {
-    return std::string(kind) + ":" + std::string(aggregateId);
+    return service::message::gb28181::ownerDeadlineMember(kind, aggregateId);
 }
 
 struct OwnerDeadlineMember final {
@@ -89,35 +90,35 @@ inline std::optional<OwnerDeadlineMember> parseOwnerDeadlineMember(std::string_v
     return OwnerDeadlineMember{ kind, member.substr(separator + 1) };
 }
 
-inline std::string reply(std::string_view requestId) {
-    return "iot:gb28181:reply:" + std::string(requestId);
+inline std::string reply(const service::message::RedisChannelScope& scope, std::string_view requestId) {
+    return service::message::gb28181::replyChannel(scope, requestId);
 }
 
 inline std::string result(std::string_view requestId) {
-    return "iot:gb28181:result:" + std::string(requestId);
+    return service::message::gb28181::resultKey(requestId);
 }
 
 inline std::string cancel(std::string_view requestId) {
-    return "iot:gb28181:cancel:" + std::string(requestId);
+    return service::message::gb28181::cancelKey(requestId);
 }
 
-inline constexpr std::string_view kOwnerPrefix{ "iot:gb28181:owner:" };
-inline constexpr std::string_view kSessionOwnerPrefix{ "iot:gb28181:session-owner:" };
+inline constexpr std::string_view kOwnerPrefix = service::message::gb28181::kOwnerPrefix;
+inline constexpr std::string_view kSessionOwnerPrefix = service::message::gb28181::kSessionOwnerPrefix;
 
 inline std::string owner(std::string_view deviceId) {
-    return std::string(kOwnerPrefix) + std::string(deviceId);
+    return service::message::gb28181::ownerKey(deviceId);
 }
 
 inline std::string sessionOwner(std::string_view sessionId) {
-    return std::string(kSessionOwnerPrefix) + std::string(sessionId);
+    return service::message::gb28181::sessionOwnerKey(sessionId);
 }
 
 inline std::string projectionDone(std::string_view projectionId) {
-    return "iot:gb28181:projection:done:" + std::string(projectionId);
+    return service::message::gb28181::projectionDoneKey(projectionId);
 }
 
 inline std::string projectionSent(std::string_view projectionId) {
-    return "iot:gb28181:projection:sent:" + std::string(projectionId);
+    return service::message::gb28181::projectionSentKey(projectionId);
 }
 
 // Owner tokens are process-incarnation fences.  The suffix is the Collector
@@ -449,14 +450,14 @@ namespace service::gb28181::control_protocol {
 
 inline std::string requiredText(const std::optional<ruvia::string>& value, std::string_view message) {
     if (!value || value->empty()) {
-        service::common::fail(10001, std::string(message), 400);
+        service::common::fail(23001, std::string(message), 400);
     }
     return std::string(value->view());
 }
 
 inline double requiredFinite(const std::optional<double>& value, std::string_view name, double minimum, double maximum) {
     if (!value || !std::isfinite(*value) || *value < minimum || *value > maximum) {
-        service::common::fail(10001, std::string(name) + " 超出允许范围", 400);
+        service::common::fail(23001, std::string(name) + " 超出允许范围", 400);
     }
     return *value;
 }
@@ -472,7 +473,7 @@ inline void requireAction(std::string_view action) {
         "stop"
     };
     if (!actions.contains(action)) {
-        service::common::fail(10001, "不支持的云台动作", 400);
+        service::common::fail(23001, "不支持的云台动作", 400);
     }
 }
 

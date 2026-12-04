@@ -1,6 +1,7 @@
 #include "service/features/gb28181/media/media.transport.h"
 
 #include <algorithm>
+#include <cerrno>
 
 #include <charconv>
 #include <chrono>
@@ -397,6 +398,7 @@ void SdkSupervisor::stop() noexcept {
         }
         routes_.clear();
         sdk = std::move(sdk_);
+        configured_ = false;
     }
     // Collector handles keep the adapter object alive; once stopped it
     // refuses SDK operations instead of dangling.
@@ -646,6 +648,21 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
     // scope remains unowned; it is never assigned from a device or stream ID.
     const auto owner = actorOwner_;
 
+    // Populate streamOwners before mk_rtp_server_create2 so immediate callbacks never observe kUnassignedOwner.
+    {
+        std::lock_guard lock(callbacks_->invocationMutex);
+        if (!callbacks_->streamOwners.emplace(streamId, owner).second) {
+            LOG_WARN << "[GB28181][ZLM SDK] Refusing duplicate stream "
+                     << "owner record, stream=" << streamId;
+            return std::nullopt;
+        }
+    }
+
+    auto releaseStreamOwner = [&]() {
+        std::lock_guard lock(callbacks_->invocationMutex);
+        callbacks_->streamOwners.erase(streamId);
+    };
+
     for (unsigned int attempt = 0; attempt < attempts; ++attempt) {
         const auto requestedPort = allocateRtpPort();
         try {
@@ -653,8 +670,15 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
             // temporarily opens TCP probes before the passive RTP listener;
             // an immediate rebind can therefore collide with those probes on
             // macOS. Explicit ports take the direct UDP/TCP bind path instead.
+            errno = 0;
             auto* raw = mk_rtp_server_create2(requestedPort, 1, kDefaultVhost.data(), kRtpApp.data(), streamId.c_str());
             if (raw == nullptr) {
+                const int bindErrno = errno;
+                if (bindErrno != 0 && bindErrno != EADDRINUSE) {
+                    LOG_WARN << "[GB28181][ZLM SDK] RTP open failed without EADDRINUSE, stream=" << streamId
+                             << ", port=" << requestedPort << ", errno=" << bindErrno;
+                    break;
+                }
                 continue;
             }
 
@@ -677,17 +701,7 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
                 if (!rtpServers_.emplace(streamId, std::move(server)).second) {
                     LOG_WARN << "[GB28181][ZLM SDK] Refusing duplicate RTP "
                              << "stream id, stream=" << streamId;
-                    return std::nullopt;
-                }
-            }
-
-            {
-                std::lock_guard lock(callbacks_->invocationMutex);
-                if (!callbacks_->streamOwners.emplace(streamId, owner).second) {
-                    std::lock_guard rtpLock(rtpMutex_);
-                    rtpServers_.erase(streamId);
-                    LOG_WARN << "[GB28181][ZLM SDK] Refusing duplicate stream "
-                             << "owner record, stream=" << streamId;
+                    releaseStreamOwner();
                     return std::nullopt;
                 }
             }
@@ -699,12 +713,20 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
                 .port = actualPort,
                 .playUrls = buildPlayUrls(streamId),
             };
+        } catch (const std::system_error& error) {
+            LOG_WARN << "[GB28181][ZLM SDK] RTP port bind failed, stream=" << streamId
+                     << ", port=" << requestedPort << ", error=" << error.what();
+            if (error.code() != std::errc::address_in_use) {
+                break;
+            }
         } catch (const std::exception& error) {
             LOG_WARN << "[GB28181][ZLM SDK] RTP port bind failed, stream=" << streamId
                      << ", port=" << requestedPort << ", error=" << error.what();
+            break;
         }
     }
 
+    releaseStreamOwner();
     LOG_ERROR << "[GB28181][ZLM SDK] RTP port range exhausted, stream=" << streamId;
     return std::nullopt;
 }
@@ -722,6 +744,7 @@ bool ZlmSdk::closeRtpServer(const std::string& streamId) {
                      << "stream=" << streamId;
             return false;
         }
+        callbacks_->streamOwners.erase(found);
     }
     RtpServerPtr server;
     {
@@ -734,10 +757,6 @@ bool ZlmSdk::closeRtpServer(const std::string& streamId) {
         rtpServers_.erase(found);
     }
     server.reset();
-    {
-        std::lock_guard lock(callbacks_->invocationMutex);
-        callbacks_->streamOwners.erase(streamId);
-    }
     LOG_INFO << "[GB28181][ZLM SDK] RTP server closed, stream=" << streamId;
     return true;
 }
@@ -906,27 +925,23 @@ void API_CALL ZlmSdk::handleMediaChanged(int registered, const mk_media_source s
     if (!state) {
         return;
     }
-    std::lock_guard invocationLock(state->invocationMutex);
-    if (!state->active.load() || !state->callbacks.onStreamChanged) {
-        return;
-    }
     const auto online = registered != 0;
     const auto app = safe(mk_media_source_get_app(source));
     const auto stream = safe(mk_media_source_get_stream(source));
     const auto schema = safe(mk_media_source_get_schema(source));
-    const auto owner = [&] {
+    const int readers = online ? mk_media_source_get_total_reader_count(source) : 0;
+    decltype(state->callbacks.onStreamChanged) handler;
+    OwnerIndex owner = kUnassignedOwner;
+    {
+        std::lock_guard invocationLock(state->invocationMutex);
+        if (!state->active.load() || !state->callbacks.onStreamChanged) {
+            return;
+        }
+        handler = state->callbacks.onStreamChanged;
         const auto found = state->streamOwners.find(stream);
-        return found == state->streamOwners.end() ? kUnassignedOwner
-                                                  : found->second;
-    }();
-    state->callbacks.onStreamChanged(
-        app,
-        stream,
-        schema,
-        online,
-        online ? mk_media_source_get_total_reader_count(source) : 0,
-        owner
-    );
+        owner = found == state->streamOwners.end() ? kUnassignedOwner : found->second;
+    }
+    handler(app, stream, schema, online, readers, owner);
 }
 
 void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_response_invoker invoker, int* consumed, const mk_sock_info) {
@@ -1000,13 +1015,15 @@ void API_CALL ZlmSdk::handleRtpDetached(void* userData) {
     if (!state) {
         return;
     }
-    std::lock_guard invocationLock(state->invocationMutex);
-    if (!state->active.load()) {
-        return;
+    decltype(state->callbacks.onRtpDetached) handler;
+    {
+        std::lock_guard invocationLock(state->invocationMutex);
+        if (!state->active.load() || !state->callbacks.onRtpDetached) {
+            return;
+        }
+        handler = state->callbacks.onRtpDetached;
     }
-    if (state->callbacks.onRtpDetached) {
-        state->callbacks.onRtpDetached(detached->stream, detached->owner);
-    }
+    handler(detached->stream, detached->owner);
 }
 
 void API_CALL ZlmSdk::releaseRtpCallback(void* userData) {

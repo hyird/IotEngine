@@ -36,7 +36,12 @@ class AuthController final {
   private:
     static service::middleware::AccessTokenCheck verifyAccessToken(ruvia::context& c, std::string_view token) {
         try {
-            return { service::middleware::AccessTokenState::valid, AuthTokenService::verifyAccessToken(c, token).userId };
+            auto payload = AuthTokenService::verifyAccessToken(c, token);
+            return {
+                service::middleware::AccessTokenState::valid,
+                std::move(payload.userId),
+                payload.expiresAt ? std::optional(*payload.expiresAt + std::chrono::seconds(15)) : std::nullopt,
+            };
         } catch (const JwtExpiredError&) {
             return { service::middleware::AccessTokenState::expired, {} };
         } catch (...) {

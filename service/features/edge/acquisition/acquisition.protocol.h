@@ -3,6 +3,7 @@
 #include <ruvia/binary_text_encoding.h>
 
 #include "service/common/uuid.h"
+#include "service/common/message_envelope.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/fins/fins.protocol.h"
 #include "service/features/collector/mc/mc.protocol.h"

@@ -1,4 +1,6 @@
 #include <cstdlib>
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
 #include <iostream>
 #include <stdexcept>
 #include <string>

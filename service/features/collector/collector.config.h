@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include "service/common/message_envelope.h"
 #include <charconv>
 #include <stdexcept>
 #include "service/features/collector/collector.types.h"

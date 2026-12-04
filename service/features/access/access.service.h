@@ -17,11 +17,18 @@
 #include <string_view>
 #include <ruvia/task.h>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_access.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
@@ -59,7 +66,6 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
             co_return;
         }
     }
-    ruvia::db_query snapshot;
     const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::db_expr::binary((service::access::persistence::OpenAccessKeyEntity::column<"expires_at">("key").to_expr()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }))).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
     const std::array bindingOrder{
         ruvia::db_order_term{ service::access::persistence::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr() }
@@ -139,7 +145,6 @@ namespace service::access::delivery {
 template <typename Entity>
 ruvia::task<void> loadTargets(ruvia::web_worker_context& context, Catalog& result) {
     constexpr bool mqtt = std::is_same_v<Entity, service::access::persistence::OpenMqttEntity>;
-    ruvia::db_query catalog;
     const auto option = [&]<bool enabled>(std::string_view column) {
         if constexpr (enabled) {
             return ruvia::db_expr::coalesce({ ruvia::db_expr::column(column, "webhook"), ruvia::db_expr::value("") });
@@ -483,8 +488,7 @@ class DeliveryService final {
             jsonFieldOr(payload, "actualValues", "[]") + "}}";
     }
 
-    static ruvia::task<std::string> realtimeData(ruvia::web_worker_context& context, std::string_view deviceId, const DeviceCatalog& device) {
-        const auto reply = co_await ruvia::redis(context).command("HGETALL", service::message::telemetry::latestKey(deviceId));
+    static std::string formatRealtimeData(std::string_view deviceId, const DeviceCatalog& device, const ruvia::redis_value& reply) {
         auto record = LatestValuesRecord::decode(reply);
         std::vector<LatestValuesRecord::Point> points;
         points.reserve(record.latest.size());
@@ -513,10 +517,52 @@ class DeliveryService final {
                 ",\"time\":" + time + "}";
         }
         body += "]}";
-        co_return body;
+        return body;
     }
 
-    static ruvia::task<Delivery> buildDelivery(ruvia::web_worker_context& context, const message::StreamMessage& message, const DeviceCatalog& catalog) {
+    static ruvia::task<std::unordered_map<std::string, std::string>> loadRealtimeDataBatch(
+        ruvia::web_worker_context& context,
+        const std::vector<std::string>& deviceIds,
+        const Catalog& catalog
+    ) {
+        std::unordered_map<std::string, std::string> result;
+        if (deviceIds.empty()) {
+            co_return result;
+        }
+        auto pipeline = ruvia::redis(context).pipeline();
+        std::vector<std::pair<std::string_view, const DeviceCatalog*>> ordered;
+        ordered.reserve(deviceIds.size());
+        for (const auto& deviceId : deviceIds) {
+            const auto found = catalog.find(deviceId);
+            if (found == catalog.end()) {
+                continue;
+            }
+            ordered.emplace_back(deviceId, &found->second);
+            pipeline.command("HGETALL", service::message::telemetry::latestKey(deviceId));
+        }
+        if (ordered.empty()) {
+            co_return result;
+        }
+        const auto replies = co_await std::move(pipeline).exec();
+        utils::redis::requirePipelineSuccess("read open-access realtime snapshots", replies);
+        for (std::size_t index = 0; index < ordered.size() && index < replies.size(); ++index) {
+            const auto [deviceId, deviceCatalog] = ordered[index];
+            result.emplace(deviceId, formatRealtimeData(deviceId, *deviceCatalog, replies[index]));
+        }
+        co_return result;
+    }
+
+    static ruvia::task<std::string> realtimeData(ruvia::web_worker_context& context, std::string_view deviceId, const DeviceCatalog& device) {
+        const auto reply = co_await ruvia::redis(context).command("HGETALL", service::message::telemetry::latestKey(deviceId));
+        co_return formatRealtimeData(deviceId, device, reply);
+    }
+
+    static ruvia::task<Delivery> buildDelivery(
+        ruvia::web_worker_context& context,
+        const message::StreamMessage& message,
+        const DeviceCatalog& catalog,
+        const std::unordered_map<std::string, std::string>* preloadedRealtime = nullptr
+    ) {
         Delivery delivery;
         delivery.id = message.get("event_id").empty() ? service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>())
                                                       : std::string(message.get("event_id"));
@@ -533,7 +579,14 @@ class DeliveryService final {
         const auto rawData = message.get("data_json");
         std::string data;
         if (delivery.eventType == "device.data.reported") {
-            data = co_await realtimeData(context, delivery.deviceId, catalog);
+            if (preloadedRealtime != nullptr) {
+                if (const auto cached = preloadedRealtime->find(delivery.deviceId); cached != preloadedRealtime->end()) {
+                    data = cached->second;
+                }
+            }
+            if (data.empty()) {
+                data = co_await realtimeData(context, delivery.deviceId, catalog);
+            }
         } else if (delivery.eventType == "device.image.reported") {
             data = imageEventData(device, rawData, delivery.occurredAt);
         } else if (delivery.eventType == "device.command.accepted" || delivery.eventType == "device.command.updated") {
@@ -565,7 +618,14 @@ class DeliveryService final {
         co_return DeliveryProgressRecord::decode(reply).completedTargets;
     }
 
-    static ruvia::task<void> enqueueResult(ruvia::web_worker_context& context, const Target& target, const Delivery& delivery, const DeliveryResponse& response, bool success) {
+    static ruvia::task<void> enqueueResult(
+        ruvia::web_worker_context& context,
+        const Target& target,
+        const Delivery& delivery,
+        const DeliveryResponse& response,
+        bool success,
+        bool markCompleted = true
+    ) {
         const auto error = service::utils::sanitize(response.error, 1000);
         const auto status = success ? std::string_view{ "success" } : std::string_view{ "failed" };
         const auto logId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
@@ -596,7 +656,7 @@ class DeliveryService final {
             ttlSeconds,
             wakeCapacity,
             service::message::workerStreamTaskName(service::message::WorkerStreamTask::Webhook),
-            (success || !target.mqtt) ? "1" : "0",
+            markCompleted ? "1" : "0",
             "log_id",
             logId,
             "access_key_id",
@@ -627,6 +687,55 @@ class DeliveryService final {
         const auto reply = co_await ruvia::redis(context).eval(service::access::persistence::kDeliveryResultScript, keys, arguments);
         if (!reply.is_null() && reply.kind() != ruvia::redis_value::kind_type::string) {
             utils::redis::throwValue("enqueue webhook result", reply);
+        }
+    }
+
+    static ruvia::task<void> deadLetter(
+        ruvia::web_worker_context& context,
+        const Target& target,
+        const Delivery& delivery,
+        const DeliveryResponse& response,
+        std::size_t attempts
+    ) {
+        const auto dlqStream = service::message::access::stream::deliveryDeadLetter();
+        const auto failedAt = std::to_string(service::message::utcNowMilliseconds());
+        const auto httpStatus = std::to_string(response.status);
+        const auto attemptsText = std::to_string(attempts);
+        const auto error = service::utils::sanitize(response.error, 1000);
+        const auto targetUrl = target.mqtt ? target.url + "/" + service::message::openMqttTopic(delivery.deviceId) : target.url;
+        const std::array<std::string_view, 25> command{
+            "XADD",
+            dlqStream,
+            "MAXLEN",
+            "~",
+            "10000",
+            "*",
+            "event_id",
+            delivery.id,
+            "event_type",
+            delivery.eventType,
+            "target_id",
+            target.id,
+            "kind",
+            target.mqtt ? "mqtt" : "webhook",
+            "target",
+            targetUrl,
+            "device_id",
+            delivery.deviceId,
+            "http_status",
+            httpStatus,
+            "attempts",
+            attemptsText,
+            "error",
+            error,
+            "failed_at_ms",
+        };
+        std::array<std::string_view, 26> fullCommand{};
+        std::ranges::copy(command, fullCommand.begin());
+        fullCommand[25] = failedAt;
+        const auto reply = co_await ruvia::redis(context).command(std::span<const std::string_view>(fullCommand));
+        if (reply.kind() == ruvia::redis_value::kind_type::error) {
+            utils::redis::throwValue("dead-letter open-access delivery", reply);
         }
     }
 };
@@ -664,17 +773,22 @@ ruvia::task<void> publishMany(
     if (messages.empty()) {
         co_return;
     }
-    const auto scriptSha = co_await redis.script_load(service::access::persistence::kPublishEventScript);
-    auto pipeline = redis.pipeline();
-    for (const auto& parsed : messages) {
-        const auto eventType =
-            parsed.eventKind == "image"
-            ? "device.image.reported"
-            : "device.data.reported";
-        queue(pipeline, scope, scriptSha, parsed.messageId, eventType, parsed.deviceId, parsed.deviceCode, parsed.observedAtMs, parsed.valuesJson, instanceId);
-    }
-    const auto replies = co_await std::move(pipeline).exec();
-    utils::redis::requirePipelineSuccess("publish open-access events", replies);
+    thread_local std::string publishSha1;
+    (void)co_await service::utils::redis::evalShaPipeline(
+        redis,
+        publishSha1,
+        service::access::persistence::kPublishEventScript,
+        "publish open-access events",
+        [&](auto& pipeline, std::string_view scriptSha) {
+            for (const auto& parsed : messages) {
+                const auto eventType =
+                    parsed.eventKind == "image"
+                    ? "device.image.reported"
+                    : "device.data.reported";
+                queue(pipeline, scope, scriptSha, parsed.messageId, eventType, parsed.deviceId, parsed.deviceCode, parsed.observedAtMs, parsed.valuesJson, instanceId);
+            }
+        }
+    );
 }
 
 } // namespace service::access::event
@@ -718,7 +832,7 @@ class AccessOperationService final {
   public:
     static ruvia::task<std::string> executeOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
         if (stop.stop_requested()) {
-            service::common::fail(10004, "Access projection cancelled", 503);
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "Access projection cancelled", 503);
         }
         if (operation == "refresh") {
             co_await session::refresh(context);

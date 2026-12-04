@@ -22,12 +22,15 @@ struct Ipv4Cidr final {
     bool operator==(const Ipv4Cidr&) const = default;
 
     [[nodiscard]] std::uint32_t size() const noexcept {
-        return prefix == 0 ? 0U : (1U << (32U - prefix));
+        return (prefix == 0 || prefix > 32) ? 0U : (1U << (32U - prefix));
     }
 
     [[nodiscard]] bool contains(std::uint32_t address) const noexcept {
         if (prefix == 0) {
             return true;
+        }
+        if (prefix > 32) {
+            return false;
         }
         const auto mask = 0xffffffffU << (32U - prefix);
         return (address & mask) == network;
@@ -111,15 +114,78 @@ inline std::optional<std::uint32_t> hostAddress(const Ipv4Cidr& network, std::ui
 }
 
 inline bool isPrivateIpv4(const Ipv4Cidr& cidr) noexcept {
+    if (cidr.prefix < 8 || cidr.prefix > 32) {
+        return false;
+    }
     const auto private10 = Ipv4Cidr{ 0x0a000000U, 8 };
     const auto private172 = Ipv4Cidr{ 0xac100000U, 12 };
     const auto private192 = Ipv4Cidr{ 0xc0a80000U, 16 };
-    return private10.contains(cidr.network) &&
-        private10.contains(cidr.network + cidr.size() - 1U) ||
-        private172.contains(cidr.network) &&
-        private172.contains(cidr.network + cidr.size() - 1U) ||
-        private192.contains(cidr.network) &&
-        private192.contains(cidr.network + cidr.size() - 1U);
+    const auto last = cidr.network + cidr.size() - 1U;
+    return (private10.contains(cidr.network) && private10.contains(last)) ||
+        (private172.contains(cidr.network) && private172.contains(last)) ||
+        (private192.contains(cidr.network) && private192.contains(last));
+}
+
+enum class AuthorityError : std::uint8_t {
+    None = 0,
+    EmptyAuthority,
+    UnclosedIpv6,
+    InvalidPort,
+    EmptyHost,
+};
+
+struct HostPort final {
+    std::string host;
+    std::string port;
+};
+
+[[nodiscard]] inline AuthorityError parseAuthority(
+    std::string_view authority,
+    std::string_view defaultPort,
+    HostPort& output
+) {
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return AuthorityError::EmptyAuthority;
+    }
+    output.port.assign(defaultPort);
+    std::string_view explicitPort;
+    if (authority.front() == '[') {
+        const auto closing = authority.find(']');
+        if (closing == std::string_view::npos) {
+            return AuthorityError::UnclosedIpv6;
+        }
+        output.host.assign(authority.substr(1, closing - 1));
+        if (closing + 1 < authority.size()) {
+            if (authority[closing + 1] != ':') {
+                return AuthorityError::InvalidPort;
+            }
+            explicitPort = authority.substr(closing + 2);
+            if (explicitPort.empty()) {
+                return AuthorityError::InvalidPort;
+            }
+        }
+    } else if (const auto colon = authority.rfind(':'); colon != std::string_view::npos) {
+        output.host.assign(authority.substr(0, colon));
+        explicitPort = authority.substr(colon + 1);
+        if (explicitPort.empty()) {
+            return AuthorityError::InvalidPort;
+        }
+    } else {
+        output.host.assign(authority);
+    }
+    if (output.host.empty()) {
+        return AuthorityError::EmptyHost;
+    }
+    if (!explicitPort.empty()) {
+        unsigned value = 0;
+        const auto [end, error] =
+            std::from_chars(explicitPort.data(), explicitPort.data() + explicitPort.size(), value);
+        if (error != std::errc{} || end != explicitPort.data() + explicitPort.size() || value == 0 || value > 65535) {
+            return AuthorityError::InvalidPort;
+        }
+        output.port = std::to_string(value);
+    }
+    return AuthorityError::None;
 }
 
 } // namespace service::utils::network

@@ -61,7 +61,7 @@ build/                       # 构建、生成产物与临时验证记录
 | 文件 | 范围 | 职责 |
 | --- | --- | --- |
 | `<name>.entity.h` | `modules`、`features` | 实体、ORM 与持久化映射；有数据访问（含只读、联表、投影、原生 SQL、Redis 业务记录与缓存）时必需且唯一 |
-| `<name>.service.h` | `modules`、`features` | 业务规则、业务权限、查询、写入、事务 |
+| `<name>.service.h` (`.cpp`) | `modules`、`features` | 业务规则、业务权限、查询、写入、事务 |
 | `<name>.types.h` | `modules`、`features` | DTO、请求模型及字段校验、领域值、内部状态；无 I/O |
 | `<name>.error.h` | `modules`、`features` | 稳定业务错误定义 |
 | `<name>.controller.h` | `modules` | 管理 API 的路由、参数、中间件与响应 |
@@ -70,13 +70,13 @@ build/                       # 构建、生成产物与临时验证记录
 | `<name>.protocol.h` (`.cpp`) | `features` | 编解码、帧解析、协议状态；无数据库或网络 I/O |
 | `<name>.transport.h` (`.cpp`) | `features` | 网络、设备协议接入端点、SDK 适配；无业务数据库访问 |
 | `<name>.proto` | `features` | Protobuf 消息 schema |
-| `index.tsx` | `web/pages` | 页面入口与模块私有 UI |
-| `<name>.types.ts` / `.schema.ts` | `web/pages` | 类型与 DTO / 请求与表单校验 |
+| `index.tsx` / `components/*.tsx` | `web/pages` | 页面入口与模块私有 UI 组件 |
+| `<name>.types.ts` / `.schema.ts` / `schemas/*.schema.ts` | `web/pages` | 类型与 DTO / 请求与表单校验 |
 | `<name>.api.ts` | `web/pages` | HTTP 客户端、请求地址与 SSE 接入 |
 | `<name>.service.ts` | `web/pages` | 业务操作、查询、服务端缓存 |
 
-- 仅后台 `runtime`、`protocol`、`transport` 在需要独立编译单元时配同名 `.cpp`，其余后端模块用头文件实现。
-- 禁止白名单外文件及变体（如 `repository`、`queries`、`helper`、私有 `common`、多个 `service` 变体）；模块及子组件不建私有子目录。
+- 后端 `service`、`runtime`、`protocol`、`transport` 及 `service/config/schema.cpp` 在需要独立编译单元时可配同名 `.cpp`。
+- 禁止白名单外文件及变体（如 `repository`、`queries`、`helper`、私有 `common`、多个 `service` 变体）；后端模块及子组件不建私有子目录，前端页面仅允许 `components/` 与 `schemas/` 私有子目录存放拆分出的 UI 组件与校验 schema。
 
 ### 依赖边界
 
@@ -93,7 +93,7 @@ build/                       # 构建、生成产物与临时验证记录
 - 依赖无环，不访问其他组件内部状态；公共代码不反向依赖业务或页面。
 - Controller 负责管理请求接入，Transport 负责设备协议接入，Runtime 驱动连接与任务，业务与数据库操作归 Service。接入端点使用 Ruvia 唯一路由注册入口，不复制协议判断；Transport 不反向依赖 Service 或 Runtime；Service 不依赖 Controller 或 Runtime，不接管生命周期。
 - `modules` 与 `features` 互不引用或直接调用，只通过 Redis 消息或数据库交互；不借共享层、回调、全局对象或装配入口绕过。
-- 双方共享的消息格式、Redis 键名与 Stream、RPC 请求与回执、advisory lock ID 及版本只在 `service/common/message.h` 定义一次，调用方不重复字面量。
+- 双方共享的消息格式、Redis 键名与 Stream、RPC 请求与回执、advisory lock ID 及版本只在 `service/common/` 对应分域契约头文件中定义一次，调用方不重复字面量。
 - 前端会话状态只负责读写，认证刷新归所属 Service 并在应用入口注入请求层。
 
 ## 数据访问与迁移
@@ -107,7 +107,7 @@ build/                       # 构建、生成产物与临时验证记录
 
 迁移与字段契约：
 
-- 迁移统一放在 `service/config`。全新安装基线仅 `0001_initial`（及动态 `device_data` 存储策略迁移），后续变更追加迁移，已执行迁移 SQL 严禁改写；重建基线前须备份并校验结构，生产切换不清空业务数据。
+- 迁移统一放在 `service/config/schema.cpp`。全新安装基线仅 `0001_initial`（及动态 `device_data` 存储策略迁移），后续变更追加迁移，已执行迁移 SQL 严禁改写；重建基线前须备份并校验结构，生产切换不清空业务数据。
 - 枚举按文本读写，物理类型与历史默认值归迁移；`db_column_options` 的 `enum_name_`、`default_expression_` 准确描述现状，补充元数据不修改历史迁移或实际列类型。
 - DTO、实体、校验、数据库约束保持一致，明确空值、可选、默认与清空语义：
   - Ruvia 字段必填与可空独立：`RUVIA_OPTIONAL_FIELD` 仅允许字段缺失，允许 `null` 须显式 `RUVIA_NULLABLE`；`RUVIA_DEFAULT` 只作用于缺失的可选字段，显式 `null` 不应用默认值。

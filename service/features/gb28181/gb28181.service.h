@@ -28,7 +28,10 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
+#include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
@@ -794,13 +797,22 @@ class GbProjectionService {
             co_await syncChannels(transaction, device, false);
         }
         if (changes.contains(device::DeviceChange::ChannelName)) {
+            std::vector<ruvia::db_case_branch> branches;
+            std::vector<ruvia::db_expr> channelIds;
+            const auto idCol = ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">());
             for (const auto& channel : device.channels) {
                 if (channel.customName.empty()) {
                     continue;
                 }
-
+                branches.push_back({ idCol == ruvia::db_expr::value(channel.id), ruvia::db_expr::value(channel.customName) });
+                channelIds.push_back(ruvia::db_expr::value(channel.id));
+            }
+            if (!branches.empty()) {
                 auto updateQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181ChannelEntity>().update_builder();
-                updateQueryBuilder.set({ service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">(), ruvia::db_expr::value(channel.customName) }).set({ service::gb28181::persistence::Gb28181ChannelEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">()) == ruvia::db_expr::value(device.id))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()) == ruvia::db_expr::value(channel.id)));
+                updateQueryBuilder.set({ service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">(), ruvia::db_expr::case_when(branches) })
+                    .set({ service::gb28181::persistence::Gb28181ChannelEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") })
+                    .where(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">()) == ruvia::db_expr::value(device.id))
+                    .and_where(ruvia::db_expr::binary(idCol, ruvia::db_binary_operator::in, ruvia::db_expr::list(channelIds)).is_true());
                 (void)co_await updateQueryBuilder.execute();
             }
         }
@@ -875,7 +887,7 @@ class GbControlService final {
   public:
     static void requireEnabled(bool enabled) {
         if (!enabled) {
-            service::common::fail(10004, "GB28181 功能未启用", 404);
+            service::common::fail(23002, "GB28181 功能未启用", 404);
         }
     }
 
@@ -899,7 +911,7 @@ class GbControlService final {
             service::utils::redis::throwValue("GB28181 command publish", published);
         }
         if (published.integer() != 1) {
-            service::common::fail(10003, "GB28181 connection owner expired", 409);
+            service::common::fail(23003, "GB28181 connection owner expired", 409);
         }
     }
 
@@ -1137,14 +1149,14 @@ class GbControlService final {
         ruvia::stop_token stop
     ) {
         if (stop.stop_requested()) {
-            service::common::fail(10004, "GB28181 operation cancelled", 503);
+            service::common::fail(23005, "GB28181 operation cancelled", 503);
         }
 
         auto request = ruvia::parse_json<service::message::gb28181::ControlRequest>(
             payload.empty() ? std::string_view{ "{}" } : payload
         );
         if (!request.has_value()) {
-            service::common::fail(10001, "GB28181 RPC 请求体无效", 400);
+            service::common::fail(23001, "GB28181 RPC 请求体无效", 400);
         }
         const auto& input = request.value();
 
@@ -1194,7 +1206,7 @@ class GbControlService final {
                 control_protocol::requireAction(action);
                 const auto speed = input.get<"speed">().value_or(80);
                 if (speed < 0 || speed > 255) {
-                    service::common::fail(10001, "speed 必须是 0 - 255 的整数", 400);
+                    service::common::fail(23001, "speed 必须是 0 - 255 的整数", 400);
                 }
             }
             if (operation == control_protocol::kPtzPositionOperation) {
@@ -1229,16 +1241,32 @@ class GbControlService final {
             operation == control_protocol::kRecordingStopOperation) {
             GbControlService::requireEnabled(enabled);
             const auto streamId = control_protocol::requiredText(input.get<"streamId">(), "流编号不能为空");
+            using Stream = service::gb28181::persistence::Gb28181StreamEntity;
+            auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
+            streamQuery.select({ { "app", Stream::column<"app">().to_expr() }, { "schema", Stream::column<"schema">().to_expr() } })
+                .where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true())
+                .order_by(Stream::column<"updated_at">().to_expr(), ruvia::order_direction::desc)
+                .limit(1);
+            const auto rows = co_await streamQuery.get_raw_many();
+            const auto ownerKey = !rows.empty()
+                ? control_protocol::stream::owner(
+                      media::StreamStatus::identity(
+                          std::string(rows.front()[0].value().value_or("rtp")),
+                          streamId,
+                          std::string(rows.front()[1].value().value_or("rtsp"))
+                      )
+                  )
+                : control_protocol::stream::owner(streamId);
             co_return co_await dispatchByOwnerKey(
                 context,
                 operation,
                 payload,
-                control_protocol::stream::owner(streamId),
+                ownerKey,
                 stop
             );
         }
 
-        service::common::fail(10002, "不支持的 GB28181 操作", 400);
+        service::common::fail(23001, "不支持的 GB28181 操作", 400);
     }
 
   private:
@@ -1354,7 +1382,8 @@ class GbControlService final {
         std::string_view payload,
         std::string ownerKey,
         std::string_view ownerToken,
-        ruvia::stop_token stop
+        ruvia::stop_token stop,
+        bool verifyOwner = true
     ) {
         const auto owner = control_protocol::stream::ownerIndex(ownerToken);
         const auto instance = control_protocol::stream::ownerInstance(ownerToken);
@@ -1364,13 +1393,15 @@ class GbControlService final {
         if (stop.stop_requested()) {
             throw std::runtime_error("GB28181 operation was cancelled");
         }
-        const auto currentOwner = co_await GbControlService::ownerTokenFor(ruvia::redis(context), ownerKey);
-        if (!currentOwner || std::string_view(*currentOwner) != ownerToken) {
-            service::common::fail(10003, "GB28181 连接归属已变更或已过期", 404);
+        if (verifyOwner) {
+            const auto currentOwner = co_await GbControlService::ownerTokenFor(ruvia::redis(context), ownerKey);
+            if (!currentOwner || std::string_view(*currentOwner) != ownerToken) {
+                service::common::fail(23002, "GB28181 连接归属已变更或已过期", 404);
+            }
         }
 
         const auto requestId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
-        const auto replyTopic = control_protocol::stream::reply(requestId);
+        const auto replyTopic = control_protocol::stream::reply(context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId);
         const auto resultKey = control_protocol::stream::result(requestId);
         const auto cancelKey = control_protocol::stream::cancel(requestId);
         const auto now = std::chrono::system_clock::now();
@@ -1436,14 +1467,14 @@ class GbControlService final {
     ) {
         const auto token = co_await GbControlService::ownerTokenFor(ruvia::redis(context), ownerKey);
         if (!token) {
-            service::common::fail(10003, "GB28181 连接归属不存在或已过期", 404);
+            service::common::fail(23002, "GB28181 连接归属不存在或已过期", 404);
         }
         try {
-            co_return co_await dispatchToCollector(context, operation, payload, ownerKey, *token, stop);
+            co_return co_await dispatchToCollector(context, operation, payload, ownerKey, *token, stop, false);
         } catch (const ruvia::http_error&) {
             throw;
         } catch (const std::exception& error) {
-            service::common::fail(10004, error.what(), 502);
+            service::common::fail(23004, error.what(), 502);
         }
     }
 };

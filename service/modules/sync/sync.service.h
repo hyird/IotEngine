@@ -21,7 +21,9 @@
 #include <vector>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/modules/command/command.entity.h"
@@ -30,6 +32,7 @@
 #include "service/modules/device/device.types.h"
 #include "service/modules/protocol/protocol.entity.h"
 #include "service/modules/sync/sync.entity.h"
+#include "service/modules/sync/sync.error.h"
 #include "service/modules/sync/sync.types.h"
 #include "service/utils/expression.h"
 #include "service/utils/number.h"
@@ -356,7 +359,7 @@ class SyncRuleService final {
         const auto rows = co_await builder.get_raw_many();
         const bool remoteControl = !rows.empty() && rows.front()[0].value().value_or(std::string_view{}) == "t";
         if (!service::device::DeviceAccessService::capabilities(decision.actor, decision.level, remoteControl).canCommand) {
-            service::common::fail(18005, "目标设备未开启远程控制或当前账号无下发权限", 403);
+            service::common::fail(kSyncTargetPermissionDenied, "目标设备未开启远程控制或当前账号无下发权限", 403);
         }
     }
 

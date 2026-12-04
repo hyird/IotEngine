@@ -24,7 +24,11 @@
 #include <unordered_map>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/collector/collector.service.h"
@@ -45,7 +49,7 @@ namespace service::configuration {
 // Consumers retain this shared lock through their final database/Redis side effects.
 template <typename Context>
 ruvia::task<ruvia::db_transaction> lockAcquisition(Context& context) {
-    auto transaction = co_await db(context, "acquisition-fence").begin_transaction();
+    auto transaction = co_await db(context, "fence").begin_transaction();
     ruvia::db_query q, singleton;
     singleton.values({ ruvia::db_expr::value(1) });
     auto lock = transaction.template repository<persistence::AcquisitionEpochEntity>().query_builder();
@@ -307,7 +311,6 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
     using Binding = persistence::ExternalIoBindingEntity;
     using Protocol = persistence::ProtocolConfigEntity;
     using Op = ruvia::db_binary_operator;
-    ruvia::db_query ioQuery;
     std::vector<ruvia::db_expr> ids;
     std::map<std::string, DeviceModel*, std::less<>> byId;
     for (auto& model : devices) {
@@ -396,7 +399,6 @@ ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinit
     using Device = persistence::DeviceEntity;
     using Link = persistence::LinkEntity;
     using Model = persistence::DeviceModelEntity;
-    ruvia::db_query queryExpressions;
     auto query = deviceModelsQuery(db);
     query.and_where(Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("collector"))
         .and_where(Device::column<"status">("d").to_expr() == ruvia::db_expr::value("enabled"))
@@ -427,7 +429,6 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
     service::collector::RuntimeSnapshot snapshot;
 
     using Type = ruvia::db_data_type;
-    ruvia::db_query linkQuery;
     const auto endpointText = [&](std::string_view key) {
         return ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name()), key);
     };
@@ -452,7 +453,6 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
         linkIndexes.emplace(snapshot.links[index].id, index);
     }
 
-    ruvia::db_query targetQuery;
     const auto targetText = [&](std::string_view key) {
         return ruvia::pg_expr::json_get_text(ruvia::db_expr::column("target"), key);
     };

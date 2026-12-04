@@ -16,7 +16,7 @@ namespace service::utils {
 // Failed initialization never writes completion; a waiting Worker can retry.
 template <typename Context, typename Operation>
 ruvia::task<void> initializeOnce(Context& context, std::int64_t lockId, std::string completionKey, Operation operation) {
-    auto claim = co_await ruvia::db(context, "startup").begin_transaction();
+    auto claim = co_await ruvia::db(context, "coordination").begin_transaction();
     co_await claim.advisory_lock(lockId);
     const auto redis = ruvia::redis(context);
     if (!co_await redis.exists(completionKey)) {

@@ -24,6 +24,10 @@
 
 #include "service/common/http.h"
 #include "service/common/worker.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_vpn.h"
+#include "service/common/redis_scope.h"
 #include "service/config/process.h"
 #include "service/config/schema.h"
 #include "service/config/storage.h"
@@ -128,6 +132,7 @@ struct ServiceWorkerComponents {
     std::shared_ptr<service::telemetry::PersistenceRuntime> telemetry;
     std::shared_ptr<service::live::LiveChangeRuntime> liveChanges;
     std::shared_ptr<service::messaging::rpc::RpcConsumerRuntime> rpcConsumer;
+    std::shared_ptr<service::utils::RpcReplyMultiplexer> rpcReplyMultiplexer;
     std::shared_ptr<service::command::CommandProcessingRuntime> commandProcessing;
     std::shared_ptr<service::access::DeliveryRuntime> openDeliveries;
     std::shared_ptr<service::configuration::Reconciler> configReconciler;
@@ -380,6 +385,7 @@ ApplicationComponents createComponents(
         workerComponents.telemetry = std::make_shared<service::telemetry::PersistenceRuntime>();
         workerComponents.liveChanges = std::make_shared<service::live::LiveChangeRuntime>(budget.collector);
         workerComponents.rpcConsumer = std::make_shared<service::messaging::rpc::RpcConsumerRuntime>();
+        workerComponents.rpcReplyMultiplexer = std::make_shared<service::utils::RpcReplyMultiplexer>();
         workerComponents.firmwareCleanup = std::make_shared<service::edge::gateway::FirmwareCleanupRuntime>(
             components.edge.firmwareDirectory
         );
@@ -393,6 +399,7 @@ ApplicationComponents createComponents(
         workerComponents.vpnHubService = std::make_shared<service::vpn::VpnHubService>(
             vpn.hub,
             components.instanceId,
+            service::message::RedisChannelScope(components.serviceRedis.database_),
             vpn.enabled
         );
         workerComponents.vpnHubRuntime = std::make_shared<service::vpn::VpnHubRuntime>(
@@ -489,6 +496,7 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker);
     lifecycle.addRuntime("config-reconciler", components.configReconciler, worker);
     lifecycle.addRuntime("control", components.rpcConsumer, worker);
+    lifecycle.addRuntime("rpc-replies", components.rpcReplyMultiplexer, worker);
     if (components.gbProjection) {
         lifecycle.addRuntime("gb28181-projector", components.gbProjection, worker);
     }
@@ -523,6 +531,7 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                             context.worker_state<ruvia::stop_token>() = owner->backgroundStop.token();
                                             context.worker_state<ruvia::web_worker_ref>() = worker;
                                             context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
+                                            context.worker_state<std::shared_ptr<service::utils::RpcReplyMultiplexer>>() = owner->rpcReplyMultiplexer;
                                             (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
                                             co_await service::configuration::ConfigurationService::initialize(context);
                                             co_await service::telemetry::latest::hydrate(context);
@@ -605,35 +614,19 @@ void configureServer(
     auto applicationStart = makeApplicationStart(app, components, budget.collector);
     const auto applicationLifecycle = components.applicationLifecycle;
     const auto observability = components.observability;
-    ruvia::use_db(app, ruvia::db_registration_config{
-        .alias_ = "telemetry-history",
-        .config_ = components.database,
-    });
-    ruvia::use_db(app, ruvia::db_registration_config{
-        .alias_ = "control",
-        .config_ = components.database,
-    });
-    ruvia::use_db(app, ruvia::db_registration_config{
-        .alias_ = "vpn-coordination",
-        .config_ = components.database,
-    });
-    ruvia::use_db(app, ruvia::db_registration_config{
-        .alias_ = "vpn-edge-config",
-        .config_ = components.database,
-    });
-    ruvia::use_db(app, ruvia::db_registration_config{
-        .alias_ = "startup",
-        .config_ = components.database,
-    });
-    for (const auto alias : { "acquisition-fence", "data-sync", "edge-configuration-read", "edge-history", "telemetry-alert", "vpn-address-allocation" }) {
+    auto namedPool = components.database;
+    namedPool.pool_size_per_worker_ = 2;
+    for (const auto alias : { "coordination", "fence", "background" }) {
         ruvia::use_db(app, ruvia::db_registration_config{
             .alias_ = alias,
-            .config_ = components.database,
+            .config_ = namedPool,
         });
     }
+    components.database.pool_size_per_worker_ = 3;
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
+        .use_worker_state<std::shared_ptr<service::utils::RpcReplyMultiplexer>>()
         .use_worker_state<ruvia::stop_token>()
         .use_worker_state<service::common::UuidV7State>()
         .use_worker_state<service::edge::config::PlatformIdentity>(

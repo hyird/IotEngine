@@ -8,7 +8,9 @@
 #include <vector>
 
 #include <ruvia/redis_executor.h>
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"

@@ -22,6 +22,7 @@
 #include "service/common/http.h"
 #include "service/common/uuid.h"
 #include "service/modules/alert/alert.entity.h"
+#include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.types.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/protocol/protocol.entity.h"
@@ -79,7 +80,7 @@ class AlertService final {
     template <typename Context>
     ruvia::task<void> updateRule(Context& c, std::string_view id, const RuleInput& input) {
         alertRequest::validateConditions(input.get<"conditions">().view());
-        service::common::requireUuid(19002, id, "告警规则 ID 无效");
+        service::common::requireUuid(20001, id, "告警规则 ID 无效");
         co_await requireRule(c, id);
         co_await ensureDevice(c, input.get<"deviceId">().view());
         co_await ensureRuleName(c, service::utils::trim(input.get<"name">().view()), input.get<"deviceId">().view(), std::string(id));
@@ -91,7 +92,7 @@ class AlertService final {
 
     template <typename Context>
     ruvia::task<void> removeRule(Context& c, std::string_view id) {
-        service::common::requireUuid(19002, id, "告警规则 ID 无效");
+        service::common::requireUuid(20001, id, "告警规则 ID 无效");
         co_await requireRule(c, id);
         auto transaction = co_await db(c).begin_transaction();
         auto recordsBuilder = transaction.template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
@@ -133,7 +134,7 @@ class AlertService final {
 
     template <typename Context>
     ruvia::task<std::string> templateDetail(Context& c, std::string_view id) {
-        service::common::requireUuid(19002, id, "告警模板 ID 无效");
+        service::common::requireUuid(20001, id, "告警模板 ID 无效");
         auto queryBuilder = db(c).template repository<service::alert::entities::AlertRuleTemplateEntity>().query_builder();
         queryBuilder.select({ { "id", ruvia::db_expr(fieldJson({ service::alert::entities::AlertRuleTemplateEntity::column_name<"id">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"name">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"category">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"description">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"severity">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"conditions">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"logic">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_condition">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_wait_seconds">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"applicable_protocols">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"protocol_config_id">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"created_by">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"created_at">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"updated_at">() })).cast(Type::text) } }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
         co_return firstObject(co_await queryBuilder.get_raw_many(), "告警模板不存在");
@@ -143,7 +144,7 @@ class AlertService final {
     ruvia::task<void> createTemplate(Context& c, const TemplateInput& input) {
         alertRequest::validateConditions(input.get<"conditions">().view());
         if (const auto& protocols = input.get<"applicableProtocols">(); protocols && !protocols->is_array()) {
-            service::common::fail(17002, "applicable_protocols 必须是数组", 400);
+            service::common::fail(20001, "applicable_protocols 必须是数组", 400);
         }
         co_await ensureTemplateName(c, service::utils::trim(input.get<"name">().view()), std::nullopt);
         if (!input.get<"protocolConfigId">().view().empty()) {
@@ -162,9 +163,9 @@ class AlertService final {
     ruvia::task<void> updateTemplate(Context& c, std::string_view id, const TemplateInput& input) {
         alertRequest::validateConditions(input.get<"conditions">().view());
         if (const auto& protocols = input.get<"applicableProtocols">(); protocols && !protocols->is_array()) {
-            service::common::fail(17002, "applicable_protocols 必须是数组", 400);
+            service::common::fail(20001, "applicable_protocols 必须是数组", 400);
         }
-        service::common::requireUuid(19002, id, "告警模板 ID 无效");
+        service::common::requireUuid(20001, id, "告警模板 ID 无效");
         co_await requireTemplate(c, id);
         co_await ensureTemplateName(c, service::utils::trim(input.get<"name">().view()), std::string(id));
         if (!input.get<"protocolConfigId">().view().empty()) {
@@ -177,7 +178,7 @@ class AlertService final {
 
     template <typename Context>
     ruvia::task<void> removeTemplate(Context& c, std::string_view id) {
-        service::common::requireUuid(19002, id, "告警模板 ID 无效");
+        service::common::requireUuid(20001, id, "告警模板 ID 无效");
         co_await requireTemplate(c, id);
         auto removalBuilder = db(c).template repository<service::alert::entities::AlertRuleTemplateEntity>().update_builder();
         removalBuilder.set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
@@ -292,12 +293,12 @@ class AlertService final {
 
     template <typename Context>
     ruvia::task<void> acknowledge(Context& c, std::string_view id) {
-        service::common::requireUuid(19002, id, "告警记录 ID 无效");
+        service::common::requireUuid(20001, id, "告警记录 ID 无效");
         auto acknowledgementBuilder = db(c).template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
         acknowledgementBuilder.set({ service::alert::entities::OpenAlertRecordEntity::column_name<"status">(), ruvia::db_expr::value("acknowledged") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"acknowledged_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"acknowledged_by">(), ruvia::db_expr::value(c.userId).cast(Type::uuid) }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active");
         const auto result = co_await acknowledgementBuilder.execute();
         if (result.affected_rows() == 0) {
-            service::common::fail(17003, "告警记录不存在或已处理", 404);
+            service::common::fail(20002, "告警记录不存在或已处理", 404);
         }
     }
 
@@ -401,7 +402,7 @@ class AlertService final {
     template <typename Rows>
     static std::string firstObject(const Rows& rows, std::string_view notFound) {
         if (rows.empty()) {
-            service::common::fail(17003, notFound, 404);
+            service::common::fail(20002, notFound, 404);
         }
         return std::string(rows.front()[0].value().value_or(std::string_view{}));
     }
@@ -426,7 +427,7 @@ class AlertService final {
         pagination.page = parameters.get<"page">();
         pagination.pageSize = parameters.get<"pageSize">();
         if (pagination.page > INT64_MAX / pagination.pageSize) {
-            service::common::fail(17002, "分页超出范围", 400);
+            service::common::fail(20001, "分页超出范围", 400);
         }
         pagination.offset = (pagination.page - 1) * pagination.pageSize;
         ruvia::db_query counted;
@@ -459,7 +460,7 @@ class AlertService final {
         if (!value || value->view().empty()) {
             return;
         }
-        service::common::requireUuid(19002, value->view(), std::string(parameter) + " 无效");
+        service::common::requireUuid(20001, value->view(), std::string(parameter) + " 无效");
         query.and_where(ruvia::db_predicate(ruvia::db_expr::binary(column, Op::equal, ruvia::db_expr(ruvia::db_expr::value(value->view()).expression(query)).cast(Type::uuid).expression(query)).expression(query)));
     }
 
@@ -469,7 +470,7 @@ class AlertService final {
         queryBuilder.select({ { "value0", ruvia::db_expr::value(1).cast(Type::integer) } }).and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()).is_null());
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
-            service::common::fail(17003, "关联设备不存在", 404);
+            service::common::fail(20002, "关联设备不存在", 404);
         }
     }
 
@@ -479,7 +480,7 @@ class AlertService final {
         queryBuilder.select({ { "value0", ruvia::db_expr::value(1).cast(Type::integer) } }).and_where(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"deleted_at">()).is_null());
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
-            service::common::fail(17003, "协议配置不存在", 404);
+            service::common::fail(20002, "协议配置不存在", 404);
         }
     }
 
@@ -489,7 +490,7 @@ class AlertService final {
         queryBuilder.select({ { "value0", ruvia::db_expr::value(1).cast(Type::integer) } }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
-            service::common::fail(17003, "告警规则不存在", 404);
+            service::common::fail(20002, "告警规则不存在", 404);
         }
     }
 
@@ -499,7 +500,7 @@ class AlertService final {
         queryBuilder.select({ { "value0", ruvia::db_expr::value(1).cast(Type::integer) } }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {
-            service::common::fail(17003, "告警模板不存在", 404);
+            service::common::fail(20002, "告警模板不存在", 404);
         }
     }
 
@@ -513,7 +514,7 @@ class AlertService final {
         }
         const auto rows = co_await queryBuilder.get_raw_many();
         if (!rows.empty()) {
-            service::common::fail(17009, "该设备已存在同名告警规则", 409);
+            service::common::fail(20003, "该设备已存在同名告警规则", 409);
         }
     }
 
@@ -526,7 +527,7 @@ class AlertService final {
         }
         const auto rows = co_await queryBuilder.get_raw_many();
         if (!rows.empty()) {
-            service::common::fail(17009, "告警模板名称已存在", 409);
+            service::common::fail(20003, "告警模板名称已存在", 409);
         }
     }
 };

@@ -10,7 +10,9 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/message.h"
+#include "service/common/message_access.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/utils/json.h"
 
 namespace service::access::persistence {

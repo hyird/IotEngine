@@ -15,7 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/common/worker.h"
 #include "service/modules/system/operations/operations.entity.h"
 #include "service/modules/system/operations/operations.types.h"

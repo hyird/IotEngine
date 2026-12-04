@@ -13,7 +13,7 @@
 #include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
 #include "service/common/worker.h"
 #include "service/features/sync/sync.service.h"
 #include "service/utils/log.h"
@@ -67,7 +67,15 @@ class SyncRuntime final {
         const std::vector<std::string> streams{ std::string(service::message::telemetry::kSyncStream) };
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
-        co_await projection::refresh(context);
+        const auto claimed = co_await redis.set(
+            "iot:sync:startup:" + identity.instanceId,
+            "1",
+            { .condition_ = ruvia::redis_set_condition::if_absent,
+              .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(1)) }
+        );
+        if (claimed.applied()) {
+            co_await projection::refresh(context);
+        }
         bool recovering = true;
         co_await service::utils::redis::withConsumerNotifications(
             redis,

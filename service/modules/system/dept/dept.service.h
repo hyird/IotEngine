@@ -14,6 +14,7 @@
 #include "service/common/http.h"
 #include "service/common/uuid.h"
 #include "service/modules/system/dept/dept.entity.h"
+#include "service/modules/system/dept/dept.error.h"
 #include "service/modules/system/dept/dept.types.h"
 #include "service/modules/system/user/user.entity.h"
 #include "service/utils/uuid.h"

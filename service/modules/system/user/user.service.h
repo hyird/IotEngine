@@ -18,6 +18,7 @@
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
+#include "service/modules/system/user/user.error.h"
 #include "service/modules/system/user/user.types.h"
 #include "service/utils/password.h"
 #include "service/utils/uuid.h"
@@ -110,7 +111,7 @@ class UserService {
         co_await validateDepartment(c, body.get<"departmentId">());
 
         const std::string passwordHash =
-            service::utils::hashPassword(body.get<"password">().view());
+            co_await service::utils::hashPasswordAsync(c.worker(), std::string(body.get<"password">().view()), c.stop_token());
         const auto nickname =
             body.get<"nickname">() ? body.get<"nickname">()->view() : std::string_view{};
         const auto phone =
@@ -195,7 +196,7 @@ class UserService {
             append(entities::UserEntity::column_name<"status">(), body.get<"status">()->view());
         }
         if (body.get<"password">()) {
-            append(entities::UserEntity::column_name<"password_hash">(), service::utils::hashPassword(body.get<"password">()->view()));
+            append(entities::UserEntity::column_name<"password_hash">(), co_await service::utils::hashPasswordAsync(c.worker(), std::string(body.get<"password">()->view()), c.stop_token()));
         }
         if (body.get<"departmentId">()) {
             changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::null_if(ruvia::db_expr::value(body.get<"departmentId">()->view()), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid) });

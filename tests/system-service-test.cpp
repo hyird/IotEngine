@@ -11,7 +11,7 @@
 #include <ruvia/test_app.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
 #include "service/modules/system/role/role.types.h"

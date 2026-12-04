@@ -1,14 +1,19 @@
 #pragma once
 
 #include <array>
+#include <ruvia/blocking_pool.h>
 #include <charconv>
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/crypto.h>
 #include <openssl/evp.h>
+#include <span>
 #include <stdexcept>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
+#include <ruvia/task.h>
 #include <vector>
+#include <ruvia/worker_ref.h>
 
 namespace service::utils::password_detail {
 
@@ -74,6 +79,28 @@ inline bool comparePassword(std::string_view plain, std::string_view encoded) {
         return false;
     }
     return ruvia::constant_time_bytes_equal(std::as_bytes(std::span(actual)), std::as_bytes(std::span(expected)));
+}
+
+inline ruvia::task<std::string> hashPasswordAsync(const ruvia::worker_ref& worker, std::string plain, ruvia::stop_token stop = {}) {
+    auto result = co_await ruvia::run_blocking_joined(
+        worker,
+        [plain = std::move(plain)]() -> std::string {
+            return hashPassword(plain);
+        },
+        { .stop_token_ = std::move(stop) }
+    );
+    co_return std::move(result).take_value();
+}
+
+inline ruvia::task<bool> comparePasswordAsync(const ruvia::worker_ref& worker, std::string plain, std::string encoded, ruvia::stop_token stop = {}) {
+    auto result = co_await ruvia::run_blocking_joined(
+        worker,
+        [plain = std::move(plain), encoded = std::move(encoded)]() -> bool {
+            return comparePassword(plain, encoded);
+        },
+        { .stop_token_ = std::move(stop) }
+    );
+    co_return std::move(result).take_value();
 }
 
 } // namespace service::utils

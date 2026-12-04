@@ -10,7 +10,6 @@
 #include <ruvia/db_executor.h>
 #include <exception>
 #include <functional>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <ruvia/one_shot.h>
@@ -21,18 +20,22 @@
 #include <string_view>
 #include <ruvia/task.h>
 #include <ruvia/task_scope.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_access.h"
+#include "service/common/message_envelope.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
 #include "service/features/access/access.transport.h"
+#include "service/utils/log.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
 #include "service/utils/redis.h"
@@ -128,7 +131,7 @@ class DeliveryRuntime final {
                     if (stop.stop_requested()) {
                         break;
                     }
-                    std::cerr << "open webhook stream read failed: " << error.what() << '\n';
+                    LOG_WARN << "open webhook stream read failed: " << error.what();
                     recovering = true;
                     readFailed = true;
                 }
@@ -159,7 +162,9 @@ class DeliveryRuntime final {
                         }
                         catalogMessages.insert(catalogMessages.end(), batch.messages.begin(), batch.messages.end());
                     }
-                    catalog = co_await delivery::reloadCatalog(context, catalogReceiptConsumer, catalogMessages);
+                    if (!catalogMessages.empty()) {
+                        catalog = co_await delivery::reloadCatalog(context, catalogReceiptConsumer, catalogMessages);
+                    }
                     for (const auto& batch : batches) {
                         const auto kind = streamKinds.at(batch.stream);
                         if (kind != StreamKind::Catalog &&
@@ -210,7 +215,7 @@ class DeliveryRuntime final {
                     if (stop.stop_requested()) {
                         break;
                     }
-                    std::cerr << "open webhook dispatch failed: " << error.what() << '\n';
+                    LOG_WARN << "open webhook dispatch failed: " << error.what();
                     recovering = true;
                     failed = true;
                 }
@@ -232,9 +237,17 @@ class DeliveryRuntime final {
         bool blocked{ false };
     };
 
-    ruvia::task<void> deliverCaptured(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, DeliveryClient& http, DeliveryAttempt& attempt, ruvia::stop_token stop) {
+    ruvia::task<void> deliverCaptured(
+        ruvia::web_worker_context& context,
+        const message::StreamMessage& message,
+        const Catalog& catalog,
+        const std::unordered_map<std::string, std::string>& realtimeMap,
+        DeliveryClient& http,
+        DeliveryAttempt& attempt,
+        ruvia::stop_token stop
+    ) {
         try {
-            co_await deliver(context, message, catalog, http, stop);
+            co_await deliver(context, message, catalog, realtimeMap, http, stop);
             if (stop.stop_requested()) {
                 throw std::runtime_error("webhook delivery cancelled");
             }
@@ -257,6 +270,19 @@ class DeliveryRuntime final {
         if (messages.empty()) {
             co_return;
         }
+        std::vector<std::string> realtimeDeviceIds;
+        std::unordered_set<std::string_view> seenDevices;
+        for (const auto& message : messages) {
+            const auto deviceId = message.get("device_id");
+            if (message.get("event_type") == "device.data.reported" &&
+                ruvia::uuid::try_parse(deviceId) &&
+                seenDevices.insert(deviceId).second) {
+                realtimeDeviceIds.emplace_back(deviceId);
+            }
+        }
+        const auto realtimeMap =
+            co_await delivery::DeliveryService::loadRealtimeDataBatch(context, realtimeDeviceIds, catalog);
+
         std::map<std::string, DeviceEventQueue, std::less<>> queues;
         for (std::size_t index = 0; index < messages.size(); ++index) {
             auto key = std::string(messages[index].get("device_id"));
@@ -292,7 +318,7 @@ class DeliveryRuntime final {
             try {
                 for (std::size_t index = 0; index < selected.size(); ++index) {
                     const auto messageIndex = selected[index]->indexes[selected[index]->next];
-                    scope.spawn(deliverCaptured(context, messages[messageIndex], catalog, http, attempts[index], batchStop.token()));
+                    scope.spawn(deliverCaptured(context, messages[messageIndex], catalog, realtimeMap, http, attempts[index], batchStop.token()));
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -336,7 +362,14 @@ class DeliveryRuntime final {
         }
     }
 
-    ruvia::task<void> deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, DeliveryClient& http, ruvia::stop_token stop) {
+    ruvia::task<void> deliver(
+        ruvia::web_worker_context& context,
+        const message::StreamMessage& message,
+        const Catalog& catalog,
+        const std::unordered_map<std::string, std::string>& realtimeMap,
+        DeliveryClient& http,
+        ruvia::stop_token stop
+    ) {
         const auto eventType = message.get("event_type");
         const auto deviceId = message.get("device_id");
         if (!service::message::supportedEvent(eventType) || !ruvia::uuid::try_parse(deviceId)) {
@@ -361,7 +394,7 @@ class DeliveryRuntime final {
         if (targets.empty()) {
             co_return;
         }
-        const auto delivery = co_await delivery::DeliveryService::buildDelivery(context, message, device->second);
+        const auto delivery = co_await delivery::DeliveryService::buildDelivery(context, message, device->second, &realtimeMap);
         const auto completed = co_await delivery::DeliveryService::completedTargets(ruvia::redis(context), delivery);
         std::erase_if(targets, [&completed](const Target* target) {
             return completed.contains(target->id);
@@ -395,34 +428,71 @@ class DeliveryRuntime final {
         }
     }
 
+    static constexpr std::size_t kMaxDeliveryAttempts = 3;
+
+    static bool isRetryableWebhook(const DeliveryResponse& response) noexcept {
+        return response.status == 0 || response.status == 408 || response.status == 425 ||
+            response.status == 429 || response.status >= 500;
+    }
+
     ruvia::task<void> deliverTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
         if (target.mqtt) {
+            service::utils::mqtt::BrokerAddress broker;
+            bool invalidTarget = false;
             DeliveryResponse response;
             try {
-                auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
-                auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(std::move(completion));
-                http.publishMqtt(service::utils::mqtt::parseBroker(target.url), "iot-" + service::utils::sha256Hex(target.id + delivery.id).substr(0, 19), target.mqtt->username, target.mqtt->password, service::message::openMqttTopic(delivery.deviceId), delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
-                    (void)shared->complete(std::move(result));
-                });
-                auto outcome = co_await receiver.wait({ .stop_token_ = stop });
-                if (outcome.has_value()) {
-                    response = std::move(outcome).take_value();
-                } else {
-                    response.error = "MQTT publish was cancelled";
-                }
+                broker = service::utils::mqtt::parseBroker(target.url);
             } catch (const std::exception& error) {
+                invalidTarget = true;
                 response.error = error.what();
             }
-            if (stop.stop_requested()) {
-                throw std::runtime_error("MQTT delivery cancelled");
+            const auto clientId = "iot-" + service::utils::sha256Hex(target.id + delivery.id).substr(0, 19);
+            const auto topic = service::message::openMqttTopic(delivery.deviceId);
+            std::size_t attempts = 0;
+            bool success = false;
+            if (!invalidTarget) {
+                while (attempts < kMaxDeliveryAttempts) {
+                    ++attempts;
+                    response = DeliveryResponse{};
+                    try {
+                        auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
+                        auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(std::move(completion));
+                        http.publishMqtt(broker, clientId, target.mqtt->username, target.mqtt->password, topic, delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
+                            (void)shared->complete(std::move(result));
+                        });
+                        auto outcome = co_await receiver.wait({ .stop_token_ = stop });
+                        if (outcome.has_value()) {
+                            response = std::move(outcome).take_value();
+                        } else {
+                            response.error = "MQTT publish was cancelled";
+                        }
+                    } catch (const std::exception& error) {
+                        response.error = error.what();
+                    }
+                    if (stop.stop_requested()) {
+                        throw std::runtime_error("MQTT delivery cancelled");
+                    }
+                    success = response.error.empty();
+                    if (success || attempts >= kMaxDeliveryAttempts) {
+                        break;
+                    }
+                    LOG_WARN << "open access MQTT delivery failed (attempt " << attempts << "/" << kMaxDeliveryAttempts
+                             << ") target=" << target.id << ": " << response.error;
+                    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(200U << (attempts - 1)), stop);
+                    if (stop.stop_requested()) {
+                        throw std::runtime_error("MQTT delivery cancelled");
+                    }
+                }
             }
-            const bool success = response.error.empty();
-            co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success);
+            co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, true);
             if (!success) {
-                throw std::runtime_error(response.error);
+                LOG_WARN << "open access MQTT delivery moved to dead-letter target=" << target.id
+                         << " event=" << delivery.id << ": " << response.error;
+                co_await delivery::DeliveryService::deadLetter(context, target, delivery, response, std::max<std::size_t>(1, attempts));
             }
             co_return;
         }
+
         const auto requestTimestamp = service::common::utcTimestampNow();
         auto headers = parseHeaders(target.headers);
         headers.emplace_back("X-IOT-Event", delivery.eventType);
@@ -431,36 +501,65 @@ class DeliveryRuntime final {
         if (!target.secret.empty()) {
             headers.emplace_back("X-IOT-Signature", "sha256=" + service::utils::hmacSha256Hex(target.secret, delivery.body));
         }
-
+        WebhookUrl parsedUrl;
+        std::string requestWire;
+        bool invalidTarget = false;
         DeliveryResponse response;
         try {
-            const auto url = parseWebhookUrl(target.url);
-            auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
-            auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(
-                std::move(completion)
-            );
-            http.post(url, DeliveryClient::request(url, delivery.body, headers), std::chrono::seconds(target.timeout), target.skipTlsVerify, [shared](DeliveryResponse result) mutable {
-                (void)shared->complete(std::move(result));
-            });
-            auto outcome = co_await receiver.wait({ .stop_token_ = stop });
-            if (outcome.has_value()) {
-                response = std::move(outcome).take_value();
-            } else {
-                response.error = "Webhook request was cancelled";
-            }
+            parsedUrl = parseWebhookUrl(target.url);
+            requestWire = DeliveryClient::request(parsedUrl, delivery.body, headers);
         } catch (const std::exception& error) {
+            invalidTarget = true;
             response.error = error.what();
         }
-        if (stop.stop_requested()) {
-            throw std::runtime_error("webhook delivery cancelled");
+        std::size_t attempts = 0;
+        bool success = false;
+        if (!invalidTarget) {
+            while (attempts < kMaxDeliveryAttempts) {
+                ++attempts;
+                response = DeliveryResponse{};
+                try {
+                    auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
+                    auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(
+                        std::move(completion)
+                    );
+                    http.post(parsedUrl, requestWire, std::chrono::seconds(target.timeout), target.skipTlsVerify, [shared](DeliveryResponse result) mutable {
+                        (void)shared->complete(std::move(result));
+                    });
+                    auto outcome = co_await receiver.wait({ .stop_token_ = stop });
+                    if (outcome.has_value()) {
+                        response = std::move(outcome).take_value();
+                    } else {
+                        response.error = "Webhook request was cancelled";
+                    }
+                } catch (const std::exception& error) {
+                    response.error = error.what();
+                }
+                if (stop.stop_requested()) {
+                    throw std::runtime_error("webhook delivery cancelled");
+                }
+                success = response.error.empty() && response.status >= 200 && response.status < 300;
+                if (!success && response.error.empty()) {
+                    response.error =
+                        "HTTP " + std::to_string(response.status) + " " + service::utils::sanitize(response.body, 500);
+                }
+                if (success || !isRetryableWebhook(response) || attempts >= kMaxDeliveryAttempts) {
+                    break;
+                }
+                LOG_WARN << "open access webhook delivery failed (attempt " << attempts << "/" << kMaxDeliveryAttempts
+                         << ") target=" << target.id << ": " << response.error;
+                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(200U << (attempts - 1)), stop);
+                if (stop.stop_requested()) {
+                    throw std::runtime_error("webhook delivery cancelled");
+                }
+            }
         }
-        const bool success =
-            response.error.empty() && response.status >= 200 && response.status < 300;
-        if (!success && response.error.empty()) {
-            response.error =
-                "HTTP " + std::to_string(response.status) + " " + service::utils::sanitize(response.body, 500);
+        co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, true);
+        if (!success && (invalidTarget || isRetryableWebhook(response))) {
+            LOG_WARN << "open access webhook delivery moved to dead-letter target=" << target.id
+                     << " event=" << delivery.id << ": " << response.error;
+            co_await delivery::DeliveryService::deadLetter(context, target, delivery, response, std::max<std::size_t>(1, attempts));
         }
-        co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success);
     }
 
     static std::vector<std::pair<std::string, std::string>> parseHeaders(std::string_view json) {

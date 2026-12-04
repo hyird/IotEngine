@@ -19,6 +19,7 @@
 #include "service/modules/system/auth/auth.error.h"
 #include "service/modules/system/auth/auth.types.h"
 #include "service/modules/system/role/role.entity.h"
+#include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
 #include "service/utils/password.h"
 #include "service/utils/redis.h"
@@ -108,6 +109,9 @@ class AuthTokenService final {
             JwtPayload result;
             result.userId = std::string(*id);
             result.username = std::string(*username);
+            if (const auto* exp = decoded.expires_at()) {
+                result.expiresAt = exp->to_time_point();
+            }
             if (!ruvia::uuid::try_parse(result.userId) || result.username.empty()) {
                 throw JwtInvalidError("invalid token payload");
             }
@@ -225,12 +229,15 @@ class AuthService {
             service::user::entities::UserEntity::column<"deleted_at">().is_null();
         const auto user = co_await db(c).template repository<service::user::entities::UserEntity>().find_first(options);
 
-        if (!user || !service::utils::comparePassword(password, user->template get<"password_hash">())) {
+        if (!user || !(co_await service::utils::comparePasswordAsync(c.worker(), password, std::string(user->template get<"password_hash">()), c.stop_token()))) {
             const int remaining = LoginRateLimiter::limit - co_await limiter_.failure(c, username);
             const auto message = remaining > 0 ? "用户名或密码错误，还剩 " +
                     std::to_string(remaining) + " 次尝试机会"
                                                : "登录失败次数过多，请 15 分钟后再试";
-            service::common::fail(11001, message, remaining > 0 ? 401 : 429);
+            if (remaining > 0) {
+                service::common::fail(kInvalidCredentialsErrorCode, message, 401);
+            }
+            service::common::fail(kLoginRateLimitedErrorCode, message, 429);
         }
 
         if (user->template get<"status">() != "enabled") {
@@ -291,6 +298,16 @@ class AuthService {
             service::common::fail(11002, "用户已被禁用", 403);
         }
         co_return co_await buildUser(c, userId, user->template get<"username">(), user->template is_null<"nickname">() ? std::string_view{} : std::string_view(user->template get<"nickname">()), user->template get<"status">());
+    }
+
+    template <typename Context>
+    static ruvia::task<bool> isSuperAdmin(Context& c, std::string_view userId) {
+        if (userId.empty()) {
+            co_return false;
+        }
+        auto query = enabledRoles(c, userId);
+        query.and_where(service::role::entities::RoleEntity::column<"code">() == service::role::kSuperAdminRoleCode);
+        co_return co_await query.get_exists();
     }
 
   private:

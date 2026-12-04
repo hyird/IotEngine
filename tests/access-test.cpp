@@ -3,7 +3,8 @@
 #include <stdexcept>
 #include <string>
 
-#include "service/common/message.h"
+#include "service/common/message_access.h"
+#include "service/common/message_collector.h"
 #include "service/common/timestamp.h"
 #include "service/features/access/access.runtime.h"
 #include "service/features/access/access.service.h"

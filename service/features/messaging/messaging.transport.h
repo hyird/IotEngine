@@ -2,7 +2,8 @@
 
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
 #include "service/features/messaging/messaging.types.h"
 #include "service/utils/redis.h"
 
@@ -61,7 +62,17 @@ ruvia::task<std::string> addAndWake(
 }
 
 template <typename Pipeline>
-void queueAddAndWake(Pipeline& pipeline, const service::message::RedisChannelScope& scope, std::string_view stream, const std::vector<service::message::StreamField>& fields, std::optional<std::size_t> workerIndex, service::message::WorkerStreamTask task, std::size_t maxLength, std::string_view instance) {
+void queueAddAndWake(
+    Pipeline& pipeline,
+    std::string_view scriptSha,
+    const service::message::RedisChannelScope& scope,
+    std::string_view stream,
+    const std::vector<service::message::StreamField>& fields,
+    std::optional<std::size_t> workerIndex,
+    service::message::WorkerStreamTask task,
+    std::size_t maxLength,
+    std::string_view instance
+) {
     if (fields.empty()) {
         throw std::invalid_argument("Redis Stream message must contain fields");
     }
@@ -70,14 +81,18 @@ void queueAddAndWake(Pipeline& pipeline, const service::message::RedisChannelSco
     const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
     const auto maxLengthText = std::to_string(maxLength);
     const auto wakeCapacityText = std::to_string(service::message::kWorkerWakeCapacity);
-    std::vector<std::string_view> command;
-    command.reserve(10 + fields.size() * 2);
-    command.insert(command.end(), { "EVAL", kAddAndWakeScript, "4", stream, wakeStream, streamChannel, wakeChannel, maxLengthText, wakeCapacityText, service::message::workerStreamTaskName(task) });
+    const std::string_view keys[]{ stream, wakeStream, streamChannel, wakeChannel };
+    std::vector<std::string_view> arguments{
+        maxLengthText,
+        wakeCapacityText,
+        service::message::workerStreamTaskName(task)
+    };
+    arguments.reserve(3 + fields.size() * 2);
     for (const auto& field : fields) {
-        command.push_back(field.name);
-        command.push_back(field.value);
+        arguments.push_back(field.name);
+        arguments.push_back(field.value);
     }
-    pipeline.command(std::span<const std::string_view>(command));
+    pipeline.eval_sha(scriptSha, keys, arguments);
 }
 
 template <typename Redis>

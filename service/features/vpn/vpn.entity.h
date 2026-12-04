@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "service/common/message_vpn.h"
 #include <string>
 
 #include <ruvia/db_entity.h>

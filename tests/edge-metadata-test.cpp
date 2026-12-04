@@ -2,7 +2,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
 #include "service/features/edge/edge.entity.h"
 
 namespace metadata = service::edge::metadata;

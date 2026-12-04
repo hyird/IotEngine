@@ -10,7 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/telemetry/derived/derived.entity.h"
 #include "service/features/telemetry/derived/derived.types.h"
@@ -139,77 +141,77 @@ class DerivedService final {
         }
         const auto stream = message::parsedStream();
         const auto wake = message::workerWakeStream(std::nullopt, instanceId);
-        const auto receipt = "iot:derived:receipt:" + message.messageId;
+        const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
         const auto inputChannel = message::consumer::inputChannel(scope, stream);
         const auto wakeChannel = message::consumer::inputChannel(scope, wake);
         std::vector<std::string_view> keys{ device.stateKey, stream, wake, inputChannel, wakeChannel };
         if (deduplicate) {
             keys.push_back(receipt);
         }
-        for (unsigned attempt = 0; attempt < 8; ++attempt) {
-            const auto previous = co_await redis.command("GET", device.stateKey);
-            if (previous.kind() != ruvia::redis_value::kind_type::null && previous.kind() != ruvia::redis_value::kind_type::string) {
-                utils::redis::throwValue("derived state read", previous);
-            }
-            const std::string before = previous.kind() == ruvia::redis_value::kind_type::string ? std::string(previous.string()) : std::string{};
-            auto state = StateRecord::decode(before);
-            const auto outputs = calculation.advance(state, incoming, message.occurredAtMs);
-            const auto after = StateRecord::encode(state);
-            std::map<std::string, std::string> fields;
-            if (!expiration) {
-                (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {
-                    fields[std::string(id)] = std::string(raw.view());
+        bool hasOutputs = false;
+        std::optional<std::string> emittedValuesJson;
+        co_return co_await runCasTransition(
+            redis,
+            device.stateKey,
+            kStateTransitionScript,
+            keys,
+            [&](std::string_view before, State& state, std::vector<std::string>& store) {
+                const auto outputs = calculation.advance(state, incoming, message.occurredAtMs);
+                const auto after = StateRecord::encode(state);
+                std::map<std::string, std::string> fields;
+                if (!expiration) {
+                    (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {
+                        fields[std::string(id)] = std::string(raw.view());
+                        return true;
+                    });
+                }
+                for (const auto& definition : definitions) {
+                    const auto value = state.latest.find(definition.id);
+                    if (value != state.latest.end() && (!expiration || outputs.contains(definition.id))) {
+                        fields[definition.id] = Calculation::pointJson(definition, value->second);
+                    }
+                }
+                std::string valuesJson = "{";
+                (void)root.for_each_field([&](std::string_view name, const ruvia::json_value& raw) {
+                    if (name != "values") {
+                        valuesJson += utils::jsonQuoted(name) + ':' + std::string(raw.view()) + ',';
+                    }
                     return true;
                 });
-            }
-            for (const auto& definition : definitions) {
-                const auto value = state.latest.find(definition.id);
-                if (value != state.latest.end() && (!expiration || outputs.contains(definition.id))) {
-                    fields[definition.id] = Calculation::pointJson(definition, value->second);
+                valuesJson += "\"values\":{";
+                bool first = true;
+                for (const auto& [id, value] : fields) {
+                    if (!first) {
+                        valuesJson += ',';
+                    }
+                    first = false;
+                    valuesJson += utils::jsonQuoted(id) + ':' + value;
                 }
-            }
-            std::string valuesJson = "{";
-            (void)root.for_each_field([&](std::string_view name, const ruvia::json_value& raw) {
-                if (name != "values") {
-                    valuesJson += utils::jsonQuoted(name) + ':' + std::string(raw.view()) + ',';
+                valuesJson += "}}";
+                store.assign({ std::string(before), after, !expiration || !outputs.empty() ? "1" : "0" });
+                // 只替换值字段编码派生样本，不复制原始报文。
+                std::swap(message.valuesJson, valuesJson);
+                auto publication = message::parsedFields(message);
+                std::swap(message.valuesJson, valuesJson);
+                store.reserve(store.size() + publication.size() * 2);
+                for (auto& field : publication) {
+                    store.push_back(std::move(field.name));
+                    store.push_back(std::move(field.value));
                 }
-                return true;
-            });
-            valuesJson += "\"values\":{";
-            bool first = true;
-            for (const auto& [id, value] : fields) {
-                if (!first) {
-                    valuesJson += ',';
+                hasOutputs = !outputs.empty();
+                emittedValuesJson = std::move(valuesJson);
+                return calculation.nextDeadline(state, message.occurredAtMs);
+            },
+            [&](const State& decodedBefore) {
+                return calculation.nextDeadline(decodedBefore, message.occurredAtMs);
+            },
+            [&](std::optional<std::int64_t> deadline, bool committed) {
+                if (committed && emittedValuesJson) {
+                    message.valuesJson = std::move(*emittedValuesJson);
                 }
-                first = false;
-                valuesJson += utils::jsonQuoted(id) + ':' + value;
+                return Result{ deadline, committed && hasOutputs, true };
             }
-            valuesJson += "}}";
-            std::vector<std::string> store{ before, after, !expiration || !outputs.empty() ? "1" : "0" };
-            // 只替换值字段编码派生样本，不复制原始报文。
-            std::swap(message.valuesJson, valuesJson);
-            auto publication = message::parsedFields(message);
-            std::swap(message.valuesJson, valuesJson);
-            store.reserve(store.size() + publication.size() * 2);
-            for (auto& field : publication) {
-                store.push_back(std::move(field.name));
-                store.push_back(std::move(field.value));
-            }
-            const std::vector<std::string_view> args(store.begin(), store.end());
-            const auto reply = co_await redis.eval(kStateTransitionScript, keys, args);
-            if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-                utils::redis::throwValue("derived state CAS", reply);
-            }
-            if (reply.integer() == 0) {
-                continue;
-            }
-            if (reply.integer() == 2) {
-                co_return Result{ calculation.nextDeadline(StateRecord::decode(before), message.occurredAtMs), false, true };
-            }
-            message.valuesJson = std::move(valuesJson);
-            co_return Result{ calculation.nextDeadline(state, message.occurredAtMs), !outputs.empty(), true };
-        }
-        throw std::runtime_error("derived state contention");
+        );
     }
 
   public:
@@ -308,50 +310,30 @@ class DerivedService final {
     }
 
   private:
-    template <class Redis>
-    static ruvia::task<Result> appendMultipleSources(const Redis& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, std::string_view instanceId, bool expiration, bool deduplicate) {
-        const auto incoming = inputSamples(device, message, expiration);
-        const auto stream = message::parsedStream();
-        const auto wake = message::workerWakeStream(std::nullopt, instanceId);
-        const auto inputChannel = message::consumer::inputChannel(scope, stream);
-        const auto wakeChannel = message::consumer::inputChannel(scope, wake);
-        const auto receipt = "iot:derived:receipt:" + message.messageId;
-        std::vector<std::string_view> keys{ device.stateKey, stream, wake, inputChannel, wakeChannel };
-        if (deduplicate) {
-            keys.push_back(receipt);
-        }
+    template <class Redis, typename PrepareFn, typename DuplicateDeadlineFn, typename FinishFn>
+    static ruvia::task<Result> runCasTransition(
+        const Redis& redis,
+        std::string_view stateKey,
+        std::string_view script,
+        std::span<const std::string_view> keys,
+        PrepareFn&& prepare,
+        DuplicateDeadlineFn&& duplicateDeadline,
+        FinishFn&& finish
+    ) {
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
-            const auto previous = co_await redis.command("GET", device.stateKey);
-            if (previous.kind() != ruvia::redis_value::kind_type::null && previous.kind() != ruvia::redis_value::kind_type::string) {
+            const auto previous = co_await redis.command("GET", stateKey);
+            if (previous.kind() != ruvia::redis_value::kind_type::null &&
+                previous.kind() != ruvia::redis_value::kind_type::string) {
                 utils::redis::throwValue("derived state read", previous);
             }
-            const std::string before = previous.kind() == ruvia::redis_value::kind_type::string ? std::string(previous.string()) : std::string{};
+            const std::string before = previous.kind() == ruvia::redis_value::kind_type::string
+                ? std::string(previous.string())
+                : std::string{};
             auto state = StateRecord::decode(before);
-            auto evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
-            for (const auto& definition : device.calculation.definitions()) {
-                if (const auto previousValue = state.latest.find(definition.id); previousValue != state.latest.end()) {
-                    evaluationTime = (std::max)(evaluationTime, previousValue->second.at);
-                }
-            }
-            const auto outputs = device.calculation.advance(state, incoming, evaluationTime);
-            std::vector<std::vector<message::StreamField>> publications;
-            if (!expiration) {
-                publications.push_back(message::parsedFields(message));
-            }
-            if (!outputs.empty()) {
-                const auto derived = derivedMessage(device, message, outputs, evaluationTime);
-                publications.push_back(message::parsedFields(derived));
-            }
-            std::vector<std::string> store{ before, StateRecord::encode(state), std::to_string(publications.size()) };
-            for (auto& publication : publications) {
-                store.push_back(std::to_string(publication.size() * 2));
-                for (auto& field : publication) {
-                    store.push_back(std::move(field.name));
-                    store.push_back(std::move(field.value));
-                }
-            }
+            std::vector<std::string> store;
+            const auto nextDeadline = prepare(before, state, store);
             const std::vector<std::string_view> args(store.begin(), store.end());
-            const auto reply = co_await redis.eval(kMultiSourceTransitionScript, keys, args);
+            const auto reply = co_await redis.eval(script, keys, args);
             if (reply.kind() != ruvia::redis_value::kind_type::integer) {
                 utils::redis::throwValue("derived state CAS", reply);
             }
@@ -359,11 +341,66 @@ class DerivedService final {
                 continue;
             }
             if (reply.integer() == 2) {
-                co_return Result{ device.calculation.nextDeadline(StateRecord::decode(before), evaluationTime), false, true };
+                co_return finish(duplicateDeadline(StateRecord::decode(before)), false);
             }
-            co_return Result{ device.calculation.nextDeadline(state, evaluationTime), !outputs.empty(), true };
+            co_return finish(nextDeadline, true);
         }
         throw std::runtime_error("derived state contention");
+    }
+
+    template <class Redis>
+    static ruvia::task<Result> appendMultipleSources(const Redis& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, std::string_view instanceId, bool expiration, bool deduplicate) {
+        const auto incoming = inputSamples(device, message, expiration);
+        const auto stream = message::parsedStream();
+        const auto wake = message::workerWakeStream(std::nullopt, instanceId);
+        const auto inputChannel = message::consumer::inputChannel(scope, stream);
+        const auto wakeChannel = message::consumer::inputChannel(scope, wake);
+        const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
+        std::vector<std::string_view> keys{ device.stateKey, stream, wake, inputChannel, wakeChannel };
+        if (deduplicate) {
+            keys.push_back(receipt);
+        }
+        bool hasOutputs = false;
+        std::int64_t evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
+        co_return co_await runCasTransition(
+            redis,
+            device.stateKey,
+            kMultiSourceTransitionScript,
+            keys,
+            [&](std::string_view before, State& state, std::vector<std::string>& store) {
+                evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
+                for (const auto& definition : device.calculation.definitions()) {
+                    if (const auto previousValue = state.latest.find(definition.id); previousValue != state.latest.end()) {
+                        evaluationTime = (std::max)(evaluationTime, previousValue->second.at);
+                    }
+                }
+                const auto outputs = device.calculation.advance(state, incoming, evaluationTime);
+                std::vector<std::vector<message::StreamField>> publications;
+                if (!expiration) {
+                    publications.push_back(message::parsedFields(message));
+                }
+                if (!outputs.empty()) {
+                    const auto derived = derivedMessage(device, message, outputs, evaluationTime);
+                    publications.push_back(message::parsedFields(derived));
+                }
+                store.assign({ std::string(before), StateRecord::encode(state), std::to_string(publications.size()) });
+                for (auto& publication : publications) {
+                    store.push_back(std::to_string(publication.size() * 2));
+                    for (auto& field : publication) {
+                        store.push_back(std::move(field.name));
+                        store.push_back(std::move(field.value));
+                    }
+                }
+                hasOutputs = !outputs.empty();
+                return device.calculation.nextDeadline(state, evaluationTime);
+            },
+            [&](const State& decodedBefore) {
+                return device.calculation.nextDeadline(decodedBefore, evaluationTime);
+            },
+            [&](std::optional<std::int64_t> deadline, bool committed) {
+                return Result{ deadline, committed && hasOutputs, true };
+            }
+        );
     }
 };
 } // namespace service::telemetry::derived

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string_view>
 
 #include <ruvia/http_error.h>
@@ -20,13 +21,17 @@ struct RequestValidationErrorCodes final {
 
 inline std::int64_t requestErrorCode(const ruvia::context& context, const ruvia::http_error_info& error) {
     if (error.code() == "validation_failed") {
-        const auto& codes = context.request_state<RequestValidationErrorCodes>();
-        const auto issues = error.validation_issues();
-        if (!codes.field.empty() && !issues.empty() && issues.front().field() == codes.field &&
-            (codes.issueCode.empty() || issues.front().code() == codes.issueCode)) {
-            return codes.fieldCode;
+        try {
+            const auto& codes = context.request_state<RequestValidationErrorCodes>();
+            const auto issues = error.validation_issues();
+            if (!codes.field.empty() && !issues.empty() && issues.front().field() == codes.field &&
+                (codes.issueCode.empty() || issues.front().code() == codes.issueCode)) {
+                return codes.fieldCode;
+            }
+            return codes.code;
+        } catch (const std::logic_error&) {
+            return service::common::kValidationErrorCode;
         }
-        return codes.code;
     }
     return service::common::errorCode(error.code(), error.status().value());
 }

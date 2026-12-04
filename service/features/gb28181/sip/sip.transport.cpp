@@ -645,6 +645,10 @@ void SipServer::startInLoop() {
     }
     deadlineTimer_ =
         std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
+    udpRetryTimer_ =
+        std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
+    tcpRetryTimer_ =
+        std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
 }
 
 void SipServer::stopInLoop() {
@@ -672,6 +676,14 @@ void SipServer::stopInLoop() {
     if (deadlineTimer_) {
         deadlineTimer_->cancel();
         deadlineTimer_.reset();
+    }
+    if (udpRetryTimer_) {
+        udpRetryTimer_->cancel();
+        udpRetryTimer_.reset();
+    }
+    if (tcpRetryTimer_) {
+        tcpRetryTimer_->cancel();
+        tcpRetryTimer_.reset();
     }
     deadlines_ = {};
     deadlineGenerations_.clear();
@@ -766,24 +778,20 @@ void SipServer::receiveUdp() {
                 return;
             }
             if (error) {
-                if (error != asio::error::operation_aborted) {
-                    LOG_WARN << "[GB28181][SIP] UDP receive failed: " << error.message();
+                if (error == asio::error::operation_aborted) {
+                    return;
                 }
-                self->receiveUdp();
-                return;
-            }
-            const auto floodDecision = self->unsupportedRequestGuard_.inspect(
-                std::string_view(self->udpBuffer_.data(), size)
-            );
-            if (!floodDecision.allowed) {
-                if (self->sipConfig_.logging && floodDecision.suppressedToReport > 0) {
-                    LOG_WARN << "[GB28181][SIP] Unsupported request flood suppressed, count="
-                             << floodDecision.suppressedToReport
-                             << ", last_remote=UDP "
-                             << self->udpRemote_.address().to_string() << ':'
-                             << self->udpRemote_.port();
+                LOG_WARN << "[GB28181][SIP] UDP receive failed: " << error.message();
+                if (self->udpRetryTimer_) {
+                    self->udpRetryTimer_->expires_after(std::chrono::milliseconds(50));
+                    self->udpRetryTimer_->async_wait([weak](const std::error_code& retryError) {
+                        if (!retryError) {
+                            if (const auto retrySelf = weak.lock()) {
+                                retrySelf->receiveUdp();
+                            }
+                        }
+                    });
                 }
-                self->receiveUdp();
                 return;
             }
             SipPeer peer;
@@ -812,10 +820,20 @@ void SipServer::acceptTcp() {
             return;
         }
         if (error) {
-            if (error != asio::error::operation_aborted) {
-                LOG_WARN << "[GB28181][SIP] TCP accept failed: " << error.message();
+            if (error == asio::error::operation_aborted) {
+                return;
             }
-            self->acceptTcp();
+            LOG_WARN << "[GB28181][SIP] TCP accept failed: " << error.message();
+            if (self->tcpRetryTimer_) {
+                self->tcpRetryTimer_->expires_after(std::chrono::milliseconds(50));
+                self->tcpRetryTimer_->async_wait([weak](const std::error_code& retryError) {
+                    if (!retryError) {
+                        if (const auto retrySelf = weak.lock()) {
+                            retrySelf->acceptTcp();
+                        }
+                    }
+                });
+            }
             return;
         }
         std::error_code endpointError;
@@ -1638,9 +1656,10 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     }
 
     std::vector<std::string> staleSessionIds;
+    const auto now = std::chrono::steady_clock::now();
     for (auto& [_, session] : previewSessions_) {
         if (session.deviceId == deviceId && session.channelId == channelId) {
-            if (!session.mediaOnline) {
+            if (!session.mediaOnline && now >= session.inviteExpiresAt) {
                 staleSessionIds.push_back(session.sessionId);
                 continue;
             }
@@ -1755,6 +1774,8 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     session.playUrls = rtpServer->playUrls;
     session.remote = *remote;
     session.viewerCount = 1;
+    session.inviteExpiresAt =
+        std::chrono::steady_clock::now() + std::chrono::seconds(sipConfig_.inviteTimeoutSeconds);
 
     const auto viewerId = makeToken("viewer");
 
@@ -2186,6 +2207,15 @@ void SipServer::writeTcp(const TcpConnectionPtr& connection, std::shared_ptr<std
     if (!running_.load() || !connection || !connection->socket.is_open()) {
         return;
     }
+    constexpr std::size_t kMaxTcpWriteQueueSize = 256;
+    if (connection->writes.size() >= kMaxTcpWriteQueueSize) {
+        LOG_WARN << "[GB28181][SIP] Dropping overloaded TCP connection " << connection->key
+                 << ", queued_writes=" << connection->writes.size();
+        connection->writes.clear();
+        connection->writeInProgress = false;
+        removeTcpConnection(connection);
+        return;
+    }
     connection->writes.push_back(std::move(data));
     if (!connection->writeInProgress) {
         continueTcpWrite(connection);
@@ -2290,7 +2320,7 @@ void SipServer::scheduleDeadline(DeadlineKind kind, std::string key, std::chrono
 }
 
 void SipServer::cancelDeadline(DeadlineKind kind, const std::string& key) {
-    ++deadlineGenerations_[deadlineKey(kind, key)];
+    deadlineGenerations_.erase(deadlineKey(kind, key));
     armDeadlineTimer();
 }
 
@@ -2329,13 +2359,13 @@ void SipServer::processDeadlines(const std::error_code& error) {
     while (!deadlines_.empty() && deadlines_.top().at <= now) {
         auto deadline = deadlines_.top();
         deadlines_.pop();
-        const auto generation =
-            deadlineGenerations_.find(deadlineKey(deadline.kind, deadline.key));
+        const auto composite = deadlineKey(deadline.kind, deadline.key);
+        const auto generation = deadlineGenerations_.find(composite);
         if (generation == deadlineGenerations_.end() ||
             generation->second != deadline.generation) {
             continue;
         }
-        ++generation->second;
+        deadlineGenerations_.erase(generation);
         expireDeadline(deadline);
     }
     armDeadlineTimer();

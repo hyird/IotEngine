@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "service/common/http.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_live.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
@@ -68,6 +70,7 @@ class EdgeManagementController final {
     RUVIA_CONTROLLER_GROUP("/v1/edge", service::middleware::AuthMiddleware)
     RUVIA_ROUTES_BEGIN(EdgeManagementController)
     RUVIA_GET("/events", pageEvents, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::query_model<EdgeEventsQuery>, ruvia::query_model<LogsQuery>);
+    RUVIA_PUT("/events/:sessionId", updateEventsScope, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::path_model<EdgeSessionParams>, ruvia::json_body<EdgeEventsScopeBody>);
     RUVIA_GET("/", list, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::query_model<EdgeListQuery>);
     RUVIA_PUT("/order", reorderNodes, service::middleware::PermissionMiddleware<"iot:edge:edit">, ruvia::json_body<ReorderNodesBody>);
     RUVIA_GET("/:id", detail, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::path_model<EdgeIdParams>);
@@ -167,21 +170,27 @@ class EdgeManagementController final {
         co_return c.json(service::common::operation("ok"));
     }
 
-    ruvia::task<void> pageEvents(ruvia::context& c, const EdgeEventsQuery& scope, const LogsQuery& logsQuery) {
+    struct EdgeInventoryState final {
+        service::middleware::LiveCollection collection;
+        service::message::live::ChangeSet::Ids vpnNodes;
+    };
+
+    struct EdgeLogsScope final {
+        std::int64_t limit = 48;
+        std::optional<std::string> level;
+        std::optional<std::string> source;
+    };
+
+    static std::vector<service::middleware::LiveChannel> buildEdgeChannels(
+        std::shared_ptr<EdgeInventoryState> inventory,
+        std::optional<std::string> nodeId,
+        bool ioEnabled,
+        bool dtuEnabled,
+        bool logsEnabled,
+        bool vpnEnabled,
+        EdgeLogsScope logsScope
+    ) {
         namespace topic = service::message::live::topic;
-        const auto nodeId = scope.get<"nodeId">() ? std::optional<std::string>(std::string(scope.get<"nodeId">()->view())) : std::nullopt;
-        if ((scope.get<"logs">() || scope.get<"vpn">() || scope.get<"io">()) && !nodeId) {
-            service::common::fail(17003, "实时范围缺少节点 ID", 400);
-        }
-
-        // Complete inventory (not paginated): later changes of node, group or
-        // VPN route fields become deltas of the affected nodes only.
-        struct Inventory final {
-            service::middleware::LiveCollection collection;
-            service::message::live::ChangeSet::Ids vpnNodes;
-        };
-
-        const auto inventory = std::make_shared<Inventory>();
         auto nodes = [inventory](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
             co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
             const auto all = co_await EdgeService::instance().inventory(request);
@@ -225,7 +234,7 @@ class EdgeManagementController final {
                                         break;
                                 }
                                 co_return co_await nodes(request);
-                            } });
+                            }, false, false, "nodes" });
         if (nodeId) {
             const auto id = *nodeId;
             auto detail = [id](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
@@ -237,8 +246,8 @@ class EdgeManagementController final {
                                         co_return std::nullopt;
                                     }
                                     co_return co_await detail(request);
-                                } });
-            if (scope.get<"io">()) {
+                                }, false, false, "detail:" + id });
+            if (ioEnabled) {
                 struct IoView final {
                     std::string payload;
                     service::message::live::ChangeSet::Ids devices;
@@ -269,9 +278,9 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return next;
-                                    } });
+                                    }, false, false, "io:" + id });
             }
-            if (scope.get<"dtu">()) {
+            if (dtuEnabled) {
                 auto dtu = [id](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                     co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
                     co_return service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, id));
@@ -281,21 +290,32 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return co_await dtu(request);
-                                    } });
+                                    }, false, false, "dtu:" + id });
             }
-            if (scope.get<"logs">()) {
-                auto logs = [id, &logsQuery](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+            if (logsEnabled) {
+                const auto logLimit = logsScope.limit;
+                const auto logLevel = logsScope.level.value_or(std::string{});
+                const auto logSource = logsScope.source.value_or(std::string{});
+                auto logs = [id, logsScope](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                     co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-                    co_return service::middleware::dataJson(service::middleware::modelJson(co_await EdgeService::instance().logSnapshot(request, id, logsQuery)));
+                    LogsQuery query{};
+                    query.set<"limit">(logsScope.limit);
+                    if (logsScope.level) {
+                        query.set<"level">(*logsScope.level);
+                    }
+                    if (logsScope.source) {
+                        query.set<"source">(*logsScope.source);
+                    }
+                    co_return service::middleware::dataJson(service::middleware::modelJson(co_await EdgeService::instance().logSnapshot(request, id, query)));
                 };
                 channels.push_back({ "logs", { std::string(topic::kEdgeLogs) }, logs, [logs, id](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                                         if (!touches(changes, topic::kEdgeLogs, id)) {
                                             co_return std::nullopt;
                                         }
                                         co_return co_await logs(request);
-                                    } });
+                                    }, false, false, "logs:" + id + ":" + logLevel + ":" + logSource + ":" + std::to_string(logLimit) });
             }
-            if (scope.get<"vpn">()) {
+            if (vpnEnabled) {
                 // VPN changes carry network ids: the view changes when the node
                 // held or now holds a peer in one of them.
                 const auto networks = std::make_shared<service::message::live::ChangeSet::Ids>();
@@ -314,12 +334,109 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return co_await vpn(request);
-                                    } });
+                                    }, false, false, "vpn:" + id });
             }
         }
-        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
-            (void)service::middleware::requireAuth(c);
-        });
+        return channels;
+    }
+
+    ruvia::task<ruvia::http_response> updateEventsScope(ruvia::context& c, const EdgeSessionParams& params, const EdgeEventsScopeBody& body) {
+        const auto userId = service::middleware::requireAuth(c).userId;
+        const bool ioEnabled = body.get<"io">().value_or(false);
+        const bool logsEnabled = body.get<"logs">().value_or(false);
+        const bool vpnEnabled = body.get<"vpn">().value_or(false);
+        const auto& nodeId = body.get<"nodeId">();
+        if ((ioEnabled || logsEnabled || vpnEnabled) && (!nodeId || nodeId->view().empty())) {
+            service::common::fail(17003, "实时范围缺少节点 ID", 400);
+        }
+        const auto& channelScope = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        const auto scopeJson = ruvia::to_json(body);
+        const bool published = co_await service::middleware::publishLiveScope(
+            ruvia::redis(c),
+            channelScope,
+            params.get<"sessionId">().view(),
+            userId,
+            "edge",
+            std::string_view(scopeJson.data(), scopeJson.size())
+        );
+        if (!published) {
+            service::common::fail(service::common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
+        }
+        co_return c.json(service::common::operation("ok"));
+    }
+
+    ruvia::task<void> pageEvents(ruvia::context& c, const EdgeEventsQuery& scope, const LogsQuery& logsQuery) {
+        namespace topic = service::message::live::topic;
+        const auto nodeId = scope.get<"nodeId">() ? std::optional<std::string>(std::string(scope.get<"nodeId">()->view())) : std::nullopt;
+        if ((scope.get<"logs">() || scope.get<"vpn">() || scope.get<"io">()) && !nodeId) {
+            service::common::fail(17003, "实时范围缺少节点 ID", 400);
+        }
+
+        const auto inventory = std::make_shared<EdgeInventoryState>();
+        EdgeLogsScope initialLogsScope{
+            .limit = logsQuery.get<"limit">(),
+            .level = logsQuery.get<"level">() ? std::optional<std::string>(std::string(logsQuery.get<"level">()->view())) : std::nullopt,
+            .source = logsQuery.get<"source">() ? std::optional<std::string>(std::string(logsQuery.get<"source">()->view())) : std::nullopt,
+        };
+        auto channels = buildEdgeChannels(
+            inventory,
+            nodeId,
+            scope.get<"io">(),
+            scope.get<"dtu">(),
+            scope.get<"logs">(),
+            scope.get<"vpn">(),
+            std::move(initialLogsScope)
+        );
+        const auto sessionId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
+        std::vector<std::string> extraTopics{
+            std::string(topic::kEdge),
+            std::string(topic::kEdgeGroup),
+            std::string(topic::kEdgeIo),
+            std::string(topic::kEdgeDtu),
+            std::string(topic::kEdgeLogs),
+            std::string(topic::kVpn),
+            std::string(topic::kDevice)
+        };
+        co_await service::middleware::serveLiveDynamic(
+            service::middleware::EventStreamRequest{ c },
+            service::middleware::requireAuth(c).userId,
+            sessionId,
+            "edge",
+            std::move(extraTopics),
+            std::move(channels),
+            [inventory](ruvia::context&, std::string_view scopeJson) -> ruvia::task<std::vector<service::middleware::LiveChannel>> {
+                const auto parsed = ruvia::parse_json<EdgeEventsScopeBody>(scopeJson);
+                if (!parsed.has_value()) {
+                    co_return buildEdgeChannels(inventory, std::nullopt, false, false, false, false, {});
+                }
+                const auto& body = parsed.value();
+                const auto nextNodeId = (body.get<"nodeId">() && !body.get<"nodeId">()->view().empty())
+                    ? std::optional<std::string>(std::string(body.get<"nodeId">()->view()))
+                    : std::nullopt;
+                EdgeLogsScope nextLogs{};
+                if (const auto limit = body.get<"limit">()) {
+                    nextLogs.limit = *limit;
+                }
+                if (const auto& level = body.get<"level">(); level && !level->view().empty()) {
+                    nextLogs.level = std::string(level->view());
+                }
+                if (const auto& source = body.get<"source">(); source && !source->view().empty()) {
+                    nextLogs.source = std::string(source->view());
+                }
+                co_return buildEdgeChannels(
+                    inventory,
+                    nextNodeId,
+                    body.get<"io">().value_or(false),
+                    body.get<"dtu">().value_or(false),
+                    body.get<"logs">().value_or(false),
+                    body.get<"vpn">().value_or(false),
+                    std::move(nextLogs)
+                );
+            },
+            [&c] {
+                (void)service::middleware::requireAuth(c);
+            }
+        );
     }
 
     ruvia::task<ruvia::http_response> list(ruvia::context& c, const EdgeListQuery& query) {
@@ -430,7 +547,7 @@ class EdgeManagementController final {
 
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         if (c.request().header("Content-Type").value_or("") != "application/octet-stream") {
-            service::common::fail(17017, "固件上传需要 application/octet-stream", 415);
+            service::common::fail(17015, "固件上传需要 application/octet-stream", 415);
         }
         const auto id = params.get<"id">().view();
         try {

@@ -27,7 +27,7 @@ void requirePublicHistoryQueryShape() {
         );
     });
     const auto& sql = statement.sql;
-    for (const auto* fragment : { "device_data", "jsonb_typeof", "to_jsonb", "jsonb_set", "iot_utc_timestamp", "deleted_at" }) {
+    for (const auto* fragment : { "device_data", "jsonb_typeof", "to_jsonb", "jsonb_build_object", "iot_utc_timestamp", "deleted_at" }) {
         require(sql.find(fragment) != std::string::npos, "public device history SQL lost BOOL 0/1 canonicalization or /api output shape");
     }
     require(sql.find("LIMIT ") != std::string::npos && sql.find("OFFSET ") != std::string::npos, "public device history SQL lost pagination");

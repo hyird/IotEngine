@@ -13,7 +13,9 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_rpc.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/edge/edge.config.h"
@@ -173,7 +175,7 @@ class TerminalService final {
   public:
     static ruvia::task<std::string> executeBrowserOperation(ruvia::web_worker_context& c, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
         if (stop.stop_requested()) {
-            service::common::fail(17018, "终端操作已取消", 409);
+            service::common::fail(17022, "终端操作已取消", 409);
         }
         const auto parsedInput = ruvia::parse_json<service::message::terminal::Request>(payload);
         if (!parsedInput.has_value()) {
@@ -217,7 +219,7 @@ class TerminalService final {
             const std::string_view args[]{ binding.nodeSession, encoded };
             const auto registered = co_await ruvia::redis(c).eval(kOpenTerminalScript, keys, args);
             if (registered.kind() != ruvia::redis_value::kind_type::integer || registered.integer() != 1) {
-                service::common::fail(17018, "终端打开已取消或节点已重连", 409);
+                service::common::fail(17022, "终端打开已取消或节点已重连", 409);
             }
             auto open = envelope();
             auto* message = open.mutable_terminal_open();
@@ -236,11 +238,11 @@ class TerminalService final {
         }
         const auto binding = stored ? TerminalBrowserRecord::decode(*stored) : std::nullopt;
         if (!binding || binding->userId != user || binding->connectionId != connection || binding->nodeId != node) {
-            service::common::fail(17018, "终端不属于当前连接或已结束", 409);
+            service::common::fail(17022, "终端不属于当前连接或已结束", 409);
         }
         const auto state = session_state::parse(binding->nodeSession);
         if (!state) {
-            service::common::fail(17018, "终端节点状态无效", 409);
+            service::common::fail(17022, "终端节点状态无效", 409);
         }
         if (operation == "terminal-close") {
             co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
@@ -275,7 +277,7 @@ class TerminalService final {
                 const std::string_view wire(storedFrame);
                 webpb::WebTerminalFrame frame;
                 if (!frame.ParseFromArray(wire.data(), static_cast<int>(wire.size()))) {
-                    service::common::fail(17018, "终端输出格式无效", 502);
+                    service::common::fail(17023, "终端输出格式无效", 502);
                 }
                 if ((frame.has_data() && frame.data().sequence() <= static_cast<std::uint64_t>(cursor)) || (frame.has_ready() && ready.value_or(false)) || (frame.has_close() && closed.value_or(false))) {
                     continue;
@@ -294,7 +296,7 @@ class TerminalService final {
                         .set<"content">(ruvia::base64_encode(frame.data().data()))
                         .set<"sequence">(static_cast<std::int64_t>(frame.data().sequence()));
                 } else {
-                    service::common::fail(17018, "终端输出类型无效", 502);
+                    service::common::fail(17023, "终端输出类型无效", 502);
                 }
             }
             service::message::terminal::EventsReply reply;
@@ -392,7 +394,7 @@ class TerminalService final {
             for (const auto& item : co_await redis(c).lrange(outputKey, 0, -1)) {
                 webpb::WebTerminalFrame frame;
                 if (!frame.ParseFromArray(item.data(), static_cast<int>(item.size()))) {
-                    service::common::fail(17018, "终端输出格式无效", 502);
+                    service::common::fail(17023, "终端输出格式无效", 502);
                 }
                 if (frame.has_data() && frame.data().sequence() == envelope.terminal_data_ack().sequence()) {
                     acknowledged.assign(item.data(), item.size());
@@ -404,7 +406,7 @@ class TerminalService final {
         const std::string_view args[]{ binding.nodeSession, owner, encoded, kind, sequence, acknowledged };
         const auto result = co_await redis(c).eval(kEnqueueBrowserInputScript, keys, args);
         if (result.kind() != ruvia::redis_value::kind_type::integer || result.integer() != 1) {
-            service::common::fail(17018, "终端已关闭、尚未就绪或指令队列已满", 409);
+            service::common::fail(17022, "终端已关闭、尚未就绪或指令队列已满", 409);
         }
         co_await dispatch::notifyNode(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, binding.nodeId);
     }
@@ -487,14 +489,11 @@ class TerminalService final {
         }
         const auto ownershipKey = TerminalSessionRecord::terminalSessionKey(session.nodeId, terminalId);
         const auto outputKey = service::message::terminal::terminalOutputKey(session.nodeId, terminalId);
-        const auto epoch = session_state::value(
-            session.epoch,
-            session.workerIndex,
-            c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
-        );
+        const auto& identity = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        const auto epoch = session_state::value(session.epoch, session.workerIndex, identity.instanceId);
         const std::string ttl = "120";
         const auto readyKey = TerminalBrowserRecord::readyKey(terminalId), remoteClosedKey = TerminalBrowserRecord::remoteClosedKey(terminalId);
-        const auto topic = service::message::terminal::terminalEventTopic(session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(session.nodeId, terminalId);
+        const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, terminalId);
         const std::string_view keys[]{ ownershipKey, outputKey, readyKey, remoteClosedKey };
         const std::string_view arguments[]{ epoch, wire, ttl, frame.has_ready() ? "ready" : frame.has_close() ? "close"
                                                                                                               : "data",
@@ -525,8 +524,9 @@ class TerminalService final {
         const auto output = service::message::terminal::terminalOutputKey(session.nodeId, terminalId);
         const auto inputAck = TerminalSessionRecord::terminalInputAckKey(session.nodeId, terminalId);
         const auto outputSequence = TerminalSessionRecord::terminalOutputSequenceKey(session.nodeId, terminalId);
-        const auto epoch = session_state::value(session.epoch, session.workerIndex, c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
-        const auto topic = service::message::terminal::terminalEventTopic(session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(session.nodeId, terminalId);
+        const auto& identity = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        const auto epoch = session_state::value(session.epoch, session.workerIndex, identity.instanceId);
+        const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, terminalId);
         const std::string_view keys[]{ owner, output, inputAck, outputSequence };
         const std::string_view args[]{ epoch, wire, topic, ackTopic };
         const auto result = co_await redis(c).eval(kFailScript, keys, args);
@@ -566,14 +566,11 @@ class TerminalService final {
         const auto ownershipKey = TerminalSessionRecord::terminalSessionKey(session.nodeId, id);
         const auto outputKey = service::message::terminal::terminalOutputKey(session.nodeId, id);
         const auto sequenceKey = TerminalSessionRecord::terminalOutputSequenceKey(session.nodeId, id);
-        const auto epoch = session_state::value(
-            session.epoch,
-            session.workerIndex,
-            c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
-        );
+        const auto& identity = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        const auto epoch = session_state::value(session.epoch, session.workerIndex, identity.instanceId);
         const auto sequence = std::to_string(data.sequence());
         const std::string ttl = "120";
-        const auto topic = service::message::terminal::terminalEventTopic(session.nodeId, id);
+        const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, id);
         const std::string_view keys[]{ ownershipKey, outputKey, sequenceKey };
         const std::string_view arguments[]{ epoch, wire, sequence, ttl, topic };
         const auto reply = co_await ruvia::redis(c).eval(kSaveTerminalDataScript, keys, arguments);
@@ -600,14 +597,11 @@ class TerminalService final {
         }
         const auto ownershipKey = TerminalSessionRecord::terminalSessionKey(session.nodeId, id);
         const auto ackKey = TerminalSessionRecord::terminalInputAckKey(session.nodeId, id);
-        const auto epoch = session_state::value(
-            session.epoch,
-            session.workerIndex,
-            c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
-        );
+        const auto& identity = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        const auto epoch = session_state::value(session.epoch, session.workerIndex, identity.instanceId);
         const auto sequence = std::to_string(ack.sequence());
         const std::string ttl = "120";
-        const auto topic = service::message::terminal::terminalAckTopic(session.nodeId, id);
+        const auto topic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, id);
         const std::string_view keys[]{ ownershipKey, ackKey };
         const std::string_view arguments[]{ epoch, sequence, ttl, topic };
         const auto reply = co_await ruvia::redis(c).eval(kSaveTerminalAckScript, keys, arguments);

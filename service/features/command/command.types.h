@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
 
 namespace service::command {
 

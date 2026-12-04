@@ -1,7 +1,8 @@
 #pragma once
 
-#include "service/utils/number.h"
 #include "service/utils/mqtt.h"
+#include "service/utils/network.h"
+#include "service/utils/number.h"
 #include "service/features/access/access.types.h"
 
 #include <algorithm>
@@ -100,58 +101,51 @@ inline WebhookUrl parseWebhookUrl(std::string_view value) {
         throw std::invalid_argument("Webhook URL contains invalid request characters");
     }
     WebhookUrl result;
+    std::string_view defaultPort;
     if (value.starts_with("https://")) {
         result.tls = true;
         value.remove_prefix(8);
-        result.port = "443";
+        defaultPort = "443";
     } else if (value.starts_with("http://")) {
         value.remove_prefix(7);
-        result.port = "80";
+        defaultPort = "80";
     } else {
         throw std::invalid_argument("Webhook URL scheme is invalid");
     }
     const auto path = value.find_first_of("/?");
-    auto authority = value.substr(0, path);
+    const auto authority = value.substr(0, path);
     result.target = path == std::string_view::npos ? "/" : std::string(value.substr(path));
     if (result.target.starts_with('?')) {
         result.target.insert(result.target.begin(), '/');
     }
-    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+    service::utils::network::HostPort parsed;
+    const auto error = service::utils::network::parseAuthority(authority, defaultPort, parsed);
+    if (error == service::utils::network::AuthorityError::EmptyAuthority) {
         throw std::invalid_argument("Webhook URL authority is invalid");
     }
-    if (authority.front() == '[') {
-        const auto closing = authority.find(']');
-        if (closing == std::string_view::npos) {
-            throw std::invalid_argument("Webhook IPv6 host is invalid");
-        }
-        result.host = std::string(authority.substr(1, closing - 1));
-        if (closing + 1 < authority.size()) {
-            if (authority[closing + 1] != ':') {
-                throw std::invalid_argument("Webhook URL port is invalid");
-            }
-            result.port = std::string(authority.substr(closing + 2));
-        }
-    } else if (const auto colon = authority.rfind(':'); colon != std::string_view::npos) {
-        result.host = std::string(authority.substr(0, colon));
-        result.port = std::string(authority.substr(colon + 1));
-    } else {
-        result.host = std::string(authority);
+    if (error == service::utils::network::AuthorityError::UnclosedIpv6) {
+        throw std::invalid_argument("Webhook IPv6 host is invalid");
     }
-    if (result.host.empty() || result.port.empty()) {
+    if (error == service::utils::network::AuthorityError::InvalidPort) {
+        throw std::invalid_argument("Webhook URL port is invalid");
+    }
+    if (error != service::utils::network::AuthorityError::None) {
         throw std::invalid_argument("Webhook URL host or port is invalid");
     }
+    result.host = std::move(parsed.host);
+    result.port = std::move(parsed.port);
     return result;
 }
 
 class DeliveryClient final {
   public:
     DeliveryClient()
-        : tls_(asio::ssl::context::tls_client), work_(asio::make_work_guard(io_)),
-          thread_([this] {
-              io_.run();
-          }) {
+        : tls_(asio::ssl::context::tls_client), work_(asio::make_work_guard(io_)) {
         tls_.set_default_verify_paths();
         tls_.set_verify_mode(asio::ssl::verify_peer);
+        thread_ = std::thread([this] {
+            io_.run();
+        });
     }
 
     ~DeliveryClient() {
@@ -190,24 +184,196 @@ class DeliveryClient final {
     }
 
   private:
-    template <typename Stream>
-    static asio::awaitable<std::string> readResponse(Stream& stream) {
-        std::string response;
-        std::array<char, 8192> buffer{};
-        while (response.size() < 65536) {
-            std::error_code error;
-            const auto size = co_await stream.async_read_some(
-                asio::buffer(buffer),
-                asio::redirect_error(asio::use_awaitable, error)
-            );
-            if (error == asio::error::eof || error == asio::ssl::error::stream_truncated ||
-                size == 0) {
+    static std::string_view trimHttpWhitespace(std::string_view value) {
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+            value.remove_prefix(1);
+        }
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+            value.remove_suffix(1);
+        }
+        return value;
+    }
+
+    static bool containsAsciiInsensitive(std::string_view haystack, std::string_view needle) {
+        if (needle.empty() || haystack.size() < needle.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+            if (webhookHeaderNameEquals(haystack.substr(i, needle.size()), needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static std::optional<std::string_view> findHeaderValue(std::string_view headersBlock, std::string_view name) {
+        std::size_t lineStart = headersBlock.find("\r\n");
+        if (lineStart == std::string_view::npos) {
+            return std::nullopt;
+        }
+        lineStart += 2;
+        while (lineStart < headersBlock.size()) {
+            const auto lineEnd = headersBlock.find("\r\n", lineStart);
+            const auto line = headersBlock.substr(lineStart, lineEnd == std::string_view::npos ? std::string_view::npos : lineEnd - lineStart);
+            if (const auto colon = line.find(':'); colon != std::string_view::npos) {
+                if (webhookHeaderNameEquals(trimHttpWhitespace(line.substr(0, colon)), name)) {
+                    return trimHttpWhitespace(line.substr(colon + 1));
+                }
+            }
+            if (lineEnd == std::string_view::npos) {
                 break;
             }
-            if (error) {
-                throw std::system_error(error);
+            lineStart = lineEnd + 2;
+        }
+        return std::nullopt;
+    }
+
+    template <typename Stream>
+    static asio::awaitable<bool> readChunkMore(Stream& stream, std::string& response) {
+        constexpr std::size_t kMaxResponseBytes = 65536;
+        if (response.size() >= kMaxResponseBytes) {
+            co_return false;
+        }
+        std::array<char, 8192> buffer{};
+        std::error_code error;
+        const auto size = co_await stream.async_read_some(
+            asio::buffer(buffer),
+            asio::redirect_error(asio::use_awaitable, error)
+        );
+        if (error == asio::error::eof || error == asio::ssl::error::stream_truncated || size == 0) {
+            co_return false;
+        }
+        if (error) {
+            throw std::system_error(error);
+        }
+        response.append(buffer.data(), std::min<std::size_t>(size, kMaxResponseBytes - response.size()));
+        co_return true;
+    }
+
+    template <typename Stream>
+    static asio::awaitable<std::string> readResponse(Stream& stream) {
+        constexpr std::size_t kMaxResponseBytes = 65536;
+        std::string response;
+        std::size_t headerOffset = 0;
+        std::size_t headerEnd = std::string::npos;
+        std::int64_t finalStatus = 0;
+
+        for (int informational = 0; informational < 8;) {
+            headerEnd = response.find("\r\n\r\n", headerOffset);
+            if (headerEnd == std::string::npos) {
+                if (!co_await readChunkMore(stream, response)) {
+                    break;
+                }
+                continue;
             }
-            response.append(buffer.data(), std::min<std::size_t>(size, 65536 - response.size()));
+            const auto lineEnd = response.find("\r\n", headerOffset);
+            if (lineEnd == std::string::npos || lineEnd > headerEnd) {
+                break;
+            }
+            const auto line = std::string_view(response).substr(headerOffset, lineEnd - headerOffset);
+            const auto firstSpace = line.find(' ');
+            if (firstSpace == std::string_view::npos || firstSpace + 4 > line.size()) {
+                break;
+            }
+            const auto status = service::utils::parseInt64(
+                std::optional<std::string_view>(line.substr(firstSpace + 1, 3))
+            );
+            if (!status) {
+                break;
+            }
+            if (*status >= 100 && *status < 200 && *status != 101) {
+                headerOffset = headerEnd + 4;
+                headerEnd = std::string::npos;
+                ++informational;
+                continue;
+            }
+            finalStatus = *status;
+            break;
+        }
+        if (headerEnd == std::string::npos) {
+            co_return response;
+        }
+        const std::size_t bodyStart = headerEnd + 4;
+        if (finalStatus == 204 || finalStatus == 304) {
+            response.resize(bodyStart);
+            co_return response;
+        }
+        const auto headersView = std::string_view(response).substr(headerOffset, headerEnd - headerOffset);
+        if (const auto transferEncoding = findHeaderValue(headersView, "Transfer-Encoding");
+            transferEncoding && containsAsciiInsensitive(*transferEncoding, "chunked")) {
+            std::string decodedBody;
+            std::size_t cursor = bodyStart;
+            const std::size_t maxDecoded = kMaxResponseBytes > bodyStart ? kMaxResponseBytes - bodyStart : 0;
+            for (;;) {
+                auto lineEnd = response.find("\r\n", cursor);
+                while (lineEnd == std::string::npos) {
+                    if (!co_await readChunkMore(stream, response)) {
+                        response.replace(bodyStart, std::string::npos, decodedBody);
+                        co_return response;
+                    }
+                    lineEnd = response.find("\r\n", cursor);
+                }
+                auto sizeLine = std::string_view(response).substr(cursor, lineEnd - cursor);
+                if (const auto semi = sizeLine.find(';'); semi != std::string_view::npos) {
+                    sizeLine = sizeLine.substr(0, semi);
+                }
+                sizeLine = trimHttpWhitespace(sizeLine);
+                std::size_t chunkSize = 0;
+                const auto [ptr, ec] =
+                    std::from_chars(sizeLine.data(), sizeLine.data() + sizeLine.size(), chunkSize, 16);
+                if (sizeLine.empty() || ec != std::errc{} || ptr != sizeLine.data() + sizeLine.size()) {
+                    throw std::runtime_error("Webhook returned invalid chunked encoding");
+                }
+                cursor = lineEnd + 2;
+                if (chunkSize == 0) {
+                    while (response.find("\r\n", cursor) == std::string::npos) {
+                        if (!co_await readChunkMore(stream, response)) {
+                            break;
+                        }
+                    }
+                    response.replace(bodyStart, std::string::npos, decodedBody);
+                    co_return response;
+                }
+                while (response.size() < cursor + chunkSize + 2) {
+                    if (!co_await readChunkMore(stream, response)) {
+                        const auto available = response.size() > cursor ? std::min(chunkSize, response.size() - cursor) : 0;
+                        if (decodedBody.size() < maxDecoded) {
+                            decodedBody.append(response, cursor, std::min(available, maxDecoded - decodedBody.size()));
+                        }
+                        response.replace(bodyStart, std::string::npos, decodedBody);
+                        co_return response;
+                    }
+                }
+                if (decodedBody.size() < maxDecoded) {
+                    decodedBody.append(response, cursor, std::min(chunkSize, maxDecoded - decodedBody.size()));
+                }
+                cursor += chunkSize + 2;
+            }
+        }
+        if (const auto contentLengthHeader = findHeaderValue(headersView, "Content-Length")) {
+            std::size_t contentLength = 0;
+            const auto [ptr, ec] = std::from_chars(
+                contentLengthHeader->data(),
+                contentLengthHeader->data() + contentLengthHeader->size(),
+                contentLength
+            );
+            if (ec == std::errc{} && ptr == contentLengthHeader->data() + contentLengthHeader->size()) {
+                const std::size_t targetSize = std::min<std::size_t>(kMaxResponseBytes, bodyStart + contentLength);
+                while (response.size() < targetSize) {
+                    if (!co_await readChunkMore(stream, response)) {
+                        break;
+                    }
+                }
+                if (response.size() > targetSize) {
+                    response.resize(targetSize);
+                }
+                co_return response;
+            }
+        }
+        while (response.size() < kMaxResponseBytes) {
+            if (!co_await readChunkMore(stream, response)) {
+                break;
+            }
         }
         co_return response;
     }
@@ -280,13 +446,22 @@ class DeliveryClient final {
                 socket->cancel(ignored);
             }
         });
-        const auto endpoints =
-            co_await resolver->async_resolve(url.host, url.port, asio::use_awaitable);
-        co_await asio::async_connect(*socket, endpoints, asio::use_awaitable);
-        co_await asio::async_write(*socket, asio::buffer(request), asio::use_awaitable);
-        auto response = co_await readResponse(*socket);
-        timer->cancel();
-        co_return parseResponse(std::move(response));
+        try {
+            const auto endpoints =
+                co_await resolver->async_resolve(url.host, url.port, asio::use_awaitable);
+            co_await asio::async_connect(*socket, endpoints, asio::use_awaitable);
+            co_await asio::async_write(*socket, asio::buffer(request), asio::use_awaitable);
+            auto response = co_await readResponse(*socket);
+            timer->cancel();
+            std::error_code ignored;
+            socket->close(ignored);
+            co_return parseResponse(std::move(response));
+        } catch (...) {
+            timer->cancel();
+            std::error_code ignored;
+            socket->close(ignored);
+            throw;
+        }
     }
 
     asio::awaitable<DeliveryResponse>
@@ -310,14 +485,23 @@ class DeliveryClient final {
                 stream->next_layer().cancel(ignored);
             }
         });
-        const auto endpoints =
-            co_await resolver->async_resolve(url.host, url.port, asio::use_awaitable);
-        co_await asio::async_connect(stream->next_layer(), endpoints, asio::use_awaitable);
-        co_await stream->async_handshake(asio::ssl::stream_base::client, asio::use_awaitable);
-        co_await asio::async_write(*stream, asio::buffer(request), asio::use_awaitable);
-        auto response = co_await readResponse(*stream);
-        timer->cancel();
-        co_return parseResponse(std::move(response));
+        try {
+            const auto endpoints =
+                co_await resolver->async_resolve(url.host, url.port, asio::use_awaitable);
+            co_await asio::async_connect(stream->next_layer(), endpoints, asio::use_awaitable);
+            co_await stream->async_handshake(asio::ssl::stream_base::client, asio::use_awaitable);
+            co_await asio::async_write(*stream, asio::buffer(request), asio::use_awaitable);
+            auto response = co_await readResponse(*stream);
+            timer->cancel();
+            std::error_code ignored;
+            stream->next_layer().close(ignored);
+            co_return parseResponse(std::move(response));
+        } catch (...) {
+            timer->cancel();
+            std::error_code ignored;
+            stream->next_layer().close(ignored);
+            throw;
+        }
     }
 
   public:

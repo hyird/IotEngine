@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+#include "service/utils/network.h"
+
 namespace service::utils::mqtt {
 
 struct BrokerAddress final {
@@ -40,38 +42,26 @@ inline bool validText(std::string_view text) {
 
 inline BrokerAddress parseBroker(std::string_view url) {
     BrokerAddress result;
-    if (url.starts_with("mqtts://")) { result.tls = true; result.port = "8883"; url.remove_prefix(8); }
-    else if (url.starts_with("mqtt://")) { result.port = "1883"; url.remove_prefix(7); }
+    std::string_view defaultPort;
+    if (url.starts_with("mqtts://")) { result.tls = true; defaultPort = "8883"; url.remove_prefix(8); }
+    else if (url.starts_with("mqtt://")) { defaultPort = "1883"; url.remove_prefix(7); }
     else throw std::invalid_argument("Broker 地址须使用 mqtt:// 或 mqtts://");
     if (url.ends_with('/')) url.remove_suffix(1);
     if (url.empty() || url.find_first_of("/@?#\\ \t\r\n") != std::string_view::npos)
         throw std::invalid_argument("Broker 地址不能包含凭据、路径或查询参数");
-    std::string_view port;
-    if (url.front() == '[') {
-        const auto end = url.find(']');
-        if (end == std::string_view::npos) throw std::invalid_argument("Broker IPv6 地址无效");
-        result.host = url.substr(1, end - 1);
-        if (end + 1 < url.size()) {
-            if (url[end + 1] != ':') throw std::invalid_argument("Broker 端口无效");
-            port = url.substr(end + 2);
-            if (port.empty()) throw std::invalid_argument("Broker 端口无效");
-        }
-    } else {
-        const auto colon = url.find(':');
-        result.host = url.substr(0, colon);
-        if (colon != std::string_view::npos) {
-            port = url.substr(colon + 1);
-            if (port.empty()) throw std::invalid_argument("Broker 端口无效");
-        }
+    service::utils::network::HostPort parsed;
+    const auto error = service::utils::network::parseAuthority(url, defaultPort, parsed);
+    if (error == service::utils::network::AuthorityError::UnclosedIpv6) {
+        throw std::invalid_argument("Broker IPv6 地址无效");
     }
-    if (result.host.empty() || !validText(result.host)) throw std::invalid_argument("Broker 主机无效");
-    if (!port.empty()) {
-        unsigned value = 0;
-        const auto parsed = std::from_chars(port.data(), port.data() + port.size(), value);
-        if (parsed.ec != std::errc{} || parsed.ptr != port.data() + port.size() || !value || value > 65535)
-            throw std::invalid_argument("Broker 端口须在 1 - 65535 之间");
-        result.port = std::to_string(value);
+    if (error == service::utils::network::AuthorityError::InvalidPort) {
+        throw std::invalid_argument("Broker 端口须在 1 - 65535 之间");
     }
+    if (error != service::utils::network::AuthorityError::None || !validText(parsed.host)) {
+        throw std::invalid_argument("Broker 主机无效");
+    }
+    result.host = std::move(parsed.host);
+    result.port = std::move(parsed.port);
     return result;
 }
 

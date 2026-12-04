@@ -21,6 +21,12 @@ inline constexpr std::int64_t kValidationErrorCode{ 10001 };
 inline constexpr std::int64_t kBadRequestErrorCode{ 10002 };
 inline constexpr std::int64_t kNotFoundErrorCode{ 10003 };
 inline constexpr std::int64_t kServerErrorCode{ 10004 };
+inline constexpr std::int64_t kNotAcceptableErrorCode{ 10005 };
+inline constexpr std::int64_t kPayloadTooLargeErrorCode{ 10006 };
+inline constexpr std::int64_t kUnsupportedMediaTypeErrorCode{ 10007 };
+inline constexpr std::int64_t kBadGatewayErrorCode{ 10008 };
+inline constexpr std::int64_t kServiceUnavailableErrorCode{ 10009 };
+inline constexpr std::int64_t kGatewayTimeoutErrorCode{ 10010 };
 inline constexpr std::int64_t kUnauthorizedErrorCode{ 11004 };
 inline constexpr std::int64_t kTokenExpiredErrorCode{ 11005 };
 inline constexpr std::int64_t kTokenInvalidErrorCode{ 11006 };
@@ -73,6 +79,24 @@ inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
     }
     if (status == 404) {
         return kNotFoundErrorCode;
+    }
+    if (status == 406) {
+        return kNotAcceptableErrorCode;
+    }
+    if (status == 413) {
+        return kPayloadTooLargeErrorCode;
+    }
+    if (status == 415) {
+        return kUnsupportedMediaTypeErrorCode;
+    }
+    if (status == 502) {
+        return kBadGatewayErrorCode;
+    }
+    if (status == 503) {
+        return kServiceUnavailableErrorCode;
+    }
+    if (status == 504) {
+        return kGatewayTimeoutErrorCode;
     }
     return status >= 500 ? kServerErrorCode : kBadRequestErrorCode;
 }

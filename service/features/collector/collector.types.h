@@ -10,7 +10,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/features/collector/collector.entity.h"
 
 namespace service::collector {

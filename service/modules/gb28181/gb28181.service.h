@@ -16,8 +16,11 @@
 #include <utility>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
+#include "service/common/message_rpc.h"
 #include "service/modules/gb28181/gb28181.entity.h"
+#include "service/modules/gb28181/gb28181.error.h"
 #include "service/modules/gb28181/gb28181.types.h"
 #include "service/utils/rpc_client.h"
 
@@ -29,7 +32,7 @@ template <typename Response>
 Response parseResponse(std::string_view body) {
     auto parsed = ruvia::parse_json<Response>(body);
     if (!parsed.has_value() || !parsed.value().template get<"data">()) {
-        service::common::fail(10004, "GB28181 RPC 响应无效", 502);
+        service::common::fail(23004, "GB28181 RPC 响应无效", 502);
     }
     return std::move(parsed).take_value();
 }
@@ -231,11 +234,11 @@ class MediaProxyService final {
         const auto request = context.request();
         const auto path = request.path();
         if (!path.starts_with("/media")) {
-            service::common::fail(10001, "媒体代理路径无效", 400);
+            service::common::fail(23001, "媒体代理路径无效", 400);
         }
         const auto upstreamPath = path.substr(6);
         if (!allowedTarget(request.method(), upstreamPath)) {
-            service::common::fail(10003, "媒体资源不存在", 404);
+            service::common::fail(23002, "媒体资源不存在", 404);
         }
 
         const auto query = queryString(request);
@@ -257,7 +260,7 @@ class MediaProxyService final {
         // the accepting Service Worker. Ruvia supplies cancellation and backpressure.
         auto upstream = co_await std::move(upstreamRequest).send();
         if (upstream.status().value() < 200 || upstream.status().value() > 599) {
-            service::common::fail(10002, "媒体服务返回了无效状态", 502);
+            service::common::fail(23004, "媒体服务返回了无效状态", 502);
         }
         std::vector<ruvia::http_header_view> headers;
         for (const auto& header : upstream.headers()) {

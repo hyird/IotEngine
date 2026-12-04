@@ -1,4 +1,5 @@
 #include <atomic>
+#include "service/common/redis_scope.h"
 #include <chrono>
 #include <cstdio>
 #include <fstream>

@@ -5,7 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
 
 namespace service::gb28181::persistence {
 

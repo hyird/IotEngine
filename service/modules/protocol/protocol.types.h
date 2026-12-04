@@ -13,7 +13,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/device_parameter.h"
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
 #include "service/utils/payload.h"
 
 namespace service::protocol {

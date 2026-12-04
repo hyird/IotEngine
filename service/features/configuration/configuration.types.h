@@ -7,6 +7,7 @@
 #include <ruvia/model_schema.h>
 
 #include "service/common/derived_point.h"
+#include "service/common/message_collector.h"
 #include "service/features/collector/collector.types.h"
 
 namespace service::configuration {

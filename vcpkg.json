@@ -2,6 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "iot-engine",
   "version-string": "0.1.0",
+  "builtin-baseline": "0611577cb91e188502a6757f402d7ff5a7ff3af8",
   "dependencies": [
     "asio",
     "brotli",

@@ -30,9 +30,7 @@ ruvia::websocket_route_config webSocketOptions() {
     return {
         .lifecycle_ = kLifecycle,
         .deflate_ = {
-            .enabled_ = true,
-            .context_takeover_ = true,
-            .deflater_ = { .compression_level_ = 9 },
+            .enabled_ = false,
         },
     };
 }

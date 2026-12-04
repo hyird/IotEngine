@@ -1,6 +1,7 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
-
+#include <optional>
 #include <string>
 
 #include <ruvia/model_schema.h>
@@ -12,6 +13,7 @@ namespace service::auth {
 struct JwtPayload {
     std::string userId;
     std::string username;
+    std::optional<std::chrono::system_clock::time_point> expiresAt{};
 };
 
 RUVIA_MODEL(LoginBody, RUVIA_REQUIRED_FIELD(username, ruvia::string, RUVIA_MIN_BYTES(1, "用户名不能为空")), RUVIA_REQUIRED_FIELD(password, ruvia::string, RUVIA_MIN_BYTES(1, "密码不能为空")));

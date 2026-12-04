@@ -8,7 +8,8 @@
 #include <terminal.pb.h>
 #include <utility>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"

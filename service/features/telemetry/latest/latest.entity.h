@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
 #include "service/features/configuration/configuration.entity.h"
 
 namespace service::telemetry::latest::persistence {

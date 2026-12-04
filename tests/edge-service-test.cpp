@@ -1,4 +1,5 @@
 #include <chrono>
+#include "service/common/message_edge.h"
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -105,7 +106,7 @@ int main() {
             service::edge::gateway::GatewayProtocol::enqueue(session, reply);
             service::edge::pb::Envelope decoded;
             if (session.outbound.size() != 1 ||
-                !service::edge::protocol::decode(session.outbound.front(), decoded) ||
+                !service::edge::protocol::decode(session.outbound.front().wire, decoded) ||
                 decoded.session_epoch() != 42 || decoded.sequence() != 1 ||
                 decoded.protocol_version() != 6 || decoded.created_at_ms() != 3000 ||
                 decoded.telemetry_ack().accepted_record_ids(0) != std::string(16, '\x04')) {

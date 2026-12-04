@@ -15,7 +15,8 @@
 #include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/telemetry/telemetry.service.h"
 #include "service/utils/log.h"
@@ -125,12 +126,17 @@ class PersistenceRuntime final {
             while (!stop.stop_requested()) {
                 bool failed = false;
                 try {
-                    if (changed || (deadline && message::utcNowMilliseconds() >= *deadline)) {
+                    std::optional<std::int64_t> redisNowMs;
+                    if (!changed && deadline) {
+                        redisNowMs = co_await latest::deadlineTimeMilliseconds(redis);
+                    }
+                    if (changed || (deadline && *redisNowMs >= *deadline)) {
                         deadline = co_await TelemetryService::retireExpiredFreshness(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
                         changed = false;
+                        redisNowMs = deadline ? std::optional(co_await latest::deadlineTimeMilliseconds(redis)) : std::nullopt;
                     }
                     const auto wait = deadline
-                        ? std::optional(std::chrono::milliseconds(std::max<std::int64_t>(0, *deadline - message::utcNowMilliseconds())))
+                        ? std::optional(std::chrono::milliseconds(std::max<std::int64_t>(0, *deadline - *redisNowMs)))
                         : std::nullopt;
                     auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop, wait);
                     for (const auto& batch : batches) {

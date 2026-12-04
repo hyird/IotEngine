@@ -2,7 +2,10 @@
 
 #include <tuple>
 
-#include "service/common/message.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/features/live/live.service.h"
 #include "service/features/packet_log/packet_log.entity.h"
@@ -190,13 +193,16 @@ end
 for _,key in ipairs(KEYS) do
     redis.call('HSET',round,string.find(key,':device:',1,true) and 'device_index' or 'link_index',key)
     redis.call('ZADD',key,'NX',created,acquisition)
-    local expired=redis.call('ZRANGEBYSCORE',key,'-inf',now-86400000)
-    redis.call('ZREMRANGEBYSCORE',key,'-inf',now-86400000)
-    for _,id in ipairs(expired) do retire(id) end
+    local expired=redis.call('ZRANGEBYSCORE',key,'-inf',now-86400000,'LIMIT',0,64)
+    for _,id in ipairs(expired) do
+        redis.call('ZREM',key,id)
+        retire(id)
+    end
     local excess=redis.call('ZCARD',key)-100
     if excess>0 then
-        local removed=redis.call('ZRANGE',key,0,excess-1)
-        redis.call('ZREMRANGEBYRANK',key,0,excess-1)
+        local batch=math.min(excess,64)
+        local removed=redis.call('ZRANGE',key,0,batch-1)
+        redis.call('ZREMRANGEBYRANK',key,0,batch-1)
         for _,id in ipairs(removed) do retire(id) end
     end
     redis.call('EXPIRE',key,86400)

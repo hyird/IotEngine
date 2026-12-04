@@ -7,7 +7,9 @@
 #include <optional>
 #include <string>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_rpc.h"
 
 namespace service::edge::serial_debug {
 namespace wire = ::iot::edge::v1;

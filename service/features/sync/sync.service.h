@@ -16,12 +16,15 @@
 #include <string>
 #include <string_view>
 #include <ruvia/task.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/command/command.service.h"
@@ -55,9 +58,8 @@ ruvia::task<void> refresh(Context& context) {
     using Type = ruvia::db_data_type;
     using Rule = persistence::DataSyncRuleEntity;
     using Device = service::configuration::persistence::DeviceEntity;
-    auto transaction = co_await db(context, "data-sync").begin_transaction();
+    auto transaction = co_await db(context, "background").begin_transaction();
     co_await transaction.advisory_lock(service::message::lock::kDataSyncProjection);
-    ruvia::db_query query;
     auto builder = transaction.template repository<Rule>().query_builder("r");
     builder.select({ { "source_device_id", (Rule::column<"source_device_id">("r").to_expr()).cast(Type::text) } })
         .distinct()
@@ -82,7 +84,7 @@ ruvia::task<void> refresh(Context& context) {
 
 inline ruvia::task<std::string> executeRefreshOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
-        service::common::fail(10004, "Data sync operation cancelled", 503);
+        service::common::fail(service::common::kServiceUnavailableErrorCode, "Data sync operation cancelled", 503);
     }
     if (operation != service::message::sync::kRefreshOperation) {
         service::common::fail(10002, "Unknown data sync operation", 400);
@@ -163,6 +165,31 @@ class SynchronizationService final {
             co_return;
         }
         const auto rules = co_await enabledRules(context, active);
+        std::vector<ruvia::db_expr> targetDeviceIds;
+        std::set<std::string, std::less<>> seenTargets;
+        for (const auto& message : messages) {
+            const auto matched = rules.find(message.deviceId);
+            if (matched == rules.end()) {
+                continue;
+            }
+            for (const auto& rule : matched->second) {
+                if (sourceValue(message.valuesJson, rule.sourcePointId) &&
+                    seenTargets.insert(rule.targetDeviceId).second) {
+                    targetDeviceIds.push_back((ruvia::db_expr::value(rule.targetDeviceId)).cast(Type::uuid));
+                }
+            }
+        }
+        std::unordered_map<std::string, service::configuration::DeviceModel> modelsByTarget;
+        if (!targetDeviceIds.empty()) {
+            using Device = service::configuration::persistence::DeviceEntity;
+            auto executor = db(context, "background");
+            auto builder = service::configuration::deviceModelsQuery(executor);
+            builder.and_where(ruvia::db_expr::binary(Device::column<"id">("d").to_expr(), Op::in, ruvia::db_expr::list(targetDeviceIds)).is_true());
+            for (auto& model : co_await service::configuration::loadDeviceModels(executor, builder)) {
+                auto id = model.device.id;
+                modelsByTarget.insert_or_assign(std::move(id), std::move(model));
+            }
+        }
         for (const auto& message : messages) {
             const auto matched = rules.find(message.deviceId);
             if (matched == rules.end()) {
@@ -170,7 +197,7 @@ class SynchronizationService final {
             }
             for (const auto& rule : matched->second) {
                 if (const auto value = sourceValue(message.valuesJson, rule.sourcePointId)) {
-                    co_await applyRule(context, rule, message, *value, stop);
+                    co_await applyRule(context, rule, message, *value, stop, &modelsByTarget);
                 }
             }
         }
@@ -185,12 +212,11 @@ class SynchronizationService final {
     template <typename Context>
     static ruvia::task<std::map<std::string, std::vector<Rule>, std::less<>>> enabledRules(Context& context, const std::set<std::string, std::less<>>& sourceIds) {
         using Device = service::configuration::persistence::DeviceEntity;
-        ruvia::db_query query;
         std::vector<ruvia::db_expr> ids;
         for (const auto& id : sourceIds) {
             ids.push_back((ruvia::db_expr::value(id)).cast(Type::uuid));
         }
-        auto builder = db(context, "data-sync").template repository<RuleEntity>().query_builder("r");
+        auto builder = db(context, "background").template repository<RuleEntity>().query_builder("r");
         builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, { "source_point_id", RuleEntity::column<"source_point_id">("r").to_expr() }, { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, { "target_point_id", RuleEntity::column<"target_point_id">("r").to_expr() } })
             .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s").to_expr() == RuleEntity::column<"source_device_id">("r").to_expr())
             .template join<Device>(ruvia::db_join_type::inner, "t", Device::column<"id">("t").to_expr() == RuleEntity::column<"target_device_id">("r").to_expr())
@@ -214,7 +240,6 @@ class SynchronizationService final {
 
     // 规则行共享锁使规则修改与本次处理串行；规则已停用或删除时不写入。
     static ruvia::task<LockedRule> lockRule(ruvia::db_transaction& transaction, std::string_view ruleId) {
-        ruvia::db_query query;
         const auto active = ruvia::db_expr::binary(
             ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, RuleEntity::column<"deleted_at">().to_expr()),
             Op::and_,
@@ -250,7 +275,6 @@ class SynchronizationService final {
     };
 
     static ruvia::task<LockedState> lockState(ruvia::db_transaction& transaction, std::string_view ruleId) {
-        ruvia::db_query insert;
         const std::array<std::string_view, 1> columns{ StateEntity::column<"rule_id">().name() };
         ruvia::db_values_builder values(columns);
         values.row({ (ruvia::db_expr::value(ruleId)).cast(Type::uuid) });
@@ -259,7 +283,6 @@ class SynchronizationService final {
         insertBuilder.insert_from(columns, values.query()).on_conflict({ .conflict_target_ = conflict, .do_nothing_ = true });
         (void)co_await insertBuilder.execute();
 
-        ruvia::db_query query;
         auto builder = transaction.template repository<StateEntity>().query_builder();
         builder.select({ { "observed_at_ms", (StateEntity::column<"observed_at_ms">().to_expr()).cast(Type::text) }, { "message_id", ruvia::db_expr::coalesce({ (StateEntity::column<"message_id">().to_expr()).cast(Type::text), ruvia::db_expr::value("") }) }, { "source_value", StateEntity::column<"source_value">().to_expr() } })
             .where(StateEntity::column<"rule_id">().to_expr() == (ruvia::db_expr::value(ruleId)).cast(Type::uuid))
@@ -286,7 +309,6 @@ class SynchronizationService final {
     };
 
     static ruvia::task<void> recordProcessed(ruvia::db_transaction& transaction, std::string_view ruleId, const service::message::ParsedDeviceMessage& message) {
-        ruvia::db_query query;
         auto builder = transaction.template repository<StateEntity>().update_builder();
         builder.set({ StateEntity::column<"observed_at_ms">().name(), (ruvia::db_expr::value(message.observedAtMs)).cast(Type::big_int) })
             .set({ StateEntity::column<"message_id">().name(), (ruvia::db_expr::value(message.messageId)).cast(Type::uuid) })
@@ -296,7 +318,6 @@ class SynchronizationService final {
     }
 
     static ruvia::task<void> recordSynced(ruvia::db_transaction& transaction, std::string_view ruleId, const service::message::ParsedDeviceMessage& message, const SourceValue& source, const Outcome& outcome) {
-        ruvia::db_query query;
         auto builder = transaction.template repository<StateEntity>().update_builder();
         builder.set({ StateEntity::column<"observed_at_ms">().name(), (ruvia::db_expr::value(message.observedAtMs)).cast(Type::big_int) })
             .set({ StateEntity::column<"message_id">().name(), (ruvia::db_expr::value(message.messageId)).cast(Type::uuid) })
@@ -312,19 +333,12 @@ class SynchronizationService final {
         (void)co_await builder.execute();
     }
 
-    // 目标要素定义与指令下发使用同一份设备协议配置（含长度、小数位、编码与可写性）；不存在或不可写时拒绝写入（fail closed）。
-    static ruvia::task<service::collector::ElementDefinition> targetElement(ruvia::db_transaction& transaction, const Rule& rule) {
-        using Device = service::configuration::persistence::DeviceEntity;
-        ruvia::db_query query;
-        auto builder = service::configuration::deviceModelsQuery(transaction);
-        builder.and_where(Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(rule.targetDeviceId)).cast(Type::uuid));
-        const auto models = co_await service::configuration::loadDeviceModels(transaction, builder);
-        if (models.empty()) {
-            throw std::invalid_argument("目标设备协议配置不可用");
-        }
-        const auto& model = models.front();
+    static service::collector::ElementDefinition targetElementFromModel(
+        const service::configuration::DeviceModel& model,
+        std::string_view targetPointId
+    ) {
         for (const auto& point : model.externalIo) {
-            if (point.id != rule.targetPointId) {
+            if (point.id != targetPointId) {
                 continue;
             }
             if (point.kind != "DO") {
@@ -336,26 +350,58 @@ class SynchronizationService final {
             element.name = point.name;
             element.dataType = "BOOL";
             element.writable = true;
-            co_return element;
+            return element;
         }
         bool configured = false;
         for (const auto& element : model.device.elements) {
-            if (element.id != rule.targetPointId || element.responseElement) {
+            if (element.id != targetPointId || element.responseElement) {
                 continue;
             }
             configured = true;
             if (element.writable || (element.direction == "DOWN" && element.encoding != "JPEG")) {
-                co_return element;
+                return element;
             }
         }
         throw std::invalid_argument(configured ? "目标点位不可写" : "目标点位不存在于设备协议配置");
     }
 
-    static ruvia::task<Outcome> write(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, const Rule& rule, const RuleDefinition& definition, const service::message::ParsedDeviceMessage& message, const SourceValue& source, ruvia::stop_token stop) {
+    // 目标要素定义与指令下发使用同一份设备协议配置（含长度、小数位、编码与可写性）；不存在或不可写时拒绝写入（fail closed）。
+    static ruvia::task<service::collector::ElementDefinition> targetElement(
+        ruvia::db_transaction& transaction,
+        const Rule& rule,
+        const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
+    ) {
+        if (preloadedModels != nullptr) {
+            const auto found = preloadedModels->find(rule.targetDeviceId);
+            if (found == preloadedModels->end()) {
+                throw std::invalid_argument("目标设备协议配置不可用");
+            }
+            co_return targetElementFromModel(found->second, rule.targetPointId);
+        }
+        using Device = service::configuration::persistence::DeviceEntity;
+        auto builder = service::configuration::deviceModelsQuery(transaction);
+        builder.and_where(Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(rule.targetDeviceId)).cast(Type::uuid));
+        const auto models = co_await service::configuration::loadDeviceModels(transaction, builder);
+        if (models.empty()) {
+            throw std::invalid_argument("目标设备协议配置不可用");
+        }
+        co_return targetElementFromModel(models.front(), rule.targetPointId);
+    }
+
+    static ruvia::task<Outcome> write(
+        ruvia::web_worker_context& context,
+        ruvia::db_transaction& transaction,
+        const Rule& rule,
+        const RuleDefinition& definition,
+        const service::message::ParsedDeviceMessage& message,
+        const SourceValue& source,
+        ruvia::stop_token stop,
+        const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
+    ) {
         Outcome outcome;
         try {
             const auto expression = ruleExpression(definition.expression);
-            const auto target = co_await targetElement(transaction, rule);
+            const auto target = co_await targetElement(transaction, rule, preloadedModels);
             const auto written = targetValue(expression, definition.expression, source, target, definition.limits);
             outcome.targetValue = written.value;
             outcome.clamped = written.clamped;
@@ -387,8 +433,15 @@ class SynchronizationService final {
         co_return outcome;
     }
 
-    static ruvia::task<void> applyRule(ruvia::web_worker_context& context, const Rule& rule, const service::message::ParsedDeviceMessage& message, const SourceValue& value, ruvia::stop_token stop) {
-        auto transaction = co_await ruvia::db(context, "data-sync").begin_transaction();
+    static ruvia::task<void> applyRule(
+        ruvia::web_worker_context& context,
+        const Rule& rule,
+        const service::message::ParsedDeviceMessage& message,
+        const SourceValue& value,
+        ruvia::stop_token stop,
+        const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
+    ) {
+        auto transaction = co_await ruvia::db(context, "background").begin_transaction();
         const auto locked = co_await lockRule(transaction, rule.id);
         if (!locked.active) {
             co_await transaction.commit();
@@ -404,7 +457,7 @@ class SynchronizationService final {
             co_await transaction.commit();
             co_return;
         }
-        const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, stop);
+        const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, stop, preloadedModels);
         co_await recordSynced(transaction, rule.id, message, value, outcome);
         co_await transaction.commit();
     }

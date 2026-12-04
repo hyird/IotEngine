@@ -8,6 +8,7 @@
 #include <ruvia/controller.h>
 #include <functional>
 #include <memory>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <string>
@@ -16,11 +17,13 @@
 #include <vector>
 
 #include "service/common/http.h"
+#include "service/common/message_live.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/device.types.h"
+#include "service/utils/uuid.h"
 
 namespace service::device {
 
@@ -30,6 +33,7 @@ class DeviceController final {
     RUVIA_ROUTES_BEGIN(DeviceController)
     // 共享流按频道独立鉴权，不能把设备、分组及用户频道改成整体 AND 权限。
     RUVIA_GET("/events", deviceEvents, ruvia::query_model<DeviceEventsQuery>);
+    RUVIA_PUT("/events/:sessionId", updateEventsScope, ruvia::path_model<DeviceSessionParams>, ruvia::json_body<DeviceEventsScopeBody>);
     RUVIA_PUT("/:id/debug", setDebug, service::middleware::PermissionMiddleware<"iot:device:edit">, ruvia::path_model<DeviceIdParams>, ruvia::json_body<DeviceDebugBody>);
     // 设备
     RUVIA_GET("/options", options, service::middleware::PermissionMiddleware<"iot:device:query">);
@@ -74,31 +78,28 @@ class DeviceController final {
         co_return c.json(service::common::ok<DevicePageResponse>(co_await DeviceService::instance().list(request)));
     }
 
-    ruvia::task<void> deviceEvents(ruvia::context& c, const DeviceEventsQuery& events) {
+    struct DeviceLiveState final {
+        std::string debugDeviceId;
+        bool debugAuthorized{};
+    };
+
+    static std::vector<service::middleware::LiveChannel> buildDeviceChannels(
+        const std::shared_ptr<std::vector<service::middleware::LiveChannel>>& baseChannels,
+        const std::shared_ptr<DeviceLiveState>& liveState,
+        std::optional<std::string_view> debugDeviceId,
+        std::optional<std::string_view> commandIds
+    ) {
         namespace topic = service::message::live::topic;
-        std::vector<service::middleware::LiveChannel> channels;
-        channels.push_back(deviceRows<DevicePageResponse>("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, [](service::middleware::RequestContext& request, const std::vector<std::string>* ids) {
-            return DeviceService::instance().list(request, ids);
-        }));
-        // 分组树的设备计数随设备增删、换组变化；设备主题只来自配置写入，不含遥测。
-        channels.push_back({ "groups", { std::string(topic::kDeviceGroup), std::string(topic::kDevice) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
-                                co_await service::middleware::requirePermission(request, "iot:device-group:query");
-                                co_return service::middleware::modelJson(service::common::ok<DeviceGroupListResponse>(co_await DeviceService::instance().listGroups(request)));
-                            },
-                             {} });
-        // device-group：分组改挂父级会改变继承的共享范围，受影响设备按子树重新判定可见性。
-        channels.push_back(deviceRows<DeviceRealtimeResponse>("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, [](service::middleware::RequestContext& request, const std::vector<std::string>* ids) {
-            return DeviceService::instance().realtime(request, ids);
-        }));
-        std::string debugId;
-        auto debugAuthorized = std::make_shared<bool>(false);
-        if (const auto& debugDeviceId = events.get<"debugDeviceId">()) {
-            debugId = std::string(debugDeviceId->view());
-            auto snapshot = [deviceId = debugId, debugAuthorized](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
-                *debugAuthorized = false;
+        std::vector<service::middleware::LiveChannel> channels = *baseChannels;
+        if (debugDeviceId && !debugDeviceId->empty()) {
+            std::string debugId(*debugDeviceId);
+            liveState->debugDeviceId = debugId;
+            liveState->debugAuthorized = false;
+            auto snapshot = [deviceId = debugId, liveState](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+                liveState->debugAuthorized = false;
                 co_await service::middleware::requirePermission(request, "iot:device:edit");
                 auto payload = service::middleware::modelJson(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceService::instance().debugPackets(request, deviceId)));
-                *debugAuthorized = true;
+                liveState->debugAuthorized = true;
                 co_return payload;
             };
             auto update = [snapshot, deviceId = debugId](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
@@ -107,21 +108,102 @@ class DeviceController final {
                 }
                 co_return co_await snapshot(request);
             };
-            channels.push_back({ "packets", { std::string(topic::kPacketDebug) }, snapshot, update });
+            channels.push_back({ "packets", { std::string(topic::kPacketDebug) }, snapshot, update, false, false, "packets:" + debugId });
+        } else {
+            liveState->debugDeviceId.clear();
+            liveState->debugAuthorized = false;
         }
-        if (const auto& commandIds = events.get<"commandIds">()) {
-            channels.push_back(commandChannel(commandIds->view()));
+        if (commandIds && !commandIds->empty()) {
+            auto channel = commandChannel(*commandIds);
+            channel.scopeKey = "commands:" + std::string(*commandIds);
+            channels.push_back(std::move(channel));
         }
-        co_await service::middleware::serveLive(
+        return channels;
+    }
+
+    ruvia::task<ruvia::http_response> updateEventsScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body) {
+        const auto userId = service::middleware::requireAuth(c).userId;
+        service::middleware::RequestContext request(c, userId);
+        if (const auto& debugId = body.get<"debugDeviceId">(); debugId && !debugId->view().empty()) {
+            co_await service::middleware::requirePermission(request, "iot:device:edit");
+        }
+        if (const auto& commandIds = body.get<"commandIds">(); commandIds && !commandIds->view().empty()) {
+            co_await service::middleware::requirePermission(request, "iot:device:command");
+        }
+        const auto& channelScope = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        const auto scopeJson = ruvia::to_json(body);
+        const bool published = co_await service::middleware::publishLiveScope(
+            ruvia::redis(c),
+            channelScope,
+            params.get<"sessionId">().view(),
+            userId,
+            "device",
+            std::string_view(scopeJson.data(), scopeJson.size())
+        );
+        if (!published) {
+            service::common::fail(service::common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
+        }
+        co_return c.json(service::common::operation("ok"));
+    }
+
+    ruvia::task<void> deviceEvents(ruvia::context& c, const DeviceEventsQuery& events) {
+        namespace topic = service::message::live::topic;
+        auto baseChannels = std::make_shared<std::vector<service::middleware::LiveChannel>>();
+        baseChannels->push_back(deviceRows<DevicePageResponse>("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, [](service::middleware::RequestContext& request, const std::vector<std::string>* ids) {
+            return DeviceService::instance().list(request, ids);
+        }));
+        baseChannels->back().scopeKey = "devices";
+        // 分组树的设备计数随设备增删、换组变化；设备主题只来自配置写入，不含遥测。
+        baseChannels->push_back({ "groups", { std::string(topic::kDeviceGroup), std::string(topic::kDevice) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+                                      co_await service::middleware::requirePermission(request, "iot:device-group:query");
+                                      co_return service::middleware::modelJson(service::common::ok<DeviceGroupListResponse>(co_await DeviceService::instance().listGroups(request)));
+                                  },
+                                  {},
+                                  false,
+                                  false,
+                                  "groups" });
+        // device-group：分组改挂父级会改变继承的共享范围，受影响设备按子树重新判定可见性。
+        baseChannels->push_back(deviceRows<DeviceRealtimeResponse>("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, [](service::middleware::RequestContext& request, const std::vector<std::string>* ids) {
+            return DeviceService::instance().realtime(request, ids);
+        }));
+        baseChannels->back().scopeKey = "realtime";
+
+        auto liveState = std::make_shared<DeviceLiveState>();
+        const auto initialDebug = events.get<"debugDeviceId">() ? std::optional<std::string_view>(events.get<"debugDeviceId">()->view()) : std::nullopt;
+        const auto initialCommands = events.get<"commandIds">() ? std::optional<std::string_view>(events.get<"commandIds">()->view()) : std::nullopt;
+        auto channels = buildDeviceChannels(baseChannels, liveState, initialDebug, initialCommands);
+        const auto sessionId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
+        std::vector<std::string> extraTopics{
+            std::string(topic::kPacketDebug),
+            std::string(topic::kCommand)
+        };
+        co_await service::middleware::serveLiveDynamic(
             service::middleware::EventStreamRequest{ c },
             service::middleware::requireAuth(c).userId,
+            sessionId,
+            "device",
+            std::move(extraTopics),
             std::move(channels),
+            [baseChannels, liveState](ruvia::context&, std::string_view scopeJson) -> ruvia::task<std::vector<service::middleware::LiveChannel>> {
+                const auto parsed = ruvia::parse_json<DeviceEventsScopeBody>(scopeJson);
+                if (!parsed.has_value()) {
+                    co_return buildDeviceChannels(baseChannels, liveState, std::nullopt, std::nullopt);
+                }
+                const auto& body = parsed.value();
+                const auto debugId = (body.get<"debugDeviceId">() && !body.get<"debugDeviceId">()->view().empty())
+                    ? std::optional<std::string_view>(body.get<"debugDeviceId">()->view())
+                    : std::nullopt;
+                const auto commandIds = (body.get<"commandIds">() && !body.get<"commandIds">()->view().empty())
+                    ? std::optional<std::string_view>(body.get<"commandIds">()->view())
+                    : std::nullopt;
+                co_return buildDeviceChannels(baseChannels, liveState, debugId, commandIds);
+            },
             [&c] {
                 (void)service::middleware::requireAuth(c);
             },
-            [&c, debugId, debugAuthorized]() -> ruvia::task<void> {
-                if (!debugId.empty() && *debugAuthorized) {
-                    co_await DeviceService::touchDebug(ruvia::redis(c), debugId);
+            [&c, liveState]() -> ruvia::task<void> {
+                if (!liveState->debugDeviceId.empty() && liveState->debugAuthorized) {
+                    co_await DeviceService::touchDebug(ruvia::redis(c), liveState->debugDeviceId);
                 }
                 co_return;
             }

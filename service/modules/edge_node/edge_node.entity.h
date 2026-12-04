@@ -6,7 +6,6 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/message.h"
 
 namespace service::edge_node::entities {
 
@@ -77,10 +76,10 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 32 }),
     RUVIA_DB_COLUMN(display_name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64, .default_expression_ = ruvia::fixed_string{ "''::character varying" } }),
     RUVIA_DB_COLUMN(mac, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 17 }),
-    RUVIA_DB_COLUMN(is_up, bool, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "false" } }),
-    RUVIA_DB_COLUMN(is_bridge, bool, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "false" } }),
+    RUVIA_DB_COLUMN(is_up, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
+    RUVIA_DB_COLUMN(is_bridge, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
     RUVIA_DB_COLUMN(ipv4, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 15 }),
-    RUVIA_DB_COLUMN(prefix_length, std::int32_t, ruvia::db_column_options{ .nullable_ = true }),
+    RUVIA_DB_COLUMN(prefix_length, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .nullable_ = true }),
     RUVIA_DB_COLUMN(gateway, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 15 }),
     RUVIA_DB_COLUMN(bridge_ports, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[]'::jsonb" } }),
     RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
@@ -93,10 +92,10 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 32 }),
     RUVIA_DB_COLUMN(address_mode, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 12 }),
     RUVIA_DB_COLUMN(device, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 32, .default_expression_ = ruvia::fixed_string{ "''::character varying" } }),
-    RUVIA_DB_COLUMN(is_up, bool, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "false" } }),
-    RUVIA_DB_COLUMN(is_bridge, bool, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "false" } }),
+    RUVIA_DB_COLUMN(is_up, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
+    RUVIA_DB_COLUMN(is_bridge, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
     RUVIA_DB_COLUMN(ipv4, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 15 }),
-    RUVIA_DB_COLUMN(prefix_length, std::int32_t, ruvia::db_column_options{ .nullable_ = true }),
+    RUVIA_DB_COLUMN(prefix_length, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .nullable_ = true }),
     RUVIA_DB_COLUMN(gateway, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 15 }),
     RUVIA_DB_COLUMN(bridge_ports, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[]'::jsonb" } }),
     RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
@@ -109,8 +108,8 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(path, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 96 }),
     RUVIA_DB_COLUMN(display_name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64, .default_expression_ = ruvia::fixed_string{ "''::character varying" } }),
-    RUVIA_DB_COLUMN(available, bool, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "false" } }),
-    RUVIA_DB_COLUMN(rs485, bool, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "false" } }),
+    RUVIA_DB_COLUMN(available, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
+    RUVIA_DB_COLUMN(rs485, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
     RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
 );
 
@@ -120,9 +119,9 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(version, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
     RUVIA_DB_COLUMN(file_name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 255 }),
-    RUVIA_DB_COLUMN(storage_path, std::string),
+    RUVIA_DB_COLUMN(storage_path, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }),
     RUVIA_DB_COLUMN(sha256, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
-    RUVIA_DB_COLUMN(size_bytes, std::int64_t),
+    RUVIA_DB_COLUMN(size_bytes, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int }),
     RUVIA_DB_COLUMN(download_token, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
     RUVIA_DB_COLUMN(created_by, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
     RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })

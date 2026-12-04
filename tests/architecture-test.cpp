@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/message_envelope.h"
 #include "service/features/observability/observability.runtime.h"
 
 namespace {
@@ -102,9 +102,10 @@ void requireExpectedModule(std::string_view domain, std::string_view module, con
 }
 
 bool whitelistedModuleFile(std::string_view file, std::string_view owner) {
-    static constexpr std::array<std::string_view, 5> suffixes{
+    static constexpr std::array<std::string_view, 6> suffixes{
         ".types.h",
         ".service.h",
+        ".service.cpp",
         ".entity.h",
         ".error.h",
         ".controller.h",
@@ -139,10 +140,11 @@ void testServiceTopLevelLayout() {
 }
 
 bool whitelistedFeatureFile(std::string_view file, std::string_view owner) {
-    static constexpr std::array<std::string_view, 12> suffixes{
+    static constexpr std::array<std::string_view, 13> suffixes{
         ".runtime.h",
         ".runtime.cpp",
         ".service.h",
+        ".service.cpp",
         ".types.h",
         ".entity.h",
         ".config.h",
@@ -175,12 +177,19 @@ std::vector<std::filesystem::path> featureFiles() {
 
 bool declaresPrivateExecutor(const std::string& code) {
     static const std::regex declaration(
-        R"(^\s*(?:(?:static|inline)\s+)*(?:std::(?:jthread|thread)|asio::io_context|ruvia::event_loop_pool)\s+[A-Za-z_]\w*\s*[;{(=])",
+        R"(^\s*(?:(?:static|inline)\s+)*(?:std::(?:jthread|thread)|std::optional\s*<\s*std::(?:jthread|thread)\s*>|std::vector\s*<\s*std::(?:jthread|thread)\s*>|asio::io_context|ruvia::event_loop_pool)\s+[A-Za-z_]\w*\s*[;{(=])",
+        std::regex_constants::ECMAScript
+    );
+    static const std::regex invocation(
+        R"(\b(?:std::async|std::make_unique\s*<\s*std::(?:jthread|thread)\s*>)\s*\()",
         std::regex_constants::ECMAScript
     );
     for (std::size_t start = 0; start < code.size();) {
         const auto end = code.find('\n', start);
-        if (std::regex_search(code.substr(start, end - start), declaration)) {
+        const auto line = code.substr(start, end - start);
+        const auto trimmed = line.find_first_not_of(" \t\r");
+        const bool comment = trimmed != std::string::npos && line.compare(trimmed, 2, "//") == 0;
+        if (!comment && (std::regex_search(line, declaration) || std::regex_search(line, invocation))) {
             return true;
         }
         if (end == std::string::npos) {
@@ -630,8 +639,8 @@ bool isRuntimePath(std::string_view key) {
 
 bool isImplementationPath(std::string_view key) {
     return isRuntimePath(key) || key.ends_with(".service.h") ||
-        key.ends_with(".controller.h") || key.ends_with(".transport.h") ||
-        key.ends_with(".transport.cpp");
+        key.ends_with(".service.cpp") || key.ends_with(".controller.h") ||
+        key.ends_with(".transport.h") || key.ends_with(".transport.cpp");
 }
 
 std::string_view featureOwner(std::string_view key) {
@@ -648,6 +657,10 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
         return key.substr(0, key.find_last_of('/'));
     };
     if (isModulePath(owner) && owner.ends_with(".controller.h") &&
+        isModulePath(target) && target.ends_with(".entity.h")) {
+        return "module controller directly includes an entity header";
+    }
+    if (isModulePath(owner) && owner.ends_with(".controller.h") &&
         isModulePath(target) && directory(owner) != directory(target) &&
         (target.ends_with(".service.h") || target.ends_with(".types.h") || target.ends_with(".entity.h"))) {
         return "module controller directly includes another module's service, types or entity";
@@ -657,7 +670,7 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
         return "feature runtime directly includes another feature's implementation";
     }
     if ((owner.ends_with(".transport.h") || owner.ends_with(".transport.cpp")) &&
-        (target.ends_with(".service.h") || isRuntimePath(target) || target.ends_with(".controller.h"))) {
+        (target.ends_with(".service.h") || target.ends_with(".service.cpp") || isRuntimePath(target) || target.ends_with(".controller.h"))) {
         return "transport directly includes service, runtime or controller implementation";
     }
     if (isFeaturePath(owner) && target.starts_with("service/middleware/")) {
@@ -724,7 +737,10 @@ void testIncludeGraphBoundaries() {
     requireNoLayerReachability(graph, true);
     requireNoLayerReachability(graph, false);
     for (const auto& [owner, imports] : graph.includes) {
-        const bool infrastructure = owner.starts_with("service/common/") || owner.starts_with("service/utils/");
+        const bool infrastructure = owner.starts_with("service/common/") ||
+            owner.starts_with("service/utils/") ||
+            owner.starts_with("service/middleware/") ||
+            owner.starts_with("service/config/");
         for (const auto& target : imports) {
             if (const auto violation = directIncludeViolation(owner, target)) {
                 throw std::runtime_error(std::string(*violation) + ": " + owner + " -> " + target);
@@ -741,7 +757,7 @@ void testIncludeGraphBoundaries() {
             start.ends_with(".types.h") ||
             start.ends_with(".config.h") || start.ends_with(".protocol.h");
         if ((!isFeaturePath(start) && !isModulePath(start)) ||
-            (!start.ends_with(".service.h") && !pureDefinition)) {
+            (!start.ends_with(".service.h") && !start.ends_with(".service.cpp") && !pureDefinition)) {
             continue;
         }
         std::unordered_set<std::string> visited{ start };
@@ -754,7 +770,7 @@ void testIncludeGraphBoundaries() {
                 continue;
             }
             for (const auto& target : edge->second) {
-                if (pureDefinition && (target.ends_with(".service.h") || target.ends_with(".runtime.h") || target.ends_with(".controller.h") || target.ends_with(".transport.h"))) {
+                if (pureDefinition && (target.ends_with(".service.h") || target.ends_with(".service.cpp") || target.ends_with(".runtime.h") || target.ends_with(".controller.h") || target.ends_with(".transport.h"))) {
                     throw std::runtime_error("pure definition transitively includes I/O implementation: " + start + " -> " + target);
                 }
                 if (target != start && isRuntimePath(target)) {
@@ -829,7 +845,12 @@ void testStorageOwnership() {
     require(std::regex_search(std::string{ "service::common::nextUuidV7()" }, implicitIdentityGeneration), "identity boundary check misses a direct UUID call");
     require(!std::regex_search(std::string{ "uuidBytes(messageId, bytes)" }, implicitIdentityGeneration), "identity boundary check rejects pure UUID conversion");
     require(std::regex_search(std::string{ "service::runtime::instanceId()" }, implicitIdentityGeneration), "identity boundary check misses implicit process state");
-    require(!std::regex_search(source("service/common/message.h"), implicitIdentityGeneration), "message contract implicitly reads or generates a runtime identity");
+    require(std::regex_search(source("service/common/http.h"), implicitIdentityGeneration) == false, "common http contract implicitly reads or generates a runtime identity");
+    for (const auto& entry : std::filesystem::directory_iterator(repositoryRoot() / "service" / "common")) {
+        if (entry.is_regular_file() && isArchitectureSource(entry.path())) {
+            requireFeatureRule(!std::regex_search(source(pathKey(entry.path())), implicitIdentityGeneration), entry.path(), "common contract implicitly reads or generates a runtime identity");
+        }
+    }
     const std::regex entityDeclaration(R"(\bRUVIA_(?:DB|REDIS)_ENTITY\s*\(\s*([A-Za-z_][A-Za-z_0-9]*))");
     for (const auto& path : serviceSourceFiles()) {
         const auto key = pathKey(path);
@@ -852,7 +873,7 @@ void testStorageOwnership() {
         const auto hashOperationContent = isEntity ? withoutEntityScriptDefinitions(content) : content;
         if (std::regex_search(content, databaseAccess) || std::regex_search(content, hashAccess) ||
             std::regex_search(hashOperationContent, rawHashAccess)) {
-            requireFeatureRule(key.ends_with(".service.h"), path, "database or persistent Redis Hash operation outside business service");
+            requireFeatureRule(key.ends_with(".service.h") || key.ends_with(".service.cpp"), path, "database or persistent Redis Hash operation outside business service");
             const auto entityPath = path.parent_path() /
                 (path.parent_path().filename().string() + ".entity.h");
             requireFeatureRule(std::filesystem::is_regular_file(entityPath), path, "database service has no owning entity file");

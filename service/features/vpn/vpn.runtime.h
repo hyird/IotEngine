@@ -1,11 +1,11 @@
 #pragma once
 
 #include <array>
+#include "service/common/message_live.h"
 #include <atomic>
 #include <ruvia/channel.h>
 #include <chrono>
 #include <exception>
-#include <iostream>
 #include <optional>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
@@ -16,6 +16,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/features/vpn/vpn.service.h"
+#include "service/utils/log.h"
 #include "service/utils/worker_task.h"
 
 namespace service::vpn {
@@ -155,7 +156,7 @@ class VpnHubRuntime final {
                 co_await watch(context, stop);
             } catch (const std::exception& error) {
                 if (!stop.stop_requested()) {
-                    std::cerr << "VPN deadline scheduler failed: " << error.what() << '\n';
+                    LOG_WARN << "VPN deadline scheduler failed: " << error.what();
                     failed = true;
                 }
             }

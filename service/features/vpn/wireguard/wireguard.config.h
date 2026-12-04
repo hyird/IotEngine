@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include "service/common/message.h"
+#include "service/common/message_vpn.h"
 
 namespace service::vpn::wireguard {
 

@@ -17,7 +17,7 @@
 #include <unistd.h>
 #endif
 
-#include "service/common/message.h"
+#include "service/common/message_vpn.h"
 #include "service/features/vpn/firewall/firewall.types.h"
 #include "service/utils/network.h"
 
@@ -38,13 +38,6 @@ inline bool validInterface(std::string_view value) noexcept {
         }
     }
     return true;
-}
-
-inline std::string ipv4Text(std::uint32_t address) {
-    return std::to_string((address >> 24U) & 0xffU) + "." +
-        std::to_string((address >> 16U) & 0xffU) + "." +
-        std::to_string((address >> 8U) & 0xffU) + "." +
-        std::to_string(address & 0xffU);
 }
 
 inline void appendSet(std::string& script, const std::vector<std::string>& values) {
@@ -76,7 +69,7 @@ inline Result render(std::string_view interfaceName, const std::vector<ClientAcc
         if (!assigned || !service::message::vpn::kOverlayPool.contains(*assigned)) {
             return { .configured = false, .message = "invalid VPN client address" };
         }
-        std::vector<std::string> sources{ ipv4Text(*assigned) + "/32" };
+        std::vector<std::string> sources{ service::utils::network::formatIpv4(*assigned) + "/32" };
         sources.reserve(client.sourceRoutes.size() + 1);
         for (const auto& routeText : client.sourceRoutes) {
             const auto route = service::utils::network::parseCidr(routeText, service::message::vpn::kVirtualLanPool.prefix, 30);
@@ -103,7 +96,7 @@ inline Result render(std::string_view interfaceName, const std::vector<ClientAcc
             if (!address || !service::message::vpn::kOverlayPool.contains(*address)) {
                 return { .configured = false, .message = "invalid VPN Edge address" };
             }
-            const auto route = ipv4Text(*address) + "/32";
+            const auto route = service::utils::network::formatIpv4(*address) + "/32";
             if (std::find(routes.begin(), routes.end(), route) == routes.end()) {
                 routes.push_back(route);
             }

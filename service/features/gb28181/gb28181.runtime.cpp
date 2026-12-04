@@ -12,6 +12,9 @@
 
 #include "service/common/http.h"
 #include "service/common/timestamp.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
+#include "service/common/redis_scope.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
@@ -23,13 +26,13 @@ namespace {
 
 // The publishing Collector Worker is encoded in the owner token; its receipt
 // stream belongs to that worker's process incarnation.
-std::string receiptStreamFor(std::string_view ownerToken) {
+std::string receiptStreamFor(const service::message::RedisChannelScope& scope, std::string_view ownerToken) {
     const auto owner = control_protocol::stream::ownerIndex(ownerToken);
     const auto instance = control_protocol::stream::ownerInstance(ownerToken);
     if (!owner || !instance) {
         throw std::runtime_error("GB28181 projection owner token has no Collector Worker");
     }
-    return control_protocol::stream::projectionReceipts(*owner, *instance);
+    return control_protocol::stream::projectionReceipts(scope, *owner, *instance);
 }
 
 } // namespace
@@ -146,7 +149,7 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
         co_await service::utils::redis::acknowledgeAndDelete(redis, identity_.channels, stream, group, message.id);
         co_return;
     }
-    const auto receiptStream = receiptStreamFor(ownerToken);
+    const auto receiptStream = receiptStreamFor(identity_.channels, ownerToken);
     const auto projectionOrder = message.get("projection_order");
     std::string cursorId(message.id);
     if (!projectionOrder.empty()) {
@@ -243,12 +246,27 @@ std::string CollectorRuntime::deviceOwnerToken(const device::Device& device) con
 std::string CollectorRuntime::streamOwnerToken(const media::StreamStatus& stream) {
     const auto identity =
         media::StreamStatus::identity(stream.app, stream.stream, stream.schema);
-    auto& generation = streamGenerations_[identity];
-    const auto previous = streamOnline_.find(identity);
-    if (stream.online && (previous == streamOnline_.end() || !previous->second)) {
-        ++generation;
+    if (stream.online) {
+        auto& generation = streamGenerations_[identity];
+        const auto previous = streamOnline_.find(identity);
+        if (previous == streamOnline_.end() || !previous->second) {
+            ++generation;
+        }
+        streamOnline_[identity] = true;
+        return ownerToken_ + ":stream:" + std::to_string(generation);
     }
-    streamOnline_[identity] = stream.online;
+    const auto found = streamGenerations_.find(identity);
+    const auto generation = found == streamGenerations_.end() ? std::uint64_t{ 0 } : found->second;
+    streamOnline_.erase(identity);
+    if (streamGenerations_.size() > 4096) {
+        for (auto it = streamGenerations_.begin(); it != streamGenerations_.end();) {
+            if (!streamOnline_.contains(it->first) && it->first != identity) {
+                it = streamGenerations_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     return ownerToken_ + ":stream:" + std::to_string(generation);
 }
 
@@ -426,9 +444,10 @@ ruvia::task<void> CollectorRuntime::shutdown() {
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181] control shutdown: " << error.what();
     }
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (projectionDrainRunning_ && std::chrono::steady_clock::now() < until) {
-        (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(20));
+    if (projectionDrainRunning_) {
+        drainWaitStop_.emplace();
+        (void)co_await ruvia::sleep_for(worker_, std::chrono::seconds(5), drainWaitStop_->token());
+        drainWaitStop_.reset();
     }
     projectionScope_.request_stop();
     try {
@@ -514,7 +533,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
     fields.push_back({ "projection_id", projectionId });
     const auto stop = projectionScope_.token();
     const auto redis = redis_.with_options({ .timeout_ = std::chrono::seconds(3), .stop_token_ = stop });
-    const auto topic = control_protocol::stream::projectionReceipts(index_, identity_.instanceId);
+    const auto topic = control_protocol::stream::projectionReceipts(identity_.channels, index_, identity_.instanceId);
     std::string projectionOrder;
     std::string currentEntryId;
     while (!stop.stop_requested()) {
@@ -753,6 +772,9 @@ ruvia::task<bool> CollectorRuntime::retainOwner(
             invalidateOwnerTarget(key, token, deviceId, streamId);
         }
         if (key.starts_with(control_protocol::stream::kOwnerPrefix)) {
+            if (retiredOwnerTokens_.size() >= 4096 && !retiredOwnerTokens_.contains(key)) {
+                retiredOwnerTokens_.clear();
+            }
             retiredOwnerTokens_[key] = token;
         }
         try {
@@ -934,6 +956,9 @@ void CollectorRuntime::expireOwnerLease(std::string key, std::string token) {
         return;
     }
     if (key.starts_with(control_protocol::stream::kOwnerPrefix)) {
+        if (retiredOwnerTokens_.size() >= 4096 && !retiredOwnerTokens_.contains(key)) {
+            retiredOwnerTokens_.clear();
+        }
         retiredOwnerTokens_[key] = token;
     }
     auto deviceId = std::move(found->second.deviceId);
@@ -1002,6 +1027,9 @@ ruvia::task<void> CollectorRuntime::drainProjection() {
         }
     }
     projectionDrainRunning_ = false;
+    if (drainWaitStop_) {
+        drainWaitStop_->request_stop();
+    }
 }
 
 ruvia::task<void> CollectorRuntime::controlLoop() {
@@ -1073,7 +1101,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
         co_await service::utils::redis::acknowledgeAndDelete(redis_, identity_.channels, control_protocol::stream::control(index_, identity_.instanceId), control_protocol::stream::kControlGroup, id);
         co_return;
     }
-    const auto replyStream = control_protocol::stream::reply(requestId);
+    const auto replyStream = control_protocol::stream::reply(identity_.channels, requestId);
     const auto operation = std::string(message.get("operation"));
     const auto payload = std::string(message.get("payload"));
     const auto resultKey = control_protocol::stream::result(requestId);

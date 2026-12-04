@@ -30,17 +30,34 @@ function argumentsAt(source: string, opening: number) {
     throw new Error('Unterminated entity macro');
 }
 
+function stripCppComments(source: string): string {
+    return source
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/\/\/[^\n]*/g, ' ');
+}
+
 const db = new Bun.SQL(databaseUrl);
 const findings: { file: string; entity: string; column: string; issue: string }[] = [];
 const defaults: { file: string; entity: string; column: string; type: string; expression: string; actual: string }[] = [];
+const mappedTables = new Map<string, { file: string; entity: string; columns: Set<string> }[]>();
 let entities = 0;
 let checkedColumns = 0;
 try {
+    const tables = await db`
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_type IN ('BASE TABLE', 'VIEW')`;
     const columns = await db`
         SELECT table_name, column_name, is_nullable, column_default,
                character_maximum_length, data_type, udt_name, numeric_precision, numeric_scale
         FROM information_schema.columns WHERE table_schema = 'public'`;
     const catalog = new Map(columns.map((row: any) => [`${row.table_name}.${row.column_name}`, row]));
+    const tableColumns = new Map<string, Set<string>>();
+    for (const row of columns as any[]) {
+        const set = tableColumns.get(row.table_name) ?? new Set<string>();
+        set.add(row.column_name);
+        tableColumns.set(row.table_name, set);
+    }
     const physicalTypes = await db`
         SELECT c.relname AS table_name, a.attname AS column_name,
                format_type(a.atttypid,a.atttypmod) AS sql_type
@@ -67,7 +84,7 @@ try {
         timestamptz: 'timestamp_tz', timestamp: 'timestamp', date: 'date', bytea: 'bytea',
     };
     for await (const file of new Bun.Glob('service/**/*.entity.h').scan('.')) {
-        const source = await Bun.file(file).text();
+        const source = stripCppComments(await Bun.file(file).text());
         const macros = source.matchAll(/\bRUVIA_DB_ENTITY\s*\(/g);
         for (const macro of macros) {
             const args = argumentsAt(source, macro.index! + macro[0].length - 1);
@@ -75,9 +92,14 @@ try {
             const table = /^"([^"]+)"$/.exec(args[1])?.[1];
             assert(table, `Unsupported table expression: ${file} ${entity}`);
             entities++;
+            const entityCols = new Set<string>();
+            const list = mappedTables.get(table) ?? [];
+            list.push({ file, entity, columns: entityCols });
+            mappedTables.set(table, list);
             for (const field of args.slice(2)) {
                 if (!field.startsWith('RUVIA_DB_COLUMN(')) continue;
                 const [column, valueType, options = ''] = argumentsAt(field, field.indexOf('('));
+                entityCols.add(column);
                 const actual: any = catalog.get(`${table}.${column}`);
                 const issue = (message: string) => findings.push({ file, entity, column, issue: message });
                 if (!actual) { issue(`missing physical column ${table}.${column}`); continue; }
@@ -119,6 +141,33 @@ try {
                 if (actual.data_type === 'USER-DEFINED' && !options.includes(`"${actual.udt_name}"`))
                     issue(`missing named type metadata: ${actual.udt_name}`);
             }
+            const physicalCols = tableColumns.get(table);
+            if (physicalCols) {
+                for (const physicalCol of physicalCols) {
+                    if (!entityCols.has(physicalCol)) {
+                        findings.push({ file, entity, column: physicalCol, issue: `physical column ${table}.${physicalCol} is omitted from entity` });
+                    }
+                }
+            }
+        }
+    }
+    for (const row of tables as any[]) {
+        const name = String(row.table_name);
+        if (name === 'sys_schema_migrations' || name.startsWith('_') || name.startsWith('timescaledb')) continue;
+        if (!mappedTables.has(name)) {
+            findings.push({ file: 'service/config/schema.cpp', entity: name, column: '*', issue: `unmapped physical table or view: ${name}` });
+        }
+    }
+    for (const [table, defs] of mappedTables) {
+        if (defs.length < 2) continue;
+        const first = defs[0];
+        for (const other of defs.slice(1)) {
+            for (const col of first.columns) {
+                if (!other.columns.has(col)) findings.push({ file: other.file, entity: other.entity, column: col, issue: `cross-layer entity drift for ${table}: missing column ${col} present in ${first.file}` });
+            }
+            for (const col of other.columns) {
+                if (!first.columns.has(col)) findings.push({ file: first.file, entity: first.entity, column: col, issue: `cross-layer entity drift for ${table}: missing column ${col} present in ${other.file}` });
+            }
         }
     }
     // Parse defaults using the real physical type. No values are inserted and
@@ -142,11 +191,13 @@ try {
         if (normalized !== value.actual) findings.push({ file: value.file, entity: value.entity,
             column: value.column, issue: `default expression differs: database=${value.actual}, entity=${normalized}` });
     }
+    const buildDir = Bun.env.IOT_TEST_BUILD_DIR ?? 'build';
+    const reportPath = `${buildDir}/entity-schema-audit.json`;
     const report = { entities, checkedColumns, checkedDefaults: defaults.length, findings };
-    await Bun.write('build/entity-schema-audit.json', JSON.stringify(report, null, 2));
+    await Bun.write(reportPath, JSON.stringify(report, null, 2));
     console.log(`Audited ${entities} entities / ${checkedColumns} columns; ${findings.length} findings`);
     for (const finding of findings.slice(0, 12)) console.log(JSON.stringify(finding));
-    assert.equal(findings.length, 0, 'Entity mapping gaps: see build/entity-schema-audit.json');
+    assert.equal(findings.length, 0, `Entity mapping gaps: see ${reportPath}`);
 } finally {
     await db.close();
 }

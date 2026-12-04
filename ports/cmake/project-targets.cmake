@@ -85,10 +85,19 @@ function(iot_engine_add_integration_fixture name)
     endif()
     get_property(index GLOBAL PROPERTY IOT_ENGINE_INTEGRATION_FIXTURES)
     list(LENGTH index index)
-    # Redis database 0 stays untouched; the default server provides 16.
-    math(EXPR redis_database "${index} + 1")
-    if(redis_database GREATER 15)
-        message(FATAL_ERROR "Integration fixtures exceed the 15 Redis databases available")
+    if(arg_PER_TEST)
+        # PER_TEST fixtures launch a private redis-server, so they do not consume
+        # an index from the shared 1..15 Redis logical database pool.
+        set(redis_database 1)
+    else()
+        get_property(shared_index GLOBAL PROPERTY IOT_ENGINE_INTEGRATION_SHARED_REDIS_FIXTURES)
+        list(LENGTH shared_index shared_index)
+        # Redis database 0 stays untouched; the default server provides 16.
+        math(EXPR redis_database "${shared_index} + 1")
+        if(redis_database GREATER 15)
+            message(FATAL_ERROR "Integration fixtures exceed the 15 Redis databases available")
+        endif()
+        set_property(GLOBAL APPEND PROPERTY IOT_ENGINE_INTEGRATION_SHARED_REDIS_FIXTURES "${name}")
     endif()
     math(EXPR api_port "${IOT_ENGINE_INTEGRATION_PORT_BASE} + 10 * ${index}")
     set_property(GLOBAL APPEND PROPERTY IOT_ENGINE_INTEGRATION_FIXTURES "${name}")

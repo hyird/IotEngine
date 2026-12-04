@@ -45,6 +45,7 @@ class DeadlineScheduler final {
 
     [[nodiscard]] Token schedule(Deadline deadline, Callback callback) {
         const auto token = nextToken_++;
+        pendingTokens_.insert(token);
         tasks_.push(Task{ deadline, token, std::move(callback) });
         arm();
         return token;
@@ -56,8 +57,11 @@ class DeadlineScheduler final {
     }
 
     void cancel(Token token) {
-        if (token != 0) {
+        if (token != 0 && pendingTokens_.erase(token) != 0) {
             cancelled_.insert(token);
+            if (cancelled_.size() > 256 && cancelled_.size() * 2 >= tasks_.size()) {
+                compactCancelled();
+            }
         }
     }
 
@@ -76,10 +80,11 @@ class DeadlineScheduler final {
             tasks_.pop();
         }
         cancelled_.clear();
+        pendingTokens_.clear();
     }
 
     [[nodiscard]] std::size_t size() const noexcept {
-        return tasks_.size() >= cancelled_.size() ? tasks_.size() - cancelled_.size() : 0;
+        return pendingTokens_.size();
     }
 
   private:
@@ -134,6 +139,20 @@ class DeadlineScheduler final {
         });
     }
 
+    void compactCancelled() {
+        std::vector<Task> live;
+        live.reserve(pendingTokens_.size());
+        while (!tasks_.empty()) {
+            auto task = std::move(const_cast<Task&>(tasks_.top()));
+            tasks_.pop();
+            if (cancelled_.erase(task.token) == 0 && pendingTokens_.contains(task.token)) {
+                live.push_back(std::move(task));
+            }
+        }
+        cancelled_.clear();
+        tasks_ = std::priority_queue<Task, std::vector<Task>, LaterDeadline>(LaterDeadline{}, std::move(live));
+    }
+
     void runExpired() {
         auto now = Clock::now();
         std::size_t processed = 0;
@@ -144,6 +163,7 @@ class DeadlineScheduler final {
             }
             auto task = std::move(const_cast<Task&>(tasks_.top()));
             tasks_.pop();
+            pendingTokens_.erase(task.token);
             if (task.callback) {
                 task.callback();
             }
@@ -168,6 +188,7 @@ class DeadlineScheduler final {
     asio::steady_timer timer_;
     std::priority_queue<Task, std::vector<Task>, LaterDeadline> tasks_;
     std::unordered_set<Token> cancelled_;
+    std::unordered_set<Token> pendingTokens_;
     Token nextToken_ = 1;
     std::uint64_t armGeneration_ = 0;
     Deadline armedDeadline_{};

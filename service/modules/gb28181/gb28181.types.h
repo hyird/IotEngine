@@ -7,7 +7,7 @@
 #include <string_view>
 
 #include "service/common/http.h"
-#include "service/common/message.h"
+#include "service/common/message_gb28181.h"
 #include "service/utils/text.h"
 
 namespace service::gb28181 {

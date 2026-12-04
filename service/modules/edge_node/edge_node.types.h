@@ -17,7 +17,7 @@
 #include <ruvia/worker_ref.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/message.h"
+#include "service/common/message_edge.h"
 #include "service/common/uuid.h"
 
 namespace service::edge_node {
@@ -74,6 +74,16 @@ inline bool isEdgeGroupFilter(const ruvia::string& value) {
 RUVIA_MODEL(DebugAuthenticationBody, RUVIA_REQUIRED_FIELD(token, ruvia::string, RUVIA_MIN_BYTES(1, "令牌不能为空")));
 
 RUVIA_MODEL(EdgeEventsQuery, RUVIA_OPTIONAL_FIELD(io, bool, decltype(kDefaultIo)), RUVIA_OPTIONAL_FIELD(dtu, bool, decltype(kDefaultDtu)), RUVIA_OPTIONAL_FIELD(nodeId, ruvia::string, RUVIA_UUID("nodeId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(logs, bool, decltype(kDefaultLogs)), RUVIA_OPTIONAL_FIELD(vpn, bool, decltype(kDefaultVpn)));
+RUVIA_MODEL(EdgeSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::string, RUVIA_UUID("sessionId 必须是 UUID")));
+RUVIA_MODEL(EdgeEventsScopeBody,
+    RUVIA_OPTIONAL_FIELD(io, bool, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(dtu, bool, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(nodeId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("nodeId 必须是 UUID")),
+    RUVIA_OPTIONAL_FIELD(logs, bool, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(vpn, bool, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_MIN(1, "日志条数必须在 1 - 48 之间"), RUVIA_MAX(48, "日志条数必须在 1 - 48 之间")),
+    RUVIA_OPTIONAL_FIELD(level, ruvia::string, RUVIA_NULLABLE, RUVIA_ONE_OF("日志级别无效", "debug", "info", "warn", "error")),
+    RUVIA_OPTIONAL_FIELD(source, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(16, "日志来源不能超过 16 个字符")));
 
 RUVIA_MODEL(EdgeListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("注册状态无效", "pending", "approved")), RUVIA_OPTIONAL_FIELD_NAME("groupId", groupId, ruvia::string, RUVIA_CUSTOM(isEdgeGroupFilter, "节点分组筛选无效")));
 

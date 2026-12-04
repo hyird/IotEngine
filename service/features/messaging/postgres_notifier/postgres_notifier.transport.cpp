@@ -1,8 +1,8 @@
 #include "service/features/messaging/postgres_notifier/postgres_notifier.transport.h"
 
+#include "service/utils/log.h"
 #include <algorithm>
 #include <chrono>
-#include <iostream>
 #include <libpq-fe.h>
 #include <memory>
 #include <string>
@@ -29,7 +29,7 @@ void notifyWake(const std::function<void()>& wake) noexcept {
     try {
         wake();
     } catch (...) {
-        std::clog << "postgres notifier wake callback failed\n";
+        LOG_WARN << "postgres notifier wake callback failed";
     }
 }
 
@@ -190,6 +190,12 @@ void waitBeforeRetry(std::chrono::milliseconds delay, std::stop_token stopToken)
     }
 }
 
+std::chrono::milliseconds advanceBackoff(std::chrono::milliseconds current) noexcept {
+    const auto doubled = current * 2;
+    const auto maximum = std::chrono::duration_cast<std::chrono::milliseconds>(kMaximumBackoff);
+    return doubled < maximum ? doubled : maximum;
+}
+
 } // namespace
 
 PostgresNotifier::PostgresNotifier(ruvia::db_config config, std::function<void()> wake)
@@ -231,12 +237,9 @@ void PostgresNotifier::run(std::stop_token stopToken) {
             std::unique_ptr<PGconn, decltype(&PQfinish)> connection(connect(config_, stopToken), &PQfinish);
             if (!connection || !listen(connection.get(), stopToken)) {
                 connected_.store(false, std::memory_order_release);
-                std::clog << "postgres notifier disconnected; retrying\n";
+                LOG_WARN << "postgres notifier disconnected; retrying";
                 waitBeforeRetry(backoff, stopToken);
-                const auto doubled = backoff * 2;
-                backoff = doubled < std::chrono::duration_cast<std::chrono::milliseconds>(kMaximumBackoff)
-                    ? doubled
-                    : std::chrono::duration_cast<std::chrono::milliseconds>(kMaximumBackoff);
+                backoff = advanceBackoff(backoff);
                 continue;
             }
             backoff = kInitialBackoff;
@@ -254,10 +257,16 @@ void PostgresNotifier::run(std::stop_token stopToken) {
                 }
             }
             connected_.store(false, std::memory_order_release);
+        } catch (const std::exception& error) {
+            connected_.store(false, std::memory_order_release);
+            LOG_WARN << "postgres notifier failed; retrying: " << error.what();
+            waitBeforeRetry(backoff, stopToken);
+            backoff = advanceBackoff(backoff);
         } catch (...) {
             connected_.store(false, std::memory_order_release);
-            std::clog << "postgres notifier failed; retrying\n";
+            LOG_WARN << "postgres notifier failed; retrying";
             waitBeforeRetry(backoff, stopToken);
+            backoff = advanceBackoff(backoff);
         }
     }
     connected_.store(false, std::memory_order_release);

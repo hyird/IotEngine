@@ -15,7 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message.h"
+#include "service/common/advisory_lock.h"
+#include "service/common/message_edge.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/gateway/gateway.service.h"
 #include "service/utils/uuid.h"

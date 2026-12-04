@@ -12,7 +12,7 @@
 #include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/message.h"
+#include "service/common/message_live.h"
 #include "service/features/live/live.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"

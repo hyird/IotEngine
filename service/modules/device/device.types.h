@@ -26,6 +26,10 @@ RUVIA_MODEL(DeviceDebugPacketDto, RUVIA_REQUIRED_FIELD_NAME("acquisition_id", ac
 RUVIA_MODEL(DeviceDebugAcquisitionDto, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("started_at_ms", startedAtMs, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("finished_at_ms", finishedAtMs, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_packet_at_ms", lastPacketAtMs, ruvia::string), RUVIA_OPTIONAL_FIELD(state, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(packets, ruvia::boxed_array<DeviceDebugPacketDto>));
 
 RUVIA_MODEL(DeviceEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::string, RUVIA_UUID("调试设备 ID 必须是 UUID")), RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::string, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
+RUVIA_MODEL(DeviceSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::string, RUVIA_UUID("sessionId 必须是 UUID")));
+RUVIA_MODEL(DeviceEventsScopeBody,
+    RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("调试设备 ID 必须是 UUID")),
+    RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::string, RUVIA_NULLABLE, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
 RUVIA_MODEL(DeviceDebugBody, RUVIA_REQUIRED_FIELD(enabled, bool));
 
 enum class DeviceAccessLevel : std::int64_t {

@@ -1,4 +1,5 @@
 #include <ruvia/event_loop.h>
+#include "service/common/message_envelope.h"
 #include <iostream>
 #include <map>
 #include <stdexcept>

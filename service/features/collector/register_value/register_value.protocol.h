@@ -1,7 +1,9 @@
 #pragma once
 
 #include <bit>
+#include <cmath>
 #include <iomanip>
+#include <locale>
 #include "service/features/collector/collector.protocol.h"
 
 namespace service::collector::register_value {
@@ -49,12 +51,28 @@ inline std::uint64_t readBe64(std::span<const std::uint8_t> bytes) {
     return result;
 }
 
+inline std::uint16_t crc16(std::span<const std::uint8_t> bytes) noexcept {
+    std::uint16_t crc = 0xFFFFU;
+    for (const auto byte : bytes) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1U) != 0 ? static_cast<std::uint16_t>((crc >> 1U) ^ 0xA001U)
+                                  : static_cast<std::uint16_t>(crc >> 1U);
+        }
+    }
+    return crc;
+}
+
 inline std::string decimalJson(double value, const ElementDefinition& element) {
+    if (!std::isfinite(value)) {
+        return "null";
+    }
     if (element.decimals >= 0) {
         const auto factor = std::pow(10.0, static_cast<double>(element.decimals));
         value = std::round(value * factor) / factor;
     }
     std::ostringstream output;
+    output.imbue(std::locale::classic());
     if (element.decimals >= 0)
         output << std::fixed << std::setprecision(element.decimals) << value;
     else

@@ -15,6 +15,10 @@
 #include <vector>
 
 #include "service/common/uuid.h"
+#include "service/common/message_live.h"
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/redis_scope.h"
 #include "service/features/edge/session/session.entity.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/utils/number.h"
