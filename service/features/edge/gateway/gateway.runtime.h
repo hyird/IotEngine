@@ -162,6 +162,7 @@ class GatewayRuntime final {
         }
         co_await send(socket, ack);
         std::exception_ptr sessionFailure;
+        std::optional<std::pair<ruvia::websocket_close_code, std::string_view>> closeFrame;
         // Egress must not wait for the node to speak first. This worker's own
         // dispatcher wakes only sessions accepted by this worker.
         ruvia::task_scope egressScope(c.worker());
@@ -200,7 +201,7 @@ class GatewayRuntime final {
             requestFlush(live);
             while (auto message = co_await socket.read()) {
                 if (!message->binary() || !GatewayProtocol::decodeInbound(message->payload(), input, session)) {
-                    co_await socket.close(kProtocolError, "invalid envelope");
+                    closeFrame.emplace(kProtocolError, "invalid envelope");
                     break;
                 }
                 const auto telemetry = GatewayProtocol::telemetryDecision(session, input, service::message::utcNowMilliseconds());
@@ -212,7 +213,7 @@ class GatewayRuntime final {
                     telemetry.publish
                 );
                 if (accepted != gateway::IngressStatus::Accepted) {
-                    co_await socket.close(
+                    closeFrame.emplace(
                         kPolicyViolation,
                         accepted == gateway::IngressStatus::SessionReplaced
                             ? "session replaced"
@@ -248,6 +249,15 @@ class GatewayRuntime final {
             co_await egressScope.join();
         } catch (...) {
             if (!sessionFailure) {
+                sessionFailure = std::current_exception();
+            }
+        }
+        // Ruvia shares the application write lane between Binary and Close.
+        // A rejection stops egress first, then waits for its in-flight write.
+        if (closeFrame && !sessionFailure) {
+            try {
+                co_await socket.close(closeFrame->first, closeFrame->second);
+            } catch (...) {
                 sessionFailure = std::current_exception();
             }
         }
@@ -330,10 +340,14 @@ class GatewayRuntime final {
                 if (!live->active || live->scope->stop_requested()) {
                     break;
                 }
-                if (!co_await gateway::GatewayService::renewSession(
-                        *live->context,
-                        connectionIdentity(*live->session)
-                    )) {
+                const auto renewed = co_await gateway::GatewayService::renewSession(
+                    *live->context,
+                    connectionIdentity(*live->session)
+                );
+                if (!live->active || live->scope->stop_requested()) {
+                    break;
+                }
+                if (!renewed) {
                     live->socket->abort();
                     break;
                 }
@@ -391,7 +405,7 @@ class GatewayRuntime final {
         auto& c = *live->context;
         auto& socket = *live->socket;
         auto& session = *live->session;
-        for (int scanned = 0; scanned < 64; ++scanned) {
+        for (int scanned = 0; scanned < 64 && live->active && !live->scope->stop_requested(); ++scanned) {
             auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
                 c,
                 connectionIdentity(session),
@@ -404,7 +418,7 @@ class GatewayRuntime final {
                 continue;
             }
             co_await deliverQueuedItem(c, socket, session, key, *item);
-            if (item->envelope.has_command_request()) {
+            if (live->active && item->envelope.has_command_request()) {
                 trackInFlightCommand(live, item->envelope.command_request());
             }
             co_return 1;
@@ -455,7 +469,7 @@ class GatewayRuntime final {
                         break;
                     }
                     int replies = 0;
-                    while (replies < 64) {
+                    while (replies < 64 && live->active && !live->scope->stop_requested()) {
                         auto envelope = GatewayProtocol::nextOutbound(session);
                         if (!envelope) {
                             break;
@@ -464,14 +478,14 @@ class GatewayRuntime final {
                         ++replies;
                     }
                     const auto configs =
-                        co_await drainQueue(c, socket, session, queues.configuration, 64);
+                        co_await drainQueue(*live, queues.configuration, 64);
                     if (configs != 0) {
                         session.configSentAtMs = service::message::utcNowMilliseconds();
                     }
                     const auto keystrokes =
-                        co_await drainQueue(c, socket, session, queues.terminal, 64);
+                        co_await drainQueue(*live, queues.terminal, 64);
                     const auto serialRequests =
-                        co_await drainQueue(c, socket, session, queues.serialDebug, 64);
+                        co_await drainQueue(*live, queues.serialDebug, 64);
                     if (!live->active || live->scope->stop_requested()) {
                         break;
                     }
@@ -500,7 +514,7 @@ class GatewayRuntime final {
                         }
                     }
                     const auto tasks =
-                        co_await drainQueue(c, socket, session, queues.task, 64);
+                        co_await drainQueue(*live, queues.task, 64);
                     if (replies + configs + keystrokes + serialRequests + commands + tasks == 0 && !attemptedCommand) {
                         break;
                     }
@@ -511,11 +525,13 @@ class GatewayRuntime final {
         }
         live->flushing = false;
         if (failure) {
-            live->active = false;
-            try {
-                co_await socket.close(ruvia::websocket_close_status::internal_error, "edge egress failed");
-            } catch (...) {
-                socket.abort();
+            if (live->active) {
+                live->active = false;
+                try {
+                    co_await socket.close(ruvia::websocket_close_status::internal_error, "edge egress failed");
+                } catch (...) {
+                    socket.abort();
+                }
             }
             std::rethrow_exception(failure);
         }
@@ -542,9 +558,12 @@ class GatewayRuntime final {
         }
     }
 
-    static ruvia::task<int> drainQueue(ruvia::context& c, transport::Connection& socket, GatewayProtocol::Session& session, std::string_view key, int limit) {
+    static ruvia::task<int> drainQueue(LiveSession& live, std::string_view key, int limit) {
+        auto& c = *live.context;
+        auto& socket = *live.socket;
+        auto& session = *live.session;
         int sent = 0;
-        for (int count = 0; count < limit; ++count) {
+        for (int count = 0; count < limit && live.active && !live.scope->stop_requested(); ++count) {
             auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
                 c,
                 connectionIdentity(session),

@@ -643,11 +643,14 @@ try {
         ['too many ports', managedReport(1, Array.from({length: 9}, (_, i) => `eth${i}`))],
         ['overlong port', managedReport(1, ['a'.repeat(33)])],
     ] as const) {
-        let closeCode: number | undefined;
-        device!.onclose = event => { closeCode = event.code; };
+        let close: CloseEvent | undefined;
+        device!.onclose = event => { close = event; };
+        // Race a correlated HeartbeatAck against the gateway's rejection.
+        device!.send(envelope(24, field(26, 1)));
         reportNetwork(false, oversized);
-        await until(async () => closeCode !== undefined, `Gateway must reject ${kind} before projection`);
-        assert.equal(closeCode, 1002);
+        await until(async () => close !== undefined, `Gateway must reject ${kind} before projection`);
+        assert.equal(close!.code, 1002, kind);
+        assert.equal(close!.reason, 'invalid envelope', kind);
         await waitForSessionRelease();
         assert.deepEqual(await getManaged(), previousManaged, 'Rejected frames must not replace the last valid snapshot');
         await connect(5, true);
