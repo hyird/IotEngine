@@ -224,7 +224,6 @@ export interface DeviceStaticData extends EdgeConnection {
     protocol_type?: Protocol.Type;
     // 协议配置（按协议类型有条件返回）
     commandOperations?: CommandOperation[];
-    imageOperations?: ImageOperation[];
     // 资源权限
     can_edit?: boolean;
     can_delete?: boolean;
@@ -329,23 +328,6 @@ export interface CommandOperation {
     mqttMessageId?: string;
     name: string;
     elements: CommandOperationElement[];
-}
-/** 图片操作要素 */
-export interface ImageOperationElement {
-    elementId: string;
-    name: string;
-    encode: string;
-    unit?: string;
-}
-/** 图片操作 */
-export interface ImageOperation {
-    name: string;
-    elements: ImageOperationElement[];
-    /** 最新图片数据 */
-    latestImage?: {
-        data: string;
-        size?: number;
-    };
 }
 /** 设备实时数据（包含管理字段） = 静态数据 + 实时字段 */
 export interface DeviceOverview extends DeviceStaticData {

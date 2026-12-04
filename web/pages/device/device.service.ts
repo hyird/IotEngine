@@ -115,26 +115,41 @@ export const normalizeHistoryPoint = (
                 : undefined,
     };
 };
+const parseBitmaskBigInt = (value: unknown): bigint | null => {
+    if (typeof value === 'bigint') return value;
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? BigInt(Math.trunc(value)) : null;
+    }
+    const textValue = typeof value === 'string' ? value.trim() : '';
+    if (!textValue) return null;
+    if (/^[+-]?0[xX][0-9A-Fa-f]+$/.test(textValue)) {
+        try {
+            return BigInt(textValue);
+        } catch {
+            return null;
+        }
+    }
+    if (/^[+-]?\d+$/.test(textValue)) {
+        try {
+            return BigInt(textValue);
+        } catch {
+            return null;
+        }
+    }
+    const parsed = Number.parseInt(textValue, /[A-Fa-f]/.test(textValue) ? 16 : 10);
+    return Number.isFinite(parsed) ? BigInt(parsed) : null;
+};
 const parseHistoryBitLabels = (
     value: unknown,
     dictConfig: NonNullable<Device.Element['dictConfig']>
 ) => {
-    const textValue = typeof value === 'string' ? value.trim() : '';
-    const numeric =
-        typeof value === 'number'
-            ? value
-            : textValue
-              ? Number.parseInt(
-                    textValue,
-                    textValue.startsWith('0x') || /[A-Fa-f]/.test(textValue) ? 16 : 10
-                )
-              : Number.NaN;
-    if (!Number.isFinite(numeric)) return [];
+    const bitmask = parseBitmaskBigInt(value);
+    if (bitmask === null) return [];
     return dictConfig.items
         .filter((item) => {
             const bitIndex = Number.parseInt(item.key, 10);
-            if (!Number.isInteger(bitIndex) || bitIndex < 0 || bitIndex > 31) return false;
-            const bitValue = (numeric >> bitIndex) & 1;
+            if (!Number.isInteger(bitIndex) || bitIndex < 0 || bitIndex > 62) return false;
+            const bitValue = Number((bitmask >> BigInt(bitIndex)) & 1n);
             const triggerValue = item.value || '1';
             return (
                 (triggerValue === '1' && bitValue === 1) || (triggerValue === '0' && bitValue === 0)
@@ -372,15 +387,10 @@ const buildDeviceGroupTree = (items: DeviceGroup.TreeItem[]) => {
     }
     return roots;
 };
-export function useDeviceList(options?: {
-    enabled?: boolean;
-    debugDeviceId?: string;
-    commandIds?: string[];
-}) {
+export function useDeviceList(options?: { enabled?: boolean }) {
     return useSnapshotQuery({
         queryKey: deviceKeys.lists(),
-        streamKey: [options?.debugDeviceId ?? null, options?.commandIds ?? []],
-        queryFn: () => api.getDeviceList(options?.debugDeviceId, options?.commandIds),
+        queryFn: () => api.getDeviceList(),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
     });
@@ -416,15 +426,10 @@ export function useDeviceDetailLoader() {
         [client]
     );
 }
-export function useDeviceRealtimeSnapshot(options?: {
-    enabled?: boolean;
-    debugDeviceId?: string;
-    commandIds?: string[];
-}) {
+export function useDeviceRealtimeSnapshot(options?: { enabled?: boolean }) {
     return useSnapshotQuery({
         queryKey: deviceRealtimeSnapshotKey,
-        streamKey: [options?.debugDeviceId ?? null, options?.commandIds ?? []],
-        queryFn: () => api.getDeviceRealtimeSnapshot(options?.debugDeviceId, options?.commandIds),
+        queryFn: () => api.getDeviceRealtimeSnapshot(),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
     });
@@ -496,15 +501,11 @@ export function useDeviceCommand() {
         errorMessage: (error) => error.message,
     });
 }
-export function useDeviceCommandResults(
-    commandIds: string[],
-    enabled: boolean,
-    debugDeviceId?: string
-) {
+export function useDeviceCommandResults(commandIds: string[], enabled: boolean) {
     return useSnapshotQuery({
         queryKey: [...deviceKeys.all, 'command-results', commandIds],
-        streamKey: [debugDeviceId ?? null, commandIds],
-        queryFn: () => api.getDeviceCommandStatuses(commandIds, debugDeviceId),
+        streamKey: commandIds,
+        queryFn: () => api.getDeviceCommandStatuses(commandIds),
         enabled: enabled && commandIds.length > 0,
     });
 }
@@ -611,16 +612,10 @@ export function useReplaceDeviceGroupShares() {
         invalidateKeys: [shareKeys.all, deviceQueryKeys.all],
     });
 }
-export function useDeviceGroupTreeWithCount(
-    options?: { enabled?: boolean },
-    debugDeviceId?: string,
-    commandIds?: string[]
-) {
+export function useDeviceGroupTreeWithCount(options?: { enabled?: boolean }) {
     return useSnapshotQuery({
         queryKey: [...groupKeys.all, 'tree-count'],
-        streamKey: [debugDeviceId ?? null, commandIds ?? []],
-        queryFn: () =>
-            api.getDeviceGroupsWithCount(debugDeviceId, commandIds).map(buildDeviceGroupTree),
+        queryFn: () => api.getDeviceGroupsWithCount().map(buildDeviceGroupTree),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
     });
@@ -649,11 +644,11 @@ export function useDeviceGroupDelete() {
     });
 }
 
-export function useDeviceDebug(id: string, open: boolean, commandIds?: string[]) {
+export function useDeviceDebug(id: string, open: boolean) {
     const packets = useSnapshotQuery({
         queryKey: ['device-debug-packets', id],
-        streamKey: [id, commandIds ?? []],
-        queryFn: () => getDebugPackets(id, commandIds),
+        streamKey: id,
+        queryFn: () => getDebugPackets(id),
         structuralSharing: retainNewerRecords,
         enabled: open,
     });

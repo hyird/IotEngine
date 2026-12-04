@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pageParamsSchema } from '@/utils/pagination';
 
 export const terminalSessionSchema = z.object({ id: z.uuid() });
 export const terminalSizeSchema = z.object({
@@ -20,8 +21,6 @@ export const terminalEventsSchema = z.object({
         )
         .max(256),
 });
-
-import { pageParamsSchema } from '@/utils/pagination';
 
 export const serialSettingsSchema = z.object({
     baudRate: z

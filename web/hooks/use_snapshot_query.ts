@@ -9,11 +9,7 @@ import {
     useQueryClient,
 } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import {
-    applySnapshotDelta,
-    type SnapshotObserver,
-    type SnapshotStream,
-} from '@/lib/snapshot_stream';
+import type { SnapshotObserver, SnapshotStream } from '@/lib/snapshot_stream';
 import { useAuthStore } from '@/store/auth_store';
 
 /** 实时查询的缓存只随推送更新，刷新与重试策略由本 Hook 固定，调用方不可覆盖。 */
@@ -53,11 +49,9 @@ export function snapshotCacheObserver<T>(
             status.received();
             client.setQueryData(queryKey, value);
         },
-        delta: (delta, value) => {
+        delta: (_delta, value) => {
             status.received();
-            client.setQueryData<T>(queryKey, (cached) =>
-                cached === undefined ? value : applySnapshotDelta(cached, delta)
-            );
+            client.setQueryData<T>(queryKey, value);
         },
         error: status.error,
         connectionError: status.connectionError,

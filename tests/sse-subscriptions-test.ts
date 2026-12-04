@@ -323,8 +323,8 @@ test('link list and selected debug packets share one wire and isolate packet upd
         const id = '00000000-0000-7000-8000-000000000123';
         const query = { page: 1, pageSize: 10, keyword: 'A&B' };
         const links: unknown[] = [], packets: unknown[] = [], errors: Error[] = [];
-        releases.push(getLinks(query, id).subscribe({ next: value => links.push(value), error: error => errors.push(error) }));
-        releases.push(getDebugPackets(id, query).subscribe({ next: value => packets.push(value), error: error => errors.push(error) }));
+        releases.push(getLinks(query).subscribe({ next: value => links.push(value), error: error => errors.push(error) }));
+        releases.push(getDebugPackets(id).subscribe({ next: value => packets.push(value), error: error => errors.push(error) }));
         await tick();
         expect(requests).toHaveLength(1);
         expect(requests[0]).toContain('/v1/link/events?');
@@ -373,11 +373,11 @@ test('device page API channels share one wire including debug packets and 256 co
         const commandIds = Array.from({ length: 256 }, () => crypto.randomUUID());
         const commands: unknown[] = [];
         const links: unknown[] = [], packets: unknown[] = [], errors: Error[] = [];
-        releases.push(getDeviceList(id, commandIds).subscribe({ next: value => links.push(value), error: error => errors.push(error) }));
-        releases.push(getDevicePackets(id, commandIds).subscribe({ next: value => packets.push(value), error: error => errors.push(error) }));
-        releases.push(getDeviceRealtimeSnapshot(id, commandIds).subscribe({ next: () => {}, error: error => errors.push(error) }));
-        releases.push(getDeviceGroupsWithCount(id, commandIds).subscribe({ next: () => {}, error: error => errors.push(error) }));
-        releases.push(getDeviceCommandStatuses(commandIds, id).subscribe({ next: value => commands.push(value), error: error => errors.push(error) }));
+        releases.push(getDeviceList().subscribe({ next: value => links.push(value), error: error => errors.push(error) }));
+        releases.push(getDevicePackets(id).subscribe({ next: value => packets.push(value), error: error => errors.push(error) }));
+        releases.push(getDeviceRealtimeSnapshot().subscribe({ next: () => {}, error: error => errors.push(error) }));
+        releases.push(getDeviceGroupsWithCount().subscribe({ next: () => {}, error: error => errors.push(error) }));
+        releases.push(getDeviceCommandStatuses(commandIds).subscribe({ next: value => commands.push(value), error: error => errors.push(error) }));
         await tick();
         expect(requests).toHaveLength(1);
         expect(requests[0]).toContain('/v1/device/events?');
@@ -620,26 +620,34 @@ test('edge page shares inventory, detail, logs and VPN with isolated named event
         getItem: () => null, setItem: () => {}, removeItem: () => {},
     } });
     const session = useAuthStore.getState(), wire = connection();
-    const requests: string[] = [], errors: Error[] = [], nodes: unknown[] = [], logs: unknown[] = [];
-    const fetch = spyOn(globalThis, 'fetch').mockImplementation(async url => {
-        requests.push(String(url)); return wire.response;
+    const sessionResponse = new Response(wire.response.body, {
+        headers: { 'Content-Type': 'text/event-stream', 'X-SSE-Session': 'edge-sess' },
+    });
+    const requests: string[] = [], putBodies: unknown[] = [], errors: Error[] = [], nodes: unknown[] = [], logs: unknown[] = [];
+    const fetch = spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        if ((init?.method ?? 'GET') === 'PUT') {
+            putBodies.push(typeof init?.body === 'string' ? JSON.parse(init.body) : undefined);
+            return new Response(JSON.stringify({ code: 0, message: 'ok' }), { status: 200 });
+        }
+        requests.push(String(url));
+        return sessionResponse;
     });
     const releases: Array<() => void> = [];
     try {
         useAuthStore.getState().setAuth('edge-token', 'refresh', {
             id: 'user', username: 'tester', status: 'enabled', roles: [], permissions: [],
         });
-        const scope = { nodeId: crypto.randomUUID(), logs: { limit: 48 }, vpn: true };
+        const nodeId = crypto.randomUUID();
         const error = (value: Error) => errors.push(value);
-        releases.push(getEdgeInventory(scope).subscribe({ next: value => nodes.push(value), error }));
-        releases.push(observeEdgeDetail(scope).subscribe({ next: () => {}, error }));
-        releases.push(getLogs(scope).subscribe({ next: value => logs.push(value), error }));
-        releases.push(getEdgeVpnState(scope).subscribe({ next: () => {}, error }));
+        releases.push(getEdgeInventory().subscribe({ next: value => nodes.push(value), error }));
+        releases.push(observeEdgeDetail(nodeId).subscribe({ next: () => {}, error }));
+        releases.push(getLogs(nodeId, { limit: 48 }).subscribe({ next: value => logs.push(value), error }));
+        releases.push(getEdgeVpnState(nodeId).subscribe({ next: () => {}, error }));
         await tick(); expect(requests).toHaveLength(1);
         expect(requests[0]).toContain('/v1/edge/events?');
-        expect(requests[0]).toContain(`nodeId=${scope.nodeId}`);
+        expect(requests[0]).toContain(`nodeId=${nodeId}`);
         wire.send('nodes', { code: 0, data: Array.from({length: 201}, (_, id) => ({id: String(id), name: 'node'})) });
-        wire.send('detail', { code: 0, data: { id: scope.nodeId } });
+        wire.send('detail', { code: 0, data: { id: nodeId } });
         wire.send('vpn', { code: 0, data: { peers: [], routes: [] } });
         wire.send('logs', { code: 0, data: { lines: ['first'] } });
         wire.send('logs', { code: 0, data: { lines: ['later'] } });
@@ -649,8 +657,9 @@ test('edge page shares inventory, detail, logs and VPN with isolated named event
         expect(merged).toHaveLength(200);
         expect(merged[7]).toEqual({ id: '7', name: 'renamed' });
         expect(merged[6]).toBe(initial[6]);
-        expect(await getEdgeInventory(scope).first()).toBe(merged);
+        expect(await getEdgeInventory().first()).toBe(merged);
         releases.pop()?.(); await tick(); expect(wire.cancelled()).toBe(false);
+        expect(putBodies).toEqual([{ limit: 48, logs: true, nodeId, vpn: null }]);
         expect(errors).toEqual([]);
     } finally {
         releases.forEach(release => release()); await tick();
@@ -913,3 +922,148 @@ for (const recovery of ['automatic', 'manual-page', 'manual-shared'] as const) {
         }
     }, 10000);
 }
+
+test('dynamic X-SSE-Session scope updates send one coalesced PUT with nulls without reconnecting', async () => {
+    const wire = connection();
+    const sessionWire = {
+        response: new Response(wire.response.body, {
+            headers: {
+                'Content-Type': 'text/event-stream',
+                'X-SSE-Session': 'sess-1',
+            },
+        }),
+    };
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async (url, init) => {
+            const method = init?.method ?? 'GET';
+            const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+            calls.push({ url: String(url), method, body });
+            if (method === 'PUT') return new Response(JSON.stringify({ code: 0, message: 'ok' }), { status: 200 });
+            return sessionWire.response;
+        }) as typeof fetch,
+    });
+    const nodeId = '00000000-0000-7000-8000-000000000001';
+    const nextNodeId = '00000000-0000-7000-8000-000000000002';
+    const nodes: unknown[] = [];
+    const details: unknown[] = [];
+    const releaseNodes = subscriptions
+        .create({ path: '/v1/edge/events' }, 'nodes')
+        .subscribe({ next: (v) => nodes.push(v), error: () => {} });
+    await tick();
+    expect(calls).toEqual([{ url: '/v1/edge/events', method: 'GET', body: undefined }]);
+    wire.send('nodes', { code: 0, data: [{ id: nodeId }] });
+    await tick();
+
+    const releaseDetail1 = subscriptions
+        .create({ path: '/v1/edge/events', scope: { nodeId } }, 'detail')
+        .subscribe({ next: (v) => details.push(v), error: () => {} });
+    const releaseLogs = subscriptions
+        .create({ path: '/v1/edge/events', scope: { nodeId, logs: true, limit: 48 } }, 'logs')
+        .subscribe({ next: () => {}, error: () => {} });
+    await tick();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual({
+        url: '/v1/edge/events/sess-1',
+        method: 'PUT',
+        body: { limit: 48, logs: true, nodeId },
+    });
+    wire.send('detail', { code: 0, data: { id: nodeId, name: 'A' } });
+    await tick();
+    expect(nodes).toHaveLength(1);
+    expect(details).toEqual([{ id: nodeId, name: 'A' }]);
+
+    // Switching detail from nodeId -> nextNodeId clears stale cached snapshot and omits removed keys as null.
+    releaseLogs();
+    releaseDetail1();
+    const detailsB: unknown[] = [];
+    const releaseDetail2 = subscriptions
+        .create({ path: '/v1/edge/events', scope: { nodeId: nextNodeId } }, 'detail')
+        .subscribe({ next: (v) => detailsB.push(v), error: () => {} });
+    await tick();
+    expect(detailsB).toEqual([]);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toEqual({
+        url: '/v1/edge/events/sess-1',
+        method: 'PUT',
+        body: { limit: null, logs: null, nodeId: nextNodeId },
+    });
+    expect(wire.cancelled()).toBe(false);
+    releaseDetail2();
+    releaseNodes();
+    await tick();
+    expect(wire.cancelled()).toBe(true);
+});
+
+test('missing X-SSE-Session or 404 PUT falls back to reconnecting with merged GET URL', async () => {
+    const wires = [connection(), connection()];
+    const calls: Array<{ url: string; method: string }> = [];
+    let getCount = 0;
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async (url, init) => {
+            const method = init?.method ?? 'GET';
+            calls.push({ url: String(url), method });
+            if (method === 'PUT') return new Response(JSON.stringify({ code: 10002, message: 'gone' }), { status: 404 });
+            const current = getCount++;
+            return new Response(wires[current].response.body, {
+                headers: {
+                    'Content-Type': 'text/event-stream',
+                    'X-SSE-Session': `sess-${current}`,
+                },
+            });
+        }) as typeof fetch,
+    });
+    const nodeId = '00000000-0000-7000-8000-000000000003';
+    const releaseNodes = subscriptions
+        .create({ path: '/v1/edge/events' }, 'nodes')
+        .subscribe({ next: () => {}, error: () => {} });
+    await tick();
+    const releaseDetail = subscriptions
+        .create({ path: '/v1/edge/events', scope: { nodeId } }, 'detail')
+        .subscribe({ next: () => {}, error: () => {} });
+    await tick();
+    expect(calls).toEqual([
+        { url: '/v1/edge/events', method: 'GET' },
+        { url: '/v1/edge/events/sess-0', method: 'PUT' },
+        { url: `/v1/edge/events?nodeId=${nodeId}`, method: 'GET' },
+    ]);
+    releaseDetail();
+    releaseNodes();
+    await tick();
+});
+
+test('missing X-SSE-Session header falls back cleanly to merged GET reconnect', async () => {
+    const wires = [connection(), connection()];
+    const calls: Array<{ url: string; method: string }> = [];
+    let getCount = 0;
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async (url, init) => {
+            const method = init?.method ?? 'GET';
+            calls.push({ url: String(url), method });
+            return wires[getCount++].response;
+        }) as typeof fetch,
+    });
+    const nodeId = '00000000-0000-7000-8000-000000000004';
+    const releaseNodes = subscriptions
+        .create({ path: '/v1/edge/events' }, 'nodes')
+        .subscribe({ next: () => {}, error: () => {} });
+    await tick();
+    const releaseDetail = subscriptions
+        .create({ path: '/v1/edge/events', scope: { nodeId } }, 'detail')
+        .subscribe({ next: () => {}, error: () => {} });
+    await tick();
+    expect(calls).toEqual([
+        { url: '/v1/edge/events', method: 'GET' },
+        { url: `/v1/edge/events?nodeId=${nodeId}`, method: 'GET' },
+    ]);
+    expect(wires[0].cancelled()).toBe(true);
+    releaseDetail();
+    releaseNodes();
+    await tick();
+});

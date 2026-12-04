@@ -17,7 +17,6 @@ import {
     type DerivedPoint,
     type DeviceTypeBasicConfig,
     type DeviceTypeBasicFormValues,
-    type DeviceTypeCommonConfig,
     type Dlt645PointCreateDto,
     type ExpressionTestRequest,
     type ExternalIoConfig,
@@ -104,22 +103,23 @@ export async function validateProtocolExpression(
 }
 
 export function protocolPointOptions(item: Protocol.Item): { value: string; label: string }[] {
-    const config = item.config;
-    const physical =
-        item.protocol === 'SL651'
-            ? ((config as SL651.Config).funcs ?? [])
-                  .filter((func) => func.dir === 'UP')
-                  .flatMap((func) => func.elements ?? [])
-            : item.protocol === 'Modbus'
-              ? ((config as Modbus.Config).registers ?? [])
-              : item.protocol === 'S7'
-                ? ((config as S7.Config).areas ?? [])
-                : ((config as { points?: { id: string; name: string }[] }).points ?? []);
+    let physical: { id: string; name: string }[];
+    if (item.protocol === 'SL651') {
+        physical = (item.config.funcs ?? [])
+            .filter((func) => func.dir === 'UP')
+            .flatMap((func) => func.elements ?? []);
+    } else if (item.protocol === 'Modbus') {
+        physical = item.config.registers ?? [];
+    } else if (item.protocol === 'S7') {
+        physical = item.config.areas ?? [];
+    } else {
+        physical = item.config.points ?? [];
+    }
     return physical.map((point) => ({ value: point.id, label: point.name }));
 }
 
 export function protocolDerivedPoints(item: Protocol.Item): DerivedPoint[] {
-    return (item.config as DeviceTypeCommonConfig).derivedPoints ?? [];
+    return item.config.derivedPoints ?? [];
 }
 
 /** 原生主卡片；SL651 按功能码排列，元素分组仍保存在功能码内。 */
@@ -127,24 +127,26 @@ export function protocolPointRows(
     item: Protocol.Item
 ): { id: string; name: string; group?: string }[] {
     if (item.protocol === 'SL651') {
-        const config = item.config as SL651.Config;
-        return config.funcs ?? [];
+        return item.config.funcs ?? [];
     }
     if (item.protocol === 'Modbus') {
-        const config = item.config as Modbus.Config;
-        return config.registers ?? [];
+        return item.config.registers ?? [];
     }
     if (item.protocol === 'S7') {
-        const config = item.config as S7.Config;
-        return config.areas ?? [];
+        return item.config.areas ?? [];
     }
-    const config = item.config as ExternalIoConfig;
-    return config.points ?? [];
+    return item.config.points ?? [];
 }
-export const getAllProtocolConfigs = (params?: Protocol.Query, requestConfig?: RequestConfig) => {
+export const getAllProtocolConfigs = <P extends Protocol.Type = Protocol.Type>(
+    params?: Protocol.Query & { protocol?: P },
+    requestConfig?: RequestConfig
+) => {
     const { page: _page, pageSize: _pageSize, ...filters } = params ?? {};
     return fetchAllPages(MAX_PAGE_SIZE, (page, pageSize) =>
-        api.getList({ ...filters, page, pageSize }, requestConfig)
+        api.getList<P>(
+            { ...filters, page, pageSize } as Protocol.Query & { protocol?: P },
+            requestConfig
+        )
     );
 };
 
@@ -196,13 +198,13 @@ export const protocolQueryKeys = {
     list: (params?: Protocol.Query) => ['protocol-configs', 'list', params] as const,
 };
 
-export function useProtocolConfigList(
-    params?: Protocol.Query,
-    options?: Omit<UseQueryOptions<Protocol.Item[]>, 'queryKey' | 'queryFn'>
+export function useProtocolConfigList<P extends Protocol.Type = Protocol.Type>(
+    params?: Protocol.Query & { protocol?: P },
+    options?: Omit<UseQueryOptions<Protocol.ItemFor<P>[]>, 'queryKey' | 'queryFn'>
 ) {
     return useQuery({
         queryKey: protocolQueryKeys.list(params),
-        queryFn: ({ signal }) => getAllProtocolConfigs(params, { signal }),
+        queryFn: ({ signal }) => getAllProtocolConfigs<P>(params, { signal }),
         ...options,
     });
 }
@@ -242,13 +244,13 @@ export function useProtocolConfigSave() {
                     .flatMap(([, items]) => items ?? [])
                     .find((item) => item.id === id);
                 if (previous) {
-                    const item = { ...previous, config: { ...previous.config, ...rest.config } };
-                    const config = item.config as DeviceTypeCommonConfig;
+                    const merged = { ...previous.config, ...rest.config };
+                    const item = { ...previous, config: merged } as Protocol.Item;
                     rest.config = {
-                        ...item.config,
+                        ...merged,
                         pointOrder: orderPoints(
                             [...protocolPointRows(item), ...protocolDerivedPoints(item)],
-                            config.pointOrder
+                            merged.pointOrder
                         ).map((point) => point.id),
                     };
                 }
@@ -317,7 +319,7 @@ export function useProtocolConfigImport(protocol: Protocol.Type) {
                             ...item,
                             protocol,
                             name: finalName,
-                        },
+                        } as Protocol.CreateDto,
                         { _silent: true }
                     );
                     existingNames.add(finalName);
@@ -337,11 +339,13 @@ export function useProtocolConfigImport(protocol: Protocol.Type) {
     );
 }
 
-export async function loadProtocolExportData(
-    protocol: Protocol.Type
+export async function loadProtocolExportData<P extends Protocol.Type = Protocol.Type>(
+    protocol: P
 ): Promise<ProtocolExportItem[]> {
-    const configs = await getAllProtocolConfigs({ protocol }, { _silent: true });
-    return configs.map(({ id: _id, created_at: _c, updated_at: _u, ...rest }) => rest);
+    const configs = await getAllProtocolConfigs<P>({ protocol }, { _silent: true });
+    return configs.map(
+        ({ id: _id, created_at: _c, updated_at: _u, ...rest }) => rest as ProtocolExportItem
+    );
 }
 
 export const DEFAULT_PACKET_MERGE_GAP = 100;
@@ -372,9 +376,14 @@ export function buildDeviceTypeBasicConfig(
 /** 基础设置表单值：新增时取默认值，编辑时回填，缺省字段回填默认值。 */
 export function getDeviceTypeBasicFormValues(
     protocol: Protocol.Type,
-    data?: Protocol.Item
+    data?: {
+        name?: string;
+        enabled?: boolean;
+        remark?: string;
+        config?: DeviceTypeBasicConfig;
+    }
 ): DeviceTypeBasicFormValues {
-    const config = data?.config as DeviceTypeBasicConfig | undefined;
+    const config = data?.config;
     return {
         name: data?.name ?? '',
         enabled: data?.enabled ?? true,
@@ -401,8 +410,13 @@ export function getDeviceTypeBasicFormValues(
     };
 }
 /** 设备类型表单的默认值，也用于兼容缺少新字段的历史配置。 */
-export const getModbusDeviceTypeFormValues = (data?: Protocol.Item) => {
-    const config = data?.config as Modbus.Config | undefined;
+export const getModbusDeviceTypeFormValues = (data?: {
+    name?: string;
+    enabled?: boolean;
+    remark?: string;
+    config?: Partial<Modbus.Config>;
+}) => {
+    const config = data?.config;
     const packet = normalizePacketConfig(config?.packet);
     return {
         ...getDeviceTypeBasicFormValues('Modbus', data),
@@ -609,8 +623,13 @@ export const getConnectionFormValues = (plcModel: S7.PlcModel, connection?: S7.C
     };
 };
 /** 设备类型表单默认值与编辑回填值。 */
-export const getS7DeviceTypeFormValues = (data?: Protocol.Item): S7DeviceTypeFormValues => {
-    const config = data?.config as S7.Config | undefined;
+export const getS7DeviceTypeFormValues = (data?: {
+    name?: string;
+    enabled?: boolean;
+    remark?: string;
+    config?: Partial<S7.Config>;
+}): S7DeviceTypeFormValues => {
+    const config = data?.config;
     const plcModel = config?.plcModel ?? 'S7-1200';
     return {
         ...getDeviceTypeBasicFormValues('S7', data),
@@ -698,8 +717,13 @@ export const supportsS7Decimals = (dataType?: S7.AreaDataType) =>
 export const supportsBitAddress = (areaType?: S7.AreaType, dataType?: S7.AreaDataType) =>
     dataType === 'BOOL' && !!areaType && areaType !== 'CT' && areaType !== 'TM';
 /** 设备类型表单默认值与编辑回填值。 */
-export const getSl651DeviceTypeFormValues = (data?: Protocol.Item) => {
-    const config = data?.config as SL651.Config | undefined;
+export const getSl651DeviceTypeFormValues = (data?: {
+    name?: string;
+    enabled?: boolean;
+    remark?: string;
+    config?: Partial<SL651.Config>;
+}) => {
+    const config = data?.config;
     return {
         ...getDeviceTypeBasicFormValues('SL651', data),
         responseMode: config?.responseMode ?? 'M1',

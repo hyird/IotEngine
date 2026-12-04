@@ -1,34 +1,55 @@
-import { useRoutes, Navigate } from 'react-router-dom';
+import { Spin } from 'antd';
 import type { ReactElement } from 'react';
-import AdminLayout from '@/layouts/admin_layout';
+import { lazy, Suspense } from 'react';
+import { Navigate, useRoutes } from 'react-router-dom';
 import { getAppTitle } from '@/config/app';
 import { usePermission } from '@/hooks/use_permission';
-import AlertPage from '@/pages/alert';
-import DeptPage from '@/pages/dept';
-import DevicePage from '@/pages/device';
-import EdgeNodePage from '@/pages/edge_node';
+import AdminLayout from '@/layouts/admin_layout';
 import { configureEdgeDebugConnection } from '@/pages/edge_node/edge_node.service';
-import Gb28181Page from '@/pages/gb28181';
 import { useGb28181Health } from '@/pages/gb28181/gb28181.service';
-import LinkPage from '@/pages/link';
 import { useCurrentUser, useLogout } from '@/pages/login/login.service';
-import AccessPage from '@/pages/open_access';
-import {
-    ModbusConfigPage,
-    SL651ConfigPage,
-    S7ConfigPage,
-    Dlt645ConfigPage,
-    MqttConfigPage,
-    FinsConfigPage,
-    McConfigPage,
-    ExternalIoConfigPage,
-} from '@/pages/protocol';
-import RolePage from '@/pages/role';
-import SyncPage from '@/pages/sync';
-import UserPage from '@/pages/user';
 import { DEFAULT_MANAGEMENT_PATH, type ManagementPageId, managementPages } from './navigation';
 
+const AlertPage = lazy(() => import('@/pages/alert'));
+const DeptPage = lazy(() => import('@/pages/dept'));
+const DevicePage = lazy(() => import('@/pages/device'));
+const EdgeNodePage = lazy(() => import('@/pages/edge_node'));
+const Gb28181Page = lazy(() => import('@/pages/gb28181'));
+const LinkPage = lazy(() => import('@/pages/link'));
+const AccessPage = lazy(() => import('@/pages/open_access'));
+const RolePage = lazy(() => import('@/pages/role'));
+const SyncPage = lazy(() => import('@/pages/sync'));
+const UserPage = lazy(() => import('@/pages/user'));
+const ModbusConfigPage = lazy(() => import('@/pages/protocol/components/modbus_config_page'));
+const S7ConfigPage = lazy(() => import('@/pages/protocol/components/s7_config_page'));
+const SL651ConfigPage = lazy(() => import('@/pages/protocol/components/sl651_config_page'));
+const ExternalIoConfigPage = lazy(
+    () => import('@/pages/protocol/components/external_io_config_page')
+);
+const MqttConfigPage = lazy(() => import('@/pages/protocol/components/mqtt_config_page'));
+const McConfigPage = lazy(() =>
+    import('@/pages/protocol/components/industrial_config_page').then((m) => ({
+        default: m.McConfigPage,
+    }))
+);
+const FinsConfigPage = lazy(() =>
+    import('@/pages/protocol/components/industrial_config_page').then((m) => ({
+        default: m.FinsConfigPage,
+    }))
+);
+const Dlt645ConfigPage = lazy(() =>
+    import('@/pages/protocol/components/industrial_config_page').then((m) => ({
+        default: m.Dlt645ConfigPage,
+    }))
+);
+
 configureEdgeDebugConnection();
+
+const pageFallback = (
+    <div className="flex h-full min-h-60 items-center justify-center">
+        <Spin />
+    </div>
+);
 
 const pageElements = {
     link: <LinkPage />,
@@ -67,7 +88,7 @@ function AdminShell() {
     );
 }
 
-/** 管理端共用一个加载边界，页面及其依赖随管理端一起加载。 */
+/** 管理端主框架随登录按需加载，各业务页面与协议配置页按路由懒加载。 */
 export default function ManagementRoutes() {
     return useRoutes([
         {
@@ -80,7 +101,7 @@ export default function ManagementRoutes() {
                     element: (
                         <>
                             <title>{getAppTitle(page.title)}</title>
-                            {pageElements[page.id]}
+                            <Suspense fallback={pageFallback}>{pageElements[page.id]}</Suspense>
                         </>
                     ),
                 })),

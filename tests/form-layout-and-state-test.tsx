@@ -6,7 +6,7 @@ import { resolveFormModalStyles } from '../web/components/form_modal';
 import { HelpTip } from '../web/components/help_tip';
 import { LiveQueryError } from '../web/components/live_query_error';
 import { PageContainer } from '../web/components/page_container';
-import { PointAccessFields } from '../web/components/point_access_fields';
+import { PointAccessFields } from '../web/pages/protocol/components/point_access_fields';
 import { APP_PALETTE, appTheme } from '../web/config/theme';
 import { snapshotCacheObserver } from '../web/hooks/use_snapshot_query';
 

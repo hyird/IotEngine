@@ -13,7 +13,7 @@ import {
     Tooltip,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PacketDebugPanel } from '@/components/packet_debug_panel';
@@ -37,18 +37,22 @@ import type { Link } from './link.types';
 
 function LinkDebug({
     item,
-    params,
     open,
     onOpen,
     onClose,
 }: {
     item: Link.Item;
-    params: Link.Query;
     open: boolean;
     onOpen: () => void;
     onClose: () => void;
 }) {
-    const { packets, toggle } = useLinkDebug(item.id, open && item.debug_enabled === true, params);
+    const { packets, toggle } = useLinkDebug(item.id, open && item.debug_enabled === true);
+    const onCloseRef = useRef(onClose);
+    onCloseRef.current = onClose;
+    useEffect(() => {
+        if (!open) return;
+        return () => onCloseRef.current();
+    }, [open]);
     return (
         <PacketDebugPanel
             scope="link"
@@ -133,8 +137,7 @@ export function IotLinkPage() {
     const listParams = { ...pagination, keyword: keyword || undefined };
     const { data, isLoading, error, connectionError, refetch, isFetching } = useLinkList(
         listParams,
-        { enabled: canQuery },
-        debugLinkId
+        { enabled: canQuery }
     );
     useEffect(() => {
         if (data && debugLinkId && !data.list.some((item) => item.id === debugLinkId))
@@ -351,7 +354,6 @@ export function IotLinkPage() {
                     {canEdit && (
                         <LinkDebug
                             item={record}
-                            params={listParams}
                             open={debugLinkId === record.id}
                             onOpen={() => setDebugLinkId(record.id)}
                             onClose={() => setDebugLinkId(undefined)}

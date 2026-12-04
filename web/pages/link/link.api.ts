@@ -1,5 +1,5 @@
 import request from '@/lib/http';
-import { createSseSnapshotStream } from '@/lib/snapshot_request';
+import { createScopedSseSnapshotStream } from '@/lib/snapshot_request';
 import type { DebugAcquisition } from '@/types/packet_debug';
 import type { PaginatedResult } from '@/types/pagination';
 import { linkDebugSchema, linkIdSchema, linkListQuerySchema, saveLinkSchema } from './link.schema';
@@ -10,20 +10,19 @@ export const setDebug = (id: string, enabled: boolean) =>
         `/v1/link/${linkIdSchema.parse(id)}/debug`,
         linkDebugSchema.parse({ enabled })
     );
-const eventParams = (params?: Link.Query, debugLinkId?: string) => ({
-    ...linkListQuerySchema.parse(params ?? {}),
-    debugLinkId: debugLinkId ? linkIdSchema.parse(debugLinkId) : undefined,
-});
 export const getDebugPackets = (id: string, params?: Link.Query) =>
-    createSseSnapshotStream<DebugAcquisition[]>(
+    createScopedSseSnapshotStream<DebugAcquisition[]>(
         '/v1/link/events',
-        eventParams(params, id),
+        {
+            ...(params ? linkListQuerySchema.parse(params) : {}),
+            debugLinkId: linkIdSchema.parse(id),
+        },
         'packets'
     );
-export const getList = (params?: Link.Query, debugLinkId?: string) =>
-    createSseSnapshotStream<PaginatedResult<Link.Item>>(
+export const getList = (params?: Link.Query) =>
+    createScopedSseSnapshotStream<PaginatedResult<Link.Item>>(
         '/v1/link/events',
-        eventParams(params, debugLinkId),
+        linkListQuerySchema.parse(params ?? {}),
         'links'
     );
 export const queryList = (params?: Link.Query, signal?: AbortSignal) =>

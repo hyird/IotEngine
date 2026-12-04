@@ -24,6 +24,21 @@ export interface DerivedOutputConfig {
     dataType?: DerivedDataType;
     rounding?: 'round' | 'truncate';
 }
+export interface DerivedPoint extends DerivedOutputConfig {
+    id: string;
+    name: string;
+    group?: string;
+    unit?: string;
+    unitMode: 'fixed' | 'conditional';
+    unitRules?: { condition: string; unit: string }[];
+    sourceAlias?: string;
+    kind: 'expression' | 'average' | 'minimum' | 'maximum';
+    expression?: string;
+    inputs: { alias: string; pointId: string }[];
+    windowSeconds?: number;
+    maxAgeSeconds: number;
+    visible: boolean;
+}
 
 export function derivedDataType(point: DerivedOutputConfig): DerivedDataType {
     return point.dataType ?? (point.valueType === 'boolean' ? 'BOOL' : 'FLOAT64');

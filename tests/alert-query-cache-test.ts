@@ -65,15 +65,26 @@ function fixture() {
     return { client, actions, requests };
 }
 
+const TEMPLATE_ID = '11111111-1111-4111-8111-111111111111';
+const RULE_ID = '22222222-2222-4222-8222-222222222222';
+const DEVICE_ID = '33333333-3333-4333-8333-333333333333';
+const RECORD_ID = '44444444-4444-4444-8444-444444444444';
+
 test('template and rule writes refresh only their own HTTP lists', async () => {
     const { actions, requests } = fixture();
     const put = spyOn(request, 'put').mockResolvedValue(undefined);
     disposals.push(() => put.mockRestore());
-    const values = { id: 'template-id', name: 'template', conditions: [], severity: 'warning' as const,
-        logic: 'and' as const, silence_duration: 300 };
+    const values = {
+        id: TEMPLATE_ID,
+        name: 'template',
+        conditions: [{ type: 'offline' as const }],
+        severity: 'warning' as const,
+        logic: 'and' as const,
+        silence_duration: 300,
+    };
     await actions.template.mutateAsync(values);
     expect(requests).toEqual(['templates']);
-    await actions.rule.mutateAsync({ ...values, id: 'rule-id', device_id: 'device-id' });
+    await actions.rule.mutateAsync({ ...values, id: RULE_ID, device_id: DEVICE_ID });
     expect(requests).toEqual(['templates', 'rules']);
 });
 
@@ -81,8 +92,8 @@ test('acknowledgements do not restart realtime queries or reload configuration',
     const { actions, requests } = fixture();
     const post = spyOn(request, 'post').mockResolvedValue(undefined);
     disposals.push(() => post.mockRestore());
-    await actions.acknowledge.mutateAsync('record-id');
-    await actions.acknowledgeBatch.mutateAsync(['record-id']);
+    await actions.acknowledge.mutateAsync(RECORD_ID);
+    await actions.acknowledgeBatch.mutateAsync([RECORD_ID]);
     expect(requests).toEqual([]);
     expect(post).toHaveBeenCalledTimes(2);
 });
@@ -93,14 +104,14 @@ test('template detail loads coalesce concurrent readers but reload on the next e
     const pending = new Promise(resolve => { resolveDetail = resolve; });
     const get = spyOn(request, 'get').mockImplementation(() => pending);
     disposals.push(() => get.mockRestore());
-    const first = actions.load('template-id');
-    const second = actions.load('template-id');
+    const first = actions.load(TEMPLATE_ID);
+    const second = actions.load(TEMPLATE_ID);
     expect(get).toHaveBeenCalledTimes(1);
-    resolveDetail({ id: 'template-id', name: 'first' });
+    resolveDetail({ id: TEMPLATE_ID, name: 'first' });
     expect(await first).toEqual(await second);
-    expect(client.getQueryData(alertKeys.templateDetail('template-id'))).toEqual({ id: 'template-id', name: 'first' });
-    get.mockResolvedValue({ id: 'template-id', name: 'updated' });
-    expect(await actions.load('template-id')).toEqual({ id: 'template-id', name: 'updated' });
+    expect(client.getQueryData(alertKeys.templateDetail(TEMPLATE_ID))).toEqual({ id: TEMPLATE_ID, name: 'first' });
+    get.mockResolvedValue({ id: TEMPLATE_ID, name: 'updated' });
+    expect(await actions.load(TEMPLATE_ID)).toEqual({ id: TEMPLATE_ID, name: 'updated' });
     expect(get).toHaveBeenCalledTimes(2);
 });
 

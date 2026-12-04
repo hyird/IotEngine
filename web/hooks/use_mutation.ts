@@ -84,7 +84,10 @@ export function useSaveMutation<TData, TCreateData, TUpdateData>(
         },
         onSuccess: async (_, variables) => {
             const isUpdate = !!(variables as TData & { id?: string }).id;
-            message.success(isUpdate ? options.updateMessage : options.createMessage);
+            const successMsg = isUpdate ? options.updateMessage : options.createMessage;
+            if (successMsg) {
+                message.success(successMsg);
+            }
 
             if (options.invalidateKeys?.length) {
                 await Promise.allSettled(

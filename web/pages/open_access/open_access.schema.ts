@@ -29,6 +29,51 @@ export const keySaveSchema = z.object({
         .transform((value) => value || null),
     remark: z.string().trim().max(200).nullable().optional(),
 });
+const RESERVED_WEBHOOK_HEADERS = new Set([
+    'host',
+    'content-length',
+    'connection',
+    'x-iot-event',
+    'x-iot-timestamp',
+    'x-iot-delivery',
+    'x-iot-signature',
+    'content-type',
+    'user-agent',
+    'transfer-encoding',
+    'trailer',
+    'te',
+    'upgrade',
+    'expect',
+    'proxy-connection',
+]);
+const webhookHeadersSchema = z.record(z.string(), z.string()).superRefine((headers, context) => {
+    for (const [key, value] of Object.entries(headers)) {
+        if (!/^[0-9A-Za-z!#$%&'*+.^_`|~-]+$/.test(key)) {
+            context.addIssue({
+                code: 'custom',
+                path: [key],
+                message: `请求头名称 "${key}" 包含非法字符`,
+            });
+            return;
+        }
+        if (RESERVED_WEBHOOK_HEADERS.has(key.toLowerCase())) {
+            context.addIssue({
+                code: 'custom',
+                path: [key],
+                message: `不允许覆盖保留请求头 "${key}"`,
+            });
+            return;
+        }
+        if (/[\r\n]/.test(value)) {
+            context.addIssue({
+                code: 'custom',
+                path: [key],
+                message: `请求头 "${key}" 的值不能包含换行符`,
+            });
+            return;
+        }
+    }
+});
 export const webhookSaveSchema = z.object({
     accessKeyId: uuidSchema,
     name: z.string().trim().min(1, '请输入 Webhook 名称').max(64),
@@ -36,7 +81,7 @@ export const webhookSaveSchema = z.object({
     status: openStatusSchema,
     timeoutSeconds: z.coerce.number().int().min(1).max(30),
     skipTlsVerify: z.boolean().default(false),
-    headers: z.record(z.string(), z.string()),
+    headers: webhookHeadersSchema,
     eventTypes: z.array(webhookEventSchema).min(1, '至少选择一个事件'),
     secret: z.string().trim().max(255).nullable().optional(),
 });
@@ -44,9 +89,11 @@ export const logQuerySchema = pageParamsSchema.extend({
     accessKeyId: uuidSchema.optional(),
     webhookId: uuidSchema.optional(),
     mqttId: uuidSchema.optional(),
+    deviceId: uuidSchema.optional(),
     direction: z.enum(['pull', 'push']).optional(),
     status: z.enum(['success', 'failed']).optional(),
-    action: z.string().max(50).optional(),
+    action: z.string().max(128).optional(),
+    eventType: z.string().max(128).optional(),
 });
 export const deviceOptionSchema = z.object({
     id: uuidSchema,

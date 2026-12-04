@@ -11,7 +11,10 @@ const webFiles = walk(join(root, 'web'));
 const sources = webFiles.filter(file => /\.[tj]sx?$/.test(file));
 const paths = new Set(sources);
 const repoPath = (file: string) => relative(root, file).replaceAll('\\', '/');
-const owner = (file: string) => file.includes('/pages/') ? dirname(file) : undefined;
+const owner = (file: string) => {
+    const match = /^((?:.*\/)?web\/pages\/[^/]+)\//.exec(file.replaceAll('\\', '/'));
+    return match ? match[1] : undefined;
+};
 const edges = new Map<string, string[]>();
 const unresolved: string[] = [];
 for (const file of sources) {
@@ -28,7 +31,7 @@ for (const file of sources) {
     edges.set(file, imports);
 }
 
-test('page modules use only their role files and have no private subdirectories', () => {
+test('page modules use only their role files, private components/ and schemas/ directories', () => {
     const violations: string[] = [];
     const pages = join(root, 'web/pages');
     for (const name of readdirSync(pages)) {
@@ -36,9 +39,15 @@ test('page modules use only their role files and have no private subdirectories'
         if (!statSync(dir).isDirectory()) { violations.push(repoPath(dir)); continue; }
         const moduleFiles = walk(dir);
         if (!moduleFiles.includes(join(dir, 'index.tsx'))) violations.push(`${repoPath(dir)}: missing index.tsx`);
+        const rootAllowed = new Set(['index.tsx', ...['types', 'schema', 'api', 'service'].map(role => `${name}.${role}.ts`)]);
         for (const file of moduleFiles) {
             const local = relative(dir, file).replaceAll('\\', '/');
-            if (!/^[a-z][a-z0-9_]*$/.test(name) || !['index.tsx', ...['types', 'schema', 'api', 'service'].map(role => `${name}.${role}.ts`)].includes(local)) violations.push(repoPath(file));
+            const valid = /^[a-z][a-z0-9_]*$/.test(name) && (
+                rootAllowed.has(local) ||
+                /^components\/[a-z][a-z0-9_]*\.tsx$/.test(local) ||
+                /^schemas\/[a-z][a-z0-9_]*\.schema\.ts$/.test(local)
+            );
+            if (!valid) violations.push(repoPath(file));
         }
     }
     expect(violations).toEqual([]);
@@ -105,11 +114,12 @@ test('page views obtain network connections through their services', () => {
 test('page views do not own query caching or import transport infrastructure', () => {
     const violations: string[] = [];
     for (const [file, imports] of edges) {
-        if (!repoPath(file).startsWith('web/pages/') || !file.endsWith('/index.tsx') && !file.endsWith('\\index.tsx')) continue;
+        const path = repoPath(file);
+        if (!path.startsWith('web/pages/') || !path.endsWith('.tsx')) continue;
         const source = readFileSync(file, 'utf8');
-        if (/\b(?:useQuery|useInfiniteQuery|useMutation|useQueryClient|useSnapshotQuery)\s*\(/.test(source)) violations.push(repoPath(file));
+        if (/\b(?:useQuery|useInfiniteQuery|useMutation|useQueryClient|useSnapshotQuery)\s*\(/.test(source)) violations.push(path);
         for (const target of imports) {
-            if (/^web\/lib\/(?:http|sse|snapshot_request|snapshot_stream|sse_transport|live_subscriptions|edge_debug_connection)\./.test(repoPath(target))) violations.push(`${repoPath(file)} -> ${repoPath(target)}`);
+            if (/^web\/lib\/(?:http|sse|snapshot_request|snapshot_stream|sse_transport|live_subscriptions|edge_debug_connection)\./.test(repoPath(target))) violations.push(`${path} -> ${repoPath(target)}`);
         }
     }
     expect(violations).toEqual([]);
@@ -123,7 +133,8 @@ test('module types and schemas are pure and API clients do not own UI or query c
         const source = readFileSync(file, 'utf8');
         if (/\.(types|schema)\.ts$/.test(path)) {
             for (const target of imports) {
-                if (!/^web\/(?:utils|types)\//.test(repoPath(target)) && !target.endsWith('.types.ts')) violations.push(`${path} -> ${repoPath(target)}`);
+                const targetPath = repoPath(target);
+                if (!/^web\/(?:utils|types)\//.test(targetPath) && !targetPath.endsWith('.types.ts') && !targetPath.endsWith('.schema.ts')) violations.push(`${path} -> ${targetPath}`);
             }
             if (/from\s+['"](?:react|antd|@tanstack\/react-query)|\b(?:fetch|useEffect|useQuery)\s*\(|\bnew\s+(?:WebSocket|EventSource)\s*\(/.test(source)) violations.push(path);
         }
@@ -142,4 +153,9 @@ test('business query polling stays disabled globally and in individual queries',
     expect(provider).toMatch(/refetchInterval:\s*false/);
     const violations = sources.filter(file => [...readFileSync(file, 'utf8').matchAll(/\brefetchInterval\s*:\s*([^,\n}]+)/g)].some(match => match[1].trim() !== 'false')).map(repoPath);
     expect(violations).toEqual([]);
+    const viewPolling = sources
+        .filter(file => repoPath(file).startsWith('web/pages/') && file.endsWith('.tsx'))
+        .filter(file => /\b(?:window\.)?setInterval\s*\(/.test(readFileSync(file, 'utf8')))
+        .map(repoPath);
+    expect(viewPolling).toEqual([]);
 });

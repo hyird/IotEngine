@@ -30,29 +30,33 @@ const accessQueryKeys = {
     logs: (query: Access.LogQuery) => [...keys.all, 'logs', query] as const,
 };
 
-export const useOpenDevices = () =>
+export const useOpenDevices = (options?: { enabled?: boolean }) =>
     useQuery({
         queryKey: accessQueryKeys.devices(),
         queryFn: ({ signal }) => getDevices(signal),
+        enabled: options?.enabled ?? true,
     });
-export const useOpenKeys = () =>
+export const useOpenKeys = (options?: { enabled?: boolean }) =>
     useQuery({
         queryKey: accessQueryKeys.keys(),
         queryFn: ({ signal }) => getKeys(signal),
+        enabled: options?.enabled ?? true,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
     });
-export const useOpenWebhooks = (accessKeyId?: string) =>
+export const useOpenWebhooks = (accessKeyId?: string, options?: { enabled?: boolean }) =>
     useQuery({
         queryKey: accessQueryKeys.webhooks(accessKeyId),
         queryFn: ({ signal }) => getWebhooks(accessKeyId, signal),
+        enabled: options?.enabled ?? true,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
     });
-export const useOpenLogs = (query: Access.LogQuery) =>
+export const useOpenLogs = (query: Access.LogQuery, options?: { enabled?: boolean }) =>
     useQuery({
         queryKey: accessQueryKeys.logs(query),
         queryFn: ({ signal }) => getLogs(query, signal),
+        enabled: options?.enabled ?? true,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
     });
@@ -116,10 +120,11 @@ export const useWebhookDelete = () =>
         ],
     });
 
-export const useOpenMqtt = () =>
+export const useOpenMqtt = (options?: { enabled?: boolean }) =>
     useQuery({
         queryKey: accessQueryKeys.mqtt(),
         queryFn: ({ signal }) => getMqtt(signal),
+        enabled: options?.enabled ?? true,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
     });

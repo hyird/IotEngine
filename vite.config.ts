@@ -75,7 +75,6 @@ export default defineConfig(({ mode }) => {
             outDir: '../build/web',
             emptyOutDir: true,
             cssCodeSplit: true,
-            chunkSizeWarningLimit: 9999,
             rollupOptions: {
                 output: {
                     hashCharacters: 'hex',

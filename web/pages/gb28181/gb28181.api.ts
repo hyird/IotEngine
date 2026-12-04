@@ -32,7 +32,9 @@ export const startPreview = (payload: GB28181.StartPreviewPayload) =>
 export const stopPreview = (payload: GB28181.StopPreviewPayload) =>
     request.post<GB28181.PreviewStopResult>(`${previewPath(payload.sessionId)}/stop`);
 export const renewPreview = (payload: GB28181.StopPreviewPayload) =>
-    request.post<GB28181.CommandResult>(`${previewPath(payload.sessionId)}/heartbeat`);
+    request.post<GB28181.CommandResult>(`${previewPath(payload.sessionId)}/heartbeat`, undefined, {
+        _silent: true,
+    });
 export const sendPtz = (payload: GB28181.PtzPayload) =>
     request.post<GB28181.CommandResult>(
         `${channelPath(payload)}/ptz/${encodeURIComponent(payload.action)}`,

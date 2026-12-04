@@ -28,15 +28,10 @@ const linkQueryKeys = {
 };
 const LINK_OPTIONS_PAGE_SIZE = 100;
 
-export function useLinkList(
-    params?: Link.Query,
-    options?: { enabled?: boolean },
-    debugLinkId?: string
-) {
+export function useLinkList(params?: Link.Query, options?: { enabled?: boolean }) {
     return useSnapshotQuery({
         queryKey: linkQueryKeys.list(params),
-        streamKey: debugLinkId ?? null,
-        queryFn: () => getList(params, debugLinkId),
+        queryFn: () => getList(params),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
     });
@@ -95,11 +90,11 @@ export function useLinkDelete() {
     });
 }
 
-export function useLinkDebug(id: string, open: boolean, params?: Link.Query) {
+export function useLinkDebug(id: string, open: boolean) {
     const packets = useSnapshotQuery({
         queryKey: linkQueryKeys.debug(id),
-        streamKey: params ?? null,
-        queryFn: () => getDebugPackets(id, params),
+        streamKey: id,
+        queryFn: () => getDebugPackets(id),
         structuralSharing: retainNewerRecords,
         enabled: open,
     });

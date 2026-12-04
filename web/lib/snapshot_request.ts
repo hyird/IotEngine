@@ -29,6 +29,14 @@ export function createSseSnapshotStream<T>(
     return sseSubscriptions.create<T>(queryUrl(path, params), eventName);
 }
 
+export function createScopedSseSnapshotStream<T>(
+    path: string,
+    scope?: Record<string, unknown>,
+    eventName = 'snapshot'
+) {
+    return sseSubscriptions.create<T>({ path, scope }, eventName);
+}
+
 export function createSharedSseSnapshotStream<T>(eventName: string) {
     return sseSubscriptions.createShared<T>(eventName);
 }

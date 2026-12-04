@@ -22,8 +22,11 @@ import type {
 export const getExternalIoModels = (signal?: AbortSignal) =>
     request.get<ExternalIoHardwareModel[]>('/v1/protocol/configs/external-io-models', { signal });
 
-export const getList = (params?: Protocol.Query, config?: RequestConfig) =>
-    request.get<PaginatedResult<Protocol.Item>>('/v1/protocol/configs', {
+export const getList = <P extends Protocol.Type = Protocol.Type>(
+    params?: Protocol.Query & { protocol?: P },
+    config?: RequestConfig
+) =>
+    request.get<PaginatedResult<Protocol.ItemFor<P>>>('/v1/protocol/configs', {
         ...config,
         params: { ...params },
     });

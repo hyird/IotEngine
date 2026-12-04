@@ -30,25 +30,45 @@ export interface LiveSink {
     fail(error: Error, unauthorized?: boolean): void;
 }
 
+export interface LiveConnection<Target = unknown> {
+    close(): void;
+    update?(targets: readonly Target[], context: LiveContext): void;
+}
+
 /** Wire behind the registry: SSE over fetch or the dedicated debug WebSocket. */
 export interface LiveTransport<Target> {
     /** Source identity; targets with the same key share one source. `undefined` rejects the target. */
     key(target: Target): string | undefined;
-    /** Opens a source; the returned function closes it. */
-    open(target: Target, context: LiveContext, sink: LiveSink): () => void;
+    /** Optional per-target scope identity; used to clear channel state when scope changes. */
+    scopeKey?(target: Target): string;
+    /** Opens a source; returns a closer or controllable connection. */
+    open(
+        target: Target,
+        context: LiveContext,
+        sink: LiveSink,
+        targets?: readonly Target[]
+    ): (() => void) | LiveConnection<Target>;
     /** The signed-in account was replaced or cleared. */
     accountChanged?(): void;
 }
 
-interface Run {
+interface Run<Target> {
     live: boolean;
     close: () => void;
+    update?: (targets: readonly Target[], context: LiveContext) => void;
+}
+interface ObserverEntry<Target> {
+    channel: string;
+    target: Target;
+    scopeKey: string;
 }
 interface Entry<Target> {
     key: string;
     target: Target;
-    observers: Map<SnapshotObserver<unknown>, string>;
-    run?: Run;
+    observers: Map<SnapshotObserver<unknown>, ObserverEntry<Target>>;
+    channelScopes: Map<string, string>;
+    syncQueued: boolean;
+    run?: Run<Target>;
     failure?: Error;
     connectionError?: Error;
     /** Latest full value per channel; deltas are merged into it for late readers. */
@@ -102,6 +122,7 @@ export class LiveSubscriptions<Target> {
             this.close(entry);
             entry.values.clear();
             entry.errors.clear();
+            entry.channelScopes.clear();
         }
         if (changedAccount) this.options.transport.accountChanged?.();
         for (const entry of entries) {
@@ -169,12 +190,15 @@ export class LiveSubscriptions<Target> {
                 observer.error(new Error('登录状态或订阅目标无效'));
                 return () => {};
             }
+            const scopeKey = this.options.transport.scopeKey?.(target) ?? '';
             let entry = this.entries.get(key);
             if (!entry) {
                 entry = {
                     key,
                     target,
                     observers: new Map(),
+                    channelScopes: new Map(),
+                    syncQueued: false,
                     values: new Map(),
                     errors: new Map(),
                     refreshed: false,
@@ -183,6 +207,12 @@ export class LiveSubscriptions<Target> {
                 this.entries.set(key, entry);
             }
             const subscribed = entry;
+            const previousScope = entry.channelScopes.get(channel);
+            if (previousScope !== undefined && previousScope !== scopeKey) {
+                entry.values.delete(channel);
+                entry.errors.delete(channel);
+            }
+            entry.channelScopes.set(channel, scopeKey);
             const awaitingRecovery = !!(options?.fresh && entry.connectionError);
             if (
                 options?.fresh &&
@@ -196,24 +226,57 @@ export class LiveSubscriptions<Target> {
                 entry.failure = undefined;
             }
             const untyped = untypedObserver(observer);
-            entry.observers.set(untyped, channel);
+            entry.observers.set(untyped, { channel, target, scopeKey });
             reportConnectionError(untyped, entry.connectionError ?? null);
             const error = entry.failure ?? entry.errors.get(channel);
             if (error) observer.error(error);
             else if (entry.values.has(channel) && !awaitingRecovery)
                 observer.next(entry.values.get(channel) as T);
-            queueMicrotask(() => {
-                this.syncShared();
-                this.start(subscribed);
-            });
+            this.scheduleSync(subscribed);
             return () => {
                 subscribed.observers.delete(untyped);
-                if (subscribed.observers.size || this.entries.get(key) !== subscribed) return;
-                this.entries.delete(key);
-                this.close(subscribed);
-                queueMicrotask(() => this.syncShared());
+                if (!subscribed.observers.size) {
+                    if (this.entries.get(key) === subscribed) this.entries.delete(key);
+                    subscribed.channelScopes.clear();
+                    this.close(subscribed);
+                    queueMicrotask(() => this.syncShared());
+                    return;
+                }
+                const hasChannelObserver = [...subscribed.observers.values()].some(
+                    (item) => item.channel === channel
+                );
+                if (!hasChannelObserver) {
+                    subscribed.values.delete(channel);
+                    subscribed.errors.delete(channel);
+                    subscribed.channelScopes.delete(channel);
+                }
+                this.scheduleSync(subscribed);
             };
         });
+    }
+
+    private scheduleSync(entry: Entry<Target>) {
+        if (entry.syncQueued) return;
+        entry.syncQueued = true;
+        queueMicrotask(() => {
+            entry.syncQueued = false;
+            this.syncShared();
+            if (this.entries.get(entry.key) !== entry || !entry.observers.size) return;
+            if (!entry.run) {
+                this.start(entry);
+                return;
+            }
+            const token = this.session.token;
+            if (!token || entry.refreshing || entry.failure) return;
+            entry.run.update?.(this.activeTargets(entry), {
+                token,
+                shared: this.sharedChannel,
+            });
+        });
+    }
+
+    private activeTargets(entry: Entry<Target>): Target[] {
+        return [...entry.observers.values()].map((item) => item.target);
     }
 
     private start(entry: Entry<Target>) {
@@ -227,10 +290,10 @@ export class LiveSubscriptions<Target> {
             !entry.observers.size
         )
             return;
-        const run: Run = { live: true, close: () => {} };
+        const run: Run<Target> = { live: true, close: () => {} };
         entry.run = run;
         const current = () => run.live && entry.run === run;
-        run.close = this.options.transport.open(
+        const opened = this.options.transport.open(
             entry.target,
             { token, shared: this.sharedChannel },
             {
@@ -252,8 +315,15 @@ export class LiveSubscriptions<Target> {
                     if (unauthorized && !entry.refreshed) void this.refresh(entry, error, token);
                     else this.fail(entry, error);
                 },
-            }
+            },
+            this.activeTargets(entry)
         );
+        if (typeof opened === 'function') {
+            run.close = opened;
+        } else {
+            run.close = opened.close;
+            run.update = opened.update;
+        }
         if (!run.live) run.close();
     }
 
@@ -271,8 +341,8 @@ export class LiveSubscriptions<Target> {
         entry.errors.delete(channel);
         entry.values.set(channel, value);
         if (channel === this.sharedChannel && entry === this.primary()) this.publishShared(value);
-        for (const [observer, name] of [...entry.observers]) {
-            if (name !== channel) continue;
+        for (const [observer, meta] of [...entry.observers]) {
+            if (meta.channel !== channel) continue;
             try {
                 if (delta && observer.delta) observer.delta(delta, value);
                 else observer.next(value);
@@ -283,6 +353,7 @@ export class LiveSubscriptions<Target> {
         }
         if (!entry.observers.size && this.entries.get(entry.key) === entry) {
             this.entries.delete(entry.key);
+            entry.channelScopes.clear();
             this.close(entry);
             queueMicrotask(() => this.syncShared());
         }
@@ -310,8 +381,8 @@ export class LiveSubscriptions<Target> {
         entry.errors.set(channel, error);
         if (channel === this.sharedChannel && entry === this.primary())
             this.publishSharedError(error);
-        for (const [observer, name] of [...entry.observers])
-            if (name === channel) reportError(observer, error);
+        for (const [observer, meta] of [...entry.observers])
+            if (meta.channel === channel) reportError(observer, error);
     }
 
     private async refresh(entry: Entry<Target>, error: Error, token: string) {

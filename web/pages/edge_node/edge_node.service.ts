@@ -70,7 +70,7 @@ import type { Edge, EdgeVpn } from './edge_node.types';
 import { edgeLiveQueryKeys, edgeQueryKeys, plmnNamesQueryKey } from './edge_node.types';
 
 /** Windows client installer download. */
-export const windowsClientDownloadUrl = '/downloads/iot-egine-Setup-x64.exe';
+export const windowsClientDownloadUrl = '/downloads/IotEngine-Setup-x64.exe';
 
 const buildGroupTree = (items: Edge.GroupItem[]) => {
     const index = new Map<string, Edge.GroupTreeItem>();
@@ -576,11 +576,10 @@ export const useEdgeSelectionList = (enabled: boolean) =>
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
     });
-export const useEdgeInventory = (enabled = true, scope?: Edge.EventScope) =>
+export const useEdgeInventory = (enabled = true) =>
     useSnapshotQuery({
         queryKey: edgeLiveQueryKeys.inventory(),
-        streamKey: scope,
-        queryFn: () => getEdgeInventory(scope),
+        queryFn: () => getEdgeInventory(),
         enabled,
         placeholderData: keepPreviousData,
     });
@@ -603,12 +602,12 @@ export function useFetchEdgeConfiguration() {
         [client]
     );
 }
-export const useEdgeDetail = (scope: Edge.EventScope) =>
+export const useEdgeDetail = (nodeId?: string) =>
     useSnapshotQuery({
-        queryKey: edgeLiveQueryKeys.detail(scope.nodeId),
-        streamKey: scope,
-        queryFn: () => observeEdgeDetail(scope),
-        enabled: Boolean(scope.nodeId),
+        queryKey: edgeLiveQueryKeys.detail(nodeId),
+        streamKey: nodeId ?? null,
+        queryFn: () => observeEdgeDetail(nodeId ?? ''),
+        enabled: Boolean(nodeId),
     });
 export const useEdgeGroupTree = () =>
     useQuery({
@@ -617,13 +616,13 @@ export const useEdgeGroupTree = () =>
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
     });
-export const useEdgeLogs = (scope: Edge.EventScope, enabled = true) => {
-    const id = scope.nodeId;
+export const useEdgeLogs = (nodeId?: string, logs?: Edge.LogsQuery, enabled = true) => {
+    const id = nodeId;
     const result = useSnapshotQuery({
-        queryKey: edgeLiveQueryKeys.logs(id, scope.logs),
-        streamKey: scope,
-        queryFn: () => getLogs(scope),
-        enabled: enabled && Boolean(id && scope.logs),
+        queryKey: edgeLiveQueryKeys.logs(id, logs),
+        streamKey: [id ?? '', logs ?? {}],
+        queryFn: () => getLogs(id ?? '', logs),
+        enabled: enabled && Boolean(id),
     });
     useEffect(() => {
         if (enabled && id) void captureLogs(id).catch(() => undefined);
@@ -744,7 +743,7 @@ export function useSetEdgeLogLevel() {
     });
 }
 
-export const useEdgeVpn = (scope: Edge.EventScope, enabled: boolean) => {
+export const useEdgeVpn = (nodeId: string | undefined, enabled: boolean) => {
     const networks = useQuery({
         queryKey: edgeQueryKeys.vpnNetworks(),
         queryFn: ({ signal }) => getVpnNetworks(signal),
@@ -753,10 +752,10 @@ export const useEdgeVpn = (scope: Edge.EventScope, enabled: boolean) => {
         refetchOnReconnect: false,
     });
     const state = useSnapshotQuery({
-        queryKey: edgeLiveQueryKeys.vpn(scope.nodeId),
-        streamKey: scope,
-        queryFn: () => getEdgeVpnState(scope),
-        enabled: enabled && Boolean(scope.nodeId && scope.vpn),
+        queryKey: edgeLiveQueryKeys.vpn(nodeId),
+        streamKey: nodeId ?? null,
+        queryFn: () => getEdgeVpnState(nodeId ?? ''),
+        enabled: enabled && Boolean(nodeId),
     });
     const networkList = networks.data?.list;
     const data = useMemo(
@@ -1059,7 +1058,11 @@ async function restoreDebugConnectionSession(): Promise<void> {
             (await refreshAccessToken())
         )
             return;
-        if (error instanceof DebugOperationError) useAuthStore.getState().clearAuth();
+        if (
+            error instanceof DebugOperationError &&
+            (error.code === 11004 || error.code === 11005 || error.code === 11006)
+        )
+            useAuthStore.getState().clearAuth();
         throw error;
     }
 }
@@ -1071,12 +1074,12 @@ export function configureEdgeDebugConnection() {
     edgeDebugConnection.configureSessionRestore(restoreDebugConnectionSession);
 }
 
-export const useDtuChannels = (scope: Edge.EventScope) =>
+export const useDtuChannels = (nodeId?: string, enabled = true) =>
     useSnapshotQuery({
-        queryKey: edgeLiveQueryKeys.dtu(scope.nodeId),
-        streamKey: scope,
-        queryFn: () => observeDtuChannels(scope),
-        enabled: Boolean(scope.nodeId && scope.dtu),
+        queryKey: edgeLiveQueryKeys.dtu(nodeId),
+        streamKey: nodeId ?? null,
+        queryFn: () => observeDtuChannels(nodeId ?? ''),
+        enabled: enabled && Boolean(nodeId),
     });
 // DTU channels are pushed over SSE after each write; there is no HTTP cache to invalidate.
 export const useDtuSave = (id: string) =>
@@ -1099,12 +1102,12 @@ export function dtuTraceHex(payload = '') {
     }
 }
 
-export const useEdgeIo = (scope: Edge.EventScope) =>
+export const useEdgeIo = (nodeId?: string, enabled = true) =>
     useSnapshotQuery({
-        queryKey: edgeLiveQueryKeys.io(scope.nodeId),
-        streamKey: scope,
-        queryFn: () => observeIoState(scope),
-        enabled: Boolean(scope.nodeId && scope.io),
+        queryKey: edgeLiveQueryKeys.io(nodeId),
+        streamKey: nodeId ?? null,
+        queryFn: () => observeIoState(nodeId ?? ''),
+        enabled: enabled && Boolean(nodeId),
     });
 export const useIoControl = (id: string) =>
     useMutationWithMessage({

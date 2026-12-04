@@ -27,10 +27,14 @@ export function useAlertTemplateLoader() {
         [queryClient]
     );
 }
-export function useAlertRuleList(params?: Record<string, unknown>) {
+export function useAlertRuleList(
+    params?: Record<string, unknown>,
+    options?: { enabled?: boolean }
+) {
     return useQuery({
         queryKey: alertKeys.rules(params),
         queryFn: ({ signal }) => alertApi.getRules(params, signal),
+        enabled: options?.enabled ?? true,
     });
 }
 export function useAlertRecordList(
@@ -43,10 +47,14 @@ export function useAlertRecordList(
         enabled: options?.enabled ?? true,
     });
 }
-export function useAlertTemplateList(params?: Record<string, unknown>) {
+export function useAlertTemplateList(
+    params?: Record<string, unknown>,
+    options?: { enabled?: boolean }
+) {
     return useQuery({
         queryKey: alertKeys.templates(params),
         queryFn: ({ signal }) => alertApi.getTemplates(params, signal),
+        enabled: options?.enabled ?? true,
     });
 }
 export function useAlertStats(params?: Record<string, unknown>, options?: { enabled?: boolean }) {

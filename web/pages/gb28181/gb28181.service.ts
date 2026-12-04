@@ -1,5 +1,6 @@
 import { type UseQueryOptions, useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { HttpRequestError } from '@/lib/http';
 import { useMutationWithMessage } from '@/hooks/use_mutation';
 import { useSnapshotQuery } from '@/hooks/use_snapshot_query';
 import * as api from './gb28181.api';
@@ -126,7 +127,14 @@ export function usePreviewLease() {
         const leaseSeconds = Math.max(3, session.lease_timeout_seconds || 90);
         const renewal = window.setInterval(
             () => {
-                void api.renewPreview({ sessionId: session.session_id }).catch(() => undefined);
+                void api.renewPreview({ sessionId: session.session_id }).catch((error: unknown) => {
+                    if (
+                        error instanceof HttpRequestError &&
+                        (error.status === 401 || error.status === 403 || error.status === 404)
+                    ) {
+                        window.clearInterval(renewal);
+                    }
+                });
             },
             Math.max(1000, Math.floor((leaseSeconds * 1000) / 3))
         );

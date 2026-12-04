@@ -4,7 +4,9 @@ import { formatJson } from '@/utils/json';
 import type { DeviceParameterDefinition } from '../protocol/protocol.types';
 
 const statusSchema = z.enum(['enabled', 'disabled']);
-const timezoneSchema = z.string().regex(/^[+-](0\d|1[0-4]):[0-5]\d$/, '设备时区格式必须为 ±HH:MM');
+const timezoneSchema = z
+    .string()
+    .regex(/^[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)$/, '设备时区格式必须为 ±HH:MM');
 const packetSchema = z
     .object({
         mode: z.enum(['OFF', 'HEX', 'ASCII']),
@@ -169,13 +171,22 @@ export const saveDeviceSchema = z
             .optional(),
         target_id: z.string().trim().max(100).optional(),
         protocol_config_id: z.uuid({ error: '请选择有效设备类型' }),
-        group_id: z.uuid({ error: '请选择有效设备分组' }).nullish(),
+        group_id: z
+            .union([z.uuid({ error: '请选择有效设备分组' }), z.literal(''), z.null()])
+            .optional()
+            .transform((value) => (value === null ? '' : value)),
         sort_order: z.coerce.number().int().min(0).max(1000000).optional(),
         status: statusSchema.default('enabled'),
         online_timeout: z.coerce.number().int().min(1).max(86400).default(300),
         remote_control: z.boolean().default(true),
-        modbus_mode: z.enum(['TCP', 'RTU']).nullish(),
-        slave_id: z.coerce.number().int().min(1).max(247).nullish(),
+        modbus_mode: z
+            .enum(['TCP', 'RTU'])
+            .nullish()
+            .transform((value) => value ?? undefined),
+        slave_id: z.preprocess(
+            (value) => (value === null || value === '' ? undefined : value),
+            z.coerce.number().int().min(1).max(247).optional()
+        ),
         timezone: timezoneSchema.default('+08:00'),
         heartbeat: packetSchema.default({ mode: 'OFF' }),
         registration: packetSchema.default({ mode: 'OFF' }),

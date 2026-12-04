@@ -17,33 +17,19 @@ import { useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
 import { HelpTip } from '@/components/help_tip';
-import { PointAccessFields } from '@/components/point_access_fields';
 import { SortableGroupList } from '@/components/sortable_group_list';
 import {
     convertDerivedOutput,
     DERIVED_DATA_TYPES,
+    type DerivedPoint,
     derivedDataType,
     isDerivedInteger,
-    type DerivedOutputConfig,
 } from '@/utils/derived_point';
 import { FORMULA_BASIC_LEVEL, FORMULA_EDGE_FIRMWARE_NOTICE } from '@/utils/formula';
 import { normalizeGroupName } from '@/utils/group_key';
+import { PointAccessFields } from './point_access_fields';
 
-export interface DerivedPointValue extends DerivedOutputConfig {
-    id: string;
-    name: string;
-    group?: string;
-    unit?: string;
-    unitMode: 'fixed' | 'conditional';
-    unitRules?: { condition: string; unit: string }[];
-    sourceAlias?: string;
-    kind: 'expression' | 'average' | 'minimum' | 'maximum';
-    expression?: string;
-    inputs: { alias: string; pointId: string }[];
-    windowSeconds?: number;
-    maxAgeSeconds: number;
-    visible: boolean;
-}
+export type DerivedPointValue = DerivedPoint;
 
 export interface DerivedPointTestRequest {
     expression: string;

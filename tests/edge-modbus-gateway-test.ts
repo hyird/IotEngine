@@ -44,7 +44,7 @@ test('invalid gateway settings never reach the network', async () => {
 });
 
 test('node failure is not treated as applied configuration', async () => {
-    globalThis.fetch = (async () => Response.json({ code: 17020, message: 'bind failed' }, { status: 502 })) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({ code: 17026, message: 'bind failed' }, { status: 502 })) as typeof fetch;
     await expect(configureModbusGateway(id, {enabled:true,port:502,interfaceName:'lan',unitId:247})).rejects.toThrow('bind failed');
 });
 
@@ -165,7 +165,7 @@ test('confirmed drag order posts expected snapshot and rejects invalid addresses
         await expect(reorderModbusGateway(id, {...order, addresses})).rejects.toThrow();
     await expect(reorderModbusGateway(id, {...order, expectedDigest: ''})).rejects.toThrow();
     expect(calls).toHaveLength(1);
-    globalThis.fetch = (async () => Response.json({code:17020,message:'映射已变化'}, {status:502})) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({code:17026,message:'映射已变化'}, {status:502})) as typeof fetch;
     await expect(reorderModbusGateway(id, order)).rejects.toThrow('映射已变化');
 });
 
@@ -272,7 +272,7 @@ test('node card persistence sends every section ID beyond the virtual viewport',
 
 test('node card failed persistence rolls the preview back and preserves the server reason', async () => {
     const previews: string[][] = [];
-    globalThis.fetch = (async () => Response.json({code:17020,message:'节点归属已变化'}, {status:409})) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({code:17006,message:'节点归属已变化'}, {status:409})) as typeof fetch;
     const second = '00000000-0000-7000-8000-000000000002';
     await expect(persistEdgeNodeOrder([id, second], [second, id], (value) => previews.push(value))).rejects.toThrow('节点归属已变化');
     expect(previews).toEqual([[second, id], [id, second]]);

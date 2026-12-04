@@ -1,5 +1,6 @@
 import type { PageParams } from '@/types/pagination';
-import type { DerivedOutputConfig } from '@/utils/derived_point';
+import type { DerivedPoint } from '@/utils/derived_point';
+export type { DerivedPoint };
 /**
  * 协议配置类型定义
  */
@@ -177,21 +178,6 @@ export type Dlt645PointCreateDto = Omit<IndustrialPoint, 'id'> & { visible?: boo
 /** 历史数据存储策略：report 每次上报，change 数据变化时 */
 export const STORAGE_POLICIES = ['report', 'change'] as const;
 export type StoragePolicy = (typeof STORAGE_POLICIES)[number];
-export interface DerivedPoint extends DerivedOutputConfig {
-    id: string;
-    name: string;
-    group?: string;
-    unit?: string;
-    unitMode: 'fixed' | 'conditional';
-    unitRules?: { condition: string; unit: string }[];
-    sourceAlias?: string;
-    kind: 'expression' | 'average' | 'minimum' | 'maximum';
-    expression?: string;
-    inputs: { alias: string; pointId: string }[];
-    windowSeconds?: number;
-    maxAgeSeconds: number;
-    visible: boolean;
-}
 /** 设备类型基础设置中写入 config 的字段（名称、启用、备注写顶层） */
 export interface DeviceTypeBasicConfig {
     /** 采集间隔（整数秒 1..3600），缺省 300；SL651、MQTT 为设备自报，无此字段 */
@@ -471,24 +457,33 @@ export interface S7Config extends DeviceTypeCommonConfig {
     connection: S7Connection;
     areas: S7Area[];
 }
-/** 协议配置项 */
-export interface ProtocolConfigItem {
-    id: string;
-    protocol: ProtocolType;
-    name: string;
-    enabled: boolean;
-    config:
-        | SL651Config
-        | ModbusConfig
-        | S7Config
-        | IndustrialConfig
-        | MqttConfig
-        | ExternalIoConfig
-        | Record<string, unknown>;
-    remark?: string;
-    created_at?: string;
-    updated_at?: string;
+export interface ProtocolConfigMap {
+    SL651: SL651Config;
+    Modbus: ModbusConfig;
+    S7: S7Config;
+    MC: IndustrialConfig;
+    FINS: IndustrialConfig;
+    DLT645: IndustrialConfig;
+    MQTT: MqttConfig;
+    ExternalIO: ExternalIoConfig;
 }
+
+export type ProtocolConfigItemFor<P extends ProtocolType = ProtocolType> = P extends ProtocolType
+    ? {
+          id: string;
+          protocol: P;
+          name: string;
+          enabled: boolean;
+          config: ProtocolConfigMap[P];
+          remark?: string;
+          created_at?: string;
+          updated_at?: string;
+      }
+    : never;
+
+/** 协议配置项（按 protocol 判别联合） */
+export type ProtocolConfigItem = ProtocolConfigItemFor<ProtocolType>;
+
 /** 协议配置选项（下拉列表） */
 export interface ProtocolConfigOption {
     id: string;
@@ -501,25 +496,23 @@ export interface ProtocolConfigQuery extends PageParams {
     protocol?: ProtocolType;
 }
 /** 创建协议配置 DTO */
-export interface CreateProtocolConfigDto {
-    protocol: ProtocolType;
-    name: string;
-    enabled?: boolean;
-    config:
-        | SL651Config
-        | ModbusConfig
-        | S7Config
-        | IndustrialConfig
-        | MqttConfig
-        | ExternalIoConfig
-        | Record<string, unknown>;
-    remark?: string;
-}
+export type CreateProtocolConfigDtoFor<P extends ProtocolType = ProtocolType> =
+    P extends ProtocolType
+        ? {
+              protocol: P;
+              name: string;
+              enabled?: boolean;
+              config: ProtocolConfigMap[P];
+              remark?: string;
+          }
+        : never;
+export type CreateProtocolConfigDto = CreateProtocolConfigDtoFor<ProtocolType>;
 /** 更新协议配置 DTO */
 export interface UpdateProtocolConfigDto {
     name?: string;
     enabled?: boolean;
     config?:
+        | Partial<DeviceTypeCommonConfig>
         | SL651Config
         | ModbusConfig
         | S7Config
@@ -533,6 +526,8 @@ export interface UpdateProtocolConfigDto {
 export namespace Protocol {
     export type Type = ProtocolType;
     export type Item = ProtocolConfigItem;
+    export type ItemFor<P extends ProtocolType = ProtocolType> = ProtocolConfigItemFor<P>;
+    export type CreateDtoFor<P extends ProtocolType = ProtocolType> = CreateProtocolConfigDtoFor<P>;
     export type Option = ProtocolConfigOption;
     export type Query = ProtocolConfigQuery;
     export type CreateDto = CreateProtocolConfigDto;
@@ -594,14 +589,6 @@ export interface RegisterGroupSection {
     typeCounts: Record<Modbus.RegisterType, number>;
 }
 
-export interface DeviceTypeModalRef {
-    open: (mode: 'create' | 'edit', data?: Protocol.Item) => void;
-}
-
-export interface RegisterModalRef {
-    open: (mode: 'create' | 'edit', typeId: string, register?: Modbus.Register) => void;
-}
-
 /** S7 设备类型表单值：基础设置 + 连接参数 */
 export interface S7DeviceTypeFormValues extends DeviceTypeBasicFormValues {
     plcModel: S7.PlcModel;
@@ -642,13 +629,15 @@ export interface FormMapItem {
 }
 
 /** 导出配置项（不含 id/时间戳） */
-export interface ProtocolExportItem {
-    protocol: Protocol.Type;
-    name: string;
-    enabled: boolean;
-    config: Protocol.Item['config'];
-    remark?: string;
-}
+export type ProtocolExportItem = {
+    [P in ProtocolType]: {
+        protocol: P;
+        name: string;
+        enabled: boolean;
+        config: ProtocolConfigMap[P];
+        remark?: string;
+    };
+}[ProtocolType];
 /** 导入结果 */
 export interface ProtocolImportResult {
     total: number;

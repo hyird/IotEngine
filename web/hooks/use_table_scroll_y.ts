@@ -51,23 +51,37 @@ export function useTableScrollY<T extends HTMLElement = HTMLDivElement>({
             setScrollY((prev) => (prev === next ? prev : next));
         };
 
-        const resizeObserver = new ResizeObserver(measure);
+        let rafId: number | null = null;
+        const scheduleMeasure = () => {
+            if (rafId !== null) return;
+            rafId = requestAnimationFrame(() => {
+                rafId = null;
+                measure();
+            });
+        };
+        const resizeObserver = new ResizeObserver(scheduleMeasure);
         resizeObserver.observe(container);
 
-        const syncChildren = () => {
+        const syncChildren = (records?: MutationRecord[]) => {
+            if (records && observedHeader?.isConnected && observedPagination?.isConnected) {
+                return;
+            }
             const nextHeader = container.querySelector('.ant-table-header, .ant-table-thead');
+            const nextPagination = container.querySelector('.ant-table-pagination');
+            const changed = nextHeader !== observedHeader || nextPagination !== observedPagination;
             if (nextHeader !== observedHeader) {
                 if (observedHeader) resizeObserver.unobserve(observedHeader);
                 if (nextHeader) resizeObserver.observe(nextHeader);
                 observedHeader = nextHeader;
             }
-            const nextPagination = container.querySelector('.ant-table-pagination');
             if (nextPagination !== observedPagination) {
                 if (observedPagination) resizeObserver.unobserve(observedPagination);
                 if (nextPagination) resizeObserver.observe(nextPagination);
                 observedPagination = nextPagination;
             }
-            measure();
+            if (!records || changed) {
+                scheduleMeasure();
+            }
         };
 
         const mutationObserver = new MutationObserver(syncChildren);
@@ -75,6 +89,7 @@ export function useTableScrollY<T extends HTMLElement = HTMLDivElement>({
         syncChildren();
 
         return () => {
+            if (rafId !== null) cancelAnimationFrame(rafId);
             mutationObserver.disconnect();
             resizeObserver.disconnect();
         };

@@ -5,7 +5,7 @@ import {
     EdgeDebugConnection,
 } from '@/lib/edge_debug_connection';
 import request from '@/lib/http';
-import { createAuthLiveSubscriptions, createSseSnapshotStream } from '@/lib/snapshot_request';
+import { createAuthLiveSubscriptions, createScopedSseSnapshotStream } from '@/lib/snapshot_request';
 import type { PaginatedResult } from '@/types/pagination';
 import {
     dtuChannelSchema,
@@ -43,18 +43,14 @@ export const reorderEdgeNodes = async (nodeIds: string[]) => {
 };
 
 const edgePath = (id: string) => `/v1/edge/${edgeIdSchema.parse(id)}`;
-const eventParams = (scope?: Edge.EventScope) => ({
-    nodeId: scope?.nodeId ? edgeIdSchema.parse(scope.nodeId) : undefined,
-    logs: scope?.logs ? true : undefined,
-    vpn: scope?.vpn ? true : undefined,
-    dtu: scope?.dtu ? true : undefined,
-    io: scope?.io ? true : undefined,
-    ...(scope?.logs ? logsQuerySchema.parse(scope.logs) : {}),
-});
-export const getEdgeInventory = (scope?: Edge.EventScope) =>
-    createSseSnapshotStream<Edge.Node[]>('/v1/edge/events', eventParams(scope), 'nodes');
-export const observeEdgeDetail = (scope: Edge.EventScope) =>
-    createSseSnapshotStream<Edge.Node>('/v1/edge/events', eventParams(scope), 'detail');
+export const getEdgeInventory = () =>
+    createScopedSseSnapshotStream<Edge.Node[]>('/v1/edge/events', undefined, 'nodes');
+export const observeEdgeDetail = (nodeId: string) =>
+    createScopedSseSnapshotStream<Edge.Node>(
+        '/v1/edge/events',
+        { nodeId: edgeIdSchema.parse(nodeId) },
+        'detail'
+    );
 export const queryEdgeList = (query?: Edge.Query, signal?: AbortSignal) =>
     request.get<PaginatedResult<Edge.Node>>('/v1/edge', {
         params: edgeListQuerySchema.parse(query ?? {}),
@@ -70,8 +66,16 @@ export const updateEdgeGroup = (id: string, data: Edge.GroupSaveDto) =>
     request.put<void>(`/v1/edge/groups/${edgeIdSchema.parse(id)}`, edgeGroupSchema.parse(data));
 export const deleteEdgeGroup = (id: string) =>
     request.delete<void>(`/v1/edge/groups/${edgeIdSchema.parse(id)}`);
-export const getLogs = (scope: Edge.EventScope) =>
-    createSseSnapshotStream<Edge.Logs>('/v1/edge/events', eventParams(scope), 'logs');
+export const getLogs = (nodeId: string, logs?: Edge.LogsQuery) =>
+    createScopedSseSnapshotStream<Edge.Logs>(
+        '/v1/edge/events',
+        {
+            nodeId: edgeIdSchema.parse(nodeId),
+            logs: true,
+            ...(logs ? logsQuerySchema.parse(logs) : {}),
+        },
+        'logs'
+    );
 export const captureLogs = (id: string) => request.post<void>(`${edgePath(id)}/logs/capture`);
 export const setLogLevel = (id: string, data: Edge.LogLevelDto) =>
     request.put<void>(`${edgePath(id)}/logs/level`, logLevelSchema.parse(data));
@@ -205,10 +209,10 @@ export const getVpnNetworks = (signal?: AbortSignal) =>
         params: { page: 1, pageSize: 100, status: 'enabled' },
         signal,
     });
-export const getEdgeVpnState = (scope: Edge.EventScope) =>
-    createSseSnapshotStream<Pick<EdgeVpn.Overview, 'peers' | 'routes'>>(
+export const getEdgeVpnState = (nodeId: string) =>
+    createScopedSseSnapshotStream<Pick<EdgeVpn.Overview, 'peers' | 'routes'>>(
         '/v1/edge/events',
-        eventParams(scope),
+        { nodeId: edgeIdSchema.parse(nodeId), vpn: true },
         'vpn'
     );
 export const createEdgeVpnPeer = (data: EdgeVpn.PeerCreateDto) =>
@@ -258,15 +262,23 @@ function createDebugSnapshotStream<T>(event: string, data: unknown = {}) {
     return debugSubscriptions.create<T>(debugTarget(event, data), event);
 }
 
-export const observeDtuChannels = (scope: Edge.EventScope) =>
-    createSseSnapshotStream<Edge.DtuChannels>('/v1/edge/events', eventParams(scope), 'dtu');
+export const observeDtuChannels = (nodeId: string) =>
+    createScopedSseSnapshotStream<Edge.DtuChannels>(
+        '/v1/edge/events',
+        { nodeId: edgeIdSchema.parse(nodeId), dtu: true },
+        'dtu'
+    );
 export const saveDtuChannel = (id: string, data: Edge.DtuChannel) =>
     request.put<void>(`${edgePath(id)}/dtu`, dtuChannelSchema.parse(data));
 export const deleteDtuChannel = (id: string, channelId: string) =>
     request.delete<void>(`${edgePath(id)}/dtu/${edgeIdSchema.parse(channelId)}`);
 
-export const observeIoState = (scope: Edge.EventScope) =>
-    createSseSnapshotStream<Edge.IoState>('/v1/edge/events', eventParams(scope), 'io');
+export const observeIoState = (nodeId: string) =>
+    createScopedSseSnapshotStream<Edge.IoState>(
+        '/v1/edge/events',
+        { nodeId: edgeIdSchema.parse(nodeId), io: true },
+        'io'
+    );
 export const controlIo = (id: string, data: Edge.IoControl) =>
     request.post<Edge.Task>(`${edgePath(id)}/io`, ioControlSchema.parse(data));
 

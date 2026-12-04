@@ -1,0 +1,119 @@
+import { Alert, App, Button, Space, Table, Typography } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { StatusTag } from '@/components/status_tag';
+import { formatDateTime } from '@/utils/date_time';
+import type { Access } from '../open_access.types';
+import { renderEventTypes } from './access_modals';
+
+export function AccessMqttTab({
+    items,
+    loading,
+    canEdit,
+    canDelete,
+    fixedActions,
+    onEdit,
+    onDelete,
+}: {
+    items: Access.MqttItem[];
+    loading: boolean;
+    canEdit: boolean;
+    canDelete: boolean;
+    fixedActions: boolean;
+    onEdit: (row: Access.MqttItem) => void;
+    onDelete: (id: string) => Promise<void>;
+}) {
+    const { modal } = App.useApp();
+    const mqttColumns: ColumnsType<Access.MqttItem> = [
+        {
+            title: '名称 / 调用配置',
+            key: 'name',
+            width: 210,
+            render: (_, row) => (
+                <>
+                    <div>{row.name}</div>
+                    <Typography.Text type="secondary">{row.accessKeyName}</Typography.Text>
+                </>
+            ),
+        },
+        {
+            title: 'Broker / Topic',
+            key: 'broker',
+            width: 320,
+            render: (_, row) => (
+                <>
+                    <div className="break-all">{row.brokerUrl}</div>
+                    <Typography.Text type="secondary">{'iot/{deviceId}（固定）'}</Typography.Text>
+                </>
+            ),
+        },
+        {
+            title: '状态',
+            dataIndex: 'status',
+            width: 100,
+            render: (value: Access.Status) => <StatusTag status={value} />,
+        },
+        { title: '事件', dataIndex: 'eventTypes', width: 240, render: renderEventTypes },
+        { title: '最近成功', dataIndex: 'lastSuccessAt', width: 180, render: formatDateTime },
+        { title: '最近失败', dataIndex: 'lastFailureAt', width: 180, render: formatDateTime },
+        {
+            title: '错误',
+            dataIndex: 'lastError',
+            width: 260,
+            render: (value: string | null) => value || '--',
+        },
+        {
+            title: '操作',
+            key: 'actions',
+            width: 160,
+            fixed: fixedActions ? 'right' : undefined,
+            render: (_, row) => (
+                <Space>
+                    {canEdit && (
+                        <Button
+                            type="link"
+                            onClick={() => {
+                                onEdit(row);
+                            }}
+                        >
+                            编辑
+                        </Button>
+                    )}
+                    {canDelete && (
+                        <Button
+                            type="link"
+                            danger
+                            onClick={() =>
+                                modal.confirm({
+                                    title: '删除 MQTT 推送？',
+                                    content: row.name,
+                                    okButtonProps: { danger: true },
+                                    onOk: () => onDelete(row.id),
+                                })
+                            }
+                        >
+                            删除
+                        </Button>
+                    )}
+                </Space>
+            ),
+        },
+    ];
+    return (
+        <div className="space-y-4">
+            <Alert
+                type="info"
+                showIcon
+                title="MQTT 事件推送"
+                description="推送授权设备的数据、图片、命令状态和告警。QoS 1 确认成功后完成投递，失败自动重试；可手动刷新查看结果。"
+            />
+            <Table<Access.MqttItem>
+                rowKey="id"
+                columns={mqttColumns}
+                loading={loading}
+                dataSource={items}
+                pagination={false}
+                scroll={{ x: 1650 }}
+            />
+        </div>
+    );
+}
