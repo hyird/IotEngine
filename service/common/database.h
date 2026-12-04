@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <db_repository.h>
+#include <ruvia/db_repository.h>
 #include <string_view>
 
 namespace service::common::database {

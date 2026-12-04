@@ -1,7 +1,7 @@
 #pragma once
 
-#include <controller.h>
-#include <fixed_string.h>
+#include <ruvia/controller.h>
+#include <ruvia/fixed_string.h>
 #include <string_view>
 
 #include "service/middleware/auth.h"

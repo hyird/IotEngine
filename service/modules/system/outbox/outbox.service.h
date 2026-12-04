@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <db_executor.h>
-#include <db_repository.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_repository.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>

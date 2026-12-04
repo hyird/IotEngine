@@ -5,14 +5,14 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include <db_schema.h>
-#include <env.h>
+#include <ruvia/db_migration.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/env.h>
 
 namespace service::config {
 
@@ -113,7 +113,7 @@ deviceDataStoragePolicyMigration(const DeviceDataStoragePolicy& policy) {
     migrationId += "_after_" + std::to_string(policy.compressionAfterHours);
     migrationId += "_mutable_" + std::to_string(policy.mutableWindowHours);
 
-    ruvia::db_schema schema({ .driver_ = ruvia::db_driver::postgresql });
+    ruvia::pg_schema schema;
     ruvia::db_query cleanup;
     const auto migrationPrefix = ruvia::db_expr::value(
         "runtime_device_data_storage_policy_"
@@ -122,19 +122,20 @@ deviceDataStoragePolicyMigration(const DeviceDataStoragePolicy& policy) {
         .where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::column("migration_id"), migrationPrefix }));
     schema.execute(cleanup);
 
-    const std::array chunkIntervalArguments{ ruvia::db_named_argument{
+    const std::array chunkIntervalArguments{ ruvia::pg_named_argument{
         "hours",
         ruvia::db_expr::value(policy.chunkIntervalHours) } };
-    const auto chunkInterval = ruvia::db_expr::call("make_interval", std::span<const ruvia::db_expr>{}, chunkIntervalArguments);
-    schema.remove_compression_policy("device_data", true);
-    schema.set_chunk_time_interval("device_data", chunkInterval);
+    const auto chunkInterval = ruvia::pg_expr::call("make_interval", {}, chunkIntervalArguments);
+    auto timescale = schema.timescale();
+    timescale.remove_compression_policy("device_data", true);
+    timescale.set_chunk_time_interval("device_data", chunkInterval);
 
     if (policy.compressionEnabled) {
-        const std::array compressionAfterArguments{ ruvia::db_named_argument{
+        const std::array compressionAfterArguments{ ruvia::pg_named_argument{
             "hours",
             ruvia::db_expr::value(policy.compressionAfterHours) } };
-        const auto compressionAfter = ruvia::db_expr::call("make_interval", std::span<const ruvia::db_expr>{}, compressionAfterArguments);
-        schema.add_compression_policy("device_data", compressionAfter, true);
+        const auto compressionAfter = ruvia::pg_expr::call("make_interval", {}, compressionAfterArguments);
+        timescale.add_compression_policy("device_data", compressionAfter, true);
     }
 
     auto migrations = schema.compile(migrationId);

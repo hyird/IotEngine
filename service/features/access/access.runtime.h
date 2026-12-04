@@ -6,24 +6,25 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <db_executor.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/db_executor.h>
 #include <exception>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <one_shot.h>
+#include <ruvia/one_shot.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <task.h>
-#include <task_scope.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
-#include <web_worker.h>
-#include <worker_timer.h>
+#include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -91,7 +92,7 @@ class DeliveryRuntime final {
     ruvia::task<void> run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         const auto index = identity.index;
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         std::map<std::string, StreamKind, std::less<>> streamKinds;
         streamKinds.emplace(
             service::message::access::stream::catalogChanges(index),
@@ -323,7 +324,7 @@ class DeliveryRuntime final {
         }
         if (!completed.empty()) {
             co_await utils::redis::acknowledgeAndDeleteMany(
-                context.redis(),
+                ruvia::redis(context),
                 context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                 sourceStream,
                 kGroup,
@@ -361,7 +362,7 @@ class DeliveryRuntime final {
             co_return;
         }
         const auto delivery = co_await delivery::DeliveryService::buildDelivery(context, message, device->second);
-        const auto completed = co_await delivery::DeliveryService::completedTargets(context.redis(), delivery);
+        const auto completed = co_await delivery::DeliveryService::completedTargets(ruvia::redis(context), delivery);
         std::erase_if(targets, [&completed](const Target* target) {
             return completed.contains(target->id);
         });

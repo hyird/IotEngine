@@ -6,20 +6,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <event_loop.h>
+#include <ruvia/asio_bridge.h>
+#include <ruvia/event_loop.h>
 #include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <task.h>
-#include <task_scope.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
 
@@ -57,14 +58,14 @@ class CollectorWorker final {
     CollectorWorker(ruvia::event_loop loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity)
         : identity_(std::move(identity)), loop_(std::move(loop)), workerHandle_(loop_.worker()),
           scope_(workerHandle_),
-          scheduler_(loop_.io_context()),
+          scheduler_(ruvia::asio_context(loop_)),
           redisClient_(std::move(redisClient)),
           redisBlocking_(redisClient_->redis()),
           redis_(redisClient_->redis().with_options({ .timeout_ = std::chrono::seconds(30) })),
           engine_(protocols()),
           tcp_(
               uuidState_,
-              loop_.io_context(),
+              ruvia::asio_context(loop_),
               scheduler_.borrowTcpDeadlines(),
               identity_.index,
               identity_.count,

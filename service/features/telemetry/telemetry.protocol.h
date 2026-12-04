@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-#include <model.h>
+#include <ruvia/json_value.h>
 
 #include "service/common/message.h"
 #include "service/utils/json.h"

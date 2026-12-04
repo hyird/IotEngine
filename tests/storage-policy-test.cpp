@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <asio.hpp>
-#include <db_schema.h>
+#include <ruvia/db_migration.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>

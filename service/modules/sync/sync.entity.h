@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <db_entity.h>
+#include <ruvia/db_entity.h>
 #include <string>
 
 // modules 层数据同步表映射；设备复用 service::device::entities，命令状态复用 service::command::entities。

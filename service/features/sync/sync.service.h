@@ -3,20 +3,22 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <db_query.h>
-#include <db_repository.h>
-#include <http_error.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/http_error.h>
 #include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <task.h>
+#include <ruvia/task.h>
 #include <utility>
 #include <vector>
-#include <web_worker.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -53,7 +55,7 @@ ruvia::task<void> refresh(Context& context) {
     using Type = ruvia::db_data_type;
     using Rule = persistence::DataSyncRuleEntity;
     using Device = service::configuration::persistence::DeviceEntity;
-    auto transaction = co_await context.db("data-sync").begin_transaction();
+    auto transaction = co_await db(context, "data-sync").begin_transaction();
     co_await transaction.advisory_lock(service::message::lock::kDataSyncProjection);
     ruvia::db_query query;
     auto builder = transaction.template repository<Rule>().query_builder("r");
@@ -71,7 +73,7 @@ ruvia::task<void> refresh(Context& context) {
     }
     const std::string_view keys[]{ kSourceDevicesKey, kReadyKey };
     const std::vector<std::string_view> arguments(devices.begin(), devices.end());
-    const auto reply = co_await context.redis().eval(kRefreshScript, keys, arguments);
+    const auto reply = co_await redis(context).eval(kRefreshScript, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("refresh data sync source devices", reply);
     }
@@ -93,7 +95,7 @@ inline ruvia::task<std::string> executeRefreshOperation(ruvia::web_worker_contex
 template <typename Context>
 ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, const std::set<std::string, std::less<>>& deviceIds) {
     for (int attempt = 0; attempt < 2; ++attempt) {
-        auto pipeline = context.redis().pipeline();
+        auto pipeline = redis(context).pipeline();
         pipeline.exists(kReadyKey);
         for (const auto& deviceId : deviceIds) {
             pipeline.command("SISMEMBER", kSourceDevicesKey, deviceId);
@@ -188,7 +190,7 @@ class SynchronizationService final {
         for (const auto& id : sourceIds) {
             ids.push_back((ruvia::db_expr::value(id)).cast(Type::uuid));
         }
-        auto builder = context.db("data-sync").template repository<RuleEntity>().query_builder("r");
+        auto builder = db(context, "data-sync").template repository<RuleEntity>().query_builder("r");
         builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, { "source_point_id", RuleEntity::column<"source_point_id">("r").to_expr() }, { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, { "target_point_id", RuleEntity::column<"target_point_id">("r").to_expr() } })
             .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s").to_expr() == RuleEntity::column<"source_device_id">("r").to_expr())
             .template join<Device>(ruvia::db_join_type::inner, "t", Device::column<"id">("t").to_expr() == RuleEntity::column<"target_device_id">("r").to_expr())
@@ -386,7 +388,7 @@ class SynchronizationService final {
     }
 
     static ruvia::task<void> applyRule(ruvia::web_worker_context& context, const Rule& rule, const service::message::ParsedDeviceMessage& message, const SourceValue& value, ruvia::stop_token stop) {
-        auto transaction = co_await context.db("data-sync").begin_transaction();
+        auto transaction = co_await ruvia::db(context, "data-sync").begin_transaction();
         const auto locked = co_await lockRule(transaction, rule.id);
         if (!locked.active) {
             co_await transaction.commit();

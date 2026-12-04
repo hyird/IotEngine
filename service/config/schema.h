@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include <db_schema.h>
+#include <ruvia/db_migration.h>
 
 #include "service/common/message.h"
 

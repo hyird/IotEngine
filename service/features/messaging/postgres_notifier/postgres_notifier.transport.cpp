@@ -9,7 +9,7 @@
 #include <thread>
 #include <utility>
 
-#include <timeout_duration.h>
+#include <ruvia/timeout_duration.h>
 
 #ifdef _WIN32
 #include <winsock2.h>

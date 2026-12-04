@@ -8,13 +8,14 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <task_scope.h>
+#include <ruvia/task_scope.h>
 #include <utility>
-#include <web_worker.h>
-#include <worker_timer.h>
+#include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"
@@ -503,7 +504,7 @@ class GatewayRuntime final {
                             attemptedCommand = true;
                             commands = co_await drainCommandQueue(live, queues.command);
                         } else if (live->commandProbeNonce == 0) {
-                            const auto pending = co_await c.redis().lrange(queues.command, 0, 0);
+                            const auto pending = co_await ruvia::redis(c).lrange(queues.command, 0, 0);
                             if (!pending.empty() && live->active && !live->scope->stop_requested()) {
                                 // Do not claim a physical command until this connection has
                                 // completed an on-demand round trip. The queue survives an

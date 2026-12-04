@@ -10,8 +10,8 @@
 #include <thread>
 #include <vector>
 
-#include <event_loop.h>
-#include <stop_token.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/stop_token.h>
 
 #include "service/modules/edge_node/edge_node.service.h"
 
@@ -98,7 +98,7 @@ struct ClaimRedis {
 struct ClaimContext {
     explicit ClaimContext(const Loop& loop) : loop_(loop) {}
 
-    ClaimRedis redis() { return ClaimRedis{ &state }; }
+    friend ClaimRedis redis(ClaimContext& context) { return ClaimRedis{ &context.state }; }
 
     const ruvia::worker_ref& worker() const { return loop_.worker(); }
 

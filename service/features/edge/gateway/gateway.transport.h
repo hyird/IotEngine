@@ -5,8 +5,8 @@
 #include <stdexcept>
 #include <string_view>
 
-#include <controller.h>
-#include <websocket.h>
+#include <ruvia/controller.h>
+#include <ruvia/websocket.h>
 
 namespace service::edge::gateway::transport {
 

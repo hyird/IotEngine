@@ -1,13 +1,14 @@
 #pragma once
-#include <app.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/app.h>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <db_query.h>
-#include <jwt.h>
+#include <ruvia/db_query.h>
+#include <ruvia/jwt.h>
 #include <limits>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -148,7 +149,7 @@ class LoginRateLimiter {
 
     template <typename Context>
     ruvia::task<bool> locked(Context& context, std::string_view username) {
-        const auto reply = co_await context.redis().get(entities::LoginFailureCounter::key(username));
+        const auto reply = co_await redis(context).get(entities::LoginFailureCounter::key(username));
         if (!reply) {
             co_return false;
         }
@@ -165,7 +166,7 @@ return failures
         const auto key = entities::LoginFailureCounter::key(username);
         const std::array<std::string_view, 1> keys{ key };
         const std::array<std::string_view, 1> args{ windowMilliseconds };
-        const auto reply = co_await context.redis().eval(script, keys, args);
+        const auto reply = co_await redis(context).eval(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             throw std::runtime_error("invalid login rate limit increment");
         }
@@ -174,7 +175,7 @@ return failures
 
     template <typename Context>
     ruvia::task<void> clear(Context& context, std::string_view username) {
-        (void)co_await context.redis().del(entities::LoginFailureCounter::key(username));
+        (void)co_await redis(context).del(entities::LoginFailureCounter::key(username));
     }
 };
 
@@ -222,7 +223,7 @@ class AuthService {
         ruvia::db_find_options options;
         options.where_ = service::user::entities::UserEntity::column<"username">() == username &&
             service::user::entities::UserEntity::column<"deleted_at">().is_null();
-        const auto user = co_await c.db().template repository<service::user::entities::UserEntity>().find_first(options);
+        const auto user = co_await db(c).template repository<service::user::entities::UserEntity>().find_first(options);
 
         if (!user || !service::utils::comparePassword(password, user->template get<"password_hash">())) {
             const int remaining = LoginRateLimiter::limit - co_await limiter_.failure(c, username);
@@ -258,7 +259,7 @@ class AuthService {
         }
         ruvia::db_find_options options;
         options.where_ = service::common::database::activeId<service::user::entities::UserEntity>(payload.userId);
-        const auto user = co_await c.db().template repository<service::user::entities::UserEntity>().find_first(options);
+        const auto user = co_await db(c).template repository<service::user::entities::UserEntity>().find_first(options);
         if (!user) {
             service::common::fail(11008, "用户不存在", 404);
         }
@@ -282,7 +283,7 @@ class AuthService {
     ruvia::task<AuthUserInfoDto> current(Context& c, std::string_view userId) {
         ruvia::db_find_options options;
         options.where_ = service::common::database::activeId<service::user::entities::UserEntity>(userId);
-        const auto user = co_await c.db().template repository<service::user::entities::UserEntity>().find_first(options);
+        const auto user = co_await db(c).template repository<service::user::entities::UserEntity>().find_first(options);
         if (!user) {
             service::common::fail(11008, "用户不存在", 404);
         }
@@ -294,9 +295,9 @@ class AuthService {
 
   private:
     template <typename Context>
-    static ruvia::db_query_builder<service::role::entities::RoleEntity, ruvia::db_executor>
+    static ruvia::db_query_builder<service::role::entities::RoleEntity>
     enabledRoles(Context& c, std::string_view userId) {
-        auto query = c.db().template repository<service::role::entities::RoleEntity>().query_builder("r");
+        auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
         query.template join<service::user::entities::UserRoleEntity>(ruvia::db_join_type::inner, "ur", service::user::entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() == service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr())
             .where(service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
             .and_where(service::role::entities::RoleEntity::column<"status">() == "enabled" && service::role::entities::RoleEntity::column<"deleted_at">().is_null());

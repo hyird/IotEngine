@@ -3,24 +3,25 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <db_executor.h>
-#include <db_query.h>
-#include <db_repository.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <task.h>
+#include <ruvia/task.h>
 #include <tuple>
 #include <utility>
 #include <vector>
-#include <web_worker.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
-#include <model_value.h>
+#include <ruvia/model_value.h>
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
 #include "service/features/configuration/configuration.entity.h"
@@ -180,14 +181,14 @@ class TelemetryService {
             service::common::fail(10002, "Invalid telemetry object identifier", 400);
         }
         if (operation == "initialize" && pair) {
-            co_await latest::initializeDevice(context.redis(), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id, pair->second);
+            co_await latest::initializeDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id, pair->second);
             co_await latest::projectDevice(context, id);
         } else if (operation == "project-device") {
             co_await latest::projectDevice(context, id);
         } else if (operation == "project-protocol") {
             co_await latest::projectProtocol(context, id);
         } else if (operation == "erase-device") {
-            co_await latest::eraseDevice(context.redis(), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id);
+            co_await latest::eraseDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id);
         } else {
             service::common::fail(10002, "Unknown telemetry operation", 400);
         }
@@ -195,7 +196,7 @@ class TelemetryService {
     }
 
     static ruvia::task<void> ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
-        co_await fanout(context.redis(), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, messages, context.worker_state<std::optional<common::WorkerIdentity>>().value().instanceId);
+        co_await fanout(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, messages, context.worker_state<std::optional<common::WorkerIdentity>>().value().instanceId);
     }
 
     // 消费者副本已由 Dispatch 规范化并修复 UTF-8；这里只解码流字段，并对升级前未修复的副本按需修复（合法文本不复制）。
@@ -233,7 +234,7 @@ class TelemetryService {
             }
             co_return;
         }
-        const auto redis = context.redis();
+        const auto redis = ruvia::redis(context);
         const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
         switch (consumer) {
             case Consumer::History: {
@@ -285,9 +286,7 @@ class TelemetryService {
                 query.add_select(ruvia::db_expr::column(column, table));
             }
         };
-        const auto emptyJson = [](Query& query) {
-            return (ruvia::db_expr::value("{}")).cast(Type::jsonb);
-        };
+        const auto emptyJson = ruvia::db_expr::value("{}").cast(Type::jsonb);
         const auto timestamp = [](Query& query, std::int64_t milliseconds) {
             return ruvia::db_expr::call("to_timestamp", { ruvia::db_expr::binary((ruvia::db_expr::value(milliseconds)).cast(Type::double_), Op::divide, ruvia::db_expr::value(1000.0)) });
         };
@@ -307,18 +306,18 @@ class TelemetryService {
         ordered.select(ruvia::db_expr::star("incoming"))
             .from("valid_incoming", "incoming")
             .join(ruvia::db_join_type::inner, "states", ruvia::db_expr::column("device_id", "incoming") == ruvia::db_expr::column("device_id", "states"));
-        const auto unpackValue = [](Query& query, ruvia::db_expr value) {
-            return ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { value }), Op::equal, ruvia::db_expr::value("object")), Op::and_, ruvia::db_expr::binary(value, Op::json_has_key, ruvia::db_expr::value("value"))), ruvia::db_expr::binary(value, Op::json_get, ruvia::db_expr::value("value")) } }, value);
+        const auto unpackValue = [](ruvia::db_expr value) {
+            return ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { value }), Op::equal, ruvia::db_expr::value("object")), Op::and_, ruvia::db_expr::binary(value, Op::json_has_key, ruvia::db_expr::value("value"))), ruvia::pg_expr::json_get(value, "value") } }, value);
         };
-        ruvia::db_query incomingPoints;
-        incomingPoints.select({ ruvia::db_expr::column("input_sequence", "ordered"), ruvia::db_expr::column("device_id", "ordered"), ruvia::db_expr::column("report_time", "ordered"), (ruvia::db_expr::column("id", "ordered")).as("record_id"), (ruvia::db_expr::column("key", "point")).as("element_id"), (unpackValue(incomingPoints, ruvia::db_expr::column("value", "point"))).as("point_value") })
+        ruvia::pg_query incomingPoints;
+        incomingPoints.select({ ruvia::db_expr::column("input_sequence", "ordered"), ruvia::db_expr::column("device_id", "ordered"), ruvia::db_expr::column("report_time", "ordered"), (ruvia::db_expr::column("id", "ordered")).as("record_id"), (ruvia::db_expr::column("key", "point")).as("element_id"), unpackValue(ruvia::db_expr::column("value", "point")).as("point_value") })
             .from("ordered")
             .and_where(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_expr::column("history_only", "ordered")))
-            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_each", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(ruvia::db_expr::column("data", "ordered"), Op::json_get, ruvia::db_expr::value("values")), emptyJson(incomingPoints) }) }), {}, "point", { .lateral_ = true });
+            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_each", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column("data", "ordered"), "values"), emptyJson }) }), {}, "point", { .lateral_ = true });
         ruvia::db_query timeline;
         timeline.select({ ruvia::db_expr::column("input_sequence"), ruvia::db_expr::column("device_id"), ruvia::db_expr::column("element_id"), (ruvia::db_expr::column("report_time")).as("observed_at"), ruvia::db_expr::column("record_id"), ruvia::db_expr::column("point_value"), ((ruvia::db_expr::value(false)).cast(Type::boolean)).as("baseline") }).from("incoming_points");
         ruvia::db_query baseline;
-        baseline.select({ (ruvia::db_expr::null()).cast(Type::big_int), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"device_id">().name(), "latest"), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"element_id">().name(), "latest"), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"observed_at">().name(), "latest"), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"record_id">().name(), "latest"), unpackValue(baseline, ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "latest")), (ruvia::db_expr::value(true)).cast(Type::boolean) })
+        baseline.select({ (ruvia::db_expr::null()).cast(Type::big_int), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"device_id">().name(), "latest"), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"element_id">().name(), "latest"), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"observed_at">().name(), "latest"), ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"record_id">().name(), "latest"), unpackValue(ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "latest")), (ruvia::db_expr::value(true)).cast(Type::boolean) })
             .from(service::telemetry::latest::persistence::DeviceLatestValueEntity::table_name(), "latest")
             .join(ruvia::db_join_type::inner, "requested", ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"device_id">().name(), "latest") == ruvia::db_expr::column("device_id", "requested"));
         timeline.combine(ruvia::db_set_operation::union_all, baseline);
@@ -330,7 +329,7 @@ class TelemetryService {
                                                    .order_by_ = windowOrder2 };
         pointLagged.select({ ruvia::db_expr::star("timeline"), ((ruvia::db_expr::call("lag", { ruvia::db_expr::column("point_value") })).over(pointOrder)).as("prior_value"), ((ruvia::db_expr::call("lag", { (ruvia::db_expr::value(true)).cast(Type::boolean) })).over(pointOrder)).as("prior_present") }).from("point_timeline", "timeline");
         ruvia::db_query changes;
-        changes.select({ ruvia::db_expr::column("input_sequence"), (ruvia::db_expr::aggregate("bool_or", { ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column("prior_present")), Op::or_, ruvia::db_expr::binary(ruvia::db_expr::column("point_value"), Op::is_distinct_from, ruvia::db_expr::column("prior_value"))) })).as("changed") })
+        changes.select({ ruvia::db_expr::column("input_sequence"), (ruvia::pg_expr::bool_or(ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column("prior_present")), Op::or_, ruvia::db_expr::binary(ruvia::db_expr::column("point_value"), Op::is_distinct_from, ruvia::db_expr::column("prior_value"))))).as("changed") })
             .from("point_lagged")
             .and_where(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_expr::column("baseline")))
             .group_by({ ruvia::db_expr::column("input_sequence") });
@@ -338,7 +337,7 @@ class TelemetryService {
         ruvia::db_query policy;
         const auto policyAccepted = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column("storage_policy", "ordered"), Op::equal, ruvia::db_expr::value("report")), Op::or_, ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column("storage_policy", "ordered"), Op::equal, ruvia::db_expr::value("change")), Op::and_, ruvia::db_expr::coalesce({ ruvia::db_expr::column("changed", "point_changes"), ruvia::db_expr::value(false) })));
         // 存储流：平台派生样本为 derived，其余按样本模型（主协议或附加 ExternalIO 方案）区分，无模型为 device。
-        const auto modelStream = ((ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column("data", "ordered"), Op::json_get, ruvia::db_expr::value("model")), Op::json_get_text, ruvia::db_expr::value("id"))).cast(Type::uuid)).cast(Type::text);
+        const auto modelStream = ((ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(ruvia::db_expr::column("data", "ordered"), "model"), "id")).cast(Type::uuid)).cast(Type::text);
         const auto stream = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::column("source", "ordered"), Op::equal, ruvia::db_expr::value("derived")), (ruvia::db_expr::value("derived")).cast(Type::text) } }, ruvia::db_expr::coalesce({ modelStream, (ruvia::db_expr::value("device")).cast(Type::text) }));
         policy.select({ ruvia::db_expr::star("ordered"), (policyAccepted).as("policy_accepted"), (stream).as("stream") }).from("ordered").join(ruvia::db_join_type::left, "point_changes", ruvia::db_expr::column("input_sequence", "ordered") == ruvia::db_expr::column("input_sequence", "point_changes"));
         // 存储间隔：每个存储流的候选按观测时间、记录 ID、批内顺序编号，从持久锚点（该流最近落库的观测时间）开始逐条判定。
@@ -358,7 +357,7 @@ class TelemetryService {
         const auto keeps = [](Query& query, std::string_view candidate, std::string_view previous) {
             const auto interval = ruvia::db_expr::column("storage_interval", candidate);
             const auto anchor = ruvia::db_expr::column("anchor", previous);
-            const auto elapsed = ruvia::db_expr::binary(ruvia::db_expr::column("report_time", candidate), Op::greater_equal, ruvia::db_expr::binary(anchor, Op::add, ruvia::db_expr::binary((ruvia::db_expr::value("1 second")).cast(Type::interval), Op::multiply, interval)));
+            const auto elapsed = ruvia::db_expr::binary(ruvia::db_expr::column("report_time", candidate), Op::greater_equal, ruvia::db_expr::binary(anchor, Op::add, ruvia::db_expr::binary(ruvia::pg_expr::interval("1 second"), Op::multiply, interval)));
             return ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::binary(interval, Op::equal, ruvia::db_expr::value(std::int64_t{ 0 })), Op::or_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, anchor)), Op::or_, elapsed);
         };
         const auto advance = [&keeps](Query& query, std::string_view candidate, std::string_view previous) {
@@ -379,8 +378,8 @@ class TelemetryService {
         filtered.select({ ruvia::db_expr::star("policy"), (accepted).as("accepted") }).from("policy").join(ruvia::db_join_type::left, "storage_scan", ruvia::db_expr::column("input_sequence", "policy") == ruvia::db_expr::column("input_sequence", "scan"), "scan");
         ruvia::db_query records;
         selectColumns(records, { "report_time", "id", "device_id", "link_id", "connection_id", "protocol", "source", "occurred_at", "data", "raw_payload_hex" });
-        const auto model = ruvia::db_expr::binary(ruvia::db_expr::column("data"), Op::json_get, ruvia::db_expr::value("model"));
-        records.add_select((ruvia::db_expr::binary(model, Op::json_get_text, ruvia::db_expr::value("id"))).cast(Type::uuid)).add_select(ruvia::db_expr::column("configuration_digest")).from("filtered").and_where(ruvia::db_expr::column("accepted")).and_where(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_expr::column("journal_derived")));
+        const auto model = ruvia::pg_expr::json_get(ruvia::db_expr::column("data"), "model");
+        records.add_select((ruvia::pg_expr::json_get_text(model, "id")).cast(Type::uuid)).add_select(ruvia::db_expr::column("configuration_digest")).from("filtered").and_where(ruvia::db_expr::column("accepted")).and_where(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_expr::column("journal_derived")));
         using Data = service::telemetry::persistence::DeviceDataEntity;
         ruvia::db_query inserted;
         auto insertedBuilder = database.template repository<service::telemetry::persistence::DeviceDataEntity>().insert_builder();
@@ -413,13 +412,13 @@ class TelemetryService {
             .join(ruvia::db_join_type::inner, "states", ruvia::db_expr::column("device_id", "newest") == ruvia::db_expr::column("device_id", "states"))
             .join(ruvia::db_join_type::left, "new_observed", ruvia::db_expr::column("device_id", "previous") == ruvia::db_expr::column("device_id", "newest") && ruvia::db_expr::column("newest", "previous") == ruvia::db_expr::value(2), "previous")
             .and_where(ruvia::db_expr::column("newest", "newest") == ruvia::db_expr::value(1));
-        ruvia::db_query latestElements;
+        ruvia::pg_query latestElements;
         latestElements.select({ ruvia::db_expr::column("device_id", "incoming"), (ruvia::db_expr::column("key", "point")).as("element_id"), ruvia::db_expr::column("value", "point"), (ruvia::db_expr::column("report_time", "incoming")).as("observed_at"), (ruvia::db_expr::column("id", "incoming")).as("record_id") })
             .distinct_on({ ruvia::db_expr::column("device_id", "incoming"), ruvia::db_expr::column("key", "point") })
             .from("valid_incoming", "incoming")
             .and_where(ruvia::db_expr::unary(ruvia::db_unary_operator::not_, ruvia::db_expr::column("history_only", "incoming")))
             .join(ruvia::db_join_type::inner, "states", ruvia::db_expr::column("device_id", "incoming") == ruvia::db_expr::column("device_id", "states"))
-            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_each", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(ruvia::db_expr::column("data", "incoming"), Op::json_get, ruvia::db_expr::value("values")), emptyJson(latestElements) }) }), {}, "point", { .lateral_ = true })
+            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_each", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column("data", "incoming"), "values"), emptyJson }) }), {}, "point", { .lateral_ = true })
             .add_order_by(ruvia::db_expr::column("device_id", "incoming"))
             .add_order_by(ruvia::db_expr::column("key", "point"))
             .add_order_by(ruvia::db_expr::column("report_time", "incoming"), ruvia::order_direction::desc)
@@ -453,7 +452,7 @@ class TelemetryService {
         const ruvia::db_cte_options recursive{ .recursive_ = true };
 
         const std::array<ruvia::borrowed_text, 16> sourceColumns8{ { "input_sequence", "report_time", "id", "device_id", "link_id", "connection_id", "protocol", "source", "occurred_at", "data", "raw_payload_hex", "storage_policy", "history_only", "configuration_digest", "journal_derived", "storage_interval" } };
-        persistedBuilder.with("incoming", incoming, { .columns_ = sourceColumns8 }).with("valid_incoming", valid, materialized).with("requested", requested, materialized).with("states", states, materialized).with("ordered", ordered).with("incoming_points", incomingPoints, materialized).with("point_timeline", timeline, materialized).with("point_lagged", pointLagged, materialized).with("point_changes", changes, materialized).with("policy", policy, materialized).with("storage_candidates", candidates, materialized).with("storage_scan", scan, recursive).with("filtered", filtered, materialized).with("inserted", insertedBuilder.query()).with("storage_anchors", storedAnchorsBuilder.query()).with("new_observed", newObserved, materialized).with("observed_summary", observed, materialized).with("latest_elements", latestElements, materialized).with("latest_values", latestValuesBuilder.query()).with("state_updated", stateUpdatedBuilder.query()).select({ { "updated_count", ruvia::db_expr::column("updated_count", "update_barrier") }, { "latest_count", ruvia::db_expr::column("latest_count", "latest_barrier") } }).with("update_barrier", updateBarrier).from_cte("update_barrier").join(ruvia::db_join_type::cross, latestBarrier, "latest_barrier", {});
+        persistedBuilder.with("incoming", incoming, { .columns_ = sourceColumns8 }).with("valid_incoming", valid, materialized).with("requested", requested, materialized).with("states", states, materialized).with("ordered", ordered).with("incoming_points", incomingPoints.query(), materialized).with("point_timeline", timeline, materialized).with("point_lagged", pointLagged, materialized).with("point_changes", changes, materialized).with("policy", policy, materialized).with("storage_candidates", candidates, materialized).with("storage_scan", scan, recursive).with("filtered", filtered, materialized).with("inserted", insertedBuilder.query()).with("storage_anchors", storedAnchorsBuilder.query()).with("new_observed", newObserved, materialized).with("observed_summary", observed, materialized).with("latest_elements", latestElements.query(), materialized).with("latest_values", latestValuesBuilder.query()).with("state_updated", stateUpdatedBuilder.query()).select({ { "updated_count", ruvia::db_expr::column("updated_count", "update_barrier") }, { "latest_count", ruvia::db_expr::column("latest_count", "latest_barrier") } }).with("update_barrier", updateBarrier).from_cte("update_barrier").join(ruvia::db_join_type::cross, latestBarrier, "latest_barrier", {});
         return persistedBuilder;
     }
 
@@ -462,7 +461,7 @@ class TelemetryService {
         if (messages.empty()) {
             co_return;
         }
-        auto transaction = co_await context.db("telemetry-history").begin_transaction();
+        auto transaction = co_await ruvia::db(context, "telemetry-history").begin_transaction();
         co_await persistTransaction(context, transaction, messages);
         co_await transaction.commit();
     }

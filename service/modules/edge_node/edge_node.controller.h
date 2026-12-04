@@ -1,13 +1,12 @@
 #pragma once
 
+#include <ruvia/model_binding.h>
 #include <chrono>
-#include <controller.h>
-#include <db_executor.h>
+#include <ruvia/controller.h>
 #include <filesystem>
 #include <memory>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
-#include <redis_executor.h>
 #include <string>
 #include <string_view>
 #include <utility>

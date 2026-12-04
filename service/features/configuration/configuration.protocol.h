@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include <model.h>
+#include <ruvia/model_json.h>
 
 #include "service/features/collector/mqtt/mqtt.types.h"
 #include "service/features/configuration/configuration.types.h"

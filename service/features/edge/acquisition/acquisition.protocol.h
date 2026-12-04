@@ -1,6 +1,6 @@
 #pragma once
 
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 
 #include "service/common/uuid.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"

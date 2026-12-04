@@ -13,14 +13,15 @@
 #include <set>
 #include <span>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <task_scope.h>
+#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
-#include <web_worker.h>
-#include <worker_timer.h>
+#include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -129,7 +130,7 @@ class ProjectionRuntime final {
                 const auto revision = reads.revision;
                 const auto notificationStreams = reads.streams;
                 co_await service::utils::redis::withConsumerNotifications(
-                    context.redis(),
+                    ruvia::redis(context),
                     context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                     context.worker(),
                     notificationStreams,
@@ -155,7 +156,7 @@ class ProjectionRuntime final {
     // Takes this Worker's lease, starts its renewal, adopts dead Streams and
     // hydrates the Worker-local catalog before the first read.
     ruvia::task<void> acquire(ruvia::web_worker_context& context, ReadSet& reads) {
-        const auto redis = context.redis();
+        const auto redis = ruvia::redis(context);
         recoveryLeases_.clear();
         lostRecoveryLeases_.clear();
         state_ = {};
@@ -208,7 +209,7 @@ class ProjectionRuntime final {
     }
 
     ruvia::task<void> consume(ruvia::web_worker_context& context, ReadSet& reads, ruvia::channel_receiver<std::uint8_t>& notifications, std::size_t revision) {
-        const auto redis = context.redis();
+        const auto redis = ruvia::redis(context);
         const auto consumer = instance_ + ":service-" + std::to_string(workerIndex_);
         while (active(context)) {
             dropLostRecoveryStreams(reads);
@@ -283,7 +284,7 @@ class ProjectionRuntime final {
                 delay = std::chrono::milliseconds(0);
             }
             batches = co_await service::utils::redis::consumeGroup(
-                context.redis(),
+                ruvia::redis(context),
                 context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                 reads.streams,
                 kIngressGroup,
@@ -311,7 +312,7 @@ class ProjectionRuntime final {
     ruvia::task<bool> eraseDrainedStreams(ruvia::web_worker_context& context, ReadSet& reads) {
         try {
             for (auto dead = reads.dead.begin(); dead != reads.dead.end();) {
-                if (co_await ProjectorStreams::eraseDeadStream(context.redis(), dead->second)) {
+                if (co_await ProjectorStreams::eraseDeadStream(ruvia::redis(context), dead->second)) {
                     recoveryLeases_.erase(dead->second.lease);
                     dead = reads.drop(dead);
                 } else {
@@ -349,7 +350,7 @@ class ProjectionRuntime final {
     // Projects and acknowledges one Stream batch under its lease. Returns false
     // when the lease is gone and the remaining batches must not be processed.
     ruvia::task<bool> projectBatch(ruvia::web_worker_context& context, ReadSet& reads, const service::utils::redis::StreamBatch& batch) {
-        const auto redis = context.redis();
+        const auto redis = ruvia::redis(context);
         if (leaseLost_.load()) {
             co_return false;
         }
@@ -431,7 +432,7 @@ class ProjectionRuntime final {
         }
         leaseAcquired_ = false;
         try {
-            const auto redis = context.redis();
+            const auto redis = ruvia::redis(context);
             for (const auto& [key, token] : recoveryLeaseSnapshot()) {
                 (void)co_await ProjectorStreams::releaseLease(redis, key, token);
             }
@@ -463,7 +464,7 @@ class ProjectionRuntime final {
     }
 
     ruvia::task<void> maintainLeases(ruvia::web_worker_context& context, ProjectorStreamOwner current, ruvia::stop_token scopeStop) {
-        const auto redis = context.redis();
+        const auto redis = ruvia::redis(context);
         const ruvia::stop_group leaseStop{ stop_, scopeStop };
         const auto stop = leaseStop.token();
         while (running_.load() && !stop.stop_requested()) {

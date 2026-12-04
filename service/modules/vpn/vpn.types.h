@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <model.h>
+#include <ruvia/model_schema.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"

@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <charconv>
 #include <chrono>
 #include <cmath>

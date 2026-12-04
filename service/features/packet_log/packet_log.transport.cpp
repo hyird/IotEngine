@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <cctype>
 #include <chrono>
 #include <filesystem>

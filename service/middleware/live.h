@@ -1,27 +1,27 @@
 #pragma once
 
 #include <algorithm>
-#include <channel.h>
+#include <ruvia/channel.h>
 #include <chrono>
-#include <controller.h>
+#include <ruvia/controller.h>
 #include <cstddef>
-#include <db_executor.h>
+#include <ruvia/db_executor.h>
 #include <exception>
 #include <functional>
 #include <map>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <set>
 #include <stdexcept>
-#include <streaming.h>
+#include <ruvia/streaming.h>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <task_scope.h>
+#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
-#include <worker_timer.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -228,7 +228,7 @@ class LiveSubscription final {
             }
             while (!stop.stop_requested()) {
                 try {
-                    auto subscription = context_.redis().with_options({ .stop_token_ = stop }).subscription();
+                    auto subscription = ruvia::redis(context_).with_options({ .stop_token_ = stop }).subscription();
                     co_await subscription.subscribe(names);
                     std::set<std::string_view> confirmed;
                     while (confirmed.size() != names.size()) {

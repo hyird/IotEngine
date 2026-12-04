@@ -8,9 +8,10 @@
 #include <string>
 #include <vector>
 
-#include <stop_token.h>
-#include <worker_timer.h>
-#include <web_worker.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/worker_timer.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -58,7 +59,7 @@ class Reconciler final {
 
     ruvia::task<void> run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ message::configuration::runtimeChangesStream() };
         co_await utils::redis::ensureGroup(redis, streams.front(), kGroup);
         co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {

@@ -1,9 +1,10 @@
 #pragma once
-#include <controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/controller.h>
 #include <memory>
 #include <set>
 #include <string>
-#include <task_scope.h>
+#include <ruvia/task_scope.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"

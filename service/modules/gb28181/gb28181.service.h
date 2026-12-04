@@ -1,15 +1,16 @@
 #pragma once
 
+#include <ruvia/redis_executor.h>
 #include <algorithm>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <cctype>
-#include <context.h>
+#include <ruvia/context.h>
 #include <cstdint>
-#include <http_client.h>
-#include <model.h>
+#include <ruvia/http_client.h>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <stdexcept>
-#include <streaming.h>
+#include <ruvia/streaming.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -174,7 +175,7 @@ class MediaProxyService final {
   public:
     // Media readiness is published by the Collector that holds the SDK handle.
     static ruvia::task<bool> mediaStarted(ruvia::context& c) {
-        const auto started = co_await c.redis().hget(MediaStateRecord::kKey, MediaStateRecord::kStartedField);
+        const auto started = co_await ruvia::redis(c).hget(MediaStateRecord::kKey, MediaStateRecord::kStartedField);
         co_return started&& MediaStateRecord::started(std::string_view(*started));
     }
 

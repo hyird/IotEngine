@@ -1,7 +1,7 @@
 #pragma once
 
 #include <array>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <charconv>
 #include <cstdint>
 #include <optional>

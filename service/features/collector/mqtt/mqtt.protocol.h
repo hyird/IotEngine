@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <set>
+#include <ruvia/model_json.h>
 
 #include "service/common/mqtt_report.h"
 #include "service/features/collector/collector.protocol.h"

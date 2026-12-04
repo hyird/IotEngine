@@ -3,7 +3,7 @@
 #include <string>
 #include <string_view>
 
-#include <db_entity.h>
+#include <ruvia/db_entity.h>
 
 namespace service::edge::persistence {
 

@@ -9,7 +9,7 @@
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
 #include <nanopb.pb.h>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>

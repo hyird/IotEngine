@@ -3,7 +3,7 @@
 #include <string>
 #include <string_view>
 
-#include <model_value.h>
+#include <ruvia/model_value.h>
 
 namespace service::edge::serial_debug {
 // 目标是浏览器 Redis String 绑定记录的一部分，保留节点完整连接身份与串口路径。

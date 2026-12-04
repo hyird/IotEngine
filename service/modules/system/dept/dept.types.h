@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-#include <model.h>
+#include <ruvia/model_schema.h>
 
 #include "service/common/uuid.h"
 

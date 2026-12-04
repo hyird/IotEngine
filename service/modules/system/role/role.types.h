@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-#include <model.h>
+#include <ruvia/model_schema.h>
 
 #include "service/common/http.h"
 #include "service/utils/json.h"

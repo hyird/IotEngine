@@ -4,7 +4,7 @@
 vcpkg 跟踪最新端口，不固定 baseline；CI 的 `vcpkg_revision` 作业每次只解析一次最新 vcpkg 提交，
 Linux 服务端构建检出该提交，部署包等待 Linux 服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。服务端只发布 Linux 版本，CI 不构建 Windows 服务端。
 Ruvia、ZLMediaKit、FAAC、nanopb 不在 vcpkg 中，仍由 CMake FetchContent 固定获取：
-nanopb 使用正式 release 归档；Ruvia 原固定标签已不可用，经明确批准改用固定上游提交，两者均带 SHA-256 校验。FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
+Ruvia 与 nanopb 使用正式发布归档，并校验 SHA-256。FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
 `ports/vcpkg/` 只保留需要调整的 overlay 端口：`usrsctp` 在上游端口基础上将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
 
 ## 工具链
@@ -103,7 +103,7 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [`d472128d6ac79022c109880f598c986b05aae9c3`](https://github.com/hyird/Ruvia/commit/d472128d6ac79022c109880f598c986b05aae9c3)，直接使用经 SHA-256 校验的上游提交归档（`005c39b84a49514cfb5991a002688ac0af2b340dd921241f47a8c6fd33a0365b`），不应用本地 Ruvia 补丁。
+当前固定 Ruvia [`v1.2.0`](https://github.com/hyird/Ruvia/releases/tag/v1.2.0)，校验正式发布归档的 SHA-256，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
 响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。
@@ -118,9 +118,9 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 
 RPC 请求流只属于接入请求的 Service Worker。启动时先通过共享 `kEnsureGroupScript` 原子创建消费组并设置 24 小时 TTL，再开放监视任务与消费者就绪；缺组恢复沿同一入口携带 TTL，不留下 `MKSTREAM` 后未设置过期的窗口。每分钟只续基础设施租约，续租失败在一秒后重试，不执行周期性业务查询。`rpc-startup-lease-integration` 使用独立 MANAGED fixture，在首次就绪时立即检查各 Worker 请求流 TTL，验证缺组重建后的真实 RPC 回执，并在首分钟内 `SIGKILL` 后检查残留租约；测试仅缩短已有的有界 TTL 来验证无人清理时的过期，不修改产品租约配置。
 连接预算须包含普通池、后台持久消费者，以及每条 SSE/WebSocket 和每个在途 RPC 的独立订阅连接，并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
 运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。回执保留清理按最早到期时间认领。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
-查询直接将拥有存储的 `db_expr` 与 `db_predicate` 交给 Builder，JSON 字段通过 `json_get()`、`json_get_text()` 读取。
+查询直接将拥有存储的 `db_expr` 与 `db_predicate` 交给 Builder；PostgreSQL JSON 字段通过 `pg_expr::json_get()`、`pg_expr::json_get_text()` 读取。
 需要复用 SQL 节点时在目标查询上使用 `expression(query)`，不为转换表达式另建查询。
-`db_query` 组装语句并通过 `compile(driver, mode)` 编译，保留参数绑定与事务边界。
+`db_query` 组装通用语句并通过 `compile(driver, mode)` 编译；需要 `DISTINCT ON` 等方言子句时用 `pg_query`，保留参数绑定与事务边界。
 业务读写使用实体 `repository().query_builder()` 与写 Builder。单条查询使用仓储 `find_first()` 或 Builder `get_first()`，无匹配时返回空值。
 `db_find_options`、CTE、窗口与 upsert 的 span 参数使用具名容器，覆盖 Builder 导入前的借用期；
 实体 Builder 的冲突更新通过 `db_conflict_options::update_columns_` 显式限定默认更新列，并由 `update_set_` 覆盖自定义赋值，保持原有状态和操作员自定义字段；只提供 `update_set_` 而不限定 `update_columns_` 仍会默认更新其余已插入列。直接调用 `db_query::on_conflict()` 时，两组赋值列不得重复。
@@ -149,7 +149,7 @@ SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
 数据库连接池默认每个 Worker、每个数据库别名一条连接，迁移使用独立连接。保留 30 秒逐语句查询超时，显式禁用新增的整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。PostgreSQL 通知连接通过公开 `timeout_duration::value()` 读取超时，并使用饱和截止时间计算。
-独立 PostgreSQL、Redis 客户端分别通过 `db()`、`redis()` 获取操作能力，独立 HTTP 客户端使用 `ref()`；应用通过 `app.db()`、`app.redis()`、`app.http_client()` 注册，每个 Worker 持有独立客户端。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
+独立 PostgreSQL、Redis 客户端分别通过 `db()`、`redis()` 获取操作能力，独立 HTTP 客户端使用 `ref()`。应用通过 `ruvia::use_db`、`ruvia::use_redis` 和 `app.http_client()` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 `event_loop::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。
 JWT 验证通过 `verify_jwt()` 的结果判断令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。HTTP 上传通过 `context::request_body()` 流式读取；缓冲请求使用 `request().body_text()`，媒体 POST 转发使用 `request().collect_body()` 将拥有的请求正文交给客户端 Builder。客户端缓冲响应使用 `collect_body()`，媒体流通过 `body().pipe_to()` 转发，固件上传继续分块。

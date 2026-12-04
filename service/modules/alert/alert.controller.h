@@ -1,5 +1,6 @@
 #pragma once
-#include <controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/controller.h>
 #include <memory>
 #include <optional>
 #include <string>

@@ -2,7 +2,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <event_loop.h>
+#include <ruvia/event_loop.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -205,7 +205,7 @@ struct FakeDb {
 struct FakeContext {
     std::shared_ptr<FakeState> state = std::make_shared<FakeState>();
 
-    [[nodiscard]] FakeDb db() const { return FakeDb{ state }; }
+    friend FakeDb db(const FakeContext& context) { return FakeDb{ context.state }; }
 };
 
 class FirmwareDirectory final {

@@ -4,20 +4,21 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <db_query.h>
-#include <db_repository.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
 #include <limits>
 #include <map>
 #include <optional>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
-#include <task.h>
+#include <ruvia/task.h>
 #include <tuple>
 #include <vector>
-#include <web_worker.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -508,7 +509,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     }
     using Op = ruvia::db_binary_operator;
     using Type = ruvia::db_data_type;
-    const auto selected = [&](ruvia::db_query& query) {
+    const auto selected = [&]() {
         std::vector<ruvia::db_expr> values;
         values.reserve(ids.size());
         for (const auto& id : ids) {
@@ -535,14 +536,13 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
             .where(ruvia::db_expr::binary(Source::column<"protocol_config_id">("s").to_expr(), Op::in, ruvia::db_expr::list(sourceIds)));
         return ruvia::db_expr::binary(match, Op::or_, ruvia::db_expr::binary(Device::column<"id">("d").to_expr(), Op::in, ruvia::db_expr::subquery(sources)));
     };
-    const auto redis = context.redis();
+    const auto redisExecutor = redis(context);
     const auto nowMs = service::message::utcNowMilliseconds();
     const auto now = std::to_string(nowMs);
-    ruvia::db_query deviceQuery;
-    const auto timeout = ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), Op::json_get_text, ruvia::db_expr::value("online_timeout"));
-    const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), Op::regex, ruvia::db_expr::value("^-?[0-9]{1,18}$")), (timeout).cast(Type::big_int) } });
-    auto deviceQueryBuilder = context.db().template repository<service::configuration::persistence::DeviceEntity>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d")).cast(Type::text) }, { "protocol_params", ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), Op::json_get_text, ruvia::db_expr::value("device_code")) }, { "value2", ruvia::db_expr::binary(ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(300) }), Op::multiply, ruvia::db_expr::value(1000)) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name(), "d").is_null()).and_where(selected(deviceQuery).is_true()).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d"));
+    const auto timeout = ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "online_timeout");
+    const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^-?[0-9]{1,18}$"), (timeout).cast(Type::big_int) } });
+    auto deviceQueryBuilder = db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder("d");
+    deviceQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d")).cast(Type::text) }, { "protocol_params", ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "device_code") }, { "value2", ruvia::db_expr::binary(ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(300) }), Op::multiply, ruvia::db_expr::value(1000)) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name(), "d").is_null()).and_where(selected().is_true()).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d"));
     const auto devices = co_await deviceQueryBuilder.get_raw_many();
     if (devices.empty()) {
         co_return;
@@ -551,7 +551,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     std::set<std::string, std::less<>> recoveryDeviceIds;
     std::map<std::string, std::string, std::less<>> preservedDeadlines;
     if (preserveExisting) {
-        auto existencePipeline = redis.pipeline();
+        auto existencePipeline = redisExecutor.pipeline();
         for (const auto& row : devices) {
             const auto deviceId = row[0].value().value_or(std::string_view{});
             existencePipeline.command("HMGET", service::message::telemetry::latestKey(deviceId), "_device_id", "_element_ids");
@@ -593,7 +593,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         }
     }
 
-    auto metaPipeline = redis.pipeline();
+    auto metaPipeline = redisExecutor.pipeline();
     std::map<std::string, std::int64_t, std::less<>> onlineWindows;
     std::map<std::string, std::vector<std::string>, std::less<>> elementIds;
     for (const auto& row : devices) {
@@ -629,25 +629,25 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
 
     // Display order is metadata only: native arrays retain their acquisition order.
     const auto pointPosition = [](const ruvia::db_expr& config, const ruvia::db_expr& id) {
-        ruvia::db_query positions;
+        ruvia::pg_query positions;
         const std::array<ruvia::db_source_column, 2> columns{ { { .name_ = "id" }, { .name_ = "position" } } };
-        const auto order = ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr::value("pointOrder"));
+        const auto order = ruvia::pg_expr::json_get(config, "pointOrder");
         const auto array = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { order }), Op::equal, ruvia::db_expr::value("array")), order } }, (ruvia::db_expr::value("[]")).cast(Type::jsonb));
         positions.select({ ruvia::db_expr::call("min", { ruvia::db_expr::column("position", "display_order") }) })
             .from_function(ruvia::db_expr::call("jsonb_array_elements_text", { array }), "display_order", { .with_ordinality_ = true, .columns_ = columns })
             .where(ruvia::db_expr::column("id", "display_order") == id);
-        return ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(positions), (ruvia::db_expr::value(2147483647)).cast(Type::big_int) });
+        return ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(positions.query()), (ruvia::db_expr::value(2147483647)).cast(Type::big_int) });
     };
     const auto configuredProtocol = [&](std::string_view protocol, std::string_view arrayKey, int order) {
-        ruvia::db_query query;
+        ruvia::pg_query query;
         query.from(service::configuration::persistence::DeviceEntity::table_name(), "d")
             .join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceModelEntity::table_name(), ruvia::db_expr::column(service::configuration::persistence::DeviceModelEntity::column<"device_id">().name(), "p") == ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d"), "p")
             .and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceModelEntity::column<"protocol">().name(), "p") == ruvia::db_expr::value(protocol))
             .and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name(), "d").is_null())
-            .and_where(selected(query));
-        const auto entries = ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::DeviceModelEntity::column<"config">().name(), "p"), Op::json_get, ruvia::db_expr::value(arrayKey)), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
+            .and_where(selected());
+        const auto entries = ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column(service::configuration::persistence::DeviceModelEntity::column<"config">().name(), "p"), arrayKey), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
         std::vector<ruvia::db_selection> columns{ ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d"),
-                                                  ruvia::db_expr::binary(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), Op::json_get_text, ruvia::db_expr::value("device_code")),
+                                                  ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "device_code"),
                                                   ruvia::db_expr::column(service::configuration::persistence::DeviceModelEntity::column<"protocol">().name(), "p"),
                                                   ruvia::db_expr::column("element"),
                                                   (ruvia::db_expr::value(order)).cast(Type::integer) };
@@ -656,11 +656,11 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
             const std::array<ruvia::db_source_column, 2> sourceColumns1{ { { .name_ = "function" }, { .name_ = "function_position" } } };
             query.join_function(ruvia::db_join_type::cross, entries, {}, "functions", { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns1 });
             const auto fieldArray = [&](std::string_view key) {
-                return ruvia::db_expr::coalesce({ ruvia::db_expr::binary(ruvia::db_expr::column("function"), Op::json_get, ruvia::db_expr::value(key)), (ruvia::db_expr::value("[]")).cast(Type::jsonb) });
+                return ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column("function"), key), (ruvia::db_expr::value("[]")).cast(Type::jsonb) });
             };
 
             const std::array<ruvia::db_source_column, 2> sourceColumns2{ { { .name_ = "element" }, { .name_ = "element_position" } } };
-            query.join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::binary(fieldArray("elements"), Op::json_concat, fieldArray("responseElements")) }), {}, "elements", { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns2 });
+            query.join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::pg_expr::json_concat(fieldArray("elements"), fieldArray("responseElements")) }), {}, "elements", { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns2 });
             columns.push_back(ruvia::db_expr::column("function_position"));
             columns.push_back(ruvia::db_expr::column("element_position"));
         } else {
@@ -672,23 +672,23 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         }
         const auto element = ruvia::db_expr::column("element");
         const auto configuration = ruvia::db_expr::column(service::configuration::persistence::DeviceModelEntity::column<"config">().name(), "p");
-        const auto visibility = ruvia::db_expr::binary(ruvia::db_expr::binary(configuration, Op::json_get, ruvia::db_expr::value("pointVisibility")), Op::json_get, ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("id")));
+        const auto visibility = ruvia::db_expr::binary(ruvia::pg_expr::json_get(configuration, "pointVisibility"), Op::json_get, ruvia::pg_expr::json_get_text(element, "id"));
         auto writable = ruvia::db_expr::value(false);
         if (arrayKey != "derivedPoints") {
             if (protocol == "SL651") {
-                const auto inputCount = ruvia::db_expr::call("jsonb_array_length", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(ruvia::db_expr::column("function"), Op::json_get, ruvia::db_expr::value("elements")), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
-                writable = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column("function"), Op::json_get_text, ruvia::db_expr::value("dir")), Op::equal, ruvia::db_expr::value("DOWN")), Op::and_, ruvia::db_expr::binary(ruvia::db_expr::column("element_position"), Op::less_equal, inputCount));
-                writable = ruvia::db_expr::binary(writable, Op::and_, ruvia::db_expr::binary(ruvia::db_expr::coalesce({ ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("encode")), ruvia::db_expr::value("") }), Op::not_equal, ruvia::db_expr::value("JPEG")));
+                const auto inputCount = ruvia::db_expr::call("jsonb_array_length", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column("function"), "elements"), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
+                writable = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::pg_expr::json_get_text(ruvia::db_expr::column("function"), "dir"), Op::equal, ruvia::db_expr::value("DOWN")), Op::and_, ruvia::db_expr::binary(ruvia::db_expr::column("element_position"), Op::less_equal, inputCount));
+                writable = ruvia::db_expr::binary(writable, Op::and_, ruvia::db_expr::binary(ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "encode"), ruvia::db_expr::value("") }), Op::not_equal, ruvia::db_expr::value("JPEG")));
             } else {
-                writable = ruvia::db_expr::binary(ruvia::db_expr::call("lower", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("writable")), ruvia::db_expr::value("false") }) }), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("true"), ruvia::db_expr::value("t"), ruvia::db_expr::value("1") }));
+                writable = ruvia::db_expr::binary(ruvia::db_expr::call("lower", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "writable"), ruvia::db_expr::value("false") }) }), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("true"), ruvia::db_expr::value("t"), ruvia::db_expr::value("1") }));
             }
         }
         if (arrayKey == "derivedPoints") {
-            const auto type = ruvia::db_expr::coalesce({ ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("dataType")), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("valueType")), Op::equal, ruvia::db_expr::value("boolean")), ruvia::db_expr::value("BOOL") } }, ruvia::db_expr::value("FLOAT64")) });
-            columns[3] = ruvia::db_expr::binary(element, Op::json_concat, ruvia::db_expr::call("jsonb_build_object", { (ruvia::db_expr::value("dataType")).cast(Type::text), type }));
+            const auto type = ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "dataType"), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::pg_expr::json_get_text(element, "valueType"), Op::equal, ruvia::db_expr::value("boolean")), ruvia::db_expr::value("BOOL") } }, ruvia::db_expr::value("FLOAT64")) });
+            columns[3] = ruvia::pg_expr::json_concat(element, ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("dataType")).cast(Type::text), type }));
         }
-        columns[3] = ruvia::db_expr::binary(columns[3].expression_, Op::json_concat, ruvia::db_expr::call("jsonb_build_object", { (ruvia::db_expr::value("visible")).cast(Type::text), ruvia::db_expr::coalesce({ visibility, ruvia::db_expr::binary(element, Op::json_get, ruvia::db_expr::value("visible")), (ruvia::db_expr::value("true")).cast(Type::jsonb) }), (ruvia::db_expr::value("access")).cast(Type::text), ruvia::db_expr::case_when({ { writable, ruvia::db_expr::value("rw") } }, ruvia::db_expr::value("ro")) }));
-        const auto rowId = ruvia::db_expr::binary(protocol == "SL651" && arrayKey == "funcs" ? ruvia::db_expr::column("function") : element, Op::json_get_text, ruvia::db_expr::value("id"));
+        columns[3] = ruvia::pg_expr::json_concat(columns[3].expression_, ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("visible")).cast(Type::text), ruvia::db_expr::coalesce({ visibility, ruvia::pg_expr::json_get(element, "visible"), (ruvia::db_expr::value("true")).cast(Type::jsonb) }), (ruvia::db_expr::value("access")).cast(Type::text), ruvia::db_expr::case_when({ { writable, ruvia::db_expr::value("rw") } }, ruvia::db_expr::value("ro")) }));
+        const auto rowId = ruvia::pg_expr::json_get_text(protocol == "SL651" && arrayKey == "funcs" ? ruvia::db_expr::column("function") : element, "id");
         columns.push_back((ruvia::db_expr::value(protocol == "Modbus" ? 1 : protocol == "S7" ? 2
                                                      : protocol == "SL651"                   ? 3
                                                                                              : 4))
@@ -715,31 +715,31 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         using Source = service::configuration::persistence::ExternalIoSourceEntity;
         using Binding = service::configuration::persistence::ExternalIoBindingEntity;
         using Model = service::configuration::persistence::ProtocolConfigEntity;
-        ruvia::db_query query;
+        ruvia::pg_query query;
         query.from(Device::table_name(), "d")
             .join(ruvia::db_join_type::inner, Source::table_name(), Source::column<"device_id">("s").to_expr() == Device::column<"id">("d").to_expr(), "s")
             .and_where(Device::column<"deleted_at">("d").is_null())
-            .and_where(selected(query));
+            .and_where(selected());
         auto config = Source::column<"derived_config">("s").to_expr();
         if (sourceKind != 2) {
             query.join(ruvia::db_join_type::inner, Model::table_name(), Model::column<"id">("p").to_expr() == Source::column<"protocol_config_id">("s").to_expr(), "p");
             config = Model::column<"config">("p").to_expr();
         }
-        const auto entries = ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr::value(derived ? "derivedPoints" : "points")), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
+        const auto entries = ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(config, derived ? "derivedPoints" : "points"), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
         const std::array<ruvia::db_source_column, 2> entryColumns{ { { .name_ = "element" }, { .name_ = "position" } } };
         query.join_function(ruvia::db_join_type::cross, entries, {}, "entry", { .lateral_ = true, .with_ordinality_ = true, .columns_ = entryColumns });
         const auto element = ruvia::db_expr::column("element", "entry");
-        const auto elementId = ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("id"));
+        const auto elementId = ruvia::pg_expr::json_get_text(element, "id");
         auto writable = ruvia::db_expr::value(false);
         if (!derived) {
             query.join(ruvia::db_join_type::inner, Binding::table_name(), Binding::column<"device_id">("b").to_expr() == Source::column<"device_id">("s").to_expr() && (Binding::column<"point_id">("b").to_expr()).cast(Type::text) == elementId, "b");
             writable = ruvia::db_expr::binary(Binding::column<"kind">("b").to_expr(), Op::equal, ruvia::db_expr::value("DO"));
         }
-        const auto kind = ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("kind"));
-        const auto currentUnit = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("unit")), ruvia::db_expr::value("")), ruvia::db_expr::value("uA") });
+        const auto kind = ruvia::pg_expr::json_get_text(element, "kind");
+        const auto currentUnit = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(element, "unit"), ruvia::db_expr::value("")), ruvia::db_expr::value("uA") });
         const auto currentType = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(currentUnit, Op::equal, ruvia::db_expr::value("mA")), ruvia::db_expr::value("DOUBLE") } }, ruvia::db_expr::value("INT64"));
-        const auto metadata = ruvia::db_expr::call("jsonb_build_object", { (ruvia::db_expr::value("visible")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::binary(element, Op::json_get, ruvia::db_expr::value("visible")), (ruvia::db_expr::value("true")).cast(Type::jsonb) }), (ruvia::db_expr::value("access")).cast(Type::text), ruvia::db_expr::case_when({ { writable, ruvia::db_expr::value("rw") } }, ruvia::db_expr::value("ro")), (ruvia::db_expr::value("unit")).cast(Type::text), derived ? ruvia::db_expr::coalesce({ ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("unit")), ruvia::db_expr::value("") }) : ruvia::db_expr::case_when({ { ruvia::db_expr::binary(kind, Op::equal, ruvia::db_expr::value("AI")), currentUnit } }, ruvia::db_expr::value("")), (ruvia::db_expr::value("dataType")).cast(Type::text), derived ? ruvia::db_expr::coalesce({ ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("dataType")), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::binary(element, Op::json_get_text, ruvia::db_expr::value("valueType")), Op::equal, ruvia::db_expr::value("boolean")), ruvia::db_expr::value("BOOL") } }, ruvia::db_expr::value("FLOAT64")) }) : ruvia::db_expr::case_when({ { ruvia::db_expr::binary(kind, Op::equal, ruvia::db_expr::value("AI")), currentType } }, ruvia::db_expr::value("BOOL")) });
-        query.select({ Device::column<"id">("d").to_expr(), ruvia::db_expr::binary(Device::column<"protocol_params">("d").to_expr(), Op::json_get_text, ruvia::db_expr::value("device_code")), (ruvia::db_expr::value("ExternalIO")).cast(Type::text), ruvia::db_expr::binary(element, Op::json_concat, metadata), (ruvia::db_expr::value(6 + sourceKind)).cast(Type::integer), ruvia::db_expr::column("position", "entry"), (ruvia::db_expr::value(0)).cast(Type::big_int), (ruvia::db_expr::value(sourceKind == 2 ? 8 : 6)).cast(Type::integer), pointPosition(config, elementId) });
+        const auto metadata = ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("visible")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(element, "visible"), (ruvia::db_expr::value("true")).cast(Type::jsonb) }), (ruvia::db_expr::value("access")).cast(Type::text), ruvia::db_expr::case_when({ { writable, ruvia::db_expr::value("rw") } }, ruvia::db_expr::value("ro")), (ruvia::db_expr::value("unit")).cast(Type::text), derived ? ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "unit"), ruvia::db_expr::value("") }) : ruvia::db_expr::case_when({ { ruvia::db_expr::binary(kind, Op::equal, ruvia::db_expr::value("AI")), currentUnit } }, ruvia::db_expr::value("")), (ruvia::db_expr::value("dataType")).cast(Type::text), derived ? ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "dataType"), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::pg_expr::json_get_text(element, "valueType"), Op::equal, ruvia::db_expr::value("boolean")), ruvia::db_expr::value("BOOL") } }, ruvia::db_expr::value("FLOAT64")) }) : ruvia::db_expr::case_when({ { ruvia::db_expr::binary(kind, Op::equal, ruvia::db_expr::value("AI")), currentType } }, ruvia::db_expr::value("BOOL")) });
+        query.select({ Device::column<"id">("d").to_expr(), ruvia::pg_expr::json_get_text(Device::column<"protocol_params">("d").to_expr(), "device_code"), (ruvia::db_expr::value("ExternalIO")).cast(Type::text), ruvia::pg_expr::json_concat(element, metadata), (ruvia::db_expr::value(6 + sourceKind)).cast(Type::integer), ruvia::db_expr::column("position", "entry"), (ruvia::db_expr::value(0)).cast(Type::big_int), (ruvia::db_expr::value(sourceKind == 2 ? 8 : 6)).cast(Type::integer), pointPosition(config, elementId) });
         return query;
     };
     configured.combine(ruvia::db_set_operation::union_all, configuredExternalIo(0))
@@ -756,24 +756,24 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     numbered.select({ ruvia::db_expr::star("configured"), (ruvia::db_expr::binary((ruvia::db_expr::call("row_number")).over(order), Op::subtract, ruvia::db_expr::value(1))).as("sort_order") }).from("configured");
     ruvia::db_query points;
     const auto elementText = [&](std::string_view key) {
-        return ruvia::db_expr::binary(ruvia::db_expr::column("element", "numbered"), Op::json_get_text, ruvia::db_expr::value(key));
+        return ruvia::pg_expr::json_get_text(ruvia::db_expr::column("element", "numbered"), key);
     };
     const auto defaultText = [&](std::string_view key, std::string_view fallback) {
         return ruvia::db_expr::coalesce({ elementText(key), ruvia::db_expr::value(fallback) });
     };
-    const auto pointValue = ruvia::db_expr::binary(ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "point"), Op::json_get_text, ruvia::db_expr::value("value"));
-    const auto displayValue = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { ruvia::db_expr::binary(ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "point"), Op::json_get, ruvia::db_expr::value("value")) }), Op::equal, ruvia::db_expr::value("boolean")), ruvia::db_expr::case_when({ { (pointValue).cast(Type::boolean), ruvia::db_expr::value("1") } }, ruvia::db_expr::value("0")) } }, ruvia::db_expr::coalesce({ pointValue, ruvia::db_expr::value("-") }));
+    const auto pointValue = ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "point"), "value");
+    const auto displayValue = ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { ruvia::pg_expr::json_get(ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "point"), "value") }), Op::equal, ruvia::db_expr::value("boolean")), ruvia::db_expr::case_when({ { (pointValue).cast(Type::boolean), ruvia::db_expr::value("1") } }, ruvia::db_expr::value("0")) } }, ruvia::db_expr::coalesce({ pointValue, ruvia::db_expr::value("-") }));
     const auto observedAt = (ruvia::db_expr::binary((ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"observed_at">().name(), "point")).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int);
     const auto decimals = ruvia::db_expr::coalesce({ elementText("decimals"), elementText("digits") });
-    const auto numericDecimals = ruvia::db_expr::coalesce({ ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::coalesce({ decimals, ruvia::db_expr::value("") }), Op::regex, ruvia::db_expr::value("^-?[0-9]{1,18}$")), (decimals).cast(Type::big_int) } }), ruvia::db_expr::value(-1) });
+    const auto numericDecimals = ruvia::db_expr::coalesce({ ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ decimals, ruvia::db_expr::value("") }), "^-?[0-9]{1,18}$"), (decimals).cast(Type::big_int) } }), ruvia::db_expr::value(-1) });
     const auto missing = ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"observed_at">().name(), "point"));
     const auto storedPoint = ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "point");
-    const auto observedUnit = ruvia::db_expr::coalesce({ ruvia::db_expr::binary(storedPoint, Op::json_get_text, ruvia::db_expr::value("unit")), defaultText("unit", "") });
-    const auto json = ruvia::db_expr::call("jsonb_build_object", { (ruvia::db_expr::value("id")).cast(ruvia::db_data_type::text), elementText("id"), (ruvia::db_expr::value("name")).cast(ruvia::db_data_type::text), elementText("name"), (ruvia::db_expr::value("value")).cast(ruvia::db_data_type::text), displayValue, (ruvia::db_expr::value("access")).cast(Type::text), defaultText("access", "ro"), (ruvia::db_expr::value("dataType")).cast(ruvia::db_data_type::text), defaultText("dataType", ""), (ruvia::db_expr::value("unit")).cast(ruvia::db_data_type::text), observedUnit, (ruvia::db_expr::value("visible")).cast(Type::text), (defaultText("visible", "true")).cast(Type::boolean), (ruvia::db_expr::value("quality")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::binary(storedPoint, Op::json_get_text, ruvia::db_expr::value("quality")), ruvia::db_expr::value("missing") }), (ruvia::db_expr::value("scale")).cast(ruvia::db_data_type::text), ruvia::db_expr::value(1), (ruvia::db_expr::value("decimals")).cast(ruvia::db_data_type::text), numericDecimals, (ruvia::db_expr::value("group")).cast(ruvia::db_data_type::text), defaultText("group", ""), (ruvia::db_expr::value("encode")).cast(ruvia::db_data_type::text), defaultText("encode", ""), (ruvia::db_expr::value("sort")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("sort_order", "numbered"), (ruvia::db_expr::value("protocol")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("protocol", "numbered"), (ruvia::db_expr::value("observedAt")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, observedAt), (ruvia::db_expr::value("updatedAt")).cast(ruvia::db_data_type::text), (ruvia::db_expr::binary((ruvia::db_expr::call("clock_timestamp")).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int), (ruvia::db_expr::value("source")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, (ruvia::db_expr::value("empty")).cast(ruvia::db_data_type::text) } }, (ruvia::db_expr::value("database")).cast(ruvia::db_data_type::text)) });
-    auto pointsBuilder = context.db().template repository<service::telemetry::latest::persistence::DeviceLatestValueEntity>().query_builder("numbered");
+    const auto observedUnit = ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "unit"), defaultText("unit", "") });
+    const auto json = ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("id")).cast(ruvia::db_data_type::text), elementText("id"), (ruvia::db_expr::value("name")).cast(ruvia::db_data_type::text), elementText("name"), (ruvia::db_expr::value("value")).cast(ruvia::db_data_type::text), displayValue, (ruvia::db_expr::value("access")).cast(Type::text), defaultText("access", "ro"), (ruvia::db_expr::value("dataType")).cast(ruvia::db_data_type::text), defaultText("dataType", ""), (ruvia::db_expr::value("unit")).cast(ruvia::db_data_type::text), observedUnit, (ruvia::db_expr::value("visible")).cast(Type::text), (defaultText("visible", "true")).cast(Type::boolean), (ruvia::db_expr::value("quality")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "quality"), ruvia::db_expr::value("missing") }), (ruvia::db_expr::value("scale")).cast(ruvia::db_data_type::text), ruvia::db_expr::value(1), (ruvia::db_expr::value("decimals")).cast(ruvia::db_data_type::text), numericDecimals, (ruvia::db_expr::value("group")).cast(ruvia::db_data_type::text), defaultText("group", ""), (ruvia::db_expr::value("encode")).cast(ruvia::db_data_type::text), defaultText("encode", ""), (ruvia::db_expr::value("sort")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("sort_order", "numbered"), (ruvia::db_expr::value("protocol")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("protocol", "numbered"), (ruvia::db_expr::value("observedAt")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, observedAt), (ruvia::db_expr::value("updatedAt")).cast(ruvia::db_data_type::text), (ruvia::db_expr::binary((ruvia::pg_expr::clock_timestamp()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int), (ruvia::db_expr::value("source")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, (ruvia::db_expr::value("empty")).cast(ruvia::db_data_type::text) } }, (ruvia::db_expr::value("database")).cast(ruvia::db_data_type::text)) });
+    auto pointsBuilder = db(context).template repository<service::telemetry::latest::persistence::DeviceLatestValueEntity>().query_builder("numbered");
 
     const std::array<ruvia::borrowed_text, 9> sourceColumns6{ { "device_id", "device_code", "protocol", "element", "protocol_order", "function_order", "element_order", "source_order", "point_order" } };
-    pointsBuilder.with("configured", configured, { .columns_ = sourceColumns6 }).with("numbered", numbered).select({ { "device_id", (ruvia::db_expr::column("device_id", "numbered")).cast(Type::text) }, { "device_code", ruvia::db_expr::column("device_code", "numbered") }, { "protocol", ruvia::db_expr::column("protocol", "numbered") }, { "value3", elementText("id") }, { "value4", elementText("name") }, { "value5", observedUnit }, { "value6", displayValue }, { "value7", ruvia::db_expr::coalesce({ (observedAt).cast(Type::text), ruvia::db_expr::value("") }) }, { "value8", ruvia::db_expr::value("1") }, { "value9", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(decimals, ruvia::db_expr::value("")), ruvia::db_expr::value("-1") }) }, { "value10", defaultText("group", "") }, { "value11", defaultText("encode", "") }, { "sort_order", (ruvia::db_expr::column("sort_order", "numbered")).cast(Type::text) }, { "value13", (json).cast(Type::text) } }).from_cte("numbered").template join<service::telemetry::latest::persistence::DeviceLatestValueEntity>(ruvia::db_join_type::left, "point", ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"device_id">().name(), "point") == ruvia::db_expr::column("device_id", "numbered") && ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"element_id">().name(), "point") == elementText("id")).add_order_by(ruvia::db_expr::column("device_id", "numbered")).add_order_by(ruvia::db_expr::column("protocol_order", "numbered")).add_order_by(ruvia::db_expr::column("function_order", "numbered")).add_order_by(ruvia::db_expr::column("element_order", "numbered"));
+    pointsBuilder.with("configured", configured.query(), { .columns_ = sourceColumns6 }).with("numbered", numbered).select({ { "device_id", (ruvia::db_expr::column("device_id", "numbered")).cast(Type::text) }, { "device_code", ruvia::db_expr::column("device_code", "numbered") }, { "protocol", ruvia::db_expr::column("protocol", "numbered") }, { "value3", elementText("id") }, { "value4", elementText("name") }, { "value5", observedUnit }, { "value6", displayValue }, { "value7", ruvia::db_expr::coalesce({ (observedAt).cast(Type::text), ruvia::db_expr::value("") }) }, { "value8", ruvia::db_expr::value("1") }, { "value9", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(decimals, ruvia::db_expr::value("")), ruvia::db_expr::value("-1") }) }, { "value10", defaultText("group", "") }, { "value11", defaultText("encode", "") }, { "sort_order", (ruvia::db_expr::column("sort_order", "numbered")).cast(Type::text) }, { "value13", (json).cast(Type::text) } }).from_cte("numbered").template join<service::telemetry::latest::persistence::DeviceLatestValueEntity>(ruvia::db_join_type::left, "point", ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"device_id">().name(), "point") == ruvia::db_expr::column("device_id", "numbered") && ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"element_id">().name(), "point") == elementText("id")).add_order_by(ruvia::db_expr::column("device_id", "numbered")).add_order_by(ruvia::db_expr::column("protocol_order", "numbered")).add_order_by(ruvia::db_expr::column("function_order", "numbered")).add_order_by(ruvia::db_expr::column("element_order", "numbered"));
     const auto elements = co_await pointsBuilder.get_raw_many();
     static constexpr std::string_view kRefreshElementMetadataScript = R"lua(
 local element_id = ARGV[1]
@@ -803,7 +803,7 @@ end
 redis.call('HSET', KEYS[1], element_id, cjson.encode(incoming))
 return 1
 )lua";
-    auto pipeline = redis.pipeline();
+    auto pipeline = redisExecutor.pipeline();
     bool hasElementCommands = false;
     std::map<std::string, std::int64_t, std::less<>> lastReports;
     for (const auto& row : elements) {
@@ -831,7 +831,7 @@ return 1
     }
 
     if (!lastReports.empty()) {
-        auto reportPipeline = redis.pipeline();
+        auto reportPipeline = redisExecutor.pipeline();
         for (const auto& [deviceId, lastReport] : lastReports) {
             const auto window =
                 onlineWindows.contains(deviceId) ? onlineWindows.at(deviceId) : 300000;
@@ -848,13 +848,13 @@ return 1
         co_await executeProjectionPipeline(std::move(reportPipeline), "project latest state");
     }
     if (notify) {
-        co_await signalFreshness(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
+        co_await signalFreshness(redisExecutor, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
         std::vector<std::string> projectedIds;
         projectedIds.reserve(devices.size());
         for (const auto& row : devices) {
             projectedIds.emplace_back(row[0].value().value_or(std::string_view{}));
         }
-        co_await publishRealtimeChange(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, projectedIds);
+        co_await publishRealtimeChange(redisExecutor, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, projectedIds);
     }
 }
 
@@ -882,7 +882,7 @@ inline ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context) {
     bool projected = false;
     for (;;) {
         ruvia::db_query page;
-        auto pageBuilder = context.db().template repository<service::configuration::persistence::DeviceEntity>().query_builder();
+        auto pageBuilder = ruvia::db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder();
         pageBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name()) > (ruvia::db_expr::value(cursor)).cast(ruvia::db_data_type::uuid)).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name())).limit(kHydrationBatchSize);
         const auto devices = co_await pageBuilder.get_raw_many();
         if (devices.empty()) {
@@ -904,8 +904,8 @@ inline ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context) {
         }
     }
     if (projected) {
-        co_await signalFreshness(context.redis(), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
-        co_await publishRealtimeChange(context.redis(), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
+        co_await signalFreshness(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
+        co_await publishRealtimeChange(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
     }
 }
 

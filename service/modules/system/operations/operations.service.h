@@ -1,11 +1,12 @@
 #pragma once
 
+#include <ruvia/redis_executor.h>
 #include <algorithm>
-#include <context.h>
+#include <ruvia/context.h>
 #include <cstddef>
-#include <db_executor.h>
+#include <ruvia/db_executor.h>
 #include <optional>
-#include <redis_orm.h>
+#include <ruvia/redis_orm.h>
 #include <set>
 #include <span>
 #include <sstream>
@@ -28,9 +29,9 @@ class OperationsService final {
         bool databaseReady = false;
         bool redisReady = false;
         try {
-            const auto queryRows = co_await context.db().query("SELECT 1");
+            const auto queryRows = co_await ruvia::db(context).query("SELECT 1");
             databaseReady = !queryRows.empty();
-            const auto reply = co_await context.redis().command("PING");
+            const auto reply = co_await ruvia::redis(context).command("PING");
             redisReady = reply.kind() == ruvia::redis_value::kind_type::string &&
                 reply.string() == "PONG";
         } catch (...) {
@@ -106,7 +107,7 @@ class OperationsService final {
     static ruvia::task<std::vector<WorkerDiagnosticSnapshot>>
     loadSnapshots(ruvia::context& context, std::size_t count) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        auto snapshots = context.redis().repository<entities::WorkerSnapshotEntity>();
+        auto snapshots = ruvia::redis(context).repository<entities::WorkerSnapshotEntity>();
         std::vector<WorkerDiagnosticSnapshot> result(count);
         for (std::size_t index = 0; index < count; ++index) {
             const auto snapshotId = service::message::worker_metrics::snapshotId(index, identity.instanceId);

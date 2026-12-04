@@ -8,10 +8,10 @@
 #include <string>
 #include <thread>
 
-#include <event_loop.h>
-#include <app.h>
-#include <controller.h>
-#include <http_client.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
+#include <ruvia/http_client.h>
 
 #include "service/middleware/request_context.h"
 #include "service/modules/link/link.service.h"

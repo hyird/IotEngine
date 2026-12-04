@@ -13,7 +13,7 @@
 #include <system_error>
 #include <utility>
 
-#include <model.h>
+#include <ruvia/json_value.h>
 
 #include "service/features/collector/collector.protocol.h"
 #include "service/utils/crypto.h"

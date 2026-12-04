@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include <web_worker.h>
+#include <ruvia/web_worker.h>
 
 #include "service/features/observability/observability.service.h"
 

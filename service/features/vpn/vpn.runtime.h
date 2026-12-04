@@ -2,18 +2,18 @@
 
 #include <array>
 #include <atomic>
-#include <channel.h>
+#include <ruvia/channel.h>
 #include <chrono>
 #include <exception>
 #include <iostream>
 #include <optional>
-#include <redis_executor.h>
-#include <stop_token.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <string_view>
-#include <task.h>
-#include <task_scope.h>
-#include <web_worker.h>
-#include <worker_timer.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
+#include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/features/vpn/vpn.service.h"
 #include "service/utils/worker_task.h"
@@ -77,7 +77,7 @@ class VpnHubRuntime final {
     ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
         ruvia::task_scope reads(context.worker());
         const ruvia::stop_group readStop{ stop, reads.token() };
-        auto subscription = context.redis().with_options({ .stop_token_ = readStop.token() }).subscription();
+        auto subscription = ruvia::redis(context).with_options({ .stop_token_ = readStop.token() }).subscription();
         const auto scheduleChannel = service_.scheduleChannel();
         const auto authChannel = service::message::live::channel(
             context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,

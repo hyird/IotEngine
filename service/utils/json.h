@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <stdexcept>

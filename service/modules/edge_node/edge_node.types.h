@@ -11,11 +11,11 @@
 #include <unordered_map>
 #include <utility>
 
-#include <channel.h>
-#include <stop_token.h>
-#include <task.h>
-#include <worker_ref.h>
-#include <model.h>
+#include <ruvia/channel.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+#include <ruvia/worker_ref.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/message.h"
 #include "service/common/uuid.h"

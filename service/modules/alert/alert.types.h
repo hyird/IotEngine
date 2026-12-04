@@ -1,7 +1,7 @@
 #pragma once
 
 #include <algorithm>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <string>

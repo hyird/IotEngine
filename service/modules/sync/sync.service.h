@@ -1,15 +1,17 @@
 #pragma once
 
+#include <ruvia/redis_executor.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <db_executor.h>
-#include <db_query.h>
-#include <db_repository.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
 #include <exception>
 #include <map>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <string>
@@ -65,7 +67,7 @@ class SyncRuleService final {
         const auto actor = co_await accessService_.actor(c, c.userId);
         using Operation = service::command::entities::CommandOperationEntity;
         ruvia::db_query q;
-        auto builder = c.db().template repository<Rule>().query_builder("r");
+        auto builder = db(c).template repository<Rule>().query_builder("r");
         const auto timestamp = [&q](const ruvia::db_expr& value) {
             return ruvia::db_expr::call("iot_utc_timestamp", { value }).expression(q);
         };
@@ -159,7 +161,7 @@ class SyncRuleService final {
     ruvia::task<ruvia::boxed_array<SyncPointDto>> points(Context& c, std::string_view deviceId) {
         (void)co_await accessService_.require(c, deviceId, service::device::DeviceAccessLevel::view, c.userId);
         const auto catalog = co_await pointCatalog(c, deviceId);
-        const auto derived = co_await derivedPoints(c.db(), std::set<std::string, std::less<>>{ std::string(deviceId) });
+        const auto derived = co_await derivedPoints(db(c), std::set<std::string, std::less<>>{ std::string(deviceId) });
         std::set<std::string, std::less<>> derivedIds;
         if (const auto found = derived.find(deviceId); found != derived.end()) {
             for (const auto& [id, inputs] : found->second) {
@@ -192,7 +194,7 @@ class SyncRuleService final {
     ruvia::task<void> create(Context& c, const SyncRuleInput& input) {
         const auto rule = co_await validated(c, input);
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
         co_await ensureConsistent(c, transaction, rule, std::nullopt);
         const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
@@ -211,7 +213,7 @@ class SyncRuleService final {
         const auto existing = co_await requireRule(c, id);
         co_await requireAccess(c, existing.first, existing.second, false);
         const auto rule = co_await validated(c, input);
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
         co_await ensureConsistent(c, transaction, rule, std::string(id));
         auto updateBuilder = transaction.template repository<Rule>().update_builder();
@@ -240,7 +242,7 @@ class SyncRuleService final {
     ruvia::task<void> remove(Context& c, std::string_view id) {
         const auto existing = co_await requireRule(c, id);
         co_await requireAccess(c, existing.first, existing.second, false);
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         auto removal = transaction.template repository<Rule>().update_builder();
         removal.set({ Rule::column_name<"deleted_at">(), ruvia::db_expr::call("now") })
             .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now") })
@@ -347,7 +349,7 @@ class SyncRuleService final {
         if (!requireCommand) {
             co_return;
         }
-        auto builder = c.db().template repository<Device>().query_builder();
+        auto builder = db(c).template repository<Device>().query_builder();
         builder.select({ { "remote_control", service::device::DeviceAccessService::remoteControlEnabled(Device::column<"protocol_params">().to_expr()) } })
             .where(Device::column<"id">().to_expr() == ruvia::db_expr::value(targetDeviceId).cast(Type::uuid))
             .and_where(Device::column<"deleted_at">().to_expr().is_null());
@@ -360,7 +362,7 @@ class SyncRuleService final {
 
     template <typename Context>
     ruvia::task<std::pair<std::string, std::string>> requireRule(Context& c, std::string_view id) {
-        auto builder = c.db().template repository<Rule>().query_builder();
+        auto builder = db(c).template repository<Rule>().query_builder();
         builder.select({ { "source_device_id", Rule::column<"source_device_id">().to_expr().cast(Type::text) }, { "target_device_id", Rule::column<"target_device_id">().to_expr().cast(Type::text) } })
             .where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
             .and_where(Rule::column<"deleted_at">().to_expr().is_null());
@@ -426,7 +428,7 @@ class SyncRuleService final {
     template <typename Context>
     static ruvia::task<std::map<std::string, CatalogPoint, std::less<>>> pointCatalog(Context& c, std::string_view deviceId) {
         const auto key = service::message::telemetry::latestKey(deviceId);
-        const auto reply = co_await c.redis().command("HGETALL", key);
+        const auto reply = co_await redis(c).command("HGETALL", key);
         std::map<std::string, CatalogPoint, std::less<>> result;
         if (reply.kind() != ruvia::redis_value::kind_type::array) {
             co_return result;
@@ -489,16 +491,18 @@ class SyncRuleService final {
         using IoSource = service::device::entities::ExternalIoSourceEntity;
         ruvia::db_query q;
         const auto derivedArray = [&q](const ruvia::db_expr& config) {
-            const auto points = ruvia::db_expr::binary(config, Op::json_get, ruvia::db_expr(ruvia::db_expr::value("derivedPoints").expression(q)).cast(Type::text).expression(q)).expression(q);
+            const auto points = ruvia::pg_expr::json_get(config, "derivedPoints").expression(q);
             return ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { points }).expression(q), Op::equal, ruvia::db_expr::value("array").expression(q)).expression(q), points } }, ruvia::db_expr(ruvia::db_expr::value("[]").expression(q)).cast(Type::jsonb).expression(q)).expression(q);
         };
         std::vector<ruvia::db_expr> ids;
         for (const auto& id : deviceIds) {
             ids.push_back(ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q));
         }
-        const auto combined = ruvia::db_expr::binary(ruvia::db_expr::binary(derivedArray(Model::column<"config">().with_alias("p").to_expr()), Op::json_concat, derivedArray(Model::column<"config">().with_alias("io").to_expr())).expression(q), Op::json_concat, derivedArray(IoSource::column<"derived_config">().with_alias("s").to_expr())).expression(q);
+        const auto combined = ruvia::pg_expr::json_concat(
+            ruvia::pg_expr::json_concat(derivedArray(Model::column<"config">().with_alias("p").to_expr()), derivedArray(Model::column<"config">().with_alias("io").to_expr())).expression(q),
+            derivedArray(IoSource::column<"derived_config">().with_alias("s").to_expr())).expression(q);
         auto builder = database.template repository<Device>().query_builder("d");
-        builder.select({ { "id", Device::column<"id">().with_alias("d").to_expr().cast(Type::text).expression(q) }, { "derived", ruvia::db_expr(ruvia::db_expr::call("jsonb_build_object", { ruvia::db_expr(ruvia::db_expr::value("derivedPoints").expression(q)).cast(Type::text).expression(q), combined }).expression(q)).cast(Type::text).expression(q) } })
+        builder.select({ { "id", Device::column<"id">().with_alias("d").to_expr().cast(Type::text).expression(q) }, { "derived", ruvia::db_expr(ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr(ruvia::db_expr::value("derivedPoints").expression(q)).cast(Type::text).expression(q), combined }).expression(q)).cast(Type::text).expression(q) } })
             .template join<Model>(ruvia::db_join_type::left, "p", Model::column<"id">("p") == Device::column<"protocol_config_id">("d"))
             .template join<IoSource>(ruvia::db_join_type::left, "s", IoSource::column<"device_id">("s") == Device::column<"id">("d"))
             .template join<Model>(ruvia::db_join_type::left, "io", Model::column<"id">("io") == IoSource::column<"protocol_config_id">("s"))
@@ -542,7 +546,7 @@ class SyncRuleService final {
         if (points.empty()) {
             co_return names;
         }
-        auto pipeline = c.redis().pipeline();
+        auto pipeline = redis(c).pipeline();
         for (const auto& [deviceId, pointId] : points) {
             pipeline.command("HGET", service::message::telemetry::latestKey(deviceId), pointId);
         }
@@ -577,7 +581,7 @@ class SyncRuleService final {
     // 请求页超出末页时窗口计数没有行可携带，单独统计可见规则总数。
     template <typename Context>
     static ruvia::task<std::int64_t> visibleCount(Context& c, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
-        auto builder = c.db().template repository<Rule>().query_builder("r");
+        auto builder = db(c).template repository<Rule>().query_builder("r");
         builder.select({ { "total", ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }).cast(Type::text) } });
         visibleRules(builder, actor, parameters);
         const auto rows = co_await builder.get_raw_many();

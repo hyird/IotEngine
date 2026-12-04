@@ -5,15 +5,16 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <db_executor.h>
-#include <db_query.h>
-#include <db_repository.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <span>
@@ -1294,9 +1295,9 @@ class ProtocolService {
             countOptions.where_ = std::move(countOptions.where_) &&
                 entities::ProtocolConfigEntity::column<"protocol">() == *protocol;
         }
-        const auto total = co_await c.db().template repository<entities::ProtocolConfigEntity>().count(countOptions);
+        const auto total = co_await db(c).template repository<entities::ProtocolConfigEntity>().count(countOptions);
 
-        auto query = protocolSelect(c.db());
+        auto query = protocolSelect(db(c));
         if (protocol && !protocol->empty()) {
             query.and_where(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"protocol">()) == ruvia::db_expr::value(*protocol));
         }
@@ -1322,7 +1323,7 @@ class ProtocolService {
 
     template <typename Context>
     ruvia::task<std::string> detail(Context& c, std::string_view id) {
-        auto query = protocolSelect(c.db());
+        auto query = protocolSelect(db(c));
         query.where(entities::ProtocolConfigEntity::column<"deleted_at">().is_null())
             .and_where(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
             .limit(1);
@@ -1340,14 +1341,14 @@ class ProtocolService {
         ruvia::db_find_options options;
         options.where_ = entities::ProtocolConfigEntity::column<"deleted_at">().is_null() &&
             entities::ProtocolConfigEntity::column<"protocol">() == protocol;
-        const auto total = co_await c.db().template repository<entities::ProtocolConfigEntity>().count(options);
+        const auto total = co_await db(c).template repository<entities::ProtocolConfigEntity>().count(options);
         options.where_ = std::move(options.where_) && entities::ProtocolConfigEntity::column<"enabled">() == true;
 
         const std::array<ruvia::db_order_term, 1> findOrder1{ { { entities::ProtocolConfigEntity::column<"name">() } } };
         options.order_ = findOrder1;
         options.limit_ = pageSize;
         options.offset_ = (page - 1) * pageSize;
-        const auto rows = co_await c.db().template repository<entities::ProtocolConfigEntity>().find(options);
+        const auto rows = co_await db(c).template repository<entities::ProtocolConfigEntity>().find(options);
         std::string result = "{\"list\":[";
         bool first = true;
         for (const auto& row : rows) {
@@ -1394,7 +1395,7 @@ class ProtocolService {
         const auto& config = body.get<"config">();
         const auto& remark = body.get<"remark">();
         const bool enabled = body.get<"enabled">().value_or(true);
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         entities::ProtocolConfigEntity configuration;
         configuration.set<"id">(id);
@@ -1417,7 +1418,7 @@ class ProtocolService {
     ruvia::task<void> update(Context& c, std::string_view id, const UpdateProtocolBody& body) {
         ruvia::db_find_options options;
         options.where_ = service::common::database::activeId<entities::ProtocolConfigEntity>(id);
-        const auto existing = co_await c.db().template repository<entities::ProtocolConfigEntity>().find_first(options);
+        const auto existing = co_await db(c).template repository<entities::ProtocolConfigEntity>().find_first(options);
         if (!existing) {
             service::common::fail(16001, "协议配置不存在", 404);
         }
@@ -1435,7 +1436,7 @@ class ProtocolService {
             validateName(name->view());
             co_await ensureNameAvailable(c, name->view(), id);
         }
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         options.lock_ = ruvia::db_lock_options{};
         const auto locked = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
@@ -1506,7 +1507,7 @@ class ProtocolService {
         }
         if (config) {
             const auto column = entities::ProtocolConfigEntity::column_name<"config">();
-            changes.push_back({ column, ruvia::db_expr::binary(ruvia::db_expr::column(column), ruvia::db_binary_operator::json_concat, ruvia::db_expr::value(config->view()).cast(ruvia::db_data_type::jsonb)) });
+            changes.push_back({ column, ruvia::pg_expr::json_concat(ruvia::db_expr::column(column), ruvia::db_expr::value(config->view()).cast(ruvia::db_data_type::jsonb)) });
         }
         if (body.is_present<"remark">()) {
             changes.push_back({ entities::ProtocolConfigEntity::column_name<"remark">(), remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null() });
@@ -1535,12 +1536,12 @@ class ProtocolService {
     ruvia::task<void> createDlt645Point(Context& c, std::string_view id, const CreateDlt645PointBody& body) {
         ruvia::db_find_options options;
         options.where_ = service::common::database::activeId<entities::ProtocolConfigEntity>(id);
-        const auto existing = co_await c.db().template repository<entities::ProtocolConfigEntity>().find_first(options);
+        const auto existing = co_await db(c).template repository<entities::ProtocolConfigEntity>().find_first(options);
         if (!existing) {
             service::common::fail(16001, "协议配置不存在", 404);
         }
         co_await requireOwner(c, existing->template get<"created_by">());
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         options.lock_ = ruvia::db_lock_options{};
         const auto configuration = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
@@ -1648,7 +1649,7 @@ class ProtocolService {
     ruvia::task<void> remove(Context& c, std::string_view id) {
         ruvia::db_find_options options;
         options.where_ = service::common::database::activeId<entities::ProtocolConfigEntity>(id);
-        const auto existing = co_await c.db().template repository<entities::ProtocolConfigEntity>().find_first(options);
+        const auto existing = co_await db(c).template repository<entities::ProtocolConfigEntity>().find_first(options);
         if (!existing) {
             service::common::fail(16001, "协议配置不存在", 404);
         }
@@ -1656,10 +1657,10 @@ class ProtocolService {
         ruvia::db_find_options used;
         used.where_ = service::device::entities::DeviceEntity::column<"protocol_config_id">() == id &&
             service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
-        if (co_await c.db().template repository<service::device::entities::DeviceEntity>().exists(used)) {
+        if (co_await db(c).template repository<service::device::entities::DeviceEntity>().exists(used)) {
             service::common::fail(16008, "协议配置已被设备使用，请先删除关联设备", 409);
         }
-        auto transaction = co_await c.db().begin_transaction();
+        auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         ruvia::db_query expressions;
         const ruvia::db_assignment deletionChanges[]{
@@ -1794,7 +1795,7 @@ class ProtocolService {
 
     template <typename Context>
     static ruvia::task<void> syncEdgeNodes(Context& c, std::string_view configId) {
-        const auto rows = co_await edgeNodeReferences(c.db(), configId).get_raw_many();
+        const auto rows = co_await edgeNodeReferences(db(c), configId).get_raw_many();
         for (const auto& row : rows) {
             const auto nodeId = row[0].value().value_or(std::string_view{});
             if (nodeId.empty()) {
@@ -1849,7 +1850,7 @@ class ProtocolService {
         if (excludedId) {
             options.where_ = std::move(options.where_) && entities::ProtocolConfigEntity::column<"id">() != *excludedId;
         }
-        if (co_await c.db().template repository<entities::ProtocolConfigEntity>().exists(options)) {
+        if (co_await db(c).template repository<entities::ProtocolConfigEntity>().exists(options)) {
             service::common::fail(16005, "配置名称已存在", 409);
         }
     }
@@ -1859,7 +1860,7 @@ class ProtocolService {
         if (c.userId == ownerId) {
             co_return;
         }
-        auto queryBuilder = c.db().template repository<service::user::entities::UserRoleEntity>().query_builder("ur");
+        auto queryBuilder = db(c).template repository<service::user::entities::UserRoleEntity>().query_builder("ur");
         queryBuilder.select({ { "value0", ruvia::db_expr::value(1).cast(ruvia::db_data_type::integer) } }).template join<service::role::entities::RoleEntity>(ruvia::db_join_type::inner, "r", ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"role_id">(), "ur") == ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">(), "r")).where(ruvia::db_expr::column(service::user::entities::UserRoleEntity::column_name<"user_id">(), "ur") == ruvia::db_expr::value(c.userId)).and_where(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"code">(), "r") == "superadmin").and_where(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"status">(), "r") == "enabled").and_where(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"deleted_at">(), "r").is_null()).limit(1);
         const auto rows = co_await queryBuilder.get_raw_many();
         if (rows.empty()) {

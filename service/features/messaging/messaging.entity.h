@@ -1,6 +1,6 @@
 #pragma once
-#include <db_entity.h>
-#include <redis_orm.h>
+#include <ruvia/db_entity.h>
+#include <ruvia/redis_orm.h>
 
 #include "service/common/message.h"
 

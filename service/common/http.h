@@ -1,10 +1,10 @@
 #pragma once
 
 #include <algorithm>
-#include <context.h>
+#include <ruvia/context.h>
 #include <cstdint>
-#include <http_error.h>
-#include <model.h>
+#include <ruvia/http_error.h>
+#include <ruvia/model_schema.h>
 #include <optional>
 #include <string>
 #include <string_view>

@@ -7,8 +7,8 @@
 #include <string>
 #include <string_view>
 
-#include <controller.h>
-#include <test_app.h>
+#include <ruvia/controller.h>
+#include <ruvia/test_app.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"

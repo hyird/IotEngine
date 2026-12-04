@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-#include <model.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/device_parameter.h"
 #include "service/common/message.h"

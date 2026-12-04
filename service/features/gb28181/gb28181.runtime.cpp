@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <charconv>
 #include <exception>
-#include <http_error.h>
+#include <ruvia/model_json.h>
+#include <ruvia/asio_bridge.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/http_error.h>
 #include <stdexcept>
 #include <utility>
 
@@ -54,7 +57,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
     utils::WorkerReady& ready,
     ruvia::stop_token stop
 ) {
-    const auto redis = context.redis().with_options({ .stop_token_ = stop });
+    const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     const std::string stream(control_protocol::stream::kProjection);
     const auto group = control_protocol::stream::kProjectionGroup;
     const auto consumer = identity_.instanceId + ":service:" + std::to_string(identity_.index);
@@ -900,7 +903,7 @@ void CollectorRuntime::armOwnerLeaseTimer(std::string key) {
     }
     auto& lease = found->second;
     if (!lease.timer) {
-        lease.timer = std::make_unique<asio::steady_timer>(loop_.io_context());
+        lease.timer = std::make_unique<asio::steady_timer>(ruvia::asio_context(loop_));
     }
     lease.timer->expires_at(lease.expiresAt);
     const auto timerToken = lease.token;

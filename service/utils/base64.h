@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>

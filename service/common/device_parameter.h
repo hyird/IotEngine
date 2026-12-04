@@ -1,6 +1,6 @@
 #pragma once
 
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <set>
 #include <stdexcept>
 #include <string>

@@ -6,8 +6,9 @@
 #include <string>
 #include <string_view>
 
-#include <controller.h>
-#include <test_app.h>
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/test_app.h>
 
 #include "service/middleware/validation.h"
 #include "service/modules/alert/alert.types.h"

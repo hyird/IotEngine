@@ -1,6 +1,6 @@
-#include <controller.h>
+#include <ruvia/controller.h>
 #include <iostream>
-#include <test_app.h>
+#include <ruvia/test_app.h>
 
 #include "service/modules/edge_node/edge_node.controller.h"
 #include "service/utils/uuid.h"

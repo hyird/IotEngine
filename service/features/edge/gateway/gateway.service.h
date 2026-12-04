@@ -5,24 +5,27 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <db_query.h>
-#include <db_repository.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <crypto.h>
+#include <ruvia/crypto.h>
 #include <optional>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <task.h>
+#include <ruvia/task.h>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <web_worker.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -102,7 +105,7 @@ class GatewayService final {
     ) {
         const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         if (!co_await projector_stream::publishIngress(
-                c.redis(),
+                ruvia::redis(c),
                 worker.channels,
                 workerIndex,
                 wire,
@@ -117,7 +120,7 @@ class GatewayService final {
     static ruvia::task<IngressStatus> openSession(ruvia::context& c, const ConnectionIdentity& identity) {
         const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         if (!co_await session_state::claim(
-                c.redis(),
+                ruvia::redis(c),
                 worker.channels,
                 identity.nodeId,
                 identity.epoch,
@@ -128,7 +131,7 @@ class GatewayService final {
         }
         // Metadata must precede all subsequent payloads on the same durable
         // Worker-isolated stream so reconnects rebuild the local projection.
-        if (!co_await projector_stream::publishMetadata(c.redis(), worker.channels, identity.workerIndex, identity.nodeId, worker.instanceId)) {
+        if (!co_await projector_stream::publishMetadata(ruvia::redis(c), worker.channels, identity.workerIndex, identity.nodeId, worker.instanceId)) {
             co_await closeSession(c, identity);
             co_return IngressStatus::WorkerLeaseLost;
         }
@@ -138,7 +141,7 @@ class GatewayService final {
     static ruvia::task<bool> renewSession(ruvia::context& c, const ConnectionIdentity& identity) {
         const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         co_return co_await session_state::refresh(
-            c.redis(),
+            ruvia::redis(c),
             worker.channels,
             identity.nodeId,
             identity.epoch,
@@ -150,7 +153,7 @@ class GatewayService final {
     static ruvia::task<void> closeSession(ruvia::context& c, const ConnectionIdentity& identity) {
         const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         (void)co_await session_state::release(
-            c.redis(),
+            ruvia::redis(c),
             worker.channels,
             identity.nodeId,
             identity.epoch,
@@ -172,7 +175,7 @@ class GatewayService final {
         }
         if (freshTelemetry && projectedPayload(envelope) &&
             !co_await projector_stream::publishIngress(
-                c.redis(),
+                ruvia::redis(c),
                 c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                 identity.workerIndex,
                 wire,
@@ -282,7 +285,7 @@ class GatewayService final {
         const ConnectionIdentity& identity,
         std::string_view key
     ) {
-        auto wire = co_await c.redis().lpop(key);
+        auto wire = co_await ruvia::redis(c).lpop(key);
         if (!wire) {
             co_return std::nullopt;
         }
@@ -293,10 +296,10 @@ class GatewayService final {
         }
         if (result.envelope.has_command_request() && !result.envelope.command_request().node_io_channel().empty()) {
             using Task = persistence::EdgeTaskEntity;
-            auto claim = c.db().repository<Task>().update_builder();
+            auto claim = ruvia::db(c).repository<Task>().update_builder();
             const auto id = service::common::uuidText(result.envelope.command_request().command_id());
-            const auto deadline = Task::column<"request">().to_expr().json_get_text("startBeforeMs").cast(ruvia::db_data_type::big_int);
-            const auto now = ruvia::db_expr::binary((ruvia::db_expr::call("clock_timestamp")).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
+            const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);
+            const auto now = ruvia::db_expr::binary(ruvia::pg_expr::clock_timestamp().extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
             claim.set({ Task::column<"status">().name(), ruvia::db_expr::value("running") }).set({ Task::column<"updated_at">().name(), ruvia::db_expr::call("now") }).where((Task::column<"id">() == id && Task::column<"node_id">() == identity.nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"))).and_where(deadline > now);
             if (!(co_await claim.execute()).affected_rows()) {
                 co_return result;
@@ -322,7 +325,7 @@ class GatewayService final {
         // serial requests belong to a short-lived session. Other tasks retain
         // their existing reconnect/retry contract and original unbound bytes.
         if (!item.envelope.has_command_request() && !item.envelope.has_serial_debug_request()) {
-            (void)co_await c.redis().lpush(key, item.wire);
+            (void)co_await ruvia::redis(c).lpush(key, item.wire);
         }
     }
 
@@ -364,7 +367,7 @@ class GatewayService final {
     }
 
     static ruvia::task<Enrollment> loadEnrollment(ruvia::context& c, std::string_view imei, std::string_view pendingNodeId = {}) {
-        const auto value = co_await c.redis().get(service::message::edge::authKey(imei));
+        const auto value = co_await ruvia::redis(c).get(service::message::edge::authKey(imei));
         if (value) {
             auto record = EnrollmentRecord::decode(std::string_view(value->data(), value->size()));
             if (record) {
@@ -388,7 +391,7 @@ class GatewayService final {
         const auto channel = service::message::live::channel(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kEdgeLogs);
         const std::string_view keys[]{ key, snapshot, channel };
         const std::string_view args[]{ record.protobufBytes, result.success() ? "1" : "0", nodeId };
-        const auto saved = co_await c.redis().eval(kSaveLogResultScript, keys, args);
+        const auto saved = co_await ruvia::redis(c).eval(kSaveLogResultScript, keys, args);
         if (saved.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("persist edge log result", saved);
         }
@@ -405,7 +408,7 @@ class GatewayService final {
         }
         const std::string_view keys[]{ key };
         const std::string_view args[]{ record.protobufBytes };
-        const auto saved = co_await c.redis().eval(kSaveNodeResultScript, keys, args);
+        const auto saved = co_await ruvia::redis(c).eval(kSaveNodeResultScript, keys, args);
         if (saved.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("persist edge control result", saved);
         }
@@ -413,7 +416,7 @@ class GatewayService final {
 
     template <typename Context>
     static ruvia::task<std::int64_t> databaseTimeMilliseconds(Context& context) {
-        const auto rows = co_await context.db().query("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text");
+        const auto rows = co_await db(context).query("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text");
         if (rows.empty()) {
             throw std::runtime_error("PostgreSQL clock sample is unavailable");
         }
@@ -441,7 +444,7 @@ class GatewayService final {
         ruvia::db_query claim;
         using Binary = ruvia::db_binary_operator;
         const auto deadlineMs = (ruvia::db_expr::call("floor", { ruvia::db_expr::binary((ruvia::db_expr::column(Attempt::column<"deadline">().name(), "a")).extract(ruvia::db_date_part::epoch), Binary::multiply, ruvia::db_expr::value(1000)) })).cast(ruvia::db_data_type::big_int);
-        auto claimBuilder = context.db().template repository<Attempt>().update_builder("a");
+        auto claimBuilder = db(context).template repository<Attempt>().update_builder("a");
         claimBuilder.set({ Attempt::column<"sent_at">().name(), ruvia::db_expr::call("now") }).template update_from<Operation>("o").and_where(ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a") == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(Operation::column<"id">().name(), "o") == ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a")).and_where(ruvia::db_expr::column(Attempt::column<"node_id">().name(), "a") == ruvia::db_expr::value(nodeId)).and_where(ruvia::db_expr::column(Attempt::column<"sent_at">().name(), "a").is_null()).and_where(ruvia::db_expr::column(Attempt::column<"deadline">().name(), "a") > ruvia::db_expr::call("now")).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "operation_id", (ruvia::db_expr::column(Attempt::column<"operation_id">().name(), "a")).cast(ruvia::db_data_type::text) }, { "value1", deadlineMs } });
         const auto claimed = co_await claimBuilder.get_raw_many();
         if (claimed.empty()) {
@@ -481,10 +484,10 @@ class GatewayService final {
         using Task = service::edge::persistence::EdgeTaskEntity;
         using ruvia::db_data_type;
         using ruvia::db_expr;
-        auto firmwareBuilder = context.db().template repository<Task>().query_builder("task");
+        auto firmwareBuilder = db(context).template repository<Task>().query_builder("task");
         firmwareBuilder.select({ Firmware::column<"storage_path">("firmware").select(), Firmware::column<"size_bytes">("firmware").select() })
             .template join<Firmware>(ruvia::db_join_type::inner, "firmware",
-                Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == Task::column<"request">("task").to_expr().json_get_text("firmware_id"))
+                Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id"))
             .and_where(Task::column<"id">("task").to_expr() == db_expr::value(requestId).cast(db_data_type::uuid))
             .and_where(Task::column<"node_id">("task").to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
             .and_where(Task::column<"task_type">("task") == "firmware")
@@ -556,15 +559,15 @@ class GatewayService final {
         using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
         ruvia::db_query active;
-        const auto cutoff = ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, (ruvia::db_expr::value(kRetentionInterval)).cast(Type::interval));
+        const auto cutoff = ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, ruvia::pg_expr::interval(kRetentionInterval));
         active.select(ruvia::db_expr::value(1)).from(Task::table_name(), "task")
             .where(Task::column<"task_type">("task") == "firmware")
-            .and_where(Task::column<"request">("task").to_expr().json_get_text("firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text))
+            .and_where(ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text))
             .and_where(Task::column<"status">("task").not_in({ "succeeded", "failed" }) ||
                 (ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }) >= cutoff));
         auto candidatesBuilder = database.template repository<Firmware>().query_builder("firmware");
         candidatesBuilder.select({ Firmware::column<"id">("firmware").to_expr().cast(Type::text).as("id"), Firmware::column<"storage_path">("firmware").select() })
-            .where(Firmware::column<"created_at">("firmware").to_expr() < ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, ruvia::db_expr::value(kRetentionInterval).cast(Type::interval)))
+            .where(Firmware::column<"created_at">("firmware").to_expr() < cutoff)
             .and_where(ruvia::db_predicate::not_exists(active))
             .order_by(Firmware::column<"created_at">("firmware").to_expr());
         return candidatesBuilder;
@@ -598,20 +601,22 @@ class GatewayService final {
         using Task = service::edge::persistence::EdgeTaskEntity;
         using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
-        const auto activeTasks = ruvia::db_expr::aggregate("count", { Task::column<"id">("task").to_expr() })
-            .filter(Task::column<"status">("task").not_in({ "succeeded", "failed" }));
+        const auto activeTasks = ruvia::pg_expr::filter(
+            ruvia::db_expr::aggregate("count", { Task::column<"id">("task").to_expr() }),
+            Task::column<"status">("task").not_in({ "succeeded", "failed" })
+        );
         const auto lastUse = ruvia::db_expr::aggregate("max", { ruvia::db_expr::coalesce({ ruvia::db_expr::column(Task::column<"completed_at">().name(), "task"), ruvia::db_expr::column(Task::column<"updated_at">().name(), "task"), ruvia::db_expr::column(Task::column<"created_at">().name(), "task") }) });
         const auto collectableAt = ruvia::db_expr::binary(
             ruvia::db_expr::greatest({ ruvia::db_expr::column(Firmware::column<"created_at">().name(), "firmware"), lastUse }),
             Op::add,
-            (ruvia::db_expr::value(kRetentionInterval)).cast(Type::interval)
+            ruvia::pg_expr::interval(kRetentionInterval)
         );
         const auto delayMilliseconds = (ruvia::db_expr::call("ceil", { ruvia::db_expr::binary((ruvia::db_expr::binary(collectableAt, Op::subtract, ruvia::db_expr::call("now"))).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })) })).cast(Type::big_int);
         auto scheduleBuilder = database.template repository<Firmware>().query_builder("firmware");
         scheduleBuilder.select({ Firmware::column<"storage_path">("firmware").select(), { "value1", activeTasks }, { "value2", delayMilliseconds } })
             .template join<Task>(ruvia::db_join_type::left, "task",
                 (Task::column<"task_type">("task") == "firmware") &&
-                (Task::column<"request">("task").to_expr().json_get_text("firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)))
+                (ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)))
             .group_by({ Firmware::column<"id">("firmware").to_expr(), Firmware::column<"storage_path">("firmware").to_expr(), Firmware::column<"created_at">("firmware").to_expr() });
         return scheduleBuilder;
     }
@@ -622,7 +627,7 @@ class GatewayService final {
     template <typename Context>
     static ruvia::task<FirmwareCleanupResult> cleanupFirmwares(Context& context, const std::filesystem::path& directory) {
         FirmwareCleanupResult result;
-        auto transaction = co_await context.db().begin_transaction();
+        auto transaction = co_await db(context).begin_transaction();
         if (!co_await claimFirmwareCleanup(transaction)) {
             co_return result;
         }
@@ -663,7 +668,7 @@ class GatewayService final {
         }
         // 数据库未引用的最终文件来自中断/不确定的上传提交。只回收自有命名、
         // 超过保留期的普通文件；活动 .upload 文件仍由上传恢复锁保护。
-        auto orphanTransaction = co_await context.db().begin_transaction();
+        auto orphanTransaction = co_await db(context).begin_transaction();
         if (!co_await claimFirmwareCleanup(orphanTransaction)) {
             co_return result;
         }
@@ -705,7 +710,7 @@ class GatewayService final {
                 delay = candidate;
             }
         };
-        const auto schedule = firmwareCleanupScheduleQuery(context.db());
+        const auto schedule = firmwareCleanupScheduleQuery(db(context));
         const auto rows = co_await schedule.get_raw_many();
         std::unordered_set<std::string> referenced;
         for (const auto& row : rows) {

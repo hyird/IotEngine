@@ -1,6 +1,6 @@
 #pragma once
 
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <bit>
 #include <charconv>
 #include <cmath>

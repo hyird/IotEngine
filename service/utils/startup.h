@@ -1,11 +1,13 @@
 #pragma once
 
+#include <ruvia/db_executor.h>
+#include <ruvia/redis_executor.h>
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <utility>
 
-#include <task.h>
+#include <ruvia/task.h>
 
 namespace service::utils {
 
@@ -14,9 +16,9 @@ namespace service::utils {
 // Failed initialization never writes completion; a waiting Worker can retry.
 template <typename Context, typename Operation>
 ruvia::task<void> initializeOnce(Context& context, std::int64_t lockId, std::string completionKey, Operation operation) {
-    auto claim = co_await context.db("startup").begin_transaction();
+    auto claim = co_await ruvia::db(context, "startup").begin_transaction();
     co_await claim.advisory_lock(lockId);
-    const auto redis = context.redis();
+    const auto redis = ruvia::redis(context);
     if (!co_await redis.exists(completionKey)) {
         co_await operation(context);
         // Each key names one process incarnation. Expiry only reclaims stale

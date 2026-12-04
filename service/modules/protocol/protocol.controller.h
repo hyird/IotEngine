@@ -1,6 +1,7 @@
 #pragma once
 
-#include <controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/controller.h>
 #include <cstdint>
 #include <optional>
 #include <string>

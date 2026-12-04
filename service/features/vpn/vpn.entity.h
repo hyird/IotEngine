@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include <db_entity.h>
+#include <ruvia/db_entity.h>
 
 namespace service::vpn::persistence {
 

@@ -3,7 +3,7 @@
 
 #include <string>
 
-#include <model.h>
+#include <ruvia/model_schema.h>
 
 #include "service/modules/system/role/role.types.h"
 

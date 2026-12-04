@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <db_entity.h>
-#include <db_query.h>
+#include <ruvia/db_entity.h>
+#include <ruvia/db_query.h>
 #include <string>
 
 namespace service::configuration::persistence {

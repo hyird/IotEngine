@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <model.h>
+#include <ruvia/model_value.h>
 #include <optional>
 #include <set>
 #include <stdexcept>

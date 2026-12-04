@@ -2,13 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
-#include <channel.h>
+#include <ruvia/channel.h>
 #include <chrono>
 #include <exception>
 #include <memory>
 #include <optional>
-#include <stop_token.h>
-#include <web_worker.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/web_worker.h>
 
 #include "service/features/messaging/messaging.service.h"
 #include "service/features/messaging/postgres_notifier/postgres_notifier.transport.h"

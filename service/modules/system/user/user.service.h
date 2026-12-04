@@ -1,8 +1,9 @@
 #pragma once
+#include <ruvia/db_executor.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <db_query.h>
+#include <ruvia/db_query.h>
 #include <memory>
 #include <optional>
 #include <set>
@@ -23,7 +24,7 @@
 
 namespace service::user {
 
-namespace db = service::common::database;
+namespace sql = service::common::database;
 
 class UserService {
   public:
@@ -47,7 +48,7 @@ class UserService {
             options.where_ = std::move(options.where_) && entities::UserEntity::column<"status">() == *status;
         }
         const auto total = static_cast<std::int64_t>(
-            co_await c.db().template repository<entities::UserEntity>().count(options)
+            co_await db(c).template repository<entities::UserEntity>().count(options)
         );
         auto query = userSelect(c);
         query.where(options.where_)
@@ -85,7 +86,7 @@ class UserService {
         const std::array<ruvia::db_order_term, 1> findOrder1{ { { entities::UserEntity::column<"username">() } } };
         options.order_ = findOrder1;
         options.limit_ = 100;
-        const auto rows = co_await c.db().template repository<entities::UserEntity>().find(options);
+        const auto rows = co_await db(c).template repository<entities::UserEntity>().find(options);
         ruvia::boxed_array<UserOptionDto> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
@@ -102,7 +103,7 @@ class UserService {
         ruvia::db_find_options exists;
         exists.where_ = entities::UserEntity::column<"username">() == username &&
             entities::UserEntity::column<"deleted_at">().is_null();
-        if (co_await c.db().template repository<entities::UserEntity>().exists(exists)) {
+        if (co_await db(c).template repository<entities::UserEntity>().exists(exists)) {
             service::common::fail(12002, "用户名已存在", 409);
         }
         co_await validateRoles(c, body.get<"roleIds">());
@@ -121,7 +122,7 @@ class UserService {
         const auto departmentId =
             body.get<"departmentId">() ? body.get<"departmentId">()->view() : std::string_view{};
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        auto tx = co_await c.db().begin_transaction();
+        auto tx = co_await db(c).begin_transaction();
         entities::UserEntity user;
         user.set<"id">(id);
         user.set<"username">(username);
@@ -155,8 +156,8 @@ class UserService {
     template <typename Context>
     ruvia::task<void> update(Context& c, std::string_view id, const UpdateUserBody& body) {
         ruvia::db_find_options options;
-        options.where_ = db::activeId<entities::UserEntity>(id);
-        const auto existing = co_await c.db().template repository<entities::UserEntity>().find_first(options);
+        options.where_ = sql::activeId<entities::UserEntity>(id);
+        const auto existing = co_await db(c).template repository<entities::UserEntity>().find_first(options);
         if (!existing) {
             service::common::fail(12001, "用户不存在", 404);
         }
@@ -200,7 +201,7 @@ class UserService {
             changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::null_if(ruvia::db_expr::value(body.get<"departmentId">()->view()), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid) });
             changed = true;
         }
-        auto tx = co_await c.db().begin_transaction();
+        auto tx = co_await db(c).begin_transaction();
         if (changed) {
             changes.push_back({ entities::UserEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
             (void)co_await tx.template repository<entities::UserEntity>().update(entities::UserEntity::column<"id">() == id, changes);
@@ -217,8 +218,8 @@ class UserService {
             service::common::fail(12004, "不能删除当前登录用户", 400);
         }
         ruvia::db_find_options options;
-        options.where_ = db::activeId<entities::UserEntity>(id);
-        const auto user = co_await c.db().template repository<entities::UserEntity>().find_first(options);
+        options.where_ = sql::activeId<entities::UserEntity>(id);
+        const auto user = co_await db(c).template repository<entities::UserEntity>().find_first(options);
         if (!user) {
             service::common::fail(12001, "用户不存在", 404);
         }
@@ -229,7 +230,7 @@ class UserService {
             { "deleted_at", ruvia::db_expr::now() },
             { "updated_at", ruvia::db_expr::now() }
         };
-        (void)co_await c.db().template repository<entities::UserEntity>().update(
+        (void)co_await db(c).template repository<entities::UserEntity>().update(
             entities::UserEntity::column<"id">() == id,
             deletionChanges
         );
@@ -237,10 +238,10 @@ class UserService {
 
   private:
     template <typename Context>
-    static ruvia::db_query_builder<entities::UserEntity, ruvia::db_executor> userSelect(Context& c) {
+    static ruvia::db_query_builder<entities::UserEntity> userSelect(Context& c) {
         using namespace ruvia;
         using entities::UserEntity;
-        auto query = c.db().template repository<UserEntity>().query_builder("u");
+        auto query = db(c).template repository<UserEntity>().query_builder("u");
         query.select({
             { "id", UserEntity::column<"id">().with_alias("u").to_expr() },
             { "username", UserEntity::column<"username">().with_alias("u").to_expr() },
@@ -273,7 +274,7 @@ class UserService {
     template <typename Context>
     ruvia::task<ruvia::boxed_array<service::role::RoleOptionDto>>
     loadRoles(Context& c, std::string_view userId) {
-        auto query = c.db().template repository<service::role::entities::RoleEntity>().query_builder("r");
+        auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
         query.select({ { "id" }, { "name" }, { "code" } })
             .template join<entities::UserRoleEntity>(ruvia::db_join_type::inner, "ur", entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() == service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr())
             .where(entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
@@ -302,9 +303,9 @@ class UserService {
                 service::common::fail(12005, "角色不能重复", 400);
             }
             ruvia::db_find_options options;
-            options.where_ = db::activeId<service::role::entities::RoleEntity>(roleIdView) &&
+            options.where_ = sql::activeId<service::role::entities::RoleEntity>(roleIdView) &&
                 service::role::entities::RoleEntity::column<"status">() == "enabled";
-            if (!co_await c.db().template repository<service::role::entities::RoleEntity>().exists(options)) {
+            if (!co_await db(c).template repository<service::role::entities::RoleEntity>().exists(options)) {
                 service::common::fail(12005, "包含无效角色", 400);
             }
         }
@@ -316,9 +317,9 @@ class UserService {
             co_return;
         }
         ruvia::db_find_options options;
-        options.where_ = db::activeId<service::dept::entities::DeptEntity>(departmentId->view()) &&
+        options.where_ = sql::activeId<service::dept::entities::DeptEntity>(departmentId->view()) &&
             service::dept::entities::DeptEntity::column<"status">() == "enabled";
-        if (!co_await c.db().template repository<service::dept::entities::DeptEntity>().exists(options)) {
+        if (!co_await db(c).template repository<service::dept::entities::DeptEntity>().exists(options)) {
             service::common::fail(12006, "部门不存在或已禁用", 400);
         }
     }
@@ -328,9 +329,9 @@ class UserService {
         for (const auto& roleId : roleIds) {
             ruvia::db_find_options options;
             options.where_ =
-                db::activeId<service::role::entities::RoleEntity>(roleId.view()) &&
+                sql::activeId<service::role::entities::RoleEntity>(roleId.view()) &&
                 service::role::entities::RoleEntity::column<"code">() == service::role::kSuperAdminRoleCode;
-            if (co_await c.db().template repository<service::role::entities::RoleEntity>().exists(options)) {
+            if (co_await db(c).template repository<service::role::entities::RoleEntity>().exists(options)) {
                 co_return true;
             }
         }

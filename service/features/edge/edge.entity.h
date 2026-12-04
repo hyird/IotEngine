@@ -3,8 +3,8 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <db_entity.h>
-#include <model.h>
+#include <ruvia/db_entity.h>
+#include <ruvia/model_schema.h>
 #include <optional>
 #include <span>
 #include <stdexcept>

@@ -1,7 +1,8 @@
 #pragma once
 
+#include <ruvia/model_binding.h>
 #include <chrono>
-#include <controller.h>
+#include <ruvia/controller.h>
 #include <memory>
 #include <optional>
 #include <string>

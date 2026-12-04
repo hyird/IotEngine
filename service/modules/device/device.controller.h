@@ -1,9 +1,11 @@
 #pragma once
 
+#include <ruvia/model_binding.h>
+#include <ruvia/redis_executor.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <controller.h>
+#include <ruvia/controller.h>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -119,7 +121,7 @@ class DeviceController final {
             },
             [&c, debugId, debugAuthorized]() -> ruvia::task<void> {
                 if (!debugId.empty() && *debugAuthorized) {
-                    co_await DeviceService::touchDebug(c.redis(), debugId);
+                    co_await DeviceService::touchDebug(ruvia::redis(c), debugId);
                 }
                 co_return;
             }

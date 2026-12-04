@@ -6,10 +6,10 @@
 #include <string_view>
 #include <utility>
 
-#include <env.h>
+#include <ruvia/env.h>
 
 #include "service/common/message.h"
-#include <model_value.h>
+#include <ruvia/model_value.h>
 
 namespace service::edge::config {
 

@@ -4,8 +4,8 @@
 #include <string_view>
 #include <utility>
 
-#include <jwt.h>
-#include <controller.h>
+#include <ruvia/jwt.h>
+#include <ruvia/controller.h>
 
 #include "service/common/http.h"
 #include "service/middleware/request_context.h"

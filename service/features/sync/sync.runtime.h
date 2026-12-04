@@ -7,10 +7,11 @@
 #include <string>
 #include <vector>
 
-#include <stop_token.h>
-#include <task.h>
-#include <worker_timer.h>
-#include <web_worker.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+#include <ruvia/worker_timer.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -62,7 +63,7 @@ class SyncRuntime final {
 
     ruvia::task<void> consumeTelemetry(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        const auto redis = context.redis();
+        const auto redis = ruvia::redis(context);
         const std::vector<std::string> streams{ std::string(service::message::telemetry::kSyncStream) };
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);

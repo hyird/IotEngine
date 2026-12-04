@@ -1,7 +1,7 @@
 #pragma once
 
 #include <chrono>
-#include <crypto.h>
+#include <ruvia/crypto.h>
 #include <stdexcept>
 
 #include "service/common/uuid.h"

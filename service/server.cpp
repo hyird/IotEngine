@@ -1,26 +1,26 @@
 #include <algorithm>
 #include <array>
-#include <app.h>
-#include <blocking_pool.h>
+#include <ruvia/app.h>
+#include <ruvia/blocking_pool.h>
 #include <cstdint>
-#include <db_executor.h>
-#include <db_schema.h>
-#include <event_loop.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_migration.h>
+#include <ruvia/event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <future>
-#include <http_error.h>
+#include <ruvia/http_error.h>
 #include <iostream>
 #include <memory>
-#include <one_shot.h>
+#include <ruvia/one_shot.h>
 #include <optional>
-#include <redis_executor.h>
-#include <stop_token.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
-#include <worker_ref.h>
+#include <ruvia/worker_ref.h>
 
 #include "service/common/http.h"
 #include "service/common/worker.h"
@@ -605,28 +605,28 @@ void configureServer(
     auto applicationStart = makeApplicationStart(app, components, budget.collector);
     const auto applicationLifecycle = components.applicationLifecycle;
     const auto observability = components.observability;
-    app.db(ruvia::db_registration_config{
+    ruvia::use_db(app, ruvia::db_registration_config{
         .alias_ = "telemetry-history",
         .config_ = components.database,
     });
-    app.db(ruvia::db_registration_config{
+    ruvia::use_db(app, ruvia::db_registration_config{
         .alias_ = "control",
         .config_ = components.database,
     });
-    app.db(ruvia::db_registration_config{
+    ruvia::use_db(app, ruvia::db_registration_config{
         .alias_ = "vpn-coordination",
         .config_ = components.database,
     });
-    app.db(ruvia::db_registration_config{
+    ruvia::use_db(app, ruvia::db_registration_config{
         .alias_ = "vpn-edge-config",
         .config_ = components.database,
     });
-    app.db(ruvia::db_registration_config{
+    ruvia::use_db(app, ruvia::db_registration_config{
         .alias_ = "startup",
         .config_ = components.database,
     });
     for (const auto alias : { "acquisition-fence", "data-sync", "edge-configuration-read", "edge-history", "telemetry-alert", "vpn-address-allocation" }) {
-        app.db(ruvia::db_registration_config{
+        ruvia::use_db(app, ruvia::db_registration_config{
             .alias_ = alias,
             .config_ = components.database,
         });
@@ -660,12 +660,8 @@ void configureServer(
             };
         })
         .use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
-        .db(ruvia::db_registration_config{
-            .config_ = std::move(components.database),
-        })
-        .redis(ruvia::redis_registration_config{
-            .config_ = std::move(components.serviceRedis),
-        })
+        .install(ruvia::use_db(std::move(components.database)))
+        .install(ruvia::use_redis(std::move(components.serviceRedis)))
         .http_client({ .alias_ = "link-public-ip", .base_url_ = "http://ip.sb", .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" })
         .on_start(std::move(applicationStart))
         .on_stop([applicationLifecycle, observability] {

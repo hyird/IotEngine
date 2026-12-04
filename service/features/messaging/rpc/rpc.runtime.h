@@ -1,7 +1,8 @@
 #pragma once
 
 #include <algorithm>
-#include <channel.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,13 +12,13 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <task_scope.h>
+#include <ruvia/task_scope.h>
 #include <vector>
-#include <web_worker.h>
-#include <worker_timer.h>
+#include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -103,7 +104,7 @@ class RpcConsumerRuntime final {
             if (pending->deadline <= service::message::rpc::Contract::now()) {
                 service::common::fail(10004, "Background operation timed out", 504);
             }
-            const auto previous = co_await RpcReceiptService::beginRequest(context.redis(), id);
+            const auto previous = co_await RpcReceiptService::beginRequest(ruvia::redis(context), id);
             if (previous) {
                 result = previous->payload;
             } else {
@@ -125,7 +126,7 @@ class RpcConsumerRuntime final {
         while (true) {
             bool failed = false;
             try {
-                co_await RpcReceiptService::saveAndAcknowledge(context.redis(), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, id, stream_, kGroup, message.id, RpcReplyRecord{ result });
+                co_await RpcReceiptService::saveAndAcknowledge(ruvia::redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, id, stream_, kGroup, message.id, RpcReplyRecord{ result });
             } catch (const std::exception& error) {
                 failed = true;
                 if (!stop.stop_requested()) {
@@ -150,7 +151,7 @@ class RpcConsumerRuntime final {
     ruvia::task<void> cancellations(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         stream_ = service::message::rpc::Contract::requests(identity.instanceId, identity.index);
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         bool initialized = false;
         while (!stop.stop_requested()) {
             bool failed = false;
@@ -221,7 +222,7 @@ class RpcConsumerRuntime final {
     ruvia::task<void> monitor(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
         auto [sender, receiver] = ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 });
         wake_.emplace(Wake{ std::move(sender), std::move(receiver) });
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         auto nextLeaseAttempt = service::message::rpc::Contract::now() + 60000;
         ready.set_value();
         while (!stop.stop_requested()) {
@@ -262,7 +263,7 @@ class RpcConsumerRuntime final {
         ruvia::task_scope requests(context.worker());
         const ruvia::stop_group lifetime{ stop, requests.token() };
         stop = lifetime.token();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ stream_ };
         std::exception_ptr failure;
         try {

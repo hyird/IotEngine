@@ -10,9 +10,10 @@
 #include <string_view>
 #include <vector>
 
-#include <stop_token.h>
-#include <worker_timer.h>
-#include <web_worker.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/worker_timer.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -73,7 +74,7 @@ class PersistenceRuntime final {
 
     ruvia::task<void> consume(ruvia::web_worker_context& context, const Route& route, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const auto group = std::string(kGroup) + ":" + std::string(route.name);
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         const std::vector<std::string> streams{ consumerStream(route.consumer) };
@@ -106,7 +107,7 @@ class PersistenceRuntime final {
 
     ruvia::task<void> maintainFreshness(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{
             message::workerWakeStream(std::nullopt, identity.instanceId),
             message::workerWakeStream(identity.index, identity.instanceId)

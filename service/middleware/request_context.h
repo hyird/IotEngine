@@ -1,13 +1,13 @@
 #pragma once
 
 #include <any>
-#include <context.h>
+#include <ruvia/context.h>
 #include <cstdint>
-#include <db_executor.h>
+#include <ruvia/db_executor.h>
 #include <functional>
-#include <http_client.h>
+#include <ruvia/http_client.h>
 #include <map>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -55,11 +55,17 @@ class RequestContext {
     RequestContext(ruvia::context& connection, std::string actorId, ruvia::stop_token cancellation)
         : userId(std::move(actorId)), stop(std::move(cancellation)), connection_(connection) {}
 
-    auto db() const { return connection_.db().with_options({ .stop_token_ = stop }); }
+    friend ruvia::db_executor db(const RequestContext& request) {
+        return ruvia::db(request.connection_).with_options({ .stop_token_ = request.stop });
+    }
 
-    auto db(std::string_view alias) const { return connection_.db(alias).with_options({ .stop_token_ = stop }); }
+    friend ruvia::db_executor db(const RequestContext& request, std::string_view alias) {
+        return ruvia::db(request.connection_, alias).with_options({ .stop_token_ = request.stop });
+    }
 
-    auto redis() const { return connection_.redis().with_options({ .stop_token_ = stop }); }
+    friend ruvia::redis_executor redis(const RequestContext& request) {
+        return ruvia::redis(request.connection_).with_options({ .stop_token_ = request.stop });
+    }
 
     auto http_client(std::string_view alias) const { return connection_.http_client(alias).with_options({ .stop_token_ = stop }); }
 

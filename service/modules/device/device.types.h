@@ -1,7 +1,8 @@
 #pragma once
+#include <ruvia/json_value.h>
 #include <cctype>
 #include <cstdint>
-#include <model.h>
+#include <ruvia/model_schema.h>
 #include <optional>
 #include <string>
 #include <string_view>

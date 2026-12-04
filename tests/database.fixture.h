@@ -11,9 +11,9 @@
 #include <unordered_map>
 #include <utility>
 
-#include <event_loop.h>
-#include <db_executor.h>
-#include <db_repository.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_repository.h>
 
 namespace test {
 

@@ -1,25 +1,25 @@
 #pragma once
 
 #include <algorithm>
-#include <channel.h>
+#include <ruvia/channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
-#include <one_shot.h>
+#include <ruvia/one_shot.h>
 #include <optional>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <span>
 #include <stdexcept>
-#include <stop_token.h>
+#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <task.h>
-#include <task_scope.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
-#include <worker_timer.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message.h"
 

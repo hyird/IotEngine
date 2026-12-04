@@ -6,17 +6,17 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
-#include <binary_text_encoding.h>
+#include <ruvia/binary_text_encoding.h>
 #include <limits>
-#include <crypto.h>
+#include <ruvia/crypto.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <worker_ref.h>
-#include <model.h>
+#include <ruvia/worker_ref.h>
+#include <ruvia/model_json.h>
 
 #include "service/utils/log.h"
 

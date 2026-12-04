@@ -1,18 +1,18 @@
-#include <app.h>
+#include <ruvia/app.h>
 #include <array>
-#include <controller.h>
+#include <ruvia/controller.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <db_executor.h>
-#include <db_query.h>
-#include <event_loop.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_query.h>
+#include <ruvia/event_loop.h>
 #include <future>
-#include <http_client.h>
+#include <ruvia/http_client.h>
 #include <memory_resource>
-#include <model_value.h>
-#include <redis_executor.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
 #include <span>
 #include <string>
 #include <thread>
@@ -144,11 +144,11 @@ class OperationMemoryController final {
         for (int index = 0; index != 2000; ++index) {
             const auto* before = arena.allocate(1, 1);
             {
-                auto operation = connection.db().query("SELECT ?", std::string(2048, 'd'));
+                auto operation = ruvia::db(connection).query("SELECT ?", std::string(2048, 'd'));
                 (void)operation;
             }
             {
-                auto operation = connection.redis().command("SET", "key", std::string(2048, 'r'));
+                auto operation = ruvia::redis(connection).command("SET", "key", std::string(2048, 'r'));
                 (void)operation;
             }
             {
@@ -199,9 +199,11 @@ void requestStorageSurvives() {
     auto& app = ruvia::app();
     std::promise<void> ready;
     auto started = ready.get_future();
-    app.listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).db({ .config_ = databaseConfig }).redis({ .config_ = redisConfig }).on_start([&] {
-        ready.set_value();
-    });
+    app.listen({ .address_ = "127.0.0.1", .http_ = port })
+        .workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
+        .install(ruvia::use_db(databaseConfig))
+        .install(ruvia::use_redis(redisConfig))
+        .on_start([&] { ready.set_value(); });
     std::exception_ptr serverError;
     std::thread serving([&] {
         try {

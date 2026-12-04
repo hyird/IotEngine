@@ -1,7 +1,7 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
-#include <model.h>
+#include <ruvia/model_schema.h>
 #include <optional>
 #include <string>
 #include <string_view>

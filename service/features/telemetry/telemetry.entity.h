@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <db_entity.h>
-#include <db_query.h>
+#include <ruvia/db_entity.h>
+#include <ruvia/db_query.h>
 #include <string>
 
 // device 复用 service::configuration::persistence::DeviceEntity，device_latest_value 复用

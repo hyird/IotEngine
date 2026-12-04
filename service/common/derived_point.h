@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
-#include <model.h>
+#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <span>

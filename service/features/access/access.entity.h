@@ -1,10 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <db_entity.h>
-#include <db_query.h>
+#include <ruvia/db_entity.h>
+#include <ruvia/db_query.h>
 #include <map>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <set>
 #include <stdexcept>
 #include <string>

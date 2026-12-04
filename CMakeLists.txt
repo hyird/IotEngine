@@ -70,15 +70,13 @@ set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
 
 set(RUVIA_ENABLE_POSTGRESQL ON CACHE BOOL "" FORCE)
 set(RUVIA_ENABLE_REDIS ON CACHE BOOL "" FORCE)
-set(RUVIA_ENABLE_JWT ON CACHE BOOL "" FORCE)
 set(RUVIA_ENABLE_HTTP2 OFF CACHE BOOL "" FORCE)
 set(RUVIA_ENABLE_HTTP3 OFF CACHE BOOL "" FORCE)
 
 # Ruvia resolves its packages from this project's vcpkg manifest.
 FetchContent_Declare(ruvia
-    # Fixed upstream commit; the former v1.0.0 tag is no longer available.
-    URL https://github.com/hyird/Ruvia/archive/d472128d6ac79022c109880f598c986b05aae9c3.tar.gz
-    URL_HASH SHA256=005c39b84a49514cfb5991a002688ac0af2b340dd921241f47a8c6fd33a0365b)
+    URL https://github.com/hyird/Ruvia/archive/refs/tags/v1.2.0.tar.gz
+    URL_HASH SHA256=6e8d834314835fc598e0567d1688210adf25c3c4b56d408c99d92912d627609c)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb
@@ -317,7 +315,7 @@ target_include_directories(iot-engine-runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${EDGENODE_GENERATED_DIR}")
 target_link_libraries(iot-engine-runtime PUBLIC
-    ruvia::web
+    ruvia::db
     PostgreSQL::PostgreSQL
     pugixml::pugixml
     spdlog::spdlog
@@ -349,10 +347,10 @@ iot_engine_add_test(expression
 
 iot_engine_add_test(derived-point LARGE
     SOURCES tests/derived-point-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto)
+    LIBRARIES ruvia::db OpenSSL::Crypto)
 iot_engine_add_test(request-validation LARGE
     SOURCES tests/request-validation-test.cpp
-    LIBRARIES ruvia::web)
+    LIBRARIES ruvia::db)
 
 iot_engine_add_test(industrial-protocol
     SOURCES tests/industrial-protocol-test.cpp
@@ -367,19 +365,19 @@ iot_engine_add_test(mqtt-transport
     LIBRARIES ruvia::web OpenSSL::Crypto)
 iot_engine_add_test(mqtt-configuration LARGE
     SOURCES tests/mqtt-configuration-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto edgenode-protocol)
+    LIBRARIES ruvia::db OpenSSL::Crypto edgenode-protocol)
 
 iot_engine_add_test(protocol-expression LARGE
     SOURCES tests/protocol-expression-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto edgenode-protocol)
+    LIBRARIES ruvia::db OpenSSL::Crypto edgenode-protocol)
 
 iot_engine_add_test(protocol-service LARGE
     SOURCES tests/protocol-service-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto edgenode-protocol)
+    LIBRARIES ruvia::db OpenSSL::Crypto edgenode-protocol)
 
 iot_engine_add_test(context-operation-memory LARGE
     SOURCES tests/context-operation-memory-test.cpp
-    LIBRARIES ruvia::web)
+    LIBRARIES ruvia::db)
 
 find_program(REDIS_SERVER_EXECUTABLE NAMES redis-server redis-server.exe)
 if(NOT REDIS_SERVER_EXECUTABLE)
@@ -389,7 +387,7 @@ iot_engine_add_test(collector-protocol LARGE
     SOURCES
         tests/collector-protocol-test.cpp
         service/features/packet_log/packet_log.transport.cpp
-    LIBRARIES ruvia::web spdlog::spdlog edgenode-protocol OpenSSL::Crypto
+    LIBRARIES ruvia::db spdlog::spdlog edgenode-protocol OpenSSL::Crypto
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
         "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\""
@@ -398,7 +396,7 @@ set_tests_properties(collector-protocol PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 6
 
 iot_engine_add_test(access LARGE
     SOURCES tests/access-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto)
 
 iot_engine_add_test(open-mqtt
     SOURCES tests/open-mqtt-test.cpp
@@ -406,7 +404,7 @@ iot_engine_add_test(open-mqtt
 
 iot_engine_add_test(storage-policy LARGE
     SOURCES tests/storage-policy-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto)
+    LIBRARIES ruvia::db OpenSSL::Crypto)
 
 iot_engine_add_test(edge-protocol
     SOURCES tests/edge-protocol-test.cpp
@@ -422,19 +420,19 @@ iot_engine_add_test(telemetry-contract
 
 iot_engine_add_test(vpn-cidr
     SOURCES tests/vpn-cidr-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
 
 iot_engine_add_test(edge-config LARGE
     SOURCES tests/edge-config-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
 
 iot_engine_add_test(device-model-projection LARGE
     SOURCES tests/device-model-projection-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
 
 iot_engine_add_test(api-upload LARGE
     SOURCES tests/api-upload-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
 
 iot_engine_add_test(firmware-download
     SOURCES tests/firmware-download-test.cpp
@@ -443,23 +441,23 @@ set_tests_properties(firmware-download PROPERTIES TIMEOUT 30)
 
 iot_engine_add_test(firmware-storage LARGE
     SOURCES tests/firmware-storage-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
 
 iot_engine_add_test(edge-debug-request LARGE
     SOURCES tests/edge-debug-request-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog)
 
 iot_engine_add_test(edge-metadata
     SOURCES tests/edge-metadata-test.cpp
-    LIBRARIES ruvia::web)
+    LIBRARIES ruvia::db)
 
 iot_engine_add_test(collector-state
     SOURCES tests/collector-state-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto)
+    LIBRARIES ruvia::db OpenSSL::Crypto)
 
 iot_engine_add_test(collector-route LARGE
     SOURCES tests/collector-route-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto spdlog::spdlog
+    LIBRARIES ruvia::db OpenSSL::Crypto spdlog::spdlog
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
         "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\""
@@ -468,7 +466,7 @@ set_tests_properties(collector-route PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(telemetry-latest LARGE
     SOURCES tests/telemetry-latest-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto spdlog::spdlog
+    LIBRARIES ruvia::db OpenSSL::Crypto spdlog::spdlog
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
         "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\""
@@ -477,7 +475,7 @@ set_tests_properties(telemetry-latest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(edge-service LARGE
     SOURCES tests/edge-service-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto spdlog::spdlog
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto spdlog::spdlog
     DEFINITIONS IOT_ENGINE_TESTING)
 
 iot_engine_add_test(edge-projector
@@ -494,7 +492,7 @@ iot_engine_add_test(worker-isolation LARGE
 
 iot_engine_add_test(alert-runtime LARGE
     SOURCES tests/alert-runtime-test.cpp
-    LIBRARIES ruvia::web spdlog::spdlog
+    LIBRARIES ruvia::db spdlog::spdlog
     DEFINITIONS IOT_ENGINE_TESTING)
 
 iot_engine_add_test(data-sync
@@ -503,23 +501,23 @@ iot_engine_add_test(data-sync
 
 iot_engine_add_test(access-service LARGE
     SOURCES tests/access-service-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto)
 
 iot_engine_add_test(link-service LARGE
     SOURCES tests/link-service-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto)
 
 iot_engine_add_test(link-public-ip LARGE
     SOURCES tests/link-public-ip-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto)
 
 iot_engine_add_test(device-service LARGE
     SOURCES tests/device-service-test.cpp
-    LIBRARIES ruvia::web edgenode-protocol OpenSSL::Crypto)
+    LIBRARIES ruvia::db edgenode-protocol OpenSSL::Crypto)
 
 iot_engine_add_test(system-service
     SOURCES tests/system-service-test.cpp
-    LIBRARIES ruvia::web)
+    LIBRARIES ruvia::db)
 
 iot_engine_add_test(gb28181-media
     SOURCES
@@ -545,7 +543,7 @@ iot_engine_add_test(gb28181-request LARGE
 
 iot_engine_add_test(gb28181-media-proxy
     SOURCES tests/gb28181-media-proxy-test.cpp
-    LIBRARIES ruvia::web spdlog::spdlog
+    LIBRARIES ruvia::db spdlog::spdlog
     MSVC_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
 
 iot_engine_add_test(gb28181-projector LARGE
@@ -555,7 +553,7 @@ iot_engine_add_test(gb28181-projector LARGE
         service/features/gb28181/media/media.transport.cpp
         service/features/gb28181/device/device.protocol.cpp
         service/features/gb28181/media/media.runtime.cpp
-    LIBRARIES ruvia::web spdlog::spdlog mk_api OpenSSL::Crypto
+    LIBRARIES ruvia::db spdlog::spdlog mk_api OpenSSL::Crypto
     DEFINITIONS IOT_ENGINE_TESTING)
 
 iot_engine_add_test(gb28181-sip
@@ -568,7 +566,7 @@ iot_engine_add_test(gb28181-sip
         service/features/gb28181/gb28181.runtime.cpp
         service/features/gb28181/media/media.runtime.cpp
     LIBRARIES
-        ruvia::web
+        ruvia::db
         pugixml::pugixml
         spdlog::spdlog
         mk_api

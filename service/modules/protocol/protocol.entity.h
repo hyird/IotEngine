@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <db_entity.h>
+#include <ruvia/db_entity.h>
 #include <string>
 
 namespace service::protocol::entities {

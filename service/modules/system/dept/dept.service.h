@@ -1,8 +1,9 @@
 #pragma once
+#include <ruvia/db_executor.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <db_query.h>
+#include <ruvia/db_query.h>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,7 +20,7 @@
 
 namespace service::dept {
 
-namespace db = service::common::database;
+namespace sql = service::common::database;
 
 class DeptService {
   public:
@@ -48,7 +49,7 @@ class DeptService {
                                    : entities::DeptEntity::column<"parent_id">() == *parentId);
         }
         const auto total = static_cast<std::int64_t>(
-            co_await c.db().template repository<entities::DeptEntity>().count(options)
+            co_await db(c).template repository<entities::DeptEntity>().count(options)
         );
         auto query = departmentSelect(c);
         query.where(options.where_)
@@ -78,7 +79,7 @@ class DeptService {
 
         const std::array<ruvia::db_order_term, 2> findOrder1{ { { entities::DeptEntity::column<"sort_order">() }, { entities::DeptEntity::column<"id">() } } };
         options.order_ = findOrder1;
-        const auto rows = co_await c.db().template repository<entities::DeptEntity>().find(options);
+        const auto rows = co_await db(c).template repository<entities::DeptEntity>().find(options);
         ruvia::boxed_array<DeptOptionDto> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
@@ -124,14 +125,14 @@ class DeptService {
         }
         department.set<"sort_order">(sortOrder);
         department.set<"status">(status);
-        (void)co_await c.db().template repository<entities::DeptEntity>().insert(department);
+        (void)co_await db(c).template repository<entities::DeptEntity>().insert(department);
     }
 
     template <typename Context>
     ruvia::task<void> update(Context& c, std::string_view id, const UpdateDeptBody& body) {
         ruvia::db_find_options existing;
-        existing.where_ = db::activeId<entities::DeptEntity>(id);
-        if (!co_await c.db().template repository<entities::DeptEntity>().exists(existing)) {
+        existing.where_ = sql::activeId<entities::DeptEntity>(id);
+        if (!co_await db(c).template repository<entities::DeptEntity>().exists(existing)) {
             service::common::fail(14001, "部门不存在", 404);
         }
 
@@ -174,27 +175,27 @@ class DeptService {
             co_return;
         }
         changes.push_back({ entities::DeptEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
-        (void)co_await c.db().template repository<entities::DeptEntity>().update(entities::DeptEntity::column<"id">() == id, changes);
+        (void)co_await db(c).template repository<entities::DeptEntity>().update(entities::DeptEntity::column<"id">() == id, changes);
     }
 
     template <typename Context>
     ruvia::task<void> remove(Context& c, std::string_view id) {
         ruvia::db_find_options existing;
-        existing.where_ = db::activeId<entities::DeptEntity>(id);
-        if (!co_await c.db().template repository<entities::DeptEntity>().exists(existing)) {
+        existing.where_ = sql::activeId<entities::DeptEntity>(id);
+        if (!co_await db(c).template repository<entities::DeptEntity>().exists(existing)) {
             service::common::fail(14001, "部门不存在", 404);
         }
         ruvia::db_find_options children;
         children.where_ =
             entities::DeptEntity::column<"parent_id">() == id && entities::DeptEntity::column<"deleted_at">().is_null();
-        if (co_await c.db().template repository<entities::DeptEntity>().exists(children)) {
+        if (co_await db(c).template repository<entities::DeptEntity>().exists(children)) {
             service::common::fail(14005, "部门存在子部门，不能删除", 409);
         }
         const ruvia::db_assignment deletionChanges[]{
             { entities::DeptEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
             { entities::DeptEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
         };
-        (void)co_await c.db().template repository<entities::DeptEntity>().update(
+        (void)co_await db(c).template repository<entities::DeptEntity>().update(
             entities::DeptEntity::column<"id">() == id,
             deletionChanges
         );
@@ -202,10 +203,10 @@ class DeptService {
 
   private:
     template <typename Context>
-    static ruvia::db_query_builder<entities::DeptEntity, ruvia::db_executor>
+    static ruvia::db_query_builder<entities::DeptEntity>
     departmentDescendant(Context& c, std::string_view currentId, std::string_view parentId) {
         using namespace ruvia;
-        auto departments = c.db().template repository<entities::DeptEntity>();
+        auto departments = db(c).template repository<entities::DeptEntity>();
         auto seed = departments.query_builder("seed");
         seed.select({ { "id" } })
             .where(entities::DeptEntity::column<"parent_id">() == currentId && entities::DeptEntity::column<"deleted_at">().is_null());
@@ -222,10 +223,10 @@ class DeptService {
     }
 
     template <typename Context>
-    static ruvia::db_query_builder<entities::DeptEntity, ruvia::db_executor> departmentSelect(Context& c) {
+    static ruvia::db_query_builder<entities::DeptEntity> departmentSelect(Context& c) {
         using namespace ruvia;
         using entities::DeptEntity;
-        auto query = c.db().template repository<DeptEntity>().query_builder("d");
+        auto query = db(c).template repository<DeptEntity>().query_builder("d");
         query.select({
             { "id", DeptEntity::column<"id">().with_alias("d").to_expr().cast(db_data_type::text) },
             { "name", DeptEntity::column<"name">().with_alias("d").to_expr() },
@@ -266,8 +267,8 @@ class DeptService {
         }
         if (!parentId.empty()) {
             ruvia::db_find_options parent;
-            parent.where_ = db::activeId<entities::DeptEntity>(parentId);
-            if (!co_await c.db().template repository<entities::DeptEntity>().exists(parent)) {
+            parent.where_ = sql::activeId<entities::DeptEntity>(parentId);
+            if (!co_await db(c).template repository<entities::DeptEntity>().exists(parent)) {
                 service::common::fail(14003, "上级部门不存在", 400);
             }
             if (currentId) {
@@ -279,9 +280,9 @@ class DeptService {
         }
         if (!leaderId.empty()) {
             ruvia::db_find_options leader;
-            leader.where_ = db::activeId<service::user::entities::UserEntity>(leaderId) &&
+            leader.where_ = sql::activeId<service::user::entities::UserEntity>(leaderId) &&
                 service::user::entities::UserEntity::column<"status">() == "enabled";
-            if (!co_await c.db().template repository<service::user::entities::UserEntity>().exists(leader)) {
+            if (!co_await db(c).template repository<service::user::entities::UserEntity>().exists(leader)) {
                 service::common::fail(14004, "负责人不存在或已禁用", 400);
             }
         }
@@ -297,7 +298,7 @@ class DeptService {
         if (excludedId) {
             options.where_ = std::move(options.where_) && entities::DeptEntity::column<"id">() != *excludedId;
         }
-        if (co_await c.db().template repository<entities::DeptEntity>().exists(options)) {
+        if (co_await db(c).template repository<entities::DeptEntity>().exists(options)) {
             service::common::fail(14002, "部门编码已存在", 409);
         }
     }

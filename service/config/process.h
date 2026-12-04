@@ -9,9 +9,9 @@
 #include <string>
 #include <thread>
 
-#include <db_executor.h>
-#include <env.h>
-#include <redis_executor.h>
+#include <ruvia/db_config.h>
+#include <ruvia/env.h>
+#include <ruvia/redis_config.h>
 
 namespace service::config {
 

@@ -5,13 +5,13 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
-#include <redis_executor.h>
+#include <ruvia/redis_executor.h>
 #include <spdlog/spdlog.h>
 #include <string>
 #include <string_view>
-#include <task_scope.h>
+#include <ruvia/task_scope.h>
 #include <vector>
-#include <worker_timer.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
 #include "service/common/message.h"
@@ -65,12 +65,13 @@ inline ruvia::task<void> expireAtDeadline(const ruvia::worker_ref& worker, std::
 
 template <typename Context>
 ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruvia::worker_ref& worker, const std::string& requestStream, const std::string& id, const std::string& replyKey, std::string_view component, std::string_view operation, std::string payload, std::int64_t deadline, ruvia::stop_token stop) {
-    const auto redis = context.redis().with_options({ .stop_token_ = stop });
+    using ruvia::redis;
+    const auto storage = redis(context).with_options({ .stop_token_ = stop });
     bool enqueued = false;
     while (!stop.stop_requested()) {
         bool sendingRequest = false;
         try {
-            auto notifications = redis.subscription();
+            auto notifications = storage.subscription();
             const std::string_view channels[]{ replyKey };
             co_await notifications.subscribe(channels);
             bool confirmed = false;
@@ -94,7 +95,7 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
                 // An uncertain append is never repeated. Its persisted deadline
                 // and cancellation fence bound execution even if its reply is lost.
                 sendingRequest = true;
-                const auto result = co_await redis.eval(kEnqueueRpcScript, keys, arguments);
+                const auto result = co_await storage.eval(kEnqueueRpcScript, keys, arguments);
                 if (result.kind() != ruvia::redis_value::kind_type::string) {
                     service::utils::redis::throwValue("RPC enqueue", result);
                 }
@@ -104,7 +105,7 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
             while (!stop.stop_requested()) {
                 // Confirm before this read: it closes both the initial request
                 // race and the lost-notification window on subscription recovery.
-                if (const auto result = co_await redis.get(replyKey)) {
+                if (const auto result = co_await storage.get(replyKey)) {
                     co_return std::string(*result);
                 }
                 const auto event = co_await notifications.read();
@@ -140,6 +141,7 @@ ruvia::task<std::optional<std::string>> waitForReply(Context& context, const ruv
 // the accepting request. Durable replies remain authoritative, Pub/Sub is wakeup only.
 template <typename Context>
 ruvia::task<std::string> callRpc(Context& context, std::string_view component, std::string_view operation, std::string payload) {
+    using ruvia::redis;
     using Contract = service::message::rpc::Contract;
     if (payload.size() > Contract::maximumPayload) {
         service::common::fail(10002, "RPC payload exceeds limit", 413);
@@ -168,7 +170,7 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     if (!response && !context.stop_token().stop_requested() && expired.token().stop_requested()) {
         // A result may have committed at the deadline while read() was stopped.
         try {
-            if (const auto result = co_await context.redis().get(replyKey)) {
+            if (const auto result = co_await redis(context).get(replyKey)) {
                 response = std::string(*result);
             }
         } catch (const std::exception& error) {
@@ -182,7 +184,7 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
         const auto cancelledKey = Contract::cancelled(id);
         const std::string_view keys[]{ cancelledKey, requestStream };
         const std::string_view args[]{ Contract::replyLifetime, id };
-        const auto cancelled = co_await context.redis().eval(kCancelRpcScript, keys, args);
+        const auto cancelled = co_await redis(context).eval(kCancelRpcScript, keys, args);
         if (cancelled.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("RPC cancellation", cancelled);
         }

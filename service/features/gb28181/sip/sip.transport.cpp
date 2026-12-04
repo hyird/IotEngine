@@ -9,7 +9,8 @@
 #include <chrono>
 #include <cstring>
 #include <future>
-#include <binary_text_encoding.h>
+#include <ruvia/asio_bridge.h>
+#include <ruvia/binary_text_encoding.h>
 #include <iostream>
 #include <locale>
 #include <pugixml.hpp>
@@ -592,7 +593,7 @@ void SipServer::startInLoop() {
     const auto transport = lower(sipConfig_.transport);
     if (transport == "udp" || transport == "both") {
         const asio::ip::udp::endpoint endpoint(address, sipConfig_.port);
-        udpSocket_ = std::make_unique<asio::ip::udp::socket>(ioLoop_.io_context());
+        udpSocket_ = std::make_unique<asio::ip::udp::socket>(ruvia::asio_context(ioLoop_));
         udpSocket_->open(endpoint.protocol(), error);
         if (error) {
             throw std::runtime_error("Could not open GB28181 UDP socket: " + error.message());
@@ -617,7 +618,7 @@ void SipServer::startInLoop() {
     if (transport == "tcp" || transport == "both") {
         const asio::ip::tcp::endpoint endpoint(address, sipConfig_.port);
         tcpAcceptor_ =
-            std::make_unique<asio::ip::tcp::acceptor>(ioLoop_.io_context());
+            std::make_unique<asio::ip::tcp::acceptor>(ruvia::asio_context(ioLoop_));
         tcpAcceptor_->open(endpoint.protocol(), error);
         if (error) {
             throw std::runtime_error("Could not open GB28181 TCP acceptor: " + error.message());
@@ -643,7 +644,7 @@ void SipServer::startInLoop() {
                   << sipConfig_.port << " via Ruvia core worker " << ioLoop_.worker().id();
     }
     deadlineTimer_ =
-        std::make_unique<asio::steady_timer>(ioLoop_.io_context());
+        std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
 }
 
 void SipServer::stopInLoop() {

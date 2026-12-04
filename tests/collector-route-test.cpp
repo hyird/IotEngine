@@ -11,10 +11,10 @@
 #include <tuple>
 #include <utility>
 
-#include <event_loop.h>
-#include <task_scope.h>
-#include <worker_timer.h>
-#include <redis_executor.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/task_scope.h>
+#include <ruvia/worker_timer.h>
+#include <ruvia/redis_executor.h>
 
 #include "service/features/collector/collector.service.h"
 #include "service/features/live/live.service.h"

@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include <ruvia/redis_executor.h>
 #include "service/common/message.h"
 #include "service/common/worker.h"
 #include "service/utils/redis.h"
@@ -74,7 +75,7 @@ ruvia::task<void> relayConfiguration(Context& context, std::string_view entryId,
     }
     const std::vector<std::string_view> keyViews(keys.begin(), keys.end());
     const std::vector<std::string_view> argViews(args.begin(), args.end());
-    const auto reply = co_await context.redis().eval(kRelayConfigurationScript, keyViews, argViews);
+    const auto reply = co_await redis(context).eval(kRelayConfigurationScript, keyViews, argViews);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("relay collector configuration", reply);
     }

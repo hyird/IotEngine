@@ -8,8 +8,9 @@
 #include <string>
 #include <vector>
 
-#include <worker_timer.h>
-#include <web_worker.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/worker_timer.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/message.h"
 #include "service/features/live/live.service.h"
@@ -55,7 +56,7 @@ class LiveChangeRuntime final {
 
   private:
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ std::string(service::message::live::kChanges) };
         std::vector<std::string> cursors{ co_await service::utils::redis::lastEntryId(redis, streams.front()) };
         ready.set_value();

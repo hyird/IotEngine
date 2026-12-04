@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include <model.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/message.h"
 #include "service/features/collector/collector.config.h"

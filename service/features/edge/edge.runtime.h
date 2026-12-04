@@ -7,9 +7,10 @@
 #include <string>
 #include <vector>
 
-#include <stop_token.h>
-#include <worker_timer.h>
-#include <web_worker.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/worker_timer.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/message.h"
 #include "service/common/worker.h"
@@ -62,7 +63,7 @@ class DispatcherRuntime final {
   private:
     ruvia::task<void> expireSessions(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         ready.set_value();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         while (!stop.stop_requested()) {
             std::chrono::milliseconds wait;
             try {
@@ -83,7 +84,7 @@ class DispatcherRuntime final {
     ruvia::task<void> run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         auto& dispatcher = context.worker_state<SessionDispatcher>();
-        const auto redis = context.redis().with_options({ .stop_token_ = stop });
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ message::edge::dispatch::stream(identity.index, identity.instanceId), message::workerWakeStream(std::nullopt, identity.instanceId) };
         const auto consumer = "service-edge-dispatcher-" + std::to_string(identity.index);
         for (const auto& stream : streams) {

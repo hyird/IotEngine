@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include <env.h>
+#include <ruvia/env.h>
 
 namespace service::messaging::outbox {
 
