@@ -1,20 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 // The fixture guard only permits a disposable local database and API.
 const sql = new Bun.SQL(databaseUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const tag = `http_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
-function accessToken(id: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-        iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id,
-        username: tag, token_type: 'access', iat: now, exp: now + 3600,
-    })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const accessToken = (id) => signAccessToken(id, { username: tag });
 const token = accessToken(admin);
 async function request(method: string, path: string, body?: unknown, status = 200, bearer: string | null = token) {
     const headers = new Headers({ Accept: 'application/json' });

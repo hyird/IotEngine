@@ -1,19 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { databaseUrl,redisUrl,apiBase } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 const db=new Bun.SQL(databaseUrl),redis=new Bun.RedisClient(redisUrl);
-const admin='00000000-0000-7000-8000-000000000002';
+const admin=ADMIN_USER_ID;
 const uuid=()=>crypto.randomUUID();
 const encode=(value:unknown)=>Buffer.from(JSON.stringify(value)).toString('base64url');
 const now=Math.floor(Date.now()/1000);
 const unsigned=`${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'debug-test',token_type:'access',iat:now,exp:now+3600})}`;
-const token=`${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token=`${unsigned}.${createHmac('sha256',TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 async function toggle(scope:string,id:string,enabled:boolean) {
     const response=await fetch(`${apiBase}/v1/${scope}/${id}/debug`,{method:'PUT',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({enabled})});
     const body=await response.text();assert.equal(response.status,200,body);
-}
-async function until(condition:()=>Promise<boolean>,reason:string) {
-    const deadline=Date.now()+20000;while(Date.now()<deadline){if(await condition())return;await Bun.sleep(50);}throw Error(reason);
 }
 async function snapshot(path: string, eventName?: string) {
     const controller = new AbortController();

@@ -4,14 +4,15 @@ import { createHash, createHmac } from 'node:crypto';
 import { access, readdir, unlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
 const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 const authorization = { Authorization: `Bearer ${token}` };
 const node = crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -36,11 +37,6 @@ function decode(data: Buffer) {
         else throw Error(`Invalid wire ${wire}`);
     }
     return result;
-}
-async function until(check: () => Promise<boolean>, reason: string, timeout = 25000) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) { if (await check()) return; await Bun.sleep(100); }
-    throw Error(reason);
 }
 async function exists(file: string) { try { await access(file); return true; } catch { return false; } }
 function imei() {

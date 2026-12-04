@@ -3,11 +3,12 @@ import { databaseUrl, redisUrl, apiBase, publishFixtureEvent } from './architect
 // Run against the disposable architecture fixture, never a deployed database.
 import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const base = apiBase;
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const id = () => crypto.randomUUID();
 const link = id(),
     secondLink = id(),
@@ -28,7 +29,7 @@ const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
     iat: now,
     exp: now + 3600,
 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 async function api(path: string, body?: unknown) {
     const response = await fetch(base + path, {
         method: body ? 'POST' : 'GET',
@@ -58,13 +59,6 @@ async function api(path: string, body?: unknown) {
         }
     }
     return { status: response.status, body: await response.json() };
-}
-async function until(check: () => Promise<boolean>, message: string) {
-    for (let count = 0; count < 100; count++) {
-        if (await check()) return;
-        await Bun.sleep(100);
-    }
-    throw new Error(message);
 }
 
 try {

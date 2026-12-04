@@ -1,17 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-function token(userId = admin) {
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-        iss: 'iot-engine', aud: 'iot-engine-web', sub: userId, user_id: userId,
-        username: 'admin', token_type: 'access', iat: now, exp: now + 600,
-    })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (userId = admin) => signAccessToken(userId, { ttlSeconds: 600, username: 'admin' });
 async function request(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', access: string | null = token()) {
     const response = await fetch(apiBase + path, {
         method, headers: { 'Content-Type': 'application/json', ...(access ? { Authorization: `Bearer ${access}` } : {}) },

@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { EdgeDebugConnection, DebugOperationError } from '../web/lib/edge_debug_connection';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
-const platform = '00000000-0000-7000-8000-000000000001', admin = '00000000-0000-7000-8000-000000000002';
+const platform = '00000000-0000-7000-8000-000000000001', admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now()/1000);
 const unsigned = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'admin',token_type:'access',iat:now,exp:now+3600})}`;
-const token = `${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256',TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 function integer(input: bigint | number) {
     let n = BigInt(input); const output: number[] = [];
     do { let byte = Number(n & 127n); n >>= 7n; if (n) byte |= 128; output.push(byte); } while(n);
@@ -30,10 +31,6 @@ function decode(data: Buffer) {
         else throw Error(`invalid wire ${wire}`);
     }
     return result;
-}
-async function until(check: () => Promise<boolean>, reason: string) {
-    const end = Date.now()+25000;
-    while (Date.now()<end) {if(await check())return;await Bun.sleep(50);} throw Error(reason);
 }
 let connections = 0;
 const channel = new EdgeDebugConnection(() => { connections++; return new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge/debug'); });
@@ -100,9 +97,9 @@ try {
             assert.equal(outputSubscribers.length, 1, 'terminal output must own one dedicated subscription');
             const intruder=new EdgeDebugConnection(()=>new WebSocket(apiBase.replace('http:','ws:')+'/v1/edge/debug'));
             intruder.configureSessionRestore(async()=>{await intruder.request('edge.debug.authenticate',{token},{anonymous:true});});
-            try { await rejected(intruder.request('edge.terminal.write',{...session,content:'AA=='}),17018); }
+            try { await rejected(intruder.request('edge.terminal.write',{...session,content:'AA=='}),17022); }
             finally { intruder.reset(); }
-            await rejected(channel.request('edge.terminal.events.subscribe',session),17018);
+            await rejected(channel.request('edge.terminal.events.subscribe',session),17022);
             const payload=Buffer.alloc(9000);for(let i=0;i<payload.length;i++)payload[i]=i%256;
             let writeFinished=false;
             const write=channel.request('edge.terminal.write',{...session,content:payload.toString('base64')}).then(()=>{writeFinished=true;});
@@ -135,7 +132,7 @@ try {
             await channel.request('edge.terminal.close',session);
             await channel.request('edge.terminal.close',session);
             await until(async()=>commands.some(c=>c.tag===73&&(c.fields.get(1) as Buffer).equals(bytes(opened.id))),'explicit close not delivered');
-            await rejected(channel.request('edge.terminal.write',{...session,content:'AA=='}),17018);
+            await rejected(channel.request('edge.terminal.write',{...session,content:'AA=='}),17022);
             const backlog=await channel.request<{id:string}>('edge.terminal.open',{id:node,columns:80,rows:24});
             socket.send(envelope(76,field(1,bytes(backlog.id))));
             for(let i=1;i<=40;i++)socket.send(envelope(71,Buffer.concat([field(1,bytes(backlog.id)),field(2,Buffer.from('same')),field(3,i)])));

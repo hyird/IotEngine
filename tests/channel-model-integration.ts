@@ -1,8 +1,9 @@
 // Transactional checks in the disposable architecture fixture only.
 import assert from 'node:assert/strict';
 import { databaseUrl } from './architecture-fixture';
+import { ADMIN_USER_ID } from './integration-helpers-fixture';
 const db=new Bun.SQL(databaseUrl);
-const admin='00000000-0000-7000-8000-000000000002',platform='00000000-0000-7000-8000-000000000001';
+const admin=ADMIN_USER_ID,platform='00000000-0000-7000-8000-000000000001';
 const id=()=>crypto.randomUUID();const rollback=new Error('fixture rollback');
 try { await db.begin(async tx=>{
     const node=id(),channel=id(),model=id(),first=id(),second=id();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
 
 // A VPN config result is projected by the Edge projector (edge_task) and then
 // delivered to the VPN feature (vpn_route) as an RPC event. When delivering the
@@ -11,13 +11,10 @@ import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 // reactivates it; the API result must be the same as a direct activation.
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const network = '00000000-0000-7000-8000-000000000004';
 const node = crypto.randomUUID(), route = crypto.randomUUID(), task = crypto.randomUUID(), peerNode = crypto.randomUUID();
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const issuedAt = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: issuedAt, exp: issuedAt + 3600 })}`;
-const authorization = `Bearer ${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const authorization = `Bearer ${signAccessToken(admin)}`;
 // Returns the code of an API reply and the id in its data, if any.
 async function apiCall(method: string, path: string, body?: unknown): Promise<{ code: unknown; id: string }> {
     const response = await fetch(`${apiBase}/v1${path}`, {
@@ -53,11 +50,6 @@ function hasHelloAck(data: Buffer) {
         else throw Error(`Invalid wire ${wire}`);
     }
     return ack ? epoch ?? 0n : undefined;
-}
-async function until(check: () => Promise<boolean>, reason: string, timeout = 20000) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) { if (await check()) return; await Bun.sleep(100); }
-    throw Error(reason);
 }
 function imei() {
     const base = '98' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0'); let sum = 0;

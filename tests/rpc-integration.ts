@@ -7,10 +7,11 @@ import { Agent, request as httpRequest } from 'node:http';
 import { createConnection, type Socket } from 'node:net';
 import { consumeServerSentEvents } from '../web/lib/sse';
 import type { ServerSentEvent } from '../web/utils/sse';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const id = () => crypto.randomUUID();
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
@@ -24,7 +25,7 @@ const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
     iat: now,
     exp: now + 3600,
 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000')
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET)
     .update(unsigned)
     .digest('base64url')}`;
 
@@ -59,19 +60,6 @@ function productionScript(source: string, name: string) {
     return body;
 }
 
-async function until(
-    check: () => Promise<boolean>,
-    message: string,
-    timeout = 15000,
-    interval = 50
-) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(interval);
-    }
-    throw new Error(message);
-}
 
 async function waitFor<T>(promise: Promise<T>, message: string, timeout = 10000): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -362,6 +350,7 @@ function openRedisMonitor() {
 async function callSubmitRpc(stream: string) {
     const requestId = id();
     const replyKey = `iot:rpc:reply:${requestId}`;
+    const replyChannel = sharedChannel(redisUrl, `rpc:reply:${requestId}`);
     const subscriber = new Bun.RedisClient(redisUrl);
     const idempotencyKey = id();
     idempotencyKeys.push(idempotencyKey);
@@ -370,8 +359,8 @@ async function callSubmitRpc(stream: string) {
     let notify!: (message: string) => void;
     const notified = new Promise<string>(resolve => { notify = resolve; });
     try {
-        assert.equal(await subscriber.subscribe(replyKey, (message, channel) => {
-            assert.equal(channel, replyKey);
+        assert.equal(await subscriber.subscribe(replyChannel, (message, channel) => {
+            assert.equal(channel, replyChannel);
             notify(message);
         }), 1, 'RPC reply subscription must be confirmed before sending the request');
         const enqueueSource = await Bun.file('service/utils/rpc_client.h').text();

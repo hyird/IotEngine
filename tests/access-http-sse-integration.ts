@@ -1,20 +1,15 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID(), role = crypto.randomUUID();
 const tag = `access_http_${crypto.randomUUID()}`;
 let model = '', link = '', device = '', key = '', webhook = '';
-function token(userId: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:userId,user_id:userId,username:userId,token_type:'access',iat:now,exp:now+3600})}`;
-    return `${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (userId) => signAccessToken(userId);
 async function request(method: string, path: string, data?: unknown, code = 0, actor: string | null = admin, raw = false) {
     const headers = new Headers({'Content-Type':'application/json',Accept:'application/json'});
     if (actor) headers.set('Authorization',`Bearer ${token(actor)}`);
@@ -157,7 +152,7 @@ try {
     assert.equal((await publicList(rotated.accessKey, 200, '*/*')).data.list[0].id, device);
     assert.equal((await publicList(rotated.accessKey, 200, 'text/event-stream, application/json')).data.list[0].id, device);
     assert.equal((await publicStream(rotated.accessKey, 'application/json;q=0.2, text/event-stream;q=0.9')).data.list[0].id, device);
-    assert.equal((await publicList(rotated.accessKey, 406, 'text/event-stream;q=0, application/json;q=0')).code, 10002);
+    assert.equal((await publicList(rotated.accessKey, 406, 'text/event-stream;q=0, application/json;q=0')).code, 10005);
     await publicSseError(`/open-api/device/history?deviceId=${device}`,rotated.accessKey,403,19011);
     await publicSseError(`/open-api/device/realtime?deviceId=${crypto.randomUUID()}`,rotated.accessKey,403,19011);
     const revoking = await publicFrames('/open-api/device/list',rotated.accessKey);

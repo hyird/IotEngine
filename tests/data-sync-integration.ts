@@ -1,21 +1,17 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
 
 // 真实链路：HTTP 建规则 → 源设备经 EdgeNode 上报遥测 → 同步消费者经指令提交写入目标设备 → EdgeNode 收到命令并回执。
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
-const platform = '00000000-0000-7000-8000-000000000001', admin = '00000000-0000-7000-8000-000000000002';
+const platform = '00000000-0000-7000-8000-000000000001', admin = ADMIN_USER_ID;
 const id = () => crypto.randomUUID();
 const tag = `sync_${id().slice(0, 8)}`;
 const bytes = (value: string) => Buffer.from(value.replaceAll('-', ''), 'hex');
 type Json = Record<string, any>;
 
-function token(userId: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: userId, user_id: userId, username: userId, token_type: 'access', iat: now, exp: now + 3600 })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (userId) => signAccessToken(userId);
 async function call(method: string, path: string, body?: unknown, actor = admin) {
     const response = await fetch(apiBase + path, {
         method, headers: { Authorization: `Bearer ${token(actor)}`, 'Content-Type': 'application/json' },
@@ -34,11 +30,6 @@ async function rejected(method: string, path: string, body: unknown, status: num
     assert.equal(reply.status, status, `${method} ${path}: ${JSON.stringify(reply.body)}`);
     assert.equal(reply.body.code, code, `${method} ${path}: ${JSON.stringify(reply.body)}`);
     return reply.body;
-}
-async function until(check: () => Promise<boolean>, reason: string, timeout = 25000) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) { if (await check()) return; await Bun.sleep(50); }
-    throw Error(reason);
 }
 function integer(input: bigint | number) {
     let n = BigInt(input); const output: number[] = [];

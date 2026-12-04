@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, publishFixtureEvent, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID();
 const name = `open_mqtt_${crypto.randomUUID()}`;
 const device = crypto.randomUUID(), link = crypto.randomUUID(), model = crypto.randomUUID();
@@ -81,7 +82,7 @@ function token(id: string) {
     const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
     const now = Math.floor(Date.now() / 1000);
     const raw = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id, username: id, token_type: 'access', iat: now, exp: now + 3600 })}`;
-    return `${raw}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(raw).digest('base64url')}`;
+    return `${raw}.${createHmac('sha256', TEST_ACCESS_SECRET).update(raw).digest('base64url')}`;
 }
 async function request(method: string, path: string, data?: unknown, status = 200, actor: string | null = admin) {
     const response = await fetch(apiBase + path, { method,
@@ -90,14 +91,6 @@ async function request(method: string, path: string, data?: unknown, status = 20
     const body = await response.json();
     assert.equal(response.status, status, `${path}: ${JSON.stringify(body)}`);
     return body.data;
-}
-async function until(test: () => boolean | Promise<boolean>, label: string) {
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline) {
-        if (await test()) return;
-        await Bun.sleep(50);
-    }
-    throw new Error(label);
 }
 async function publish(event: string, eventId = crypto.randomUUID()) {
     await publishFixtureEvent(redis, 'iot:channel:open-access:event', [

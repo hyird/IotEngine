@@ -1,14 +1,14 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 let actor: string | null = null;
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const other = crypto.randomUUID();
 const role = crypto.randomUUID();
 const tag = `link_http_${crypto.randomUUID()}`;
@@ -21,12 +21,7 @@ const runtimeTag = `link_runtime_${crypto.randomUUID()}`;
 const runtimeTargets = [crypto.randomUUID(), crypto.randomUUID()];
 const runtimeOwnerKey = `iot:v2:owner:link:${runtimeLink}`;
 const runtimeKeys = [0, 1].map(worker => `iot:runtime:link:${runtimeLink}:worker:${runtimeOwner}:${worker}`);
-function token(userId: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now()/1000);
-    const unsigned = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:userId,user_id:userId,username:userId,token_type:'access',iat:now,exp:now+3600})}`;
-    return `${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (userId) => signAccessToken(userId);
 async function request(method: string, path: string, data?: unknown, code = 0, raw = false) {
     const headers = new Headers({'Content-Type':'application/json', Accept:'application/json'});
     if (actor) headers.set('Authorization', `Bearer ${token(actor)}`);

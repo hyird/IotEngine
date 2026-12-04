@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { consumeServerSentEvents } from '../web/lib/sse';
 import { apiBase as api, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const presence = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const network = '00000000-0000-7000-8000-000000000004';
 const edgeA = randomUUID(), edgeB = randomUUID(), routeA = randomUUID();
 const imeiA = '900000000000001', imeiB = '900000000000002';
@@ -223,7 +224,7 @@ try {
     const eventsPath=`/v1/vpn/desktop/peers/${peer}/config/events`;
     const excluded=await fetch(api+eventsPath,{headers:{Authorization:`Bearer ${token}`,Accept:'*/*;q=1, text/event-stream;q=0'},signal:AbortSignal.timeout(5000)});
     assert.equal(excluded.status,406);
-    assert.equal((await excluded.json()).code,10002);
+    assert.equal((await excluded.json()).code,10005);
     assert.equal(Number(await presence.send('ZCARD',[`iot:vpn:desktop:sessions:${peer}`])),0,'an unacceptable stream must not acquire a VPN lease');
     const demandA=await openStream(eventsPath,token,0,'text/*'); await demandA.next();
     await requestedState(true);

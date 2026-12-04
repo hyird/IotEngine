@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import net from 'node:net';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const reader = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const tag = `publication-${crypto.randomUUID()}`;
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
@@ -21,7 +22,7 @@ const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
 })}`;
 const token = `${unsigned}.${createHmac(
     'sha256',
-    'architecture-test-only-access-secret-000000000',
+    TEST_ACCESS_SECRET,
 ).update(unsigned).digest('base64url')}`;
 const adminHeaders = {
     Authorization: `Bearer ${token}`,
@@ -52,14 +53,6 @@ async function jsonRequest(
 }
 
 
-async function until(check: () => Promise<boolean>, description: string) {
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(100);
-    }
-    throw new Error(description);
-}
 const probe = net.createServer();
 await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
 const port = (probe.address() as net.AddressInfo).port;

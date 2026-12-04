@@ -1,20 +1,15 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
 const db=new Bun.SQL(databaseUrl),redis=new Bun.RedisClient(redisUrl);
-const uuid=()=>crypto.randomUUID(), admin='00000000-0000-7000-8000-000000000002';
+const uuid=()=>crypto.randomUUID(), admin=ADMIN_USER_ID;
 const link=uuid(),target=uuid(),model=uuid(),device=uuid(),pressure=uuid(),mode=uuid(),derived=uuid(),average=uuid(),extended=uuid();
 const slLink=uuid(),slModel=uuid(),slDevice=uuid(),slFunc=uuid(),slFirst=uuid(),slSecond=uuid(),slDerived=uuid();
 const rounded=uuid(),truncated=uuid(),float32=uuid(),signed64=uuid(),unsigned64=uuid(),overflow=uuid(),chained=uuid();
-const encode=(v:unknown)=>Buffer.from(JSON.stringify(v)).toString('base64url'), now=Math.floor(Date.now()/1000);
-const unsigned=`${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'derived-test',token_type:'access',iat:now,exp:now+3600})}`;
-const token=`${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = signAccessToken(admin, { username: 'derived-test' });
 async function http(method:string,path:string,body?:unknown) {
     const response=await fetch(apiBase+path,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
     const reply=await response.json(); assert.equal(reply.code,0,JSON.stringify(reply));return reply.data;
-}
-async function until(check:()=>Promise<boolean>,reason:string) {
-    const deadline=Date.now()+20000;while(Date.now()<deadline){if(await check())return;await Bun.sleep(50);}throw Error(reason);
 }
 let unitMode=0,silent=false;
 const server=Bun.listen<{buffer:Buffer}>({hostname:'127.0.0.1',port:0,socket:{

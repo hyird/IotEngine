@@ -151,7 +151,7 @@ const platform = Bun.serve({
             if (forcedWriteStatus > 0) {
                 const status = forcedWriteStatus;
                 forcedWriteStatus = 0;
-                return Response.json({ code: 18010, message: `forced-${status}` }, { status });
+                return Response.json({ code: 24001, message: `forced-${status}` }, { status });
             }
             capturedWrites.push({ device: devId, elements: body.elements, key: body.idempotency_key, token });
             const id = crypto.randomUUID();

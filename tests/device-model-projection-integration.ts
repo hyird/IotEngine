@@ -3,13 +3,14 @@ import { createHash, createHmac } from 'node:crypto';
 import net from 'node:net';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 // Run through the disposable CTest fixture, just like industrial-edge-integration.
 // Local TCP peers and a captured edge WebSocket exercise the real HTTP model
 // service, SQL loader, Redis publication and Collector without physical firmware.
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const platform = '00000000-0000-7000-8000-000000000001';
 const tag = `dm-${crypto.randomUUID()}`;
 const node = crypto.randomUUID();
@@ -22,7 +23,7 @@ const protocolNumber: Partial<Record<Protocol, number>> = { SL651: 1, Modbus: 2,
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
 const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const sha = (value: Buffer) => createHash('sha256').update(value).digest();
 const text = (value: Wire, key: number) => (value.get(key) as Buffer | undefined)?.toString() ?? '';
@@ -39,14 +40,6 @@ async function http(method: string, path: string, body?: unknown) {
     const result = JSON.parse(reply);
     assert.equal(result.code, 0, reply);
     return result.data;
-}
-async function until(check: () => Promise<boolean>, reason: string) {
-    const deadline = Date.now() + 25000;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(50);
-    }
-    throw Error(reason);
 }
 function integer(input: number | bigint) {
     let value = BigInt(input);
@@ -609,7 +602,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                     body: JSON.stringify({ idempotency_key: crypto.randomUUID(), elements: [{ elementId: meterPoint.id, value: '99' }] }), signal: AbortSignal.timeout(15000),
                 });
                 assert.equal(offline.status, 409);
-                assert.equal((await offline.json()).code, 18013, 'valid BCD must reach the offline-route check after codec validation');
+                assert.equal((await offline.json()).code, 24003, 'valid BCD must reach the offline-route check after codec validation');
             } else {
                 const accepted = await http('POST', `/v1/device/${device}/commands`, {
                     idempotency_key: crypto.randomUUID(), elements: [{ elementId: meterPoint.id, value: '99' }],

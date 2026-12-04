@@ -2,6 +2,7 @@ import { sharedChannel } from './redis_channel.fixture';
 import { databaseUrl, redisUrl, publishFixtureEvent } from './architecture-fixture';
 // Fault injection uses only the disposable local PostgreSQL/Redis fixture.
 import assert from 'node:assert/strict';
+import { ADMIN_USER_ID, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const id = () => crypto.randomUUID();
@@ -10,18 +11,10 @@ const device = id(),
     model = id(),
     event = id(),
     point = id();
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const slDevice = id(), slLink = id(), slModel = id();
 let unlock: (() => void) | undefined;
 let blocking: Promise<unknown> | undefined;
-async function until(test: () => Promise<boolean>, message: string) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-        if (await test()) return;
-        await Bun.sleep(50);
-    }
-    throw new Error(message);
-}
 const stream = 'iot:v3:telemetry';
 try {
     const config = {

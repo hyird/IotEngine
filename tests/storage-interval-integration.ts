@@ -4,9 +4,10 @@
 // history_only samples, and latest values that keep every sample.
 import assert from 'node:assert/strict';
 import { databaseUrl, publishFixtureEvent, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const stream = 'iot:v3:telemetry';
 const base = Date.now() - 86400000;
 const point = crypto.randomUUID();
@@ -14,14 +15,6 @@ const link = crypto.randomUUID();
 const primary = crypto.randomUUID();
 const scheme = crypto.randomUUID();
 type Sample = { at: number; value?: number; interval: number; policy?: 'report' | 'change'; model?: string; historyOnly?: boolean };
-async function until(test: () => Promise<boolean>, message: string) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-        if (await test()) return;
-        await Bun.sleep(50);
-    }
-    throw new Error(message);
-}
 let deviceCount = 0;
 async function createDevice() {
     const device = crypto.randomUUID();

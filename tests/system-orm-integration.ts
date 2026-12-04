@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET } from './integration-helpers-fixture';
 
 // Run only against the local disposable fixture guarded by architecture-fixture.
 const sql = new Bun.SQL(databaseUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const tag = `orm_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
@@ -12,7 +13,7 @@ const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
     iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin,
     username: 'admin', token_type: 'access', iat: now, exp: now + 3600,
 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 let activeToken = token;
 async function write(method: string, path: string, body?: unknown, code = 0) {
     const response = await fetch(apiBase + path, {

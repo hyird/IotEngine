@@ -4,6 +4,7 @@ import { copyFile, link } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
+import { TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 // A MANAGED fixture owns this process. Never kill the shared api fixture.
 const engine = Bun.env.IOT_TEST_ENGINE;
@@ -14,7 +15,7 @@ const database = new URL(databaseUrl);
 const redisAddress = new URL(redisUrl);
 const api = new URL(apiBase);
 const settings = {
-    JWT_SECRET: 'architecture-test-only-access-secret-000000000',
+    JWT_SECRET: TEST_ACCESS_SECRET,
     JWT_REFRESH_SECRET: 'architecture-test-only-refresh-secret-00000000',
     DB_HOST: database.hostname,
     DB_PORT: database.port || '5432',
@@ -80,14 +81,6 @@ function assertLeased(streams: LeaseSnapshot[]) {
         assert(Number(pttl) > 0 && Number(pttl) <= 86400000,
             `${stream} is visible without its bounded initial lease: PTTL=${pttl}`);
     }
-}
-async function until(check: () => Promise<boolean>, message: string, timeout = 10000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(25);
-    }
-    throw new Error(message);
 }
 async function waitFor<T>(promise: Promise<T>, message: string): Promise<T> {
     let timer: NodeJS.Timeout | undefined;

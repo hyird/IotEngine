@@ -2,6 +2,7 @@ import { sharedChannel } from './redis_channel.fixture';
 import { databaseUrl, redisUrl, apiBase } from './architecture-fixture';
 // Only the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
+import { until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -16,14 +17,6 @@ async function restoreSessionStream() {
         '2', sessionStream, savedSessionStream,
     ]);
     liveStreamPaused = false;
-}
-async function until(check: () => Promise<boolean>, message: string, timeout = 10000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(50);
-    }
-    throw new Error(message);
 }
 async function published(id: string) {
     const rows = await db`SELECT published_at IS NOT NULL AS done FROM outbox_event WHERE id=${id}`;

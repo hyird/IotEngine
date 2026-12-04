@@ -4,6 +4,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -57,8 +58,8 @@ async function register() {
 }
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:'00000000-0000-7000-8000-000000000002',user_id:'00000000-0000-7000-8000-000000000002',username:'admin',token_type:'access',iat:now,exp:now+3600})}`;
-const jwt = `${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:ADMIN_USER_ID,user_id:ADMIN_USER_ID,username:'admin',token_type:'access',iat:now,exp:now+3600})}`;
+const jwt = `${unsigned}.${createHmac('sha256',TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 async function request(method: string, path: string, data?: unknown, code = 0) {
     const response = await fetch(apiBase+path,{method,headers:{Authorization:`Bearer ${jwt}`,'Content-Type':'application/json',Accept:'application/json'},body:data === undefined ? undefined : JSON.stringify(data),signal:AbortSignal.timeout(60000)});
     const reply = await response.json();
@@ -134,9 +135,7 @@ try {
 
     const ownerControl = `iot:gb28181:control:worker:${ownerMatch[1]}:${ownerMatch[2]}`;
     const projectionStream = 'iot:gb28181:projection';
-    // These receipt topics are unique to the operation or Collector incarnation;
-    // unlike shared wake topics, they are not prefixed by the Redis DB.
-    const projectionTopic = `iot:gb28181:projection-receipt:worker:${ownerMatch[1]}:${ownerMatch[2]}`;
+    const projectionTopic = sharedChannel(redisUrl, `gb28181:projection-receipt:worker:${ownerMatch[1]}:${ownerMatch[2]}`);
     const rpcStreams = await redis.send('KEYS', [`iot:rpc:requests:${ownerMatch[1]}:worker:*`]) as string[];
     type StreamEntry = [string, string[]];
     type BlockedRename = {
@@ -186,7 +185,7 @@ try {
         assert.equal(rpcs.length, 1, 'the blocked rename must have one pending HTTP RPC');
         const rpcId = field(rpcs[0]![1], 'id');
         assert(rpcId, 'the pending HTTP RPC must identify its reply');
-        return { controlEntry, projectionEntry, replyTopic, resultKey, cancelKey, topics: [`iot:rpc:reply:${rpcId}`, replyTopic, projectionTopic] };
+        return { controlEntry, projectionEntry, replyTopic, resultKey, cancelKey, topics: [sharedChannel(redisUrl, `rpc:reply:${rpcId}`), replyTopic, projectionTopic] };
     }
 
     // CLIENT LIST is server-wide, even when the connection has selected a DB.
@@ -305,7 +304,7 @@ try {
         '2', wrongStream, sharedChannel(redisUrl, `consumer:input:${wrongStream}`),
         'request_id',requestId,'owner_key',ownerKey,'owner_token',owner!,'operation','rename_device',
         'payload',JSON.stringify({device_id:device,name:'Wrong Worker'}),'deadline_ms',String(Date.now()+15000),
-        'reply_stream',`iot:gb28181:reply:${requestId}`,
+        'reply_stream',sharedChannel(redisUrl, `gb28181:reply:${requestId}`),
     ]);
     const result = await until(async () => (await redis.get(`iot:gb28181:result:${requestId}`)) ?? undefined, 'wrong Collector must reject command');
     assert.match(result, /^error\n.*409/);
@@ -323,7 +322,7 @@ try {
     });
     await locked;
     const delayedName = 'Delayed committed name';
-    const delayedRename = request('PUT', `/v1/gb28181/devices/${device}/name`, { name: delayedName }, 10004);
+    const delayedRename = request('PUT', `/v1/gb28181/devices/${device}/name`, { name: delayedName }, 23004);
     void delayedRename.catch(() => undefined);
     let heartbeat: Promise<string> | undefined;
     try {

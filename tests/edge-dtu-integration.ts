@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
 const node = crypto.randomUUID(), channel = crypto.randomUUID();
 const platform = '00000000-0000-7000-8000-000000000001';
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
 const unsigned = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:admin,user_id:admin,username:'admin',token_type:'access',iat:now,exp:now+3600})}`;
-const token = `${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256',TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 function integer(input: bigint | number) {
     let value = BigInt(input); const output: number[] = [];
     do {let byte = Number(value & 127n); value >>= 7n; if (value) byte |= 128; output.push(byte);} while (value);
@@ -26,11 +27,6 @@ function decode(data: Buffer) {
     const read = () => {let value = 0n, shift = 0n; for (;;) {const byte = data[position++]; assert(byte !== undefined); value |= BigInt(byte & 127) << shift; if (!(byte & 128)) return value; shift += 7n;}};
     while (position < data.length) {const tag = Number(read()); if (!(tag & 7)) fields.set(tag >> 3, read()); else {assert.equal(tag & 7, 2); const size = Number(read()); fields.set(tag >> 3, data.subarray(position, position + size)); position += size;}}
     return fields;
-}
-async function until(check: () => Promise<boolean>, reason: string) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {if (await check()) return; await Bun.sleep(50);}
-    throw Error(reason);
 }
 async function api(method: string, suffix = '', body?: unknown, expected = 200) {
     const response = await fetch(`${apiBase}/v1/edge/${node}/dtu${suffix}`, {method,

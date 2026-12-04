@@ -4,19 +4,17 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { unlink, readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, signAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
-const platform = '00000000-0000-7000-8000-000000000001', admin = '00000000-0000-7000-8000-000000000002';
+const platform = '00000000-0000-7000-8000-000000000001', admin = ADMIN_USER_ID;
 const node = crypto.randomUUID();
 const user = crypto.randomUUID(), role = crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const authorization = `Bearer ${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const authorization = `Bearer ${signAccessToken(admin)}`;
 function userToken(userId: string) {
     const wire = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:userId,user_id:userId,username:userId,token_type:'access',iat:now,exp:now+3600})}`;
-    return `${wire}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(wire).digest('base64url')}`;
+    return `${wire}.${createHmac('sha256',TEST_ACCESS_SECRET).update(wire).digest('base64url')}`;
 }
 function integer(input: bigint | number) {
     let n = BigInt(input); const output: number[] = [];
@@ -39,11 +37,6 @@ function decode(data: Buffer) {
         else throw Error('Invalid device frame');
     }
     return result;
-}
-async function until(check: () => Promise<boolean>, message: string) {
-    const end = Date.now() + 10000;
-    while (Date.now() < end) { if (await check()) return; await Bun.sleep(25); }
-    throw Error(message);
 }
 const base = '99' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0');
 let sum = 0;

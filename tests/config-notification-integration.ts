@@ -1,19 +1,12 @@
 import assert from 'node:assert/strict';
 import { redisUrl } from './architecture-fixture';
+import { until } from './integration-helpers-fixture';
 
 const redis = new Bun.RedisClient(redisUrl);
 const active = 'iot:config:runtime:active-version';
 const stream = 'iot:live:changes';
 const copied: string[] = [];
 const prefix = (version: string) => `iot:config:runtime:${version}`;
-async function until(check: () => Promise<boolean>, message: string, limit = 10000) {
-    const end = Date.now() + limit;
-    while (Date.now() < end) {
-        if (await check()) return;
-        await Bun.sleep(100);
-    }
-    throw new Error(message);
-}
 async function clone(version: string) {
     const next = crypto.randomUUID();
     const keys = await redis.send('KEYS', [`${prefix(version)}:*`]) as string[];

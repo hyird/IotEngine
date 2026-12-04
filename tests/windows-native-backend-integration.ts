@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import {randomBytes,randomUUID,pbkdf2Sync} from 'node:crypto';
 import {resolve} from 'node:path';
 import {apiBase,databaseUrl} from './architecture-fixture';
+import { ADMIN_USER_ID } from './integration-helpers-fixture';
 const probe=process.argv[2];
 assert(probe,'usage: windows-native-backend-integration.ts <vpn_platform_http_probe.exe>');
 const db=new Bun.SQL(databaseUrl);
 const edge=randomUUID(),user=randomUUID(),role=randomUUID(),route=randomUUID();
-const platform='00000000-0000-7000-8000-000000000001',admin='00000000-0000-7000-8000-000000000002',network='00000000-0000-7000-8000-000000000004';
+const platform='00000000-0000-7000-8000-000000000001',admin=ADMIN_USER_ID,network='00000000-0000-7000-8000-000000000004';
 const username='native-'+randomBytes(4).toString('hex'),password='DisposableNativeFixture123!';
 const publicKey=()=>randomBytes(32).toString('base64');
 try {

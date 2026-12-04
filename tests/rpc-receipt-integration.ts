@@ -8,7 +8,9 @@ const lateSubscriber = new Bun.RedisClient(redisUrl);
 const prefix = `iot:test:rpc-receipt:${crypto.randomUUID()}`;
 const input = `${prefix}:input`;
 const reply = `${prefix}:reply`;
+const replyChannel = sharedChannel(redisUrl, `rpc:reply:${prefix}`);
 const missedReply = `${prefix}:missed-reply`;
+const missedReplyChannel = sharedChannel(redisUrl, `rpc:reply:${prefix}-missed`);
 const deadlines = `iot:consumer:pending:group:${input}`;
 const deadlineChannel = sharedChannel(redisUrl, `consumer:deadline:group:${input}`);
 const source = await Bun.file('service/features/messaging/rpc/rpc.service.h').text();
@@ -55,11 +57,11 @@ try {
     const payload = '{"code":0,"data":{"value":"保持原始 JSON"}}';
     let notify!: (message: string) => void;
     const notified = new Promise<string>(resolve => { notify = resolve; });
-    assert.equal(await subscriber.subscribe(reply, (message, channel) => {
-        assert.equal(channel, reply);
+    assert.equal(await subscriber.subscribe(replyChannel, (message, channel) => {
+        assert.equal(channel, replyChannel);
         notify(message);
     }), 1, 'subscription must be confirmed before replying');
-    assert.equal(Number(await redis.send('EVAL', [lua, '4', reply, input, deadlines, deadlineChannel,
+    assert.equal(Number(await redis.send('EVAL', [lua, '5', reply, input, deadlines, deadlineChannel, replyChannel,
         payload, '120', 'group', id])), 1);
     assert.equal(await waitFor(notified, 'RPC reply notification timed out'), '',
         'Pub/Sub carries only a wakeup; payload stays in the persistent reply key');
@@ -68,20 +70,20 @@ try {
     // No receiver is listening when this result is published. A later waiter
     // must still recover the result without replaying the request or its effect.
     const missedId = await pendingRequest();
-    const listeners = await redis.send('PUBSUB', ['NUMSUB', missedReply]) as unknown[];
+    const listeners = await redis.send('PUBSUB', ['NUMSUB', missedReplyChannel]) as unknown[];
     assert.equal(Number(listeners[1]), 0);
-    assert.equal(Number(await redis.send('EVAL', [lua, '4', missedReply, input, deadlines, deadlineChannel,
+    assert.equal(Number(await redis.send('EVAL', [lua, '5', missedReply, input, deadlines, deadlineChannel, missedReplyChannel,
         payload, '120', 'group', missedId])), 1);
     const messages: string[] = [];
     const marker = `barrier:${crypto.randomUUID()}`;
     let mark!: () => void;
     const barrier = new Promise<void>(resolve => { mark = resolve; });
-    assert.equal(await lateSubscriber.subscribe(missedReply, message => {
+    assert.equal(await lateSubscriber.subscribe(missedReplyChannel, message => {
         if (message === marker) mark();
         else messages.push(message);
     }), 1, 'late subscriber must be confirmed before reading the persisted fallback');
     await durableReply(missedReply, payload, missedId);
-    await redis.send('PUBLISH', [missedReply, marker]);
+    await redis.send('PUBLISH', [missedReplyChannel, marker]);
     await waitFor(barrier, 'late subscriber barrier timed out');
     assert.deepEqual(messages, [], 'lost wakeups are not replayed to late subscribers');
     console.log('PASS RPC durable reply, expiry, Pub/Sub wakeup, acknowledgement and lost-notification fallback');

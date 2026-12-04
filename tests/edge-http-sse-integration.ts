@@ -1,13 +1,13 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
 const node = crypto.randomUUID(), pending = crypto.randomUUID();
 const reconnectPeer = crypto.randomUUID();
@@ -15,12 +15,7 @@ const user = crypto.randomUUID(), role = crypto.randomUUID();
 const tag = `edge_event_${crypto.randomUUID()}`;
 const groups: string[] = [];
 let device: WebSocket | undefined;
-function token(id: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id, username: id, token_type: 'access', iat: now, exp: now + 3600 })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (id) => signAccessToken(id);
 async function request(method: string, path: string, data?: unknown, code = 0, actor = admin, status?: number) {
     const response = await fetch(apiBase + path, {method, headers: {'Content-Type':'application/json', ...(actor ? {Authorization:`Bearer ${token(actor)}`} : {})}, body:data === undefined ? undefined : JSON.stringify(data), signal:AbortSignal.timeout(15000)});
     const reply = await response.json() as {code:number;message:string;data:any};
@@ -63,11 +58,6 @@ function decode(data: Buffer) {
     }
     return result;
 }
-async function until(check: () => Promise<boolean>, reason: string) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) { if (await check()) return; await Bun.sleep(25); }
-    throw Error(reason);
-}
 try {
     await request('GET','/v1/edge/groups',undefined,11004,'');
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${node},${platform},${identity},${tag},'approved','{"logs":true}'::jsonb),(${pending},${platform},${pendingIdentity},${tag + '_pending'},'pending','{}'::jsonb)`;
@@ -82,7 +72,7 @@ try {
         assert.equal(group.created_by, admin);
         assert((await request('GET', '/v1/edge/groups')).some((row: { id: string }) => row.id === group.id));
     }
-    await request('PUT', `/v1/edge/groups/${groups[0]}`, { name: `${tag}_a`, parentId: groups[2], status: 'enabled' }, 17003);
+    await request('PUT', `/v1/edge/groups/${groups[0]}`, { name: `${tag}_a`, parentId: groups[2], status: 'enabled' }, 17006);
     await request('PUT', `/v1/edge/groups/${groups[1]}`, { name: `${tag}_b`, parentId: groups[0], status: 'enabled' });
     await request('DELETE', `/v1/edge/groups/${groups[0]}`, undefined, 17004);
     await request('POST', '/v1/edge/groups', { name: `${tag}_a` }, 17002);
@@ -103,7 +93,7 @@ try {
     await request('DELETE', `/v1/edge/groups/${groups[2]}`, undefined, 17004);
     await request('PUT', `/v1/edge/${node}/group`, { groupId: '' });
     assert((await request('GET',`/v1/edge?groupId=ungrouped&keyword=${tag}`)).list.some((row: { id: string }) => row.id === node));
-    await request('DELETE', `/v1/edge/${node}`, undefined, 17021);
+    await request('DELETE', `/v1/edge/${node}`, undefined, 17008);
     await request('DELETE', `/v1/edge/${pending}`, undefined);
     assert.equal((await db`SELECT id FROM edge_node WHERE id=${pending}`).length, 0);
     console.log('PASS Edge rename push, group filtering/assignment and enrollment guards');
@@ -435,10 +425,10 @@ try {
     assert.deepEqual((await db`SELECT DISTINCT request FROM edge_task WHERE node_id=${node} AND task_type='network'`).map(row => row.request), [{interfaceCount: 1}]);
     assert.equal((await request('GET', `/v1/edge/${node}`)).sortOrder, persistedCardRank, 'reconnect and interface reports must retain the saved card order');
     assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, true);
-    await request('GET', gatewayPath, undefined, 17020);
+    await request('GET', gatewayPath, undefined, 17026);
     for (const unitId of [0, 248, 4294967295]) {
         gatewaySettings = Buffer.concat([field(1, 0),field(2, 502),field(3, 'lan'),field(4, unitId)]);
-        await request('GET', gatewayPath, undefined, 17020);
+        await request('GET', gatewayPath, undefined, 17026);
     }
     gatewaySettings = Buffer.concat([field(1, 0),field(2, 502),field(3, 'lan'),field(4, 1)]);
     await request('GET', gatewayPath+'/points?page=0', undefined, 10001);
@@ -481,7 +471,7 @@ try {
     assert.equal((appliedRequest.get(3) as Buffer).toString(), 'lan', 'wire interface must remain the logical interface name');
     assert.deepEqual(await request('GET', gatewayPath, undefined, 0, user), gateway);
     assert.equal(gatewayChanges, 3);
-    await request('PUT', gatewayPath, {...gateway,port:1102}, 17020);
+    await request('PUT', gatewayPath, {...gateway,port:1102}, 17026);
     assert.deepEqual(await request('GET', gatewayPath), gateway, 'failed apply preserves the actual configuration');
     const orderBody = {expectedDigest:'11'.repeat(32),addresses:[10,0]};
     await request('POST', gatewayPath+'/order', orderBody, 11004, '');
@@ -495,7 +485,7 @@ try {
     assert.equal(reordered.list[0].address,10); assert.equal(reordered.list[1].address,0);
     assert.equal(reordered.list[0].valueAddress,4); assert.equal(reordered.list[1].valueAddress,0);
     assert.equal(reordered.orderSupported,true); assert.equal(reordered.mappingDigest,'22'.repeat(32));
-    await request('POST', gatewayPath+'/order', orderBody, 17020);
+    await request('POST', gatewayPath+'/order', orderBody, 17026);
     assert.equal(gatewayOrderChanges,1,'stale snapshot must not reorder twice');
     const disabled = {...gateway,enabled:false};
     assert.deepEqual(await request('PUT', gatewayPath, disabled), disabled);

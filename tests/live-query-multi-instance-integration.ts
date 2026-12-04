@@ -1,25 +1,18 @@
 // Integration test for two independently running API instances.
 // Run only against the disposable architecture fixture.
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { request, type IncomingMessage } from 'node:http';
 import { databaseUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
     .split(',').map((value) => Number(value.trim())).filter((value) => Number.isInteger(value) && value > 0);
 assert.equal(ports.length, 2, 'LIVE_QUERY_API_PORTS must contain exactly two ports');
 const db = new Bun.SQL(dbUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-function token(user = admin) {
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-        iss: 'iot-engine', aud: 'iot-engine-web', sub: user, user_id: user,
-        username: 'live-multi-instance-test', token_type: 'access', iat: now, exp: now + 3600,
-    })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (user = admin) => signAccessToken(user, { username: 'live-multi-instance-test' });
 const wait = (milliseconds: number) => Bun.sleep(milliseconds);
 interface LinkItem { id: string; name: string; debug_enabled: boolean; endpoint?: { targets?: { name: string }[] } }
 // A frame is either the full page or an entity delta of rows on that page.

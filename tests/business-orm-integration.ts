@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 // This test intentionally uses only the disposable architecture fixture.  The
 // fixture module rejects non-local database, Redis, and API endpoints.
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const tag = `orm-business-${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
 const protocolName = `${tag}-protocol`;
 const linkName = `${tag}-link`;
@@ -38,7 +39,7 @@ const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
 })}`;
 const token = `${unsigned}.${createHmac(
     'sha256',
-    'architecture-test-only-access-secret-000000000',
+    TEST_ACCESS_SECRET,
 ).update(unsigned).digest('base64url')}`;
 const adminHeaders = {
     Authorization: `Bearer ${token}`,
@@ -130,15 +131,6 @@ async function statusRequest(
     assert.equal(response.status, expectedStatus, `${method} ${path}: ${text}`);
 }
 
-async function until(check: () => Promise<boolean>, message: string, timeout = 15000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-        if (await check())
-            return;
-        await Bun.sleep(50);
-    }
-    throw new Error(message);
-}
 
 async function protocolId() {
     const rows = await db`SELECT id FROM protocol_config

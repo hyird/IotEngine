@@ -1,21 +1,16 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl } from './architecture-fixture';
 import { FORMULA_CONSTANTS, FORMULA_FUNCTIONS, formulaLevel } from '../web/utils/formula';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 let actor: string | null = null;
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const tag = `protocol_http_${crypto.randomUUID()}`;
 const other = crypto.randomUUID();
 const role = crypto.randomUUID();
 const ids: string[] = [];
-function token(userId: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now()/1000);
-    const unsigned = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:userId,user_id:userId,username:userId,token_type:'access',iat:now,exp:now+3600})}`;
-    return `${unsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (userId) => signAccessToken(userId);
 async function request(method: string, path: string, data?: unknown, code = 0, raw = false) {
     const headers = new Headers({'Content-Type':'application/json', Accept:'application/json'});
     if (actor) headers.set('Authorization', `Bearer ${token(actor)}`);

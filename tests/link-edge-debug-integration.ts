@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const platform = '00000000-0000-7000-8000-000000000001';
 const node = crypto.randomUUID(), link = crypto.randomUUID(), device = crypto.randomUUID();
 const deniedLink = crypto.randomUUID();
@@ -20,12 +20,7 @@ let actor = admin;
 let model = '';
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 
-function token(userId: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: userId, user_id: userId, username: userId, token_type: 'access', iat: now, exp: now + 3600 })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (userId) => signAccessToken(userId);
 
 async function request(method: string, path: string, body?: unknown, code = 0) {
     const response = await fetch(apiBase + path, {
@@ -211,13 +206,13 @@ try {
     assert.equal(await queuedEndpointDebug(), false);
     assert.equal(await revisionCount(), revision + 1);
     await db`UPDATE edge_node SET capability='{}'::jsonb WHERE id=${node}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15002);
+    await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15009);
     await db`UPDATE link SET debug_enabled=true WHERE id=${link}`;
     await request('PUT', `/v1/link/${link}/debug`, { enabled: false });
     assert.equal((await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled, false);
     assert.equal(await revisionCount(), revision + 1, 'unsupported node received an inapplicable debug configuration');
     await db`UPDATE edge_node SET capability='{"deviceConfig":true}'::jsonb,enrollment_status='pending' WHERE id=${node}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15002);
+    await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15009);
     await db`UPDATE edge_node SET enrollment_status='approved',name='',hostname='fixture-host' WHERE id=${node}`;
     assert.equal((await request('GET', '/v1/link?keyword=fixture-host')).list.find((entry: { id: string }) => entry.id === link).name, 'fixture-host · Modbus');
     await db`UPDATE edge_node SET hostname='' WHERE id=${node}`;

@@ -72,70 +72,19 @@ try {
     assert.equal(await policyState(), before, 'repeated migration was not skipped');
     console.log('PASS fresh schema and repeated migration');
 
-    // Match an installed database with 0003 and an existing runtime policy.
-    await db.begin(async tx => {
-        await tx`ALTER TABLE edge_node_network DROP COLUMN dhcp_server`;
-        await tx`DELETE FROM sys_schema_migrations WHERE migration_id = '0004_edge_node_network_dhcp_server'`;
-    });
-    await migrate(true, 168);
+    // Verify the folded baseline schema includes edge_node.sort_order,
+    // edge_node_network.dhcp_server, and drops unused legacy tables.
+    const [sortOrderColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'edge_node' AND column_name = 'sort_order'`;
+    assert.deepEqual(sortOrderColumn && [sortOrderColumn.data_type, sortOrderColumn.is_nullable], ['integer', 'NO']);
     const [dhcpColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'edge_node_network' AND column_name = 'dhcp_server'`;
     assert.deepEqual(dhcpColumn && [dhcpColumn.data_type, dhcpColumn.is_nullable], ['boolean', 'YES']);
-    assert.equal(await policyState(), before, 'schema upgrade reapplied the installed storage policy');
-    console.log('PASS schema upgrade with installed storage policy');
-
-    // Exercise the actual upgrade, including rollback and retry, in this isolated database.
-    const positionId = crypto.randomUUID();
-    const oldPositionConfig = {
-        storagePolicy: 'report', responseMode: 'M3', marker: 'keep', funcs: [{
-            funcCode: '32', dir: 'DOWN', elements: [
-                { id: 'guide', positionMode: null, guideHex: '39 12', byteOffset: 7, extra: 'keep' },
-                { id: 'offset', positionMode: 'OFFSET', guideHex: '3912', byteOffset: ' 00000008 ' },
-                { id: 'default', positionMode: 'OFFSET' },
-                { id: 'invalid', positionMode: 'OFFSET', byteOffset: -1 },
-            ], responseElements: [{ id: 'response', guideHex: 'F3F3' },
-                { id: 'unreadable', positionMode: 'OFFSET', byteOffset: { invalid: true } }],
-        }, { funcCode: '31', elements: null, responseElements: null }],
-    };
-    await db`INSERT INTO protocol_config (id, protocol, name, config, created_by)
-        VALUES (${positionId}, 'SL651', 'position migration test', ${oldPositionConfig}::jsonb,
-            '00000000-0000-7000-8000-000000000002')`;
-    await db.begin(async tx => {
-        await tx`ALTER TABLE edge_node_network DROP COLUMN dhcp_server`;
-        await tx`DELETE FROM sys_schema_migrations
-            WHERE migration_id IN ('0003_sl651_position', '0004_edge_node_network_dhcp_server')`;
-    });
-    await db.unsafe(`CREATE FUNCTION reject_sl651_position() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  IF NEW.name = 'position migration test' THEN
-    RAISE EXCEPTION 'position migration injected failure' USING ERRCODE = 'ZX003';
-  END IF;
-  RETURN NEW;
-END $$;
-CREATE TRIGGER reject_sl651_position BEFORE UPDATE ON protocol_config
-FOR EACH ROW EXECUTE FUNCTION reject_sl651_position();`);
-    assert.match(await migrate(true, 168, false), /sqlstate=ZX003/);
-    let [positionRow] = await db`SELECT config FROM protocol_config WHERE id=${positionId}`;
-    assert.deepEqual(positionRow.config, oldPositionConfig, 'failed migration modified the legacy configuration');
-    assert.equal((await db`SELECT migration_id FROM sys_schema_migrations WHERE migration_id='0003_sl651_position'`).length, 0);
-    await db.unsafe('DROP TRIGGER reject_sl651_position ON protocol_config; DROP FUNCTION reject_sl651_position();');
-    await migrate(true, 168);
-    [positionRow] = await db`SELECT config FROM protocol_config WHERE id=${positionId}`;
-    assert.deepEqual(positionRow.config, {
-        storagePolicy: 'report', responseMode: 'M3', marker: 'keep', funcs: [{
-            funcCode: '32', dir: 'DOWN', elements: [
-                { id: 'guide', position: '3912', extra: 'keep' },
-                { id: 'offset', positionMode: 'OFFSET', position: 8 },
-                { id: 'default', positionMode: 'OFFSET', position: 0 },
-                { id: 'invalid', positionMode: 'OFFSET', position: -1 },
-            ], responseElements: [{ id: 'response', position: 'F3F3' },
-                { id: 'unreadable', positionMode: 'OFFSET', position: { invalid: true } }],
-        }, { funcCode: '31', elements: [] }],
-    });
-    await migrate(true, 168);
-    assert.deepEqual((await db`SELECT config FROM protocol_config WHERE id=${positionId}`)[0].config, positionRow.config);
-    await db`DELETE FROM protocol_config WHERE id=${positionId}`;
-    console.log('PASS SL651 position migration, rollback and repeat');
+    const removedTables = await db`SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name IN ('gb28181_record', 'outbox_replay_counter', 'vpn_access_rule', 'vpn_enrollment')`;
+    assert.equal(removedTables.length, 0, 'unused tables must not exist in fresh baseline');
+    assert.equal(await policyState(), before, 'schema verification altered the installed storage policy');
+    console.log('PASS baseline schema columns and table hygiene');
 
     const checksums = await scalar(db.unsafe(schemaChecksumQuery));
     const [initial] = await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`;

@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 // 边缘派生点的公式函数级别门控：旧固件（不上报级别）只能计算基础函数，保存使用扩展函数的
 // 边缘派生点被拒绝；上报级别 2 的节点可保存且配置下发包含该派生点；固件降级时拒绝下发。
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
-const platform = '00000000-0000-7000-8000-000000000001', admin = '00000000-0000-7000-8000-000000000002';
+const platform = '00000000-0000-7000-8000-000000000001', admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
 const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 
 function integer(input: bigint | number) {
     let n = BigInt(input); const output: number[] = [];
@@ -33,11 +34,6 @@ function decode(data: Buffer) {
         else throw Error(`invalid wire ${wire}`);
     }
     return result;
-}
-async function until(check: () => Promise<boolean>, reason: string) {
-    const end = Date.now() + 25000;
-    while (Date.now() < end) { if (await check()) return; await Bun.sleep(50); }
-    throw Error(reason);
 }
 /** code 为 null 时只要求请求被拒绝。 */
 async function request(method: string, path: string, body: unknown, code: number | null = 0) {

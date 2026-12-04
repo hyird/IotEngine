@@ -3,20 +3,13 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const sql = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const tag = `sse_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
-function token(id: string, lifetime = 3600) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-        iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id,
-        username: tag, token_type: 'access', iat: now, exp: now + lifetime,
-    })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (id, lifetime = 3600) => signAccessToken(id, { ttlSeconds: lifetime, username: tag });
 async function request(method: string, path: string, body?: unknown, bearer = token(admin), status = 200) {
     const response = await fetch(apiBase + path, {
         method, headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` },

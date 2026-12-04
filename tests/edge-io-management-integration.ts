@@ -1,13 +1,13 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
 const node = crypto.randomUUID(),
     pending = crypto.randomUUID();
@@ -16,12 +16,7 @@ const user = crypto.randomUUID(),
 const tag = `edge_event_${crypto.randomUUID()}`;
 const groups: string[] = [];
 let device: WebSocket | undefined;
-function token(id: string) {
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id, username: id, token_type: 'access', iat: now, exp: now + 3600 })}`;
-    return `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
-}
+const token = (id) => signAccessToken(id);
 async function request(method: string, path: string, data?: unknown, code = 0, actor = admin) {
     const response = await fetch(apiBase + path, {
         method,
@@ -109,14 +104,6 @@ function decode(data: Buffer) {
         } else throw Error('Invalid device frame');
     }
     return result;
-}
-async function until(check: () => Promise<boolean>, reason: string) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(25);
-    }
-    throw Error(reason);
 }
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const link = crypto.randomUUID(),
@@ -271,7 +258,7 @@ try {
         state.channels.find((row: any) => row.state.channel === 'do0').bindings[0].deviceId,
         owner
     );
-    await request('POST', ioPath, doControl('do0'), 17003);
+    await request('POST', ioPath, doControl('do0'), 17006);
     await request('POST', ioPath, doControl('di0'), 17004);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:query"]'::jsonb)`;
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused')`;
@@ -289,8 +276,8 @@ try {
         input.idempotencyKey.replaceAll('-', '')
     );
     assert.equal((await request('POST', ioPath, input)).id, accepted.id);
-    await request('POST', ioPath, { ...input, value: false }, 17003);
-    await request('POST', ioPath, doControl(), 17003);
+    await request('POST', ioPath, { ...input, value: false }, 17006);
+    await request('POST', ioPath, doControl(), 17006);
     // A channel cannot become bound while an accepted control is awaiting its durable result.
     await assert.rejects(
         async () => {
@@ -337,7 +324,7 @@ try {
     );
     assert.equal(final.channels.find((row: any) => row.state.channel === 'do1').pending, undefined);
     await db`UPDATE protocol_config SET config=jsonb_set(config,'{points,0,channel}','"do1"'::jsonb) WHERE id=${scheme}`;
-    await request('POST', ioPath, doControl(), 17003);
+    await request('POST', ioPath, doControl(), 17006);
     const expired = crypto.randomUUID();
     const currentLease = await redis.get(`iot:edge:session:${node}`);
     assert(currentLease);
@@ -369,7 +356,7 @@ try {
                 .lastControl?.uncertain === true,
         'uncertain IO result was not retained'
     );
-    await request('POST', ioPath, doControl('do0'), 17003);
+    await request('POST', ioPath, doControl('do0'), 17006);
     await assert.rejects(
         async () => {
             await db`UPDATE protocol_config SET config=jsonb_set(config,'{points,0,channel}','"do0"'::jsonb) WHERE id=${scheme}`;

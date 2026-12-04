@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, until } from './integration-helpers-fixture';
 
 // 只连接本地隔离服务。模拟节点 Hello、能力上报、配置应用和心跳，不发送写入指令。
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const uuid = () => crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 function integer(input: number | bigint) {
@@ -125,14 +126,6 @@ async function reconnect(applied: bigint, desired: bigint, expectConfig: boolean
     }
 }
 
-async function until(check: () => boolean | Promise<boolean>, reason: string) {
-    const deadline = Date.now() + 5000;
-    do {
-        if (await check()) return;
-        await Bun.sleep(25);
-    } while (Date.now() < deadline);
-    throw new Error(reason);
-}
 
 async function repairSnapshots(initial: bigint) {
     const node = uuid(), serial = imei(), model = uuid(), link = uuid(), device = uuid();

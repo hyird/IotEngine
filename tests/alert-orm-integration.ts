@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, publishFixtureEvent, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
+import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const redis = new Bun.RedisClient(redisUrl);
-const admin = '00000000-0000-7000-8000-000000000002';
+const admin = ADMIN_USER_ID;
 const deniedUser = crypto.randomUUID();
 const device = crypto.randomUUID();
 const link = crypto.randomUUID();
@@ -19,16 +20,8 @@ const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
     iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin,
     username: 'admin', token_type: 'access', iat: now, exp: now + 3600,
 })}`;
-const token = `${unsigned}.${createHmac('sha256', 'architecture-test-only-access-secret-000000000').update(unsigned).digest('base64url')}`;
+const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
 
-async function until(check: () => Promise<boolean>, message: string) {
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline) {
-        if (await check()) return;
-        await Bun.sleep(50);
-    }
-    throw new Error(message);
-}
 
 async function request(method: string, path: string, data?: unknown, code = 0) {
     const response = await fetch(apiBase+path,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:data === undefined ? undefined : JSON.stringify(data),signal:AbortSignal.timeout(15000)});
@@ -82,7 +75,7 @@ try {
     assert.equal((await fetch(apiBase+'/v1/alert/rules')).status,401);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${deniedUser},${deniedUser},'unused-test-password')`;
     const deniedUnsigned = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:deniedUser,user_id:deniedUser,username:deniedUser,token_type:'access',iat:now,exp:now+3600})}`;
-    const deniedToken = `${deniedUnsigned}.${createHmac('sha256','architecture-test-only-access-secret-000000000').update(deniedUnsigned).digest('base64url')}`;
+    const deniedToken = `${deniedUnsigned}.${createHmac('sha256',TEST_ACCESS_SECRET).update(deniedUnsigned).digest('base64url')}`;
     for (const [method,path] of [
         ['GET','/v1/alert/rules'],['GET','/v1/alert/events'],
         ['POST','/v1/alert/rules'],['PUT',`/v1/alert/rules/${device}`],
@@ -171,7 +164,7 @@ try {
     assert(!(await snapshot(ackStream)).list.some((item: {id:string}) => item.id === offlineRecord.id));
     await ackStream.close();
     assert.equal((await db`SELECT acknowledged_by FROM open_alert_record WHERE id=${offlineRecord.id}`)[0].acknowledged_by, admin);
-    await request('POST',`/v1/alert/records/${offlineRecord.id}/ack`,undefined,17003);
+    await request('POST',`/v1/alert/records/${offlineRecord.id}/ack`,undefined,20002);
     await request('POST','/v1/alert/records/batch-ack', { ids: [offlineRecord.id] });
     const batchOffline = await rule('batch-offline', { type: 'offline', duration: 1 });
     await until(async () => (await db`SELECT id FROM open_alert_record WHERE rule_id=${batchOffline} AND status='active'`).length === 1,
@@ -186,10 +179,10 @@ try {
     const afterBatch = await snapshot(batchStatsStream, 'stats');
     assert.equal(afterBatch.acknowledged, beforeBatch.acknowledged + 1);
     await batchStream.close();
-    await request('POST','/v1/alert/records/batch-ack',{ids:[]},17002);
+    await request('POST','/v1/alert/records/batch-ack',{ids:[]},20001);
     for (const query of ['page=0','pageSize=101'])
         await request('GET',`/v1/alert/rules?${query}`,undefined,10001);
-    await request('GET','/v1/alert/rules?deviceId=invalid',undefined,19002);
+    await request('GET','/v1/alert/rules?deviceId=invalid',undefined,20001);
     const ruleName = `${prefix}-threshold-updated`;
     await request('PUT',`/v1/alert/rules/${threshold}`,{
         name: ruleName, device_id: device, severity: 'info',
@@ -203,7 +196,7 @@ try {
     });
     assert.equal((await request('GET',`/v1/alert/templates?category=${prefix}`)).total, 1);
     await request('DELETE',`/v1/alert/templates/${template}`);
-    await request('GET',`/v1/alert/templates/${template}`,undefined,17003);
+    await request('GET',`/v1/alert/templates/${template}`,undefined,20002);
     await request('DELETE',`/v1/alert/rules/${threshold}`);
     await request('DELETE','/v1/alert/rules', { ids: [rate, bit, offline, batchOffline, ...applied.createdIds] });
     assert.equal((await request('GET',`/v1/alert/rules?keyword=${prefix}`)).total, 0);
