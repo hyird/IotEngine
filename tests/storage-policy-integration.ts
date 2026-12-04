@@ -72,7 +72,7 @@ try {
     assert.equal(await policyState(), before, 'repeated migration was not skipped');
     console.log('PASS fresh schema and repeated migration');
 
-    // Verify the folded baseline schema includes edge_node.sort_order,
+    // Verify the migrated schema includes edge_node.sort_order,
     // edge_node_network.dhcp_server, and drops unused legacy tables.
     const [sortOrderColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'edge_node' AND column_name = 'sort_order'`;
@@ -82,7 +82,7 @@ try {
     assert.deepEqual(dhcpColumn && [dhcpColumn.data_type, dhcpColumn.is_nullable], ['boolean', 'YES']);
     const removedTables = await db`SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_name IN ('gb28181_record', 'outbox_replay_counter', 'vpn_access_rule', 'vpn_enrollment')`;
-    assert.equal(removedTables.length, 0, 'unused tables must not exist in fresh baseline');
+    assert.equal(removedTables.length, 0, 'unused tables must not exist after migrations');
     assert.equal(await policyState(), before, 'schema verification altered the installed storage policy');
     console.log('PASS baseline schema columns and table hygiene');
 
