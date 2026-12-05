@@ -418,11 +418,13 @@ CREATE TABLE public.edge_node (
     capability jsonb DEFAULT '{}'::jsonb NOT NULL,
     mobile jsonb DEFAULT '{}'::jsonb NOT NULL,
     group_id uuid,
+    sort_order integer DEFAULT 0 NOT NULL,
     CONSTRAINT edge_node_capability_check CHECK ((jsonb_typeof(capability) = 'object'::text)),
     CONSTRAINT edge_node_enrollment_status_check CHECK ((enrollment_status IN ('pending', 'approved'))),
     CONSTRAINT edge_node_imei_digits CHECK (((imei)::text ~ '^[0-9]{15}$'::text)),
     CONSTRAINT edge_node_mobile_check CHECK ((jsonb_typeof(mobile) = 'object'::text)),
     CONSTRAINT edge_node_network_config_version_check CHECK (((network_config_version >= 0) AND (network_config_version <= 100))),
+    CONSTRAINT edge_node_sort_order_check CHECK ((sort_order >= 0)),
     CONSTRAINT edge_node_status_check CHECK ((jsonb_typeof(status) = 'object'::text))
 );
 
@@ -468,6 +470,7 @@ CREATE TABLE public.edge_node_network (
     gateway character varying(15),
     bridge_ports jsonb DEFAULT '[]'::jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    dhcp_server boolean,
     CONSTRAINT edge_node_network_address_mode_check CHECK ((address_mode IN ('dhcp', 'static', 'none'))),
     CONSTRAINT edge_node_network_bridge_ports_check CHECK ((jsonb_typeof(bridge_ports) = 'array'::text)),
     CONSTRAINT edge_node_network_prefix_length_check CHECK (((prefix_length >= 0) AND (prefix_length <= 32)))
@@ -540,19 +543,6 @@ CREATE TABLE public.gb28181_device (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     custom_name character varying(255),
     projection_cursor numeric(40,0) DEFAULT 0 NOT NULL
-);
-
-CREATE TABLE public.gb28181_record (
-    device_id character varying(128) NOT NULL,
-    channel_id character varying(128) NOT NULL,
-    name character varying(255) DEFAULT ''::character varying NOT NULL,
-    file_path text DEFAULT ''::text NOT NULL,
-    address text DEFAULT ''::text NOT NULL,
-    start_time timestamp with time zone NOT NULL,
-    end_time timestamp with time zone NOT NULL,
-    record_type character varying(64) DEFAULT ''::character varying NOT NULL,
-    recorder_id character varying(128) DEFAULT ''::character varying NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 CREATE TABLE public.gb28181_stream (
@@ -720,12 +710,6 @@ CREATE TABLE public.outbox_event (
     dead_lettered_at timestamp with time zone
 );
 
-CREATE TABLE public.outbox_replay_counter (
-    id text NOT NULL,
-    replays bigint DEFAULT 0 NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
-);
-
 CREATE TABLE public.security_audit_log (
     id uuid NOT NULL,
     actor_user_id uuid,
@@ -793,26 +777,6 @@ CREATE TABLE public.sys_user_role (
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
-CREATE TABLE public.vpn_access_rule (
-    id uuid NOT NULL,
-    peer_id uuid,
-    user_id uuid,
-    role_id uuid,
-    route_id uuid NOT NULL,
-    protocol character varying(8) DEFAULT 'any'::character varying NOT NULL,
-    port_range character varying(32) DEFAULT ''::character varying NOT NULL,
-    action character varying(8) NOT NULL,
-    priority integer DEFAULT 100 NOT NULL,
-    enabled boolean DEFAULT true NOT NULL,
-    created_by uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_vpn_access_subject CHECK ((num_nonnulls(peer_id, user_id, role_id) = 1)),
-    CONSTRAINT vpn_access_rule_action_check CHECK ((action IN ('allow', 'deny'))),
-    CONSTRAINT vpn_access_rule_priority_check CHECK ((priority >= 0)),
-    CONSTRAINT vpn_access_rule_protocol_check CHECK ((protocol IN ('any', 'tcp', 'udp')))
-);
-
 CREATE TABLE public.vpn_network (
     id uuid NOT NULL,
     name character varying(100) NOT NULL,
@@ -878,18 +842,6 @@ CREATE TABLE public.vpn_route (
     CONSTRAINT vpn_route_mode_check CHECK ((mode IN ('nat', 'routed'))),
     CONSTRAINT vpn_route_nat_mode_check CHECK ((nat_mode IN ('masquerade', 'none'))),
     CONSTRAINT vpn_route_status_check CHECK ((status IN ('active', 'error', 'disabled')))
-);
-
-CREATE TABLE public.vpn_enrollment (
-    id uuid NOT NULL,
-    token_hash character varying(64) NOT NULL,
-    network_id uuid NOT NULL,
-    allowed_routes jsonb DEFAULT '[]'::jsonb NOT NULL,
-    expires_at timestamp with time zone NOT NULL,
-    used_at timestamp with time zone,
-    created_by uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT vpn_enrollment_allowed_routes_check CHECK ((jsonb_typeof(allowed_routes) = 'array'::text))
 );
 
 CREATE FUNCTION public.advance_acquisition_epoch_device() RETURNS trigger
@@ -1381,9 +1333,6 @@ ALTER TABLE ONLY public.gb28181_channel
 ALTER TABLE ONLY public.gb28181_device
     ADD CONSTRAINT gb28181_device_pkey PRIMARY KEY (id);
 
-ALTER TABLE ONLY public.gb28181_record
-    ADD CONSTRAINT gb28181_record_pkey PRIMARY KEY (device_id, channel_id, start_time, end_time, file_path);
-
 ALTER TABLE ONLY public.gb28181_stream
     ADD CONSTRAINT gb28181_stream_pkey PRIMARY KEY (app, stream, schema);
 
@@ -1417,9 +1366,6 @@ ALTER TABLE ONLY public.outbox_consumer_receipt
 ALTER TABLE ONLY public.outbox_event
     ADD CONSTRAINT outbox_event_pkey PRIMARY KEY (id);
 
-ALTER TABLE ONLY public.outbox_replay_counter
-    ADD CONSTRAINT outbox_replay_counter_pkey PRIMARY KEY (id);
-
 ALTER TABLE ONLY public.protocol_config
     ADD CONSTRAINT protocol_config_pkey PRIMARY KEY (id);
 
@@ -1440,15 +1386,6 @@ ALTER TABLE ONLY public.sys_user_role
 
 ALTER TABLE ONLY public.sys_user_role
     ADD CONSTRAINT sys_user_role_user_id_role_id_key UNIQUE (user_id, role_id);
-
-ALTER TABLE ONLY public.vpn_access_rule
-    ADD CONSTRAINT vpn_access_rule_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.vpn_enrollment
-    ADD CONSTRAINT vpn_enrollment_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.vpn_enrollment
-    ADD CONSTRAINT vpn_enrollment_token_hash_key UNIQUE (token_hash);
 
 ALTER TABLE ONLY public.vpn_network
     ADD CONSTRAINT vpn_network_pkey PRIMARY KEY (id);
@@ -1651,9 +1588,6 @@ ALTER TABLE ONLY public.gb28181_channel
 ALTER TABLE ONLY public.gb28181_device
     ADD CONSTRAINT gb28181_device_mapped_device_id_fkey FOREIGN KEY (mapped_device_id) REFERENCES public.device(id) ON DELETE SET NULL;
 
-ALTER TABLE ONLY public.gb28181_record
-    ADD CONSTRAINT gb28181_record_device_id_fkey FOREIGN KEY (device_id) REFERENCES public.gb28181_device(id) ON DELETE CASCADE;
-
 ALTER TABLE ONLY public.link
     ADD CONSTRAINT link_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
 
@@ -1707,27 +1641,6 @@ ALTER TABLE ONLY public.sys_user_role
 
 ALTER TABLE ONLY public.sys_user_role
     ADD CONSTRAINT sys_user_role_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.vpn_access_rule
-    ADD CONSTRAINT vpn_access_rule_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.vpn_access_rule
-    ADD CONSTRAINT vpn_access_rule_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.vpn_peer(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.vpn_access_rule
-    ADD CONSTRAINT vpn_access_rule_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.sys_role(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.vpn_access_rule
-    ADD CONSTRAINT vpn_access_rule_route_id_fkey FOREIGN KEY (route_id) REFERENCES public.vpn_route(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.vpn_access_rule
-    ADD CONSTRAINT vpn_access_rule_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.vpn_enrollment
-    ADD CONSTRAINT vpn_enrollment_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.vpn_enrollment
-    ADD CONSTRAINT vpn_enrollment_network_id_fkey FOREIGN KEY (network_id) REFERENCES public.vpn_network(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.vpn_network
     ADD CONSTRAINT vpn_network_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
@@ -1852,6 +1765,8 @@ CREATE INDEX idx_edge_node_group_parent ON public.edge_node_group USING btree (p
 
 CREATE UNIQUE INDEX idx_edge_node_platform_imei ON public.edge_node USING btree (platform_id, imei);
 
+CREATE INDEX idx_edge_node_sort_order ON public.edge_node USING btree (sort_order, created_at DESC, id);
+
 CREATE INDEX idx_edge_node_status_seen ON public.edge_node USING btree (enrollment_status, last_seen_at DESC);
 
 CREATE INDEX idx_edge_task_node_created ON public.edge_task USING btree (node_id, created_at DESC);
@@ -1861,10 +1776,6 @@ CREATE INDEX idx_gb28181_channel_online ON public.gb28181_channel USING btree (d
 CREATE INDEX idx_gb28181_device_mapped ON public.gb28181_device USING btree (mapped_device_id) WHERE (mapped_device_id IS NOT NULL);
 
 CREATE INDEX idx_gb28181_device_online ON public.gb28181_device USING btree (online, last_seen_at DESC);
-
-CREATE INDEX idx_gb28181_record_device_time ON public.gb28181_record USING btree (device_id, start_time DESC);
-
-CREATE INDEX idx_gb28181_record_range ON public.gb28181_record USING btree (device_id, channel_id, start_time DESC, end_time DESC);
 
 CREATE INDEX idx_gb28181_stream_online ON public.gb28181_stream USING btree (online, updated_at DESC);
 
@@ -1955,10 +1866,6 @@ CREATE INDEX idx_sys_user_role_role ON public.sys_user_role USING btree (role_id
 CREATE INDEX idx_sys_user_role_user ON public.sys_user_role USING btree (user_id);
 
 CREATE UNIQUE INDEX idx_sys_user_username_active ON public.sys_user USING btree (username) WHERE (deleted_at IS NULL);
-
-CREATE INDEX idx_vpn_access_route ON public.vpn_access_rule USING btree (route_id, enabled, priority);
-
-CREATE INDEX idx_vpn_enrollment_active ON public.vpn_enrollment USING btree (network_id, expires_at) WHERE (used_at IS NULL);
 
 CREATE UNIQUE INDEX idx_vpn_network_name_active ON public.vpn_network USING btree (name) WHERE (deleted_at IS NULL);
 
@@ -2172,12 +2079,6 @@ CREATE TRIGGER live_gb28181_device_insert AFTER INSERT ON public.gb28181_device 
 
 CREATE TRIGGER live_gb28181_device_update AFTER UPDATE ON public.gb28181_device REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('gb28181', 'id');
 
-CREATE TRIGGER live_gb28181_record_delete AFTER DELETE ON public.gb28181_record REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('gb28181', 'device_id');
-
-CREATE TRIGGER live_gb28181_record_insert AFTER INSERT ON public.gb28181_record REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('gb28181', 'device_id');
-
-CREATE TRIGGER live_gb28181_record_update AFTER UPDATE ON public.gb28181_record REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('gb28181', 'device_id');
-
 CREATE TRIGGER live_gb28181_stream_delete AFTER DELETE ON public.gb28181_stream REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('gb28181');
 
 CREATE TRIGGER live_gb28181_stream_insert AFTER INSERT ON public.gb28181_stream REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('gb28181');
@@ -2250,18 +2151,6 @@ CREATE TRIGGER live_sys_user_role_update AFTER UPDATE ON public.sys_user_role RE
 
 CREATE TRIGGER live_sys_user_update AFTER UPDATE ON public.sys_user REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
 
-CREATE TRIGGER live_vpn_access_rule_delete AFTER DELETE ON public.vpn_access_rule REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn');
-
-CREATE TRIGGER live_vpn_access_rule_insert AFTER INSERT ON public.vpn_access_rule REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn');
-
-CREATE TRIGGER live_vpn_access_rule_update AFTER UPDATE ON public.vpn_access_rule REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn');
-
-CREATE TRIGGER live_vpn_enrollment_delete AFTER DELETE ON public.vpn_enrollment REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn', 'network_id');
-
-CREATE TRIGGER live_vpn_enrollment_insert AFTER INSERT ON public.vpn_enrollment REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn', 'network_id');
-
-CREATE TRIGGER live_vpn_enrollment_update AFTER UPDATE ON public.vpn_enrollment REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn', 'network_id');
-
 CREATE TRIGGER live_vpn_network_delete AFTER DELETE ON public.vpn_network REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn', 'id');
 
 CREATE TRIGGER live_vpn_network_insert AFTER INSERT ON public.vpn_network REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('vpn', 'id');
@@ -2303,95 +2192,6 @@ CREATE TRIGGER refresh_mqtt_device_identity AFTER UPDATE OF config ON public.pro
 CREATE TRIGGER vpn_peer_edge_selection_revision AFTER INSERT OR DELETE OR UPDATE ON public.vpn_peer_edge_selection FOR EACH ROW EXECUTE FUNCTION public.vpn_peer_edge_selection_revision();
 END;
 $initial$;)sql"),
-    }),
-    ruvia::db_migration({
-        .id_ = "0002_edge_node_sort_order",
-        .sql_ = std::string(R"sql(DO $node_order$
-BEGIN
-ALTER TABLE public.edge_node
-    ADD COLUMN sort_order integer DEFAULT 0 NOT NULL,
-    ADD CONSTRAINT edge_node_sort_order_check CHECK (sort_order >= 0);
-CREATE INDEX idx_edge_node_sort_order
-    ON public.edge_node (sort_order, created_at DESC, id);
-END;
-$node_order$;
-)sql"),
-    }),
-    ruvia::db_migration({
-        .id_ = "0003_sl651_position",
-        .sql_ = std::string(R"sql(DO $sl651_position$
-BEGIN
-PERFORM pg_advisory_xact_lock()sql" + std::to_string(service::message::lock::kAcquisitionConfiguration) + R"sql();
-WITH migrated AS (
-    SELECT p.id, jsonb_set(p.config, '{funcs}', COALESCE((
-        SELECT jsonb_agg(
-            CASE WHEN jsonb_typeof(f.value) = 'object' THEN
-                (CASE WHEN f.value->'responseElements' = 'null'::jsonb
-                    THEN f.value - 'responseElements' ELSE f.value END) || COALESCE((
-                SELECT jsonb_object_agg(a.key, COALESCE((
-                    SELECT jsonb_agg(
-                        CASE WHEN jsonb_typeof(e.value) = 'object' THEN
-                            (CASE WHEN e.value->'positionMode' = 'null'::jsonb
-                                THEN e.value - 'positionMode' ELSE e.value END
-                                - 'guideHex' - 'byteOffset') || jsonb_build_object(
-                                'position', CASE
-                                    WHEN e.value ? 'position' THEN e.value->'position'
-                                    WHEN e.value->>'positionMode' = 'OFFSET' THEN
-                                        CASE WHEN offset_number.value BETWEEN 0 AND 8388607
-                                            AND trunc(offset_number.value) = offset_number.value
-                                            THEN to_jsonb(offset_number.value::integer)
-                                            ELSE COALESCE(NULLIF(e.value->'byteOffset', 'null'::jsonb), '0'::jsonb)
-                                        END
-                                    ELSE CASE jsonb_typeof(e.value->'guideHex')
-                                        WHEN 'string' THEN to_jsonb(translate(e.value->>'guideHex', E' \t\r\n', ''))
-                                        ELSE COALESCE(NULLIF(e.value->'guideHex', 'null'::jsonb), '""'::jsonb)
-                                    END
-                                END)
-                        ELSE e.value END ORDER BY e.ordinality)
-                    FROM jsonb_array_elements(
-                        CASE WHEN jsonb_typeof(a.value) = 'array' THEN a.value ELSE '[]'::jsonb END
-                    ) WITH ORDINALITY AS e(value, ordinality)
-                    CROSS JOIN LATERAL (SELECT btrim(e.value->>'byteOffset', E' \t\r\n\f\v') AS value) AS offset_text
-                    CROSS JOIN LATERAL (SELECT CASE
-                        WHEN jsonb_typeof(e.value->'byteOffset') = 'number' THEN (e.value->'byteOffset')::numeric
-                        WHEN jsonb_typeof(e.value->'byteOffset') = 'string'
-                            AND offset_text.value ~ '^0*[0-9]{1,7}$'
-                            THEN COALESCE(NULLIF(ltrim(offset_text.value, '0'), ''), '0')::numeric
-                        WHEN jsonb_typeof(e.value->'byteOffset') = 'string'
-                            AND length(offset_text.value) <= 128
-                            AND offset_text.value ~ '^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]{1,4})?$'
-                            THEN offset_text.value::numeric
-                    END AS value) AS offset_number
-                ), '[]'::jsonb))
-                FROM jsonb_each(f.value) AS a(key, value)
-                WHERE (a.key IN ('elements', 'responseElements') AND jsonb_typeof(a.value) = 'array')
-                    OR (a.key = 'elements' AND a.value = 'null'::jsonb)
-            ), '{}'::jsonb) ELSE f.value END ORDER BY f.ordinality)
-        FROM jsonb_array_elements(p.config->'funcs') WITH ORDINALITY AS f(value, ordinality)
-    ), '[]'::jsonb)) AS config
-    FROM public.protocol_config p
-    WHERE p.protocol = 'SL651' AND jsonb_typeof(p.config->'funcs') = 'array'
-)
-UPDATE public.protocol_config p SET config = migrated.config
-FROM migrated WHERE p.id = migrated.id AND p.config IS DISTINCT FROM migrated.config;
-END;
-$sl651_position$;
-)sql"),
-    }),
-    ruvia::db_migration({
-        .id_ = "0004_edge_node_network_dhcp_server",
-        .sql_ = std::string(R"sql(ALTER TABLE public.edge_node_network
-    ADD COLUMN dhcp_server boolean;
-)sql"),
-    }),
-    ruvia::db_migration({
-        .id_ = "0005_drop_unused_tables",
-        .sql_ = std::string(R"sql(DROP TABLE IF EXISTS
-    public.gb28181_record,
-    public.outbox_replay_counter,
-    public.vpn_access_rule,
-    public.vpn_enrollment;
-)sql"),
     }),
 };
 // clang-format on

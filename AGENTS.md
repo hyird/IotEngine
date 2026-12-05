@@ -107,7 +107,8 @@ build/                       # 构建、生成产物与临时验证记录
 
 迁移与字段契约：
 
-- 迁移统一放在 `service/config/schema.cpp`。全新安装基线仅 `0001_initial`（及动态 `device_data` 存储策略迁移），后续变更追加迁移，已执行迁移 SQL 严禁改写；重建基线前须备份并校验结构，生产切换不清空业务数据。
+- 迁移统一放在 `service/config/schema.cpp`。全新安装基线仅 `0001_initial`，后续变更追加迁移，已执行迁移 SQL 严禁改写；重建基线前须备份并校验结构，生产切换不清空业务数据。
+- 迁移历史表只记录 schema 迁移，每次迁移计划须覆盖历史表中全部已应用 id；`device_data` 存储策略等运行时配置不写迁移历史，启动时在持锁事务中按实际状态比对调整。
 - 枚举按文本读写，物理类型与历史默认值归迁移；`db_column_options` 的 `enum_name_`、`default_expression_` 准确描述现状，补充元数据不修改历史迁移或实际列类型。
 - DTO、实体、校验、数据库约束保持一致，明确空值、可选、默认与清空语义：
   - Ruvia 字段必填与可空独立：`RUVIA_OPTIONAL_FIELD` 仅允许字段缺失，允许 `null` 须显式 `RUVIA_NULLABLE`；`RUVIA_DEFAULT` 只作用于缺失的可选字段，显式 `null` 不应用默认值。

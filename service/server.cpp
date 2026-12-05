@@ -99,22 +99,55 @@ CommandLineOptions parseCommandLine(int argc, char* argv[]) {
     return CommandLineOptions{ .migrateOnly = migrateOnly };
 }
 
+struct DatabaseMigrationReport final {
+    ruvia::db_migration_report schema;
+    bool storagePolicyChanged{};
+};
+
+ruvia::task<DatabaseMigrationReport> migrateDatabaseOnLoop(
+    ruvia::db_client& client,
+    const ruvia::db_migrator& migrator,
+    const service::config::DeviceDataStoragePolicy& storagePolicy
+) {
+    std::optional<DatabaseMigrationReport> report;
+    std::exception_ptr failure;
+    try {
+        co_await client.connect();
+        const auto database = client.db();
+        auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
+        const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
+        report.emplace(DatabaseMigrationReport{ std::move(schema), storagePolicyChanged });
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await client.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    co_return std::move(*report);
+}
+
 ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
     const auto storagePolicy = service::config::deviceDataStoragePolicy(env);
-    const std::array storageMigrations{ service::config::deviceDataStoragePolicyMigration(storagePolicy) };
-    ruvia::db_migrator_options migrationOptions;
-    migrationOptions.table_ = "sys_schema_migrations";
-    // Runtime policy history must not block appending a schema migration.
-    const auto schemaReport = ruvia::db_migrator::run(db, service::config::kSchemaMigrations, migrationOptions);
-    const auto storageReport = ruvia::db_migrator::run(db, storageMigrations, migrationOptions);
-    std::cout << "database migrations: applied=" << schemaReport.applied().size() + storageReport.applied().size()
-              << ", skipped=" << schemaReport.skipped().size() + storageReport.skipped().size() << '\n';
+    // One loop whose blocking pool resolves a DNS database host.
+    ruvia::event_loop_pool loops({ .loop_count_ = 1 });
+    ruvia::db_client client(loops.loop(0), db);
+    const ruvia::db_migrator migrator(loops.loop(0), db, { .table_ = service::config::kSchemaMigrationTable });
+    auto migration = migrateDatabaseOnLoop(client, migrator, storagePolicy);
+    loops.start();
+    auto root = loops.loop(0).submit(std::move(migration)).take_value();
+    root.wait();
+    loops.join();
+    const auto report = std::move(root).take_value();
+    std::cout << "database migrations: applied=" << report.schema.applied().size()
+              << ", skipped=" << report.schema.skipped().size() << '\n';
     std::cout << "device_data storage policy: chunk="
               << storagePolicy.chunkIntervalHours << "h, compression="
               << (storagePolicy.compressionEnabled
                       ? std::to_string(storagePolicy.compressionAfterHours) + "h"
                       : "disabled")
-              << ", mutable-window=" << storagePolicy.mutableWindowHours << "h\n";
+              << ", mutable-window=" << storagePolicy.mutableWindowHours << "h, "
+              << (report.storagePolicyChanged ? "applied" : "unchanged") << '\n';
     return db;
 }
 

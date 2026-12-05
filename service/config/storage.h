@@ -5,14 +5,18 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include <ruvia/db_migration.h>
+#include <ruvia/db_executor.h>
 #include <ruvia/db_pg.h>
 #include <ruvia/env.h>
+#include <ruvia/task.h>
+
+#include "service/common/advisory_lock.h"
 
 namespace service::config {
 
@@ -103,48 +107,89 @@ inline DeviceDataStoragePolicy deviceDataStoragePolicy(const ruvia::env& env) {
     return policy;
 }
 
-inline ruvia::db_migration
-deviceDataStoragePolicyMigration(const DeviceDataStoragePolicy& policy) {
+inline ruvia::db_expr storagePolicyHours(std::int64_t hours) {
+    const std::array arguments{ ruvia::pg_named_argument{ "hours", ruvia::db_expr::value(hours) } };
+    return ruvia::pg_expr::call("make_interval", {}, arguments);
+}
+
+// Which parts of the installed device_data policy differ from the configuration.
+struct DeviceDataStoragePolicyChanges final {
+    bool chunkInterval{};
+    bool compression{};
+};
+
+// One atomic DO statement applying only the differing parts, or none when the
+// installed policy already matches.
+inline std::optional<std::string> deviceDataStoragePolicyStatement(
+    const DeviceDataStoragePolicy& policy,
+    DeviceDataStoragePolicyChanges changes
+) {
     validateDeviceDataStoragePolicy(policy);
-
-    std::string migrationId = "runtime_device_data_storage_policy_v2_";
-    migrationId += policy.compressionEnabled ? "on" : "off";
-    migrationId += "_chunk_" + std::to_string(policy.chunkIntervalHours);
-    migrationId += "_after_" + std::to_string(policy.compressionAfterHours);
-    migrationId += "_mutable_" + std::to_string(policy.mutableWindowHours);
-
+    if (!changes.chunkInterval && !changes.compression) {
+        return std::nullopt;
+    }
     ruvia::pg_schema schema;
-    ruvia::db_query cleanup;
-    const auto migrationPrefix = ruvia::db_expr::value(
-        "runtime_device_data_storage_policy_"
-    );
-    cleanup.delete_from("sys_schema_migrations")
-        .where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::column("migration_id"), migrationPrefix }));
-    schema.execute(cleanup);
-
-    const std::array chunkIntervalArguments{ ruvia::pg_named_argument{
-        "hours",
-        ruvia::db_expr::value(policy.chunkIntervalHours) } };
-    const auto chunkInterval = ruvia::pg_expr::call("make_interval", {}, chunkIntervalArguments);
     auto timescale = schema.timescale();
-    timescale.remove_compression_policy("device_data", true);
-    timescale.set_chunk_time_interval("device_data", chunkInterval);
-
-    if (policy.compressionEnabled) {
-        const std::array compressionAfterArguments{ ruvia::pg_named_argument{
-            "hours",
-            ruvia::db_expr::value(policy.compressionAfterHours) } };
-        const auto compressionAfter = ruvia::pg_expr::call("make_interval", {}, compressionAfterArguments);
-        timescale.add_compression_policy("device_data", compressionAfter, true);
+    if (changes.compression) {
+        timescale.remove_compression_policy("device_data", true);
     }
-
-    auto migrations = schema.compile(migrationId);
-    if (migrations.size() != 1) {
-        throw std::logic_error(
-            "device_data storage policy must compile to one migration"
-        );
+    if (changes.chunkInterval) {
+        timescale.set_chunk_time_interval("device_data", storagePolicyHours(policy.chunkIntervalHours));
     }
-    return std::move(migrations.front());
+    if (changes.compression && policy.compressionEnabled) {
+        timescale.add_compression_policy("device_data", storagePolicyHours(policy.compressionAfterHours), true);
+    }
+    auto statements = schema.compile("device_data_storage_policy");
+    if (statements.size() != 1) {
+        throw std::logic_error("device_data storage policy must compile to one statement");
+    }
+    return std::string(statements.front().sql());
+}
+
+// Reconciles device_data with the configured policy in one transaction.
+// A matching installation is left untouched, so restarts keep the compression
+// job; any failure rolls the whole change back. Returns whether it changed.
+inline ruvia::task<bool> applyDeviceDataStoragePolicy(
+    const ruvia::db_executor& database,
+    const DeviceDataStoragePolicy& policy
+) {
+    validateDeviceDataStoragePolicy(policy);
+    auto transaction = co_await database.begin_transaction();
+    co_await transaction.advisory_lock(service::message::lock::kDeviceDataStoragePolicy);
+
+    ruvia::db_query dimension;
+    dimension
+        .select({ ruvia::pg_expr::filter(ruvia::db_expr::count(), ruvia::db_expr::column("time_interval") == storagePolicyHours(policy.chunkIntervalHours)).as("matching") })
+        .from("timescaledb_information.dimensions")
+        .where(ruvia::db_expr::column("hypertable_schema") == ruvia::db_expr::value("public"))
+        .and_where(ruvia::db_expr::column("hypertable_name") == ruvia::db_expr::value("device_data"))
+        .and_where(ruvia::db_expr::column("column_name") == ruvia::db_expr::value("report_time"));
+    const auto dimensionStatement = dimension.compile(ruvia::db_driver::postgresql);
+    const auto dimensions = co_await transaction.query(dimensionStatement.sql(), dimensionStatement.params());
+
+    const auto compressAfter = ruvia::pg_expr::json_get_text(ruvia::db_expr::column("config"), "compress_after").cast(ruvia::db_data_type::interval);
+    ruvia::db_query jobs;
+    jobs
+        .select({ ruvia::db_expr::count().as("jobs"), ruvia::pg_expr::filter(ruvia::db_expr::count(), compressAfter == storagePolicyHours(policy.compressionAfterHours)).as("matching") })
+        .from("timescaledb_information.jobs")
+        .where(ruvia::db_expr::column("hypertable_schema") == ruvia::db_expr::value("public"))
+        .and_where(ruvia::db_expr::column("hypertable_name") == ruvia::db_expr::value("device_data"))
+        .and_where(ruvia::db_expr::column("proc_name") == ruvia::db_expr::value("policy_compression"));
+    const auto jobStatement = jobs.compile(ruvia::db_driver::postgresql);
+    const auto installedJobs = co_await transaction.query(jobStatement.sql(), jobStatement.params());
+
+    const auto jobCount = installedJobs.front()[0].as<std::int64_t>().value();
+    const auto matchingJobs = installedJobs.front()[1].as<std::int64_t>().value();
+    const DeviceDataStoragePolicyChanges changes{
+        .chunkInterval = dimensions.front()[0].as<std::int64_t>().value() != 1,
+        .compression = policy.compressionEnabled ? jobCount != 1 || matchingJobs != 1 : jobCount != 0,
+    };
+    const auto statement = deviceDataStoragePolicyStatement(policy, changes);
+    if (statement) {
+        (void)co_await transaction.execute(*statement);
+    }
+    co_await transaction.commit();
+    co_return statement.has_value();
 }
 
 } // namespace service::config
