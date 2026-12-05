@@ -122,11 +122,30 @@ class DeliveryRuntime final {
             const auto catalogReceiptConsumer =
                 std::string(kGroup) + ":catalog:" + std::to_string(index);
             const auto sessionReceiptConsumer = std::string(kGroup) + ":session";
+            // 0 forces a claim on start; afterwards the nearest retry due time
+            // bounds each wait so retries run without periodic scanning.
+            std::optional<std::int64_t> nextRetryMs = 0;
             while (!stop.stop_requested()) {
+                if (nextRetryMs && *nextRetryMs <= service::message::utcNowMilliseconds()) {
+                    try {
+                        nextRetryMs = co_await runDueRetries(context, catalog, http, stop);
+                    } catch (const std::exception& error) {
+                        if (stop.stop_requested()) {
+                            break;
+                        }
+                        LOG_WARN << "open access delivery retry failed: " << error.what();
+                        nextRetryMs = service::message::utcNowMilliseconds() + delivery::DeliveryService::kRetryInitialDelay.count();
+                    }
+                    continue;
+                }
+                std::optional<std::chrono::milliseconds> retryWait;
+                if (nextRetryMs) {
+                    retryWait = std::chrono::milliseconds(*nextRetryMs - service::message::utcNowMilliseconds());
+                }
                 std::vector<utils::redis::StreamBatch> batches;
                 bool readFailed = false;
                 try {
-                    batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, std::nullopt, kBatchSize);
+                    batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, retryWait, kBatchSize);
                 } catch (const std::exception& error) {
                     if (stop.stop_requested()) {
                         break;
@@ -221,6 +240,8 @@ class DeliveryRuntime final {
                     recovering = true;
                     failed = true;
                 }
+                // Failed deliveries scheduled retries; read their nearest due time again.
+                nextRetryMs = 0;
                 if (failed) {
                     (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(5), stop);
                 }
@@ -430,95 +451,66 @@ class DeliveryRuntime final {
         }
     }
 
-    static constexpr std::size_t kMaxDeliveryAttempts = 3;
-
-    static bool isRetryableWebhook(const DeliveryResponse& response) noexcept {
-        return response.status == 0 || response.status == 408 || response.status == 425 ||
-            response.status == 429 || response.status >= 500;
+    static void requireRunning(const ruvia::stop_token& stop) {
+        if (stop.stop_requested()) {
+            throw std::runtime_error("open access delivery cancelled");
+        }
     }
 
-    ruvia::task<void> deliverTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
+    // Attempts a target once and records the result; only a delivered target
+    // is marked complete in the event's delivery progress.
+    ruvia::task<bool> attemptTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
+        DeliveryResponse response;
+        bool success = false;
         if (target.mqtt) {
             service::utils::mqtt::BrokerAddress broker;
             bool invalidTarget = false;
-            DeliveryResponse response;
             try {
                 broker = service::utils::mqtt::parseBroker(target.url);
             } catch (const std::exception& error) {
                 invalidTarget = true;
                 response.error = error.what();
             }
-            const auto clientId = "iot-" + service::utils::sha256Hex(target.id + delivery.id).substr(0, 19);
-            const auto topic = service::message::openMqttTopic(delivery.deviceId);
-            std::size_t attempts = 0;
-            bool success = false;
             if (!invalidTarget) {
-                while (attempts < kMaxDeliveryAttempts) {
-                    ++attempts;
-                    response = DeliveryResponse{};
-                    try {
-                        auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
-                        auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(std::move(completion));
-                        http.publishMqtt(broker, clientId, target.mqtt->username, target.mqtt->password, topic, delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
-                            (void)shared->complete(std::move(result));
-                        });
-                        auto outcome = co_await receiver.wait({ .stop_token_ = stop });
-                        if (outcome.has_value()) {
-                            response = std::move(outcome).take_value();
-                        } else {
-                            response.error = "MQTT publish was cancelled";
-                        }
-                    } catch (const std::exception& error) {
-                        response.error = error.what();
+                const auto clientId = "iot-" + service::utils::sha256Hex(target.id + delivery.id).substr(0, 19);
+                const auto topic = service::message::openMqttTopic(delivery.deviceId);
+                try {
+                    auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
+                    auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(std::move(completion));
+                    http.publishMqtt(broker, clientId, target.mqtt->username, target.mqtt->password, topic, delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
+                        (void)shared->complete(std::move(result));
+                    });
+                    auto outcome = co_await receiver.wait({ .stop_token_ = stop });
+                    if (outcome.has_value()) {
+                        response = std::move(outcome).take_value();
+                    } else {
+                        response.error = "MQTT publish was cancelled";
                     }
-                    if (stop.stop_requested()) {
-                        throw std::runtime_error("MQTT delivery cancelled");
-                    }
-                    success = response.error.empty();
-                    if (success || attempts >= kMaxDeliveryAttempts) {
-                        break;
-                    }
-                    LOG_WARN << "open access MQTT delivery failed (attempt " << attempts << "/" << kMaxDeliveryAttempts
-                             << ") target=" << target.id << ": " << response.error;
-                    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(200U << (attempts - 1)), stop);
-                    if (stop.stop_requested()) {
-                        throw std::runtime_error("MQTT delivery cancelled");
-                    }
+                } catch (const std::exception& error) {
+                    response.error = error.what();
                 }
+                requireRunning(stop);
             }
-            // 失败的 MQTT 目标不写入完成进度并保留事件待重试，重投时按最新目录读取配置。
-            co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, success);
-            if (!success) {
-                throw std::runtime_error(response.error);
+            success = response.error.empty();
+        } else {
+            WebhookUrl parsedUrl;
+            std::string requestWire;
+            bool invalidTarget = false;
+            try {
+                auto headers = parseHeaders(target.headers);
+                headers.emplace_back("X-IOT-Event", delivery.eventType);
+                headers.emplace_back("X-IOT-Timestamp", service::common::utcTimestampNow());
+                headers.emplace_back("X-IOT-Delivery", delivery.id);
+                if (!target.secret.empty()) {
+                    headers.emplace_back("X-IOT-Signature", "sha256=" + service::utils::hmacSha256Hex(target.secret, delivery.body));
+                }
+                parsedUrl = parseWebhookUrl(target.url);
+                requestWire = DeliveryClient::request(parsedUrl, delivery.body, headers);
+            } catch (const std::exception& error) {
+                invalidTarget = true;
+                response.error = error.what();
             }
-            co_return;
-        }
-
-        const auto requestTimestamp = service::common::utcTimestampNow();
-        auto headers = parseHeaders(target.headers);
-        headers.emplace_back("X-IOT-Event", delivery.eventType);
-        headers.emplace_back("X-IOT-Timestamp", requestTimestamp);
-        headers.emplace_back("X-IOT-Delivery", delivery.id);
-        if (!target.secret.empty()) {
-            headers.emplace_back("X-IOT-Signature", "sha256=" + service::utils::hmacSha256Hex(target.secret, delivery.body));
-        }
-        WebhookUrl parsedUrl;
-        std::string requestWire;
-        bool invalidTarget = false;
-        DeliveryResponse response;
-        try {
-            parsedUrl = parseWebhookUrl(target.url);
-            requestWire = DeliveryClient::request(parsedUrl, delivery.body, headers);
-        } catch (const std::exception& error) {
-            invalidTarget = true;
-            response.error = error.what();
-        }
-        std::size_t attempts = 0;
-        bool success = false;
-        if (!invalidTarget) {
-            while (attempts < kMaxDeliveryAttempts) {
-                ++attempts;
-                response = DeliveryResponse{};
+            if (!invalidTarget) {
                 try {
                     auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
                     auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(
@@ -536,27 +528,85 @@ class DeliveryRuntime final {
                 } catch (const std::exception& error) {
                     response.error = error.what();
                 }
-                if (stop.stop_requested()) {
-                    throw std::runtime_error("webhook delivery cancelled");
-                }
-                success = response.error.empty() && response.status >= 200 && response.status < 300;
-                if (!success && response.error.empty()) {
-                    response.error =
-                        "HTTP " + std::to_string(response.status) + " " + service::utils::sanitize(response.body, 500);
-                }
-                if (success || !isRetryableWebhook(response) || attempts >= kMaxDeliveryAttempts) {
-                    break;
-                }
-                LOG_WARN << "open access webhook delivery failed (attempt " << attempts << "/" << kMaxDeliveryAttempts
-                         << ") target=" << target.id << ": " << response.error;
-                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(200U << (attempts - 1)), stop);
-                if (stop.stop_requested()) {
-                    throw std::runtime_error("webhook delivery cancelled");
-                }
+                requireRunning(stop);
+            }
+            success = response.error.empty() && response.status >= 200 && response.status < 300;
+            if (!success && response.error.empty()) {
+                response.error =
+                    "HTTP " + std::to_string(response.status) + " " + service::utils::sanitize(response.body, 500);
             }
         }
-        // Webhook 失败（含瞬时失败重试耗尽）记录为 failed 投递结果并完成该目标，不再重投。
-        co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success);
+        co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, success);
+        co_return success;
+    }
+
+    // A failed target moves to the retry queue, so the event stream keeps flowing.
+    ruvia::task<void> deliverTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
+        if (!co_await attemptTarget(context, http, target, delivery, stop)) {
+            co_await delivery::DeliveryService::scheduleRetry(context, target, delivery);
+        }
+    }
+
+    // Runs claimed due retries concurrently. Returns when to claim next: now
+    // after any work (settled entries may be due before reported leases),
+    // otherwise the nearest due time or none when the queue is empty.
+    ruvia::task<std::optional<std::int64_t>> runDueRetries(ruvia::web_worker_context& context, const Catalog& catalog, DeliveryClient& http, ruvia::stop_token stop) {
+        auto claim = co_await delivery::DeliveryService::claimRetries(context);
+        if (claim.records.empty()) {
+            co_return claim.nextDueMs;
+        }
+        ruvia::task_scope scope(context.worker());
+        const ruvia::stop_group retryStop{ stop, scope.token() };
+        std::exception_ptr failure;
+        try {
+            for (const auto& record : claim.records) {
+                scope.spawn(retryTarget(context, catalog, http, record, retryStop.token()));
+            }
+        } catch (...) {
+            failure = std::current_exception();
+            scope.request_stop();
+        }
+        try {
+            co_await scope.join();
+        } catch (...) {
+            if (!failure) {
+                failure = std::current_exception();
+            }
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        co_return std::int64_t{ 0 };
+    }
+
+    // Retries against the current catalog: a target that was removed, expired
+    // or lost its device authorization drops the entry instead of delivering.
+    ruvia::task<void> retryTarget(ruvia::web_worker_context& context, const Catalog& catalog, DeliveryClient& http, const delivery::DeliveryRetryRecord& record, ruvia::stop_token stop) {
+        const auto* target = currentTarget(catalog, record);
+        bool done = target == nullptr;
+        if (!done) {
+            const auto completed = co_await delivery::DeliveryService::completedTargets(ruvia::redis(context), record.delivery);
+            done = completed.contains(record.targetId) || co_await attemptTarget(context, http, *target, record.delivery, stop);
+        }
+        co_await delivery::DeliveryService::settleRetry(context, record, done);
+    }
+
+    static const Target* currentTarget(const Catalog& catalog, const delivery::DeliveryRetryRecord& record) {
+        const auto device = catalog.find(record.delivery.deviceId);
+        if (device == catalog.end()) {
+            return nullptr;
+        }
+        const auto targets = device->second.targets.find(record.delivery.eventType);
+        if (targets == device->second.targets.end()) {
+            return nullptr;
+        }
+        const auto now = service::message::utcNowMilliseconds();
+        for (const auto& target : targets->second) {
+            if (target.id == record.targetId && (target.expiresAtMs == 0 || target.expiresAtMs > now)) {
+                return &target;
+            }
+        }
+        return nullptr;
     }
 
     static std::vector<std::pair<std::string, std::string>> parseHeaders(std::string_view json) {

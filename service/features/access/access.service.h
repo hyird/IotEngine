@@ -689,6 +689,99 @@ class DeliveryService final {
             utils::redis::throwValue("enqueue webhook result", reply);
         }
     }
+
+    // 失败投递自首次失败起保留 7 天（与投递进度一致），到期由 Redis 丢弃；每次失败后按指数退避排期。
+    static constexpr std::chrono::milliseconds kRetryRetention = std::chrono::hours(7 * 24);
+    static constexpr std::chrono::milliseconds kRetryInitialDelay{ 1000 };
+    static constexpr std::chrono::milliseconds kRetryMaximumDelay = std::chrono::minutes(30);
+    // 认领租约覆盖最长 30 秒的投递超时；认领者失联后条目到期，由其他 Worker 接手。
+    static constexpr std::chrono::milliseconds kRetryClaimLease = std::chrono::minutes(2);
+    // 一次认领的条目并发投递，与单事件目标并发上限一致。
+    static constexpr std::size_t kRetryClaimLimit = 4;
+
+    // 第 attempts 次失败后的等待：1 秒起逐次翻倍，封顶 30 分钟。
+    static std::chrono::milliseconds retryDelay(std::int64_t attempts) {
+        auto delay = kRetryInitialDelay;
+        for (std::int64_t attempt = 1; attempt < attempts && delay < kRetryMaximumDelay; ++attempt) {
+            delay *= 2;
+        }
+        return std::min(delay, kRetryMaximumDelay);
+    }
+
+    // 将失败的事件目标写入重试队列；同一事件目标已在队列中时保持原排期与保留期。
+    static ruvia::task<void> scheduleRetry(ruvia::web_worker_context& context, const Target& target, const Delivery& delivery) {
+        const auto now = service::message::utcNowMilliseconds();
+        const auto id = DeliveryRetryRecord::retryId(delivery.eventType, delivery.id, target.id);
+        const auto entryKey = DeliveryRetryRecord::entryKey(id);
+        const std::string_view keys[]{ DeliveryRetryRecord::kScheduleKey, entryKey };
+        const auto due = std::to_string(now + retryDelay(1).count());
+        const auto expiresAt = std::to_string(now + kRetryRetention.count());
+        const std::string_view arguments[]{
+            id, due, expiresAt,
+            "target_id", target.id,
+            "attempts", "1",
+            "event_id", delivery.id,
+            "event_type", delivery.eventType,
+            "device_id", delivery.deviceId,
+            "device_code", delivery.deviceCode,
+            "occurred_at", delivery.occurredAt,
+            "body", delivery.body,
+        };
+        const auto reply = co_await ruvia::redis(context).eval(persistence::kScheduleRetryScript, keys, arguments);
+        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+            utils::redis::throwValue("schedule delivery retry", reply);
+        }
+    }
+
+    struct RetryClaim final {
+        std::vector<DeliveryRetryRecord> records;
+        std::optional<std::int64_t> nextDueMs;
+    };
+
+    // 认领到期条目并返回队列中最近的到期时间，调用方据此按最近截止唤醒，不周期扫描。
+    static ruvia::task<RetryClaim> claimRetries(ruvia::web_worker_context& context) {
+        const auto now = service::message::utcNowMilliseconds();
+        const std::string_view keys[]{ DeliveryRetryRecord::kScheduleKey };
+        const auto nowText = std::to_string(now);
+        const auto leaseText = std::to_string(now + kRetryClaimLease.count());
+        const auto limitText = std::to_string(kRetryClaimLimit);
+        const std::string_view arguments[]{ nowText, leaseText, limitText, DeliveryRetryRecord::kEntryPrefix };
+        const auto reply = co_await ruvia::redis(context).eval(persistence::kClaimRetryScript, keys, arguments);
+        if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
+            reply.array()[0].kind() != ruvia::redis_value::kind_type::array) {
+            utils::redis::throwValue("claim delivery retries", reply);
+        }
+        RetryClaim claim;
+        for (const auto& entry : reply.array()[0].array()) {
+            if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().size() != 2 ||
+                entry.array()[0].kind() != ruvia::redis_value::kind_type::string) {
+                utils::redis::throwValue("claim delivery retries", reply);
+            }
+            claim.records.push_back(DeliveryRetryRecord::decode(std::string(entry.array()[0].string()), entry.array()[1]));
+        }
+        const auto& next = reply.array()[1];
+        if (next.kind() == ruvia::redis_value::kind_type::string) {
+            claim.nextDueMs = service::utils::parseInt64(std::optional<std::string_view>(next.string()));
+            if (!claim.nextDueMs) {
+                utils::redis::throwValue("claim delivery retries", reply);
+            }
+        } else if (!next.is_null()) {
+            utils::redis::throwValue("claim delivery retries", reply);
+        }
+        co_return claim;
+    }
+
+    // 投递成功或目标已失去授权时删除条目；失败时累加次数并按指数退避重新排期。
+    static ruvia::task<void> settleRetry(ruvia::web_worker_context& context, const DeliveryRetryRecord& record, bool done) {
+        const auto entryKey = DeliveryRetryRecord::entryKey(record.id);
+        const std::string_view keys[]{ DeliveryRetryRecord::kScheduleKey, entryKey };
+        const auto due = done ? std::string{} : std::to_string(service::message::utcNowMilliseconds() + retryDelay(record.attempts + 1).count());
+        const std::string_view arguments[]{ record.id, due };
+        const auto reply = co_await ruvia::redis(context).eval(persistence::kSettleRetryScript, keys, arguments);
+        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+            utils::redis::throwValue("settle delivery retry", reply);
+        }
+    }
 };
 
 } // namespace service::access::delivery

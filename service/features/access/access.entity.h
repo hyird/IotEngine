@@ -13,7 +13,9 @@
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
+#include "service/features/access/access.types.h"
 #include "service/utils/json.h"
+#include "service/utils/number.h"
 
 namespace service::access::persistence {
 
@@ -74,6 +76,52 @@ RUVIA_DB_ENTITY(OpenWebhookEntity, "open_webhook", RUVIA_DB_COLUMN(id, std::stri
 
 RUVIA_DB_ENTITY(OpenMqttEntity, "open_mqtt", RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(access_key_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }), RUVIA_DB_COLUMN(broker_url, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }), RUVIA_DB_COLUMN(username, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(password, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "'enabled'" } }), RUVIA_DB_COLUMN(event_types, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[\"device.data.reported\"]'::jsonb" } }), RUVIA_DB_COLUMN(timeout_seconds, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .default_expression_ = ruvia::fixed_string{ "5" } }), RUVIA_DB_COLUMN(last_triggered_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_success_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_failure_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_error, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(deleted_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }))
 
+// 投递重试队列：Sorted Set（KEYS[1]）按下次投递毫秒时间排序重试 ID；条目 Hash 为 ARGV 前缀 + 重试 ID，
+// 保存事件快照、目标与已尝试次数，自首次失败起按保留期 PEXPIREAT 过期，过期后由 Redis 丢弃。
+// 入队：KEYS[1]=队列，KEYS[2]=条目；ARGV[1]=重试 ID，ARGV[2]=到期毫秒，ARGV[3]=过期毫秒，
+// ARGV[4..]=条目字段名/值。条目已存在（同一事件目标重复失败）时不重置，返回 0。由入队的 Worker 按最近到期唤醒处理。
+inline constexpr std::string_view kScheduleRetryScript = R"lua(
+if redis.call('EXISTS', KEYS[2]) ~= 0 then return 0 end
+local fields = {}
+for index = 4, #ARGV do fields[#fields + 1] = ARGV[index] end
+redis.call('HSET', KEYS[2], unpack(fields))
+redis.call('PEXPIREAT', KEYS[2], ARGV[3])
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+return 1
+)lua";
+
+// 认领到期重试：KEYS[1]=队列；ARGV[1]=当前毫秒，ARGV[2]=认领租约到期毫秒，ARGV[3]=最多条数，ARGV[4]=条目键前缀。
+// 已过期的条目从队列移除；认领的条目推迟到租约到期，认领者失联后由其他 Worker 接手。
+// 返回 {{重试 ID, 条目字段数组}...}, 最近到期毫秒或 false。
+inline constexpr std::string_view kClaimRetryScript = R"lua(
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[3]))
+local claimed = {}
+for _, id in ipairs(due) do
+  local fields = redis.call('HGETALL', ARGV[4] .. id)
+  if #fields == 0 then
+    redis.call('ZREM', KEYS[1], id)
+  else
+    redis.call('ZADD', KEYS[1], ARGV[2], id)
+    claimed[#claimed + 1] = {id, fields}
+  end
+end
+local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+return {claimed, first[2] or false}
+)lua";
+
+// 重试结束：KEYS[1]=队列，KEYS[2]=条目；ARGV[1]=重试 ID，ARGV[2]=下次到期毫秒（空串表示完成并删除）。
+// 重新排期时累加尝试次数；条目已过期则一并移出队列。返回尝试次数，删除时返回 0。
+inline constexpr std::string_view kSettleRetryScript = R"lua(
+if ARGV[2] == '' or redis.call('EXISTS', KEYS[2]) == 0 then
+  redis.call('DEL', KEYS[2])
+  redis.call('ZREM', KEYS[1], ARGV[1])
+  return 0
+end
+local attempts = redis.call('HINCRBY', KEYS[2], 'attempts', 1)
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+return attempts
+)lua";
+
 } // namespace service::access::persistence
 
 namespace service::access::delivery {
@@ -98,6 +146,61 @@ struct DeliveryProgressRecord final {
                 throw std::runtime_error("webhook delivery progress contains a non-string target");
             }
             record.completedTargets.emplace(value.string());
+        }
+        return record;
+    }
+};
+
+// 投递重试条目：键与字段为固定契约，原子入队、认领与排期由 persistence 中的 Lua 维护。
+struct DeliveryRetryRecord final {
+    static constexpr std::string_view kScheduleKey{ "iot:open-access:retry:schedule" };
+    static constexpr std::string_view kEntryPrefix{ "iot:open-access:retry:entry:" };
+
+    std::string id;
+    std::string targetId;
+    std::int64_t attempts{ 0 };
+    Delivery delivery;
+
+    static std::string retryId(std::string_view eventType, std::string_view eventId, std::string_view targetId) {
+        return std::string(eventType) + ":" + std::string(eventId) + ":" + std::string(targetId);
+    }
+
+    static std::string entryKey(std::string_view id) { return std::string(kEntryPrefix) + std::string(id); }
+
+    static DeliveryRetryRecord decode(std::string id, const ruvia::redis_value& fields) {
+        if (fields.kind() != ruvia::redis_value::kind_type::array || fields.array().size() % 2 != 0) {
+            throw std::runtime_error("read delivery retry: expected field pairs");
+        }
+        DeliveryRetryRecord record;
+        record.id = std::move(id);
+        const auto& values = fields.array();
+        for (std::size_t index = 0; index < values.size(); index += 2) {
+            if (values[index].kind() != ruvia::redis_value::kind_type::string ||
+                values[index + 1].kind() != ruvia::redis_value::kind_type::string) {
+                throw std::runtime_error("read delivery retry: non-string field");
+            }
+            const auto name = values[index].string();
+            std::string value(values[index + 1].string());
+            if (name == "target_id") {
+                record.targetId = std::move(value);
+            } else if (name == "attempts") {
+                record.attempts = service::utils::parseInt64(std::optional<std::string_view>(value)).value_or(0);
+            } else if (name == "event_id") {
+                record.delivery.id = std::move(value);
+            } else if (name == "event_type") {
+                record.delivery.eventType = std::move(value);
+            } else if (name == "device_id") {
+                record.delivery.deviceId = std::move(value);
+            } else if (name == "device_code") {
+                record.delivery.deviceCode = std::move(value);
+            } else if (name == "occurred_at") {
+                record.delivery.occurredAt = std::move(value);
+            } else if (name == "body") {
+                record.delivery.body = std::move(value);
+            }
+        }
+        if (record.targetId.empty() || record.delivery.id.empty() || record.delivery.eventType.empty()) {
+            throw std::runtime_error("read delivery retry: missing target or event");
         }
         return record;
     }
