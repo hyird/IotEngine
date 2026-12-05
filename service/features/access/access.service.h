@@ -233,16 +233,12 @@ inline ruvia::task<Catalog> reloadCatalog(ruvia::web_worker_context& context, st
     co_return catalog;
 }
 
+// 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
+// 无法完成对称转移所需的尾调用（C4737）。builder 入口同步复制借用的列名与选项。
 template <typename Entity>
-ruvia::task<void> persistTargetResults(
-    ruvia::web_worker_context& context,
-    const std::vector<message::StreamMessage>& messages
-) {
+auto targetResultsWrite(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
     constexpr bool mqtt = std::is_same_v<Entity, service::access::persistence::OpenMqttEntity>;
     using Log = service::access::persistence::OpenAccessLogEntity;
-    if (messages.empty()) {
-        co_return;
-    }
     ruvia::db_query incoming;
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto httpStatus = service::utils::parseInt64(
@@ -323,7 +319,16 @@ ruvia::task<void> persistTargetResults(
     const std::array<ruvia::borrowed_text, 14> sourceColumns2{ { "sequence", "log_id", "access_key_id", "target_id", "event_type", "status", "target", "http_status", "device_id", "device_code", "message", "request_payload", "response_payload", "completed_at_ms" } };
     const std::array<ruvia::borrowed_text, 1> conflictColumns3{ { Log::column<"id">().name() } };
     writeBuilder.with("incoming", incoming, { .columns_ = sourceColumns2 }).with("latest", latest.query()).with("summary", summary).with("updated", updated.query()).insert_from(writeColumns, logRows).on_conflict({ .conflict_target_ = conflictColumns3, .do_nothing_ = true });
-    (void)co_await writeBuilder.execute();
+    return writeBuilder;
+}
+
+template <typename Entity>
+ruvia::task<void> persistTargetResults(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
+    if (messages.empty()) {
+        co_return;
+    }
+    auto write = targetResultsWrite<Entity>(context, messages);
+    (void)co_await write.execute();
 }
 
 inline ruvia::task<void> persistResults(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {

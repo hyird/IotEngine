@@ -235,13 +235,30 @@ class OutboxService {
         co_return Clock::now() + delay;
     }
 
-    ruvia::task<bool> dispatch(ruvia::web_worker_context& context) {
-        const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        auto transaction = co_await ruvia::db(context).begin_transaction();
-        ruvia::db_query pending;
+    // 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
+    // 无法完成对称转移所需的尾调用（C4737）。
+    template <typename Transaction>
+    static auto pendingOutboxQuery(Transaction& transaction) {
         const auto occurredAtMs = ruvia::db_expr::call("floor", { ruvia::db_expr::binary((ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"occurred_at">().name())).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)) });
         auto pendingBuilder = transaction.template repository<service::messaging::persistence::OutboxEventEntity>().query_builder();
         pendingBuilder.select({ { "id", (ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } }).add_select({ { "event_type", ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"event_type">().name()) } }).add_select({ { "aggregate_type", ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"aggregate_type">().name()) } }).add_select({ { "aggregate_id", ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"aggregate_id">().name()) } }).add_select({ { "action", ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"action">().name()) } }).add_select({ { "schema_version", (ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"schema_version">().name())).cast(ruvia::db_data_type::text) } }).add_select({ { "value6", ((occurredAtMs).cast(ruvia::db_data_type::big_int)).cast(ruvia::db_data_type::text) } }).add_select({ { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"payload">().name()), "device_code"), ruvia::db_expr::value("") }) } }).add_select({ { "data", (ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"payload">().name()), "data"), (ruvia::db_expr::value("{}")).cast(ruvia::db_data_type::jsonb) })).cast(ruvia::db_data_type::text) } }).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"published_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"available_at">().name()) <= ruvia::db_expr::call("now")).add_order_by(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"occurred_at">().name())).add_order_by(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"id">().name())).lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true }).limit(100);
+        return pendingBuilder;
+    }
+
+    template <typename Transaction>
+    static auto retryOutboxUpdate(Transaction& transaction, std::string_view eventId, std::string_view publishError) {
+        const auto attempts = ruvia::db_expr::binary(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"attempts">().name()), ruvia::db_binary_operator::add, ruvia::db_expr::value(1));
+        const auto seconds = ruvia::db_expr::least({ ruvia::db_expr::value(300), (ruvia::db_expr::call("int8shl", { (ruvia::db_expr::value(1)).cast(ruvia::db_data_type::big_int), ruvia::db_expr::least({ ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"attempts">().name()), ruvia::db_expr::value(8) }) })).cast(ruvia::db_data_type::integer) });
+        const std::vector<ruvia::pg_named_argument> intervalArgs{ { "secs", seconds } };
+        auto retryBuilder = transaction.template repository<service::messaging::persistence::OutboxEventEntity>().update_builder();
+        retryBuilder.set({ service::messaging::persistence::OutboxEventEntity::column<"attempts">().name(), attempts }).set({ service::messaging::persistence::OutboxEventEntity::column<"last_error">().name(), ruvia::db_expr::value(publishError) }).set({ service::messaging::persistence::OutboxEventEntity::column<"available_at">().name(), ruvia::db_expr::binary(ruvia::db_expr::call("now"), ruvia::db_binary_operator::add, ruvia::pg_expr::call("make_interval", {}, intervalArgs)) }).set({ service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name(), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(attempts, ruvia::db_binary_operator::greater_equal, ruvia::db_expr::value(20)), ruvia::db_expr::call("now") } }, ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name())) }).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"id">().name()) == (ruvia::db_expr::value(eventId)).cast(ruvia::db_data_type::uuid));
+        return retryBuilder;
+    }
+
+    ruvia::task<bool> dispatch(ruvia::web_worker_context& context) {
+        const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        auto transaction = co_await ruvia::db(context).begin_transaction();
+        auto pendingBuilder = pendingOutboxQuery(transaction);
         const auto rows = co_await pendingBuilder.get_raw_many();
         if (rows.empty()) {
             co_await transaction.commit();
@@ -328,11 +345,7 @@ class OutboxService {
                 if (publishError.size() > 2000) {
                     publishError.resize(2000);
                 }
-                const auto attempts = ruvia::db_expr::binary(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"attempts">().name()), ruvia::db_binary_operator::add, ruvia::db_expr::value(1));
-                const auto seconds = ruvia::db_expr::least({ ruvia::db_expr::value(300), (ruvia::db_expr::call("int8shl", { (ruvia::db_expr::value(1)).cast(ruvia::db_data_type::big_int), ruvia::db_expr::least({ ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"attempts">().name()), ruvia::db_expr::value(8) }) })).cast(ruvia::db_data_type::integer) });
-                const std::vector<ruvia::pg_named_argument> intervalArgs{ { "secs", seconds } };
-                auto retryBuilder = transaction.template repository<service::messaging::persistence::OutboxEventEntity>().update_builder();
-                retryBuilder.set({ service::messaging::persistence::OutboxEventEntity::column<"attempts">().name(), attempts }).set({ service::messaging::persistence::OutboxEventEntity::column<"last_error">().name(), ruvia::db_expr::value(publishError) }).set({ service::messaging::persistence::OutboxEventEntity::column<"available_at">().name(), ruvia::db_expr::binary(ruvia::db_expr::call("now"), ruvia::db_binary_operator::add, ruvia::pg_expr::call("make_interval", {}, intervalArgs)) }).set({ service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name(), ruvia::db_expr::case_when({ { ruvia::db_expr::binary(attempts, ruvia::db_binary_operator::greater_equal, ruvia::db_expr::value(20)), ruvia::db_expr::call("now") } }, ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name())) }).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"id">().name()) == (ruvia::db_expr::value(event.id)).cast(ruvia::db_data_type::uuid));
+                auto retryBuilder = retryOutboxUpdate(transaction, event.id, publishError);
                 (void)co_await retryBuilder.execute();
                 co_await transaction.commit();
                 observability_.incrementCounter("iot_engine_outbox_publish_retries_total");

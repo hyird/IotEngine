@@ -13,9 +13,9 @@ ruvia::db_expr DeviceAccessService::remoteControlEnabled(const ruvia::db_expr& p
     return ruvia::db_expr::case_when({ { hasKey, ruvia::db_expr::case_when({ { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("true")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("t")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("1")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("yes")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("y")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("on")), sql::boolean(true) } }, sql::boolean(false)) } }, sql::boolean(true));
 }
 
-DeviceCapabilities DeviceAccessService::capabilities(const DeviceActor& actor, DeviceAccessLevel level, bool remoteControl) {
+DeviceAccessCapabilities DeviceAccessService::capabilities(const DeviceActor& actor, DeviceAccessLevel level, bool remoteControl) {
     const auto rankValue = static_cast<std::int64_t>(level);
-    DeviceCapabilities result;
+    DeviceAccessCapabilities result;
     result.canEdit = actor.canEdit && level == DeviceAccessLevel::owner;
     result.canDelete = actor.canDelete && level == DeviceAccessLevel::owner;
     result.canShare = actor.canShare && level == DeviceAccessLevel::owner;

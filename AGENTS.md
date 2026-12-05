@@ -209,6 +209,6 @@ EdgeNode 固件兼容：
 
 - 本地构建只用根 `build/`，CI 使用 `build/ci/`。如实区分已验证、未覆盖和失败项；验收同时检查实体遗漏、无用声明、职责混放、跨层引用、依赖环、生成产物及无用文件。
 - 测试验证真实行为与 HTTP/SSE 契约，不以源码文本匹配代替行为测试。
-- 工具链以 `.github/workflows/build.yml` 为准，缓存区分平台、架构、编译器与依赖输入。服务端只支持 Linux：CI 以 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x64-linux-musl`、`ccache`）构建与测试服务端，Windows 只构建 `clients/windows` 客户端安装包；发布须 Linux 服务端构建与测试、Windows 客户端构建通过且制品来自同一提交。
+- 工具链以 `.github/workflows/build.yml` 为准，缓存区分平台、架构、编译器与依赖输入。服务端支持 Linux 与 Windows：CI 以 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x64-linux-musl`、`ccache`）构建与测试 Linux 服务端，以 Visual Studio 2026 MSVC（`x64-windows-static`）构建、测试并打包 Windows 服务端，同时构建 `clients/windows` 客户端安装包；发布须两个平台的服务端构建与测试、Windows 客户端构建通过且制品来自同一提交。
 - Ruvia 固定正式发布版本与归档 SHA256，升级时全项目同步迁移公开 API，不引用 `detail`、不加过渡宏或兼容包装；公开 API 无法表达的需求先列明契约与能力缺口再定方案。第三方依赖统一由根 `vcpkg.json` 清单模式管理（Linux、Windows 与本地共用，overlay 放 `ports/vcpkg/`），vcpkg 未收录的 Ruvia、ZLMediaKit、nanopb、faac 等由 CMake `FetchContent` 固定完整提交或归档 SHA256。
 - 可执行文件与同级 `web/` 同版本交付，静态资源与固件由后端从 `web/` 托管。凭据不写入提交、制品、日志或文档。

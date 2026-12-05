@@ -146,6 +146,130 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows_server:
+    name: Windows server build
+    needs: vcpkg_revision
+    runs-on: windows-2025-vs2026
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKG_COMMIT: ${{ needs.vcpkg_revision.outputs.commit }}
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.cache\vcpkg
+      VCPKG_TARGET_TRIPLET: x64-windows-static
+      VCPKG_HOST_TRIPLET: x64-windows
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout iot-engine
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun with mise
+        uses: jdx/mise-action@v5.2.6
+        with:
+          cache: false
+
+      - name: Install frontend dependencies
+        run: mise exec -- bun install --frozen-lockfile
+
+      # The Visual Studio generator uses this default toolset; the cache must not mix compilers.
+      - name: Detect MSVC toolset
+        id: toolchain
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$installation\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Unexpected MSVC toolset version: $version" }
+          "compiler=msvc-$version" >> $env:GITHUB_OUTPUT
+
+      - name: Bootstrap vcpkg
+        run: |
+          git init --quiet $env:VCPKG_ROOT
+          git -C $env:VCPKG_ROOT fetch --quiet --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $env:VCPKG_ROOT checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.toolchain.outputs.compiler }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'ports/vcpkg/**', 'CMakeLists.txt', 'ports/cmake/triplets/x64-windows-static.cmake') }}
+          restore-keys: |
+            vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.toolchain.outputs.compiler }}-${{ env.VCPKG_COMMIT }}-
+
+      - name: Configure
+        id: configure
+        run: |
+          # vcpkg installs during configure; restored archives skip port builds.
+          $before = (Get-ChildItem -Recurse -File $env:VCPKG_DEFAULT_BINARY_CACHE).Count
+          mise exec -- cmake -S . -B build/ci -G "Visual Studio 18 2026" -A x64 `
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TARGET_TRIPLET" `
+            "-DVCPKG_HOST_TRIPLET=$env:VCPKG_HOST_TRIPLET"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $after = (Get-ChildItem -Recurse -File $env:VCPKG_DEFAULT_BINARY_CACHE).Count
+          "new-binaries=$(($after -gt $before).ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Upload configure diagnostics
+        if: ${{ !cancelled() && steps.configure.conclusion == 'failure' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cmake-configure-${{ runner.os }}-${{ github.sha }}
+          path: |
+            build/ci/CMakeFiles/CMakeConfigureLog.yaml
+            build/ci/vcpkg-manifest-install.log
+            ${{ env.VCPKG_ROOT }}/buildtrees/*/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save vcpkg binary cache
+        if: ${{ !cancelled() && steps.vcpkg-cache.outputs.cache-hit != 'true' && steps.configure.outputs.new-binaries == 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build
+        run: mise exec -- cmake --build build/ci --config $env:BUILD_TYPE --parallel $env:NUMBER_OF_PROCESSORS
+
+      # Integration tests need PostgreSQL/TimescaleDB, Redis and MQTT service
+      # containers and run in ubuntu_build. Redis-backed unit tests skip without
+      # a local redis-server.
+      - name: Test
+        run: ctest --test-dir build/ci --output-on-failure --build-config $env:BUILD_TYPE --label-exclude integration
+
+      - name: Package artifact
+        run: |
+          cmake -E rm -rf build/artifact
+          cmake -E make_directory build/artifact
+          cmake -E copy "build/ci/$env:BUILD_TYPE/iot-engine.exe" build/artifact/iot-engine.exe
+          cmake -E copy_directory build/web build/artifact/web
+          "source=$env:GITHUB_SHA`nvcpkg=$env:VCPKG_COMMIT`n" | Set-Content -NoNewline -Encoding ascii build/artifact/build-info.txt
+          cmake -DDEPENDENCY_BUILD_DIR=build/ci -DDESTINATION=build/artifact -P ports/cmake/stage-third-party-notices.cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mise exec upx@5.3.0 -- upx --best --lzma build/artifact/iot-engine.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mise exec upx@5.3.0 -- upx --test build/artifact/iot-engine.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Archive Windows build output
+        run: Compress-Archive -Path build/artifact/* -DestinationPath build/windows-build.zip
+
+      - name: Upload Windows build output
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-build-${{ github.sha }}
+          path: build/windows-build.zip
+          if-no-files-found: error
+          retention-days: 1
+
   web_quality:
     name: Web quality and contract tests
     runs-on: ubuntu-24.04
@@ -348,7 +472,7 @@ jobs:
 
   ubuntu_package:
     name: Linux deployment package
-    needs: [vcpkg_revision, ubuntu_build, windows_client, web_quality]
+    needs: [vcpkg_revision, ubuntu_build, windows_server, windows_client, web_quality]
     runs-on: ubuntu-24.04
     steps:
       - name: Download Linux build output
@@ -381,5 +505,48 @@ jobs:
         with:
           name: iot-engine-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: build/iot-engine-${{ runner.os }}-${{ runner.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  windows_package:
+    name: Windows deployment package
+    needs: [vcpkg_revision, ubuntu_build, windows_server, windows_client, web_quality]
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download Windows build output
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: windows-build-${{ github.sha }}
+          path: build
+
+      - name: Restore Windows build output
+        run: |
+          Expand-Archive -Path build/windows-build.zip -DestinationPath build/artifact
+          if (!(Test-Path build/artifact/iot-engine.exe)) { throw 'Missing server executable' }
+          if (!(Test-Path build/artifact/web/index.html)) { throw 'Missing frontend entry' }
+          if (!((Get-Content build/artifact/build-info.txt) -contains 'vcpkg=${{ needs.vcpkg_revision.outputs.commit }}')) { throw 'Artifact was built from another vcpkg commit' }
+
+      - name: Download Windows client for source-site distribution
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: iot-engine-Windows-client-X64-${{ github.sha }}
+          path: build/artifact/web/downloads
+
+      - name: Include Windows client in deployment archive
+        run: |
+          $downloads = 'build/artifact/web/downloads'
+          $expected = ((Get-Content "$downloads/IotEngine-Setup-x64.exe.sha256" -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash "$downloads/IotEngine-Setup-x64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw 'Windows client installer checksum mismatch' }
+          Compress-Archive -Path build/artifact/* -DestinationPath "build/iot-engine-$env:RUNNER_OS-$env:RUNNER_ARCH.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: iot-engine-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          path: build/iot-engine-${{ runner.os }}-${{ runner.arch }}.zip
           if-no-files-found: error
           retention-days: 14

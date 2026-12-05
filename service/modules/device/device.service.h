@@ -285,7 +285,7 @@ class DeviceAccessService {
 
     static ruvia::db_expr remoteControlEnabled(const ruvia::db_expr& params);
 
-    static DeviceCapabilities capabilities(const DeviceActor& actor, DeviceAccessLevel level, bool remoteControl);
+    static DeviceAccessCapabilities capabilities(const DeviceActor& actor, DeviceAccessLevel level, bool remoteControl);
 
     static DeviceAccessLevel rank(std::string_view value);
 

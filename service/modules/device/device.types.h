@@ -55,7 +55,7 @@ struct DeviceAccessDecision final {
     DeviceAccessLevel level{ DeviceAccessLevel::none };
 };
 
-struct DeviceCapabilities final {
+struct DeviceAccessCapabilities final {
     bool canEdit{};
     bool canDelete{};
     bool canShare{};

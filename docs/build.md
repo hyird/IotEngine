@@ -2,7 +2,7 @@
 
 第三方依赖由根目录 `vcpkg.json` 声明，配置阶段通过 vcpkg 清单模式安装到构建目录的 `vcpkg_installed/`。
 vcpkg 跟踪最新端口，不固定 baseline；CI 的 `vcpkg_revision` 作业每次只解析一次最新 vcpkg 提交，
-Linux 服务端构建检出该提交，部署包等待 Linux 服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。服务端只发布 Linux 版本，CI 不构建 Windows 服务端。
+Linux 与 Windows 服务端构建检出该提交。Linux 与 Windows 部署包均等待两个平台的服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。
 Ruvia、ZLMediaKit、FAAC、nanopb 不在 vcpkg 中，仍由 CMake FetchContent 固定获取：
 Ruvia 与 nanopb 使用正式发布归档，并校验 SHA-256。FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
 `ports/vcpkg/` 只保留需要调整的 overlay 端口：`usrsctp` 在上游端口基础上将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
@@ -12,12 +12,14 @@ Ruvia 与 nanopb 使用正式发布归档，并校验 SHA-256。FAAC 保持 ZLMe
 - 项目使用 C++20；两个平台的 triplet 将 Protobuf 与 Abseil 同样配置为 C++20，保持运行库和使用方的语言模式一致。
 - CMake 3.28 或更新版本（集成测试夹具需要 3.29 或更新版本）、Git、Bun 1.4.4，以及已 bootstrap 的 vcpkg，`VCPKG_ROOT` 指向其根目录。
 - Linux：Ubuntu 24.04、由 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x86_64-unknown-linux-musl-clang` / `clang++`、`lld`、`x64-linux-musl` triplet）、`ccache`、Ninja、NASM、pkg-config、Bison、Flex、Make、curl、zip、unzip、tar、xz-utils；与 FlexEdge 的 Linux CI 工具链一致。
-- Windows（仅本地，CI 不验证服务端）：MSVC C++ 工具链和 Windows SDK；vcpkg 自行获取 NASM、MSYS2 等端口构建工具。
+- Windows：Visual Studio 2026（MSVC 14.5x，CI 使用 `windows-2025-vs2026`）和 Windows SDK；vcpkg 自行获取 NASM、MSYS2 等端口构建工具。CI 在 Windows 上运行除集成测试外的全部 CTest，依赖 `redis-server` 的单元测试在无该程序时跳过。
 
 具体工具安装步骤与 CI 保持一致，见 `.github/workflows/build.yml`。
 
 GCC 13 在协程的 `co_await` 表达式中处理含 `std::string` 等非平凡元素的临时初始化列表时会触发内部编译错误。
 Redis 参数、消息字段及 ORM 更新字段先保存到具名局部容器，再传入异步调用，保证其生命周期覆盖挂起与恢复。
+MSVC 14.5x 对含大量临时查询表达式的协程无法完成对称转移所需的尾调用（C4737，开启告警即错误后构建失败）。
+此类协程把查询组合放在同类中的普通函数里，协程只等待执行；builder 入口同步复制借用的列名与选项，渲染时借用的 `db_query` 由协程持有。
 请求模型的默认值规则保存为具名 `inline constexpr` 元数据，通过 `decltype` 供模型使用，避免匿名闭包引发链接属性告警；不修改 Ruvia 源码或降低编译检查。
 
 根 `mise.toml` 管理 Bun，以及 Windows 安装所需的 .NET SDK 和 WiX。先执行 `mise install`，再通过 `mise exec -- <命令>` 使用项目版本；
@@ -91,7 +93,7 @@ Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L in
 权限恢复、租约恢复及链路 SSE 竞态测试为每次执行启动独立的本地 Redis 和应用进程，故障注入不影响其他 fixture。
 这些用例还需要可执行的 `redis-server`，由 CMake 的 `REDIS_SERVER_EXECUTABLE` 定位；日志和进程记录仍位于对应 fixture 目录。
 
-Windows 本地构建（CI 不构建 Windows 服务端，MSVC 下的编译结果未经持续验证）：
+Windows 本地构建：
 
 ```powershell
 cmake -S . -B build -DCMAKE_COMPILE_WARNING_AS_ERROR=ON

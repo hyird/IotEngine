@@ -179,10 +179,7 @@ class CommandDispatchService final {
         auto tx = co_await db(context).begin_transaction();
         using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
-        auto pendingBuilder = tx.template repository<service::command::persistence::CommandAttemptEntity>().query_builder("a");
-
-        const std::array<ruvia::borrowed_text, 2> lockedTables1{ { "a", "o" } };
-        pendingBuilder.select({ { "operation_id", (service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).cast(Type::text) }, { "queue_key", service::command::persistence::CommandAttemptEntity::column<"queue_key">("a").to_expr() }, { "queue_kind", service::command::persistence::CommandAttemptEntity::column<"queue_kind">("a").to_expr() }, { "node_id", service::command::persistence::CommandAttemptEntity::column<"node_id">("a").to_expr() }, { "max_length", (service::command::persistence::CommandAttemptEntity::column<"max_length">("a").to_expr()).cast(Type::text) }, { "device_id", (service::command::persistence::CommandOperationEntity::column<"device_id">("o").to_expr()).cast(Type::text) }, { "device_code", service::command::persistence::CommandOperationEntity::column<"device_code">("o").to_expr() }, { "protocol", service::command::persistence::CommandOperationEntity::column<"protocol">("o").to_expr() }, { "created_at", ((ruvia::db_expr::binary((service::command::persistence::CommandOperationEntity::column<"created_at">("o").to_expr()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int)).cast(Type::text) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr() == service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).and_where(service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").is_null()).and_where(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() > ruvia::db_expr::call("now")).and_where(service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr() == ruvia::db_expr::value("ACCEPTED")).add_order_by(service::command::persistence::CommandOperationEntity::column<"created_at">("o").to_expr()).lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true, .tables_ = lockedTables1 }).limit(16);
+        auto pendingBuilder = pendingAttemptsQuery(tx);
         const auto rows = co_await pendingBuilder.get_raw_many();
         std::vector<ruvia::db_expr> claimedIdExprs;
         claimedIdExprs.reserve(rows.size());
@@ -319,9 +316,7 @@ class CommandDispatchService final {
             }
         }
         auto expiry = co_await db(context).begin_transaction();
-        const auto unclaimed = ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").to_expr());
-        auto overdueBuilder = expiry.template repository<service::command::persistence::CommandOperationEntity>().update_builder("o");
-        overdueBuilder.set({ service::command::persistence::CommandOperationEntity::column<"status">().name(), ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(service::message::command::expiredDispatchState(false)) } }, ruvia::db_expr::value(service::message::command::expiredDispatchState(true))) }).set({ service::command::persistence::CommandOperationEntity::column<"reason">().name(), ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed")) }).set({ service::command::persistence::CommandOperationEntity::column<"completed_at">().name(), ruvia::db_expr::call("now") }).template update_from<service::command::persistence::CommandAttemptEntity>("a").and_where(service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr() == service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).and_where(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() <= ruvia::db_expr::call("now")).and_where(service::command::persistence::CommandOperationEntity::column<"status">("o").in({ "ACCEPTED", "DISPATCHING", "AWAITING_RESULT" })).returning({ { "id", (service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr()).cast(Type::text) } });
+        auto overdueBuilder = overdueOperationsUpdate(expiry);
         const auto expired = co_await overdueBuilder.get_raw_many();
         std::vector<std::pair<std::string, std::string>> expiredEvents;
         expiredEvents.reserve(expired.size());
@@ -333,6 +328,27 @@ class CommandDispatchService final {
         }
         co_await appendUpdatedEvents(expiry, expiredEvents);
         co_await expiry.commit();
+    }
+
+    // 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
+    // 无法完成对称转移所需的尾调用（C4737）。builder 入口同步复制借用的锁表与列名。
+    template <typename Transaction>
+    static auto pendingAttemptsQuery(Transaction& tx) {
+        using Op = ruvia::db_binary_operator;
+        using Type = ruvia::db_data_type;
+        auto pendingBuilder = tx.template repository<service::command::persistence::CommandAttemptEntity>().query_builder("a");
+        const std::array<ruvia::borrowed_text, 2> lockedTables1{ { "a", "o" } };
+        pendingBuilder.select({ { "operation_id", (service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).cast(Type::text) }, { "queue_key", service::command::persistence::CommandAttemptEntity::column<"queue_key">("a").to_expr() }, { "queue_kind", service::command::persistence::CommandAttemptEntity::column<"queue_kind">("a").to_expr() }, { "node_id", service::command::persistence::CommandAttemptEntity::column<"node_id">("a").to_expr() }, { "max_length", (service::command::persistence::CommandAttemptEntity::column<"max_length">("a").to_expr()).cast(Type::text) }, { "device_id", (service::command::persistence::CommandOperationEntity::column<"device_id">("o").to_expr()).cast(Type::text) }, { "device_code", service::command::persistence::CommandOperationEntity::column<"device_code">("o").to_expr() }, { "protocol", service::command::persistence::CommandOperationEntity::column<"protocol">("o").to_expr() }, { "created_at", ((ruvia::db_expr::binary((service::command::persistence::CommandOperationEntity::column<"created_at">("o").to_expr()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int)).cast(Type::text) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr() == service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).and_where(service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").is_null()).and_where(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() > ruvia::db_expr::call("now")).and_where(service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr() == ruvia::db_expr::value("ACCEPTED")).add_order_by(service::command::persistence::CommandOperationEntity::column<"created_at">("o").to_expr()).lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true, .tables_ = lockedTables1 }).limit(16);
+        return pendingBuilder;
+    }
+
+    template <typename Transaction>
+    static auto overdueOperationsUpdate(Transaction& expiry) {
+        using Type = ruvia::db_data_type;
+        const auto unclaimed = ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").to_expr());
+        auto overdueBuilder = expiry.template repository<service::command::persistence::CommandOperationEntity>().update_builder("o");
+        overdueBuilder.set({ service::command::persistence::CommandOperationEntity::column<"status">().name(), ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(service::message::command::expiredDispatchState(false)) } }, ruvia::db_expr::value(service::message::command::expiredDispatchState(true))) }).set({ service::command::persistence::CommandOperationEntity::column<"reason">().name(), ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed")) }).set({ service::command::persistence::CommandOperationEntity::column<"completed_at">().name(), ruvia::db_expr::call("now") }).template update_from<service::command::persistence::CommandAttemptEntity>("a").and_where(service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr() == service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr()).and_where(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() <= ruvia::db_expr::call("now")).and_where(service::command::persistence::CommandOperationEntity::column<"status">("o").in({ "ACCEPTED", "DISPATCHING", "AWAITING_RESULT" })).returning({ { "id", (service::command::persistence::CommandOperationEntity::column<"id">("o").to_expr()).cast(Type::text) } });
+        return overdueBuilder;
     }
 
     // 下一次需要认领或过期处理的等待时长；无待处理命令时为空。

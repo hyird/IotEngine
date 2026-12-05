@@ -69,20 +69,8 @@ class SyncRuleService final {
             service::common::fail(kSyncValidationError, "分页超出范围", 400);
         }
         const auto actor = co_await accessService_.actor(c, c.userId);
-        using Operation = service::command::entities::CommandOperationEntity;
         ruvia::db_query q;
-        auto builder = db(c).template repository<Rule>().query_builder("r");
-        const auto timestamp = [&q](const ruvia::db_expr& value) {
-            return ruvia::db_expr::call("iot_utc_timestamp", { value }).expression(q);
-        };
-        builder.select({ { "id", Rule::column<"id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", Rule::column<"source_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "sd").expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", Rule::column<"target_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "td").expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", Rule::column<"deadband">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "status", Rule::column<"status">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", State::column<"observed_at_ms">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", State::column<"command_id">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).over(ruvia::db_window_options{}).expression(q)).cast(Type::text).expression(q) }, { "lower_limit", Rule::column<"lower_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "upper_limit", Rule::column<"upper_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "clamped", ruvia::db_expr::coalesce({ State::column<"clamped">().with_alias("st").to_expr(), ruvia::db_expr::value(false).expression(q) }).expression(q) } })
-            .template join<State>(ruvia::db_join_type::left, "st", State::column<"rule_id">("st") == Rule::column<"id">("r"))
-            .template join<Operation>(ruvia::db_join_type::left, "co", Operation::column<"id">("co") == State::column<"command_id">("st"));
-        visibleRules(builder, actor, parameters);
-        builder.order_by(Rule::column<"created_at">().with_alias("r").to_expr(), ruvia::order_direction::desc)
-            .add_order_by(Rule::column<"id">().with_alias("r").to_expr(), ruvia::order_direction::desc)
-            .limit(static_cast<std::uint64_t>(pageSize))
-            .offset(static_cast<std::uint64_t>((page - 1) * pageSize));
+        auto builder = rulePageQuery(c, q, actor, parameters, page, pageSize);
         const auto rows = co_await builder.get_raw_many();
 
         std::vector<std::pair<std::string, std::string>> points;
@@ -583,6 +571,26 @@ class SyncRuleService final {
     }
 
     // 请求页超出末页时窗口计数没有行可携带，单独统计可见规则总数。
+    // 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
+    // 无法完成对称转移所需的尾调用（C4737）。渲染的表达式借用 q，q 须存活到查询执行结束。
+    template <typename Context>
+    static auto rulePageQuery(Context& c, ruvia::db_query& q, const service::device::DeviceActor& actor, const SyncListQuery& parameters, std::int64_t page, std::int64_t pageSize) {
+        using Operation = service::command::entities::CommandOperationEntity;
+        auto builder = db(c).template repository<Rule>().query_builder("r");
+        const auto timestamp = [&q](const ruvia::db_expr& value) {
+            return ruvia::db_expr::call("iot_utc_timestamp", { value }).expression(q);
+        };
+        builder.select({ { "id", Rule::column<"id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", Rule::column<"source_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "sd").expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", Rule::column<"target_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "td").expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", Rule::column<"deadband">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "status", Rule::column<"status">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", State::column<"observed_at_ms">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", State::column<"command_id">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).over(ruvia::db_window_options{}).expression(q)).cast(Type::text).expression(q) }, { "lower_limit", Rule::column<"lower_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "upper_limit", Rule::column<"upper_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "clamped", ruvia::db_expr::coalesce({ State::column<"clamped">().with_alias("st").to_expr(), ruvia::db_expr::value(false).expression(q) }).expression(q) } })
+            .template join<State>(ruvia::db_join_type::left, "st", State::column<"rule_id">("st") == Rule::column<"id">("r"))
+            .template join<Operation>(ruvia::db_join_type::left, "co", Operation::column<"id">("co") == State::column<"command_id">("st"));
+        visibleRules(builder, actor, parameters);
+        builder.order_by(Rule::column<"created_at">().with_alias("r").to_expr(), ruvia::order_direction::desc)
+            .add_order_by(Rule::column<"id">().with_alias("r").to_expr(), ruvia::order_direction::desc)
+            .limit(static_cast<std::uint64_t>(pageSize))
+            .offset(static_cast<std::uint64_t>((page - 1) * pageSize));
+        return builder;
+    }
+
     template <typename Context>
     static ruvia::task<std::int64_t> visibleCount(Context& c, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
         auto builder = db(c).template repository<Rule>().query_builder("r");
