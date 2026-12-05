@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
 import { unlink, readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, signAccessToken, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl), redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001', admin = ADMIN_USER_ID;
@@ -12,10 +12,6 @@ const node = crypto.randomUUID();
 const user = crypto.randomUUID(), role = crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const authorization = `Bearer ${signAccessToken(admin)}`;
-function userToken(userId: string) {
-    const wire = `${encode({alg:'HS256',typ:'JWT'})}.${encode({iss:'iot-engine',aud:'iot-engine-web',sub:userId,user_id:userId,username:userId,token_type:'access',iat:now,exp:now+3600})}`;
-    return `${wire}.${createHmac('sha256',TEST_ACCESS_SECRET).update(wire).digest('base64url')}`;
-}
 function integer(input: bigint | number) {
     let n = BigInt(input); const output: number[] = [];
     do { let byte = Number(n & 127n); n >>= 7n; if (n) byte |= 128; output.push(byte); } while (n);
@@ -111,7 +107,7 @@ try {
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:firmware"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
-    const revoked=await partial('revoked.bin',`Bearer ${userToken(user)}`);
+    const revoked=await partial('revoked.bin',`Bearer ${signAccessToken(user)}`);
     await until(async()=> (await staged()).length===1,'revoked upload not staged');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
     revoked.connection.write('bc');

@@ -716,18 +716,32 @@ try {
         Array.from({ length: serviceWorkerCount }, (_, index) => index),
         'metrics endpoint did not aggregate every worker snapshot'
     );
+    // The owning worker rewrites its whole snapshot on every real diagnostics
+    // change (each outbox dispatch check after the commands above), restoring
+    // its own timestamp. Swap/restore atomically on the live entity and accept
+    // a sample only if the injected timestamp was still persisted after it.
     const ageKey = metricKeys[0];
-    const oldestBefore = await redis.send('HGET', [ageKey, 'outbox_oldest_at_ms']);
-    assert.notEqual(oldestBefore, null, 'worker snapshot has no persisted oldest-outbox timestamp');
-    try {
-        await redis.send('HSET', [ageKey, 'outbox_oldest_at_ms', String(Date.now() - 120000)]);
-        const sampled = await internalResponse('/internal/metrics');
-        assert.equal(sampled.status, 200, sampled.text);
-        const age = sampled.text.match(/^iot_engine_outbox_oldest_age_ms\{worker="0"\}\s+(\d+)$/m);
-        assert(age && Number(age[1]) >= 120000, 'metrics age did not advance from its persisted timestamp on demand');
-    } finally {
-        await redis.send('HSET', [ageKey, 'outbox_oldest_at_ms', String(oldestBefore)]);
-    }
+    const swapOldest =
+        "if redis.call('EXISTS',KEYS[1])==0 then return false end " +
+        "local previous=redis.call('HGET',KEYS[1],ARGV[1]) " +
+        "redis.call('HSET',KEYS[1],ARGV[1],ARGV[2]) return previous";
+    const restoreOldest =
+        "if redis.call('HGET',KEYS[1],ARGV[1])==ARGV[2] then redis.call('HSET',KEYS[1],ARGV[1],ARGV[3]) end return 1";
+    await until(async () => {
+        const injected = String(Date.now() - 120000);
+        const previous = await redis.send('EVAL', [swapOldest, '1', ageKey, 'outbox_oldest_at_ms', injected]);
+        assert(typeof previous === 'string', 'worker snapshot has no persisted oldest-outbox timestamp');
+        try {
+            const sampled = await internalResponse('/internal/metrics');
+            assert.equal(sampled.status, 200, sampled.text);
+            if ((await redis.send('HGET', [ageKey, 'outbox_oldest_at_ms'])) !== injected) return false;
+            const age = sampled.text.match(/^iot_engine_outbox_oldest_age_ms\{worker="0"\}\s+(\d+)$/m);
+            assert(age && Number(age[1]) >= 120000, 'metrics age did not advance from its persisted timestamp on demand');
+            return true;
+        } finally {
+            await redis.send('EVAL', [restoreOldest, '1', ageKey, 'outbox_oldest_at_ms', injected, previous]);
+        }
+    }, 'worker 0 rewrote its snapshot during every on-demand age sample');
     const metricTypes = [...metricsFirst.text.matchAll(/^# TYPE (.+)$/gm)].map((match) => match[1]);
     assert.equal(
         new Set(metricTypes).size,

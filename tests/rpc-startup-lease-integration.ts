@@ -102,7 +102,7 @@ async function probeMissingStream(stream: string) {
     let notify!: () => void;
     const notified = new Promise<void>((resolve) => { notify = resolve; });
     try {
-        assert.equal(await subscriber.subscribe(replyKey, () => notify()), 1);
+        assert.equal(await subscriber.subscribe(sharedChannel(redisUrl, `rpc:reply:${request}`), () => notify()), 1);
         await redis.send('DEL', [stream]);
         await redis.send('EVAL', [kEnqueueRpcProbeScript,
             '2', stream, sharedChannel(redisUrl, `consumer:input:${stream}`),
@@ -110,7 +110,7 @@ async function probeMissingStream(stream: string) {
             'operation', 'unavailable', 'payload', '{}', 'deadline', String(Date.now() + 30000)]);
         await waitFor(notified, 'RPC consumer did not repair its missing request group');
         assert.equal(await redis.send('GET', [replyKey]),
-            'ERR\n503\n10004\nBackground component is unavailable',
+            'ERR\n503\n10009\nBackground component is unavailable',
             'the recovered own consumer did not persist its real RPC result');
         const recovered = await snapshots();
         assertLeased(recovered);

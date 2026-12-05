@@ -688,7 +688,7 @@ class SubmissionService final {
 
             operationInput.values({
                 (ruvia::db_expr::value(task.messageId)).cast(Type::uuid),
-                ruvia::db_expr::value(ordinal++),
+                (ruvia::db_expr::value(ordinal++)).cast(Type::integer),
                 ruvia::db_expr::value(task.deviceCode),
                 ruvia::db_expr::value(task.protocol),
                 (ruvia::db_expr::value(elements)).cast(Type::jsonb),

@@ -135,11 +135,12 @@ try {
         ['GET','/v1/edge?page=0',undefined], ['GET','/v1/edge?pageSize=101',undefined],
         ['GET','/v1/edge/invalid',undefined], ['PUT',`/v1/edge/${node}/name`,{name:42}],
         ['PUT',`/v1/edge/groups/${groups[0]}`,{name:`${tag}_a`,sortOrder:-1}],
-        ['POST',`/v1/edge/${node}/network`,{interfaces:[]}], ['POST',`/v1/edge/${node}/network`,{switchMode:true}],
+        ['POST',`/v1/edge/${node}/network`,{switchMode:true}],
         ['GET',`/v1/edge/events?nodeId=${node}&logs=true&limit=49`,undefined],
         ['PUT',`/v1/edge/${node}/logs/level`,{level:'trace'}],
         ['PUT',`/v1/edge/${node}/modbus-gateway`,{enabled:true,port:0,interfaceName:'lan'}],
     ] as const) await request(method,path,data,10001);
+    await request('POST',`/v1/edge/${node}/network`,{interfaces:[]},17003);
     await request('PUT',`/v1/edge/groups/${groups[0]}`,null,10002);
     await request('GET','/v1/edge?page=9223372036854775000&pageSize=100',undefined,17003);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
@@ -546,7 +547,7 @@ try {
     for (const value of ['automatic', '', null, 2]) {
         await request('POST', networkPath, {interfaces: [], uplinkPreference: value}, 10001);
     }
-    await request('POST', networkPath, {interfaces: []}, 10001);
+    await request('POST', networkPath, {interfaces: []}, 17003);
     await request('POST', networkPath, {...switchOnly, interfaces: [dhcpClient]}, 17003);
     await request('POST', networkPath, {...priorityOnly, interfaces: [dhcpClient]}, 17003);
     assert.equal((await db`SELECT count(*)::int AS count FROM edge_task WHERE node_id=${node} AND task_type='network'`)[0].count, 4);

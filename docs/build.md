@@ -103,8 +103,8 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [`v1.2.1`](https://github.com/hyird/Ruvia/releases/tag/v1.2.1)，校验正式发布归档的 SHA-256，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
-数据库迁移只有全新安装基线 `0001_initial`，不支持从旧版本数据库升级，需在新库上部署。Ruvia 1.2.1 的迁移器要求非空计划覆盖历史表中全部已应用 id，`sys_schema_migrations` 因此只记录 schema 迁移；device_data 存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
+当前固定 Ruvia [`v1.2.2`](https://github.com/hyird/Ruvia/releases/tag/v1.2.2)，校验正式发布归档的 SHA-256，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
+数据库迁移只有全新安装基线 `0001_initial`，不支持从旧版本数据库升级，需在新库上部署。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；device_data 存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
 响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。

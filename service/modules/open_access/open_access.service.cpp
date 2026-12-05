@@ -21,6 +21,7 @@ ruvia::task<AccessSession> AccessService::authenticate(ruvia::context& c, std::s
     session.id = std::move(projected->id);
     session.name = std::move(projected->name);
     session.scopes = std::move(projected->scopes);
+    session.deviceIds = std::move(projected->deviceIds);
     session.expiresAtMs = projected->expiresAtMs;
     if (!requiredScope.empty() && !session.allows(requiredScope)) {
         service::common::fail(19011, "AccessKey 未开通所需权限", 403);

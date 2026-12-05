@@ -28,6 +28,7 @@
 #include "service/common/uuid.h"
 #include "service/modules/command/command.entity.h"
 #include "service/modules/device/device.entity.h"
+#include "service/modules/device/device.error.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/device.types.h"
 #include "service/modules/protocol/protocol.entity.h"
@@ -359,7 +360,7 @@ class SyncRuleService final {
         const auto rows = co_await builder.get_raw_many();
         const bool remoteControl = !rows.empty() && rows.front()[0].value().value_or(std::string_view{}) == "t";
         if (!service::device::DeviceAccessService::capabilities(decision.actor, decision.level, remoteControl).canCommand) {
-            service::common::fail(kSyncTargetPermissionDenied, "目标设备未开启远程控制或当前账号无下发权限", 403);
+            service::common::fail(service::device::kPermissionDeniedErrorCode, "目标设备未开启远程控制或当前账号无下发权限", 403);
         }
     }
 

@@ -225,7 +225,7 @@ inline ruvia::task<Catalog> loadCatalog(ruvia::web_worker_context& context) {
     co_return result;
 }
 
-// 每批消费都按当前授权重新加载投递目录（各实例独立消费共享数据），随后持久化目录变更事件的消费回执。
+// 含事件或目录变更的每批消费都按当前授权重新加载投递目录（各实例独立消费共享数据），随后持久化目录变更事件的消费回执。
 inline ruvia::task<Catalog> reloadCatalog(ruvia::web_worker_context& context, std::string_view receiptConsumer, const std::vector<message::StreamMessage>& messages) {
     const auto eventIds = service::messaging::idempotency::eventIds(messages);
     auto catalog = co_await loadCatalog(context);
@@ -687,55 +687,6 @@ class DeliveryService final {
         const auto reply = co_await ruvia::redis(context).eval(service::access::persistence::kDeliveryResultScript, keys, arguments);
         if (!reply.is_null() && reply.kind() != ruvia::redis_value::kind_type::string) {
             utils::redis::throwValue("enqueue webhook result", reply);
-        }
-    }
-
-    static ruvia::task<void> deadLetter(
-        ruvia::web_worker_context& context,
-        const Target& target,
-        const Delivery& delivery,
-        const DeliveryResponse& response,
-        std::size_t attempts
-    ) {
-        const auto dlqStream = service::message::access::stream::deliveryDeadLetter();
-        const auto failedAt = std::to_string(service::message::utcNowMilliseconds());
-        const auto httpStatus = std::to_string(response.status);
-        const auto attemptsText = std::to_string(attempts);
-        const auto error = service::utils::sanitize(response.error, 1000);
-        const auto targetUrl = target.mqtt ? target.url + "/" + service::message::openMqttTopic(delivery.deviceId) : target.url;
-        const std::array<std::string_view, 25> command{
-            "XADD",
-            dlqStream,
-            "MAXLEN",
-            "~",
-            "10000",
-            "*",
-            "event_id",
-            delivery.id,
-            "event_type",
-            delivery.eventType,
-            "target_id",
-            target.id,
-            "kind",
-            target.mqtt ? "mqtt" : "webhook",
-            "target",
-            targetUrl,
-            "device_id",
-            delivery.deviceId,
-            "http_status",
-            httpStatus,
-            "attempts",
-            attemptsText,
-            "error",
-            error,
-            "failed_at_ms",
-        };
-        std::array<std::string_view, 26> fullCommand{};
-        std::ranges::copy(command, fullCommand.begin());
-        fullCommand[25] = failedAt;
-        const auto reply = co_await ruvia::redis(context).command(std::span<const std::string_view>(fullCommand));
-        if (reply.kind() == ruvia::redis_value::kind_type::error) {
-            utils::redis::throwValue("dead-letter open-access delivery", reply);
         }
     }
 };

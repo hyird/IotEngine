@@ -14,9 +14,10 @@ async function login() {
     return response.json();
 }
 try {
+    // The failure reaching the limit already reports the lock.
     for (let failures = 1; failures <= 5; failures++) {
         const response = await login();
-        assert.equal(response.code, 11001);
+        assert.equal(response.code, failures < 5 ? 11001 : 11003);
         assert.equal(await redis.send('GET', [key]), String(failures));
     }
     const ttl = Number(await redis.send('PTTL', [key]));

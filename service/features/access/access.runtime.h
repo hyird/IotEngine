@@ -155,14 +155,16 @@ class DeliveryRuntime final {
                     co_await session::applyChanges(context, sessionReceiptConsumer, sessionMessages);
 
                     std::vector<message::StreamMessage> catalogMessages;
+                    bool hasEvents = false;
                     for (const auto& batch : batches) {
                         const auto kind = streamKinds.at(batch.stream);
+                        hasEvents = hasEvents || kind == StreamKind::Event;
                         if (kind != StreamKind::Catalog) {
                             continue;
                         }
                         catalogMessages.insert(catalogMessages.end(), batch.messages.begin(), batch.messages.end());
                     }
-                    if (!catalogMessages.empty()) {
+                    if (!catalogMessages.empty() || hasEvents) {
                         catalog = co_await delivery::reloadCatalog(context, catalogReceiptConsumer, catalogMessages);
                     }
                     for (const auto& batch : batches) {
@@ -484,11 +486,10 @@ class DeliveryRuntime final {
                     }
                 }
             }
-            co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, true);
+            // 失败的 MQTT 目标不写入完成进度并保留事件待重试，重投时按最新目录读取配置。
+            co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, success);
             if (!success) {
-                LOG_WARN << "open access MQTT delivery moved to dead-letter target=" << target.id
-                         << " event=" << delivery.id << ": " << response.error;
-                co_await delivery::DeliveryService::deadLetter(context, target, delivery, response, std::max<std::size_t>(1, attempts));
+                throw std::runtime_error(response.error);
             }
             co_return;
         }
@@ -554,12 +555,8 @@ class DeliveryRuntime final {
                 }
             }
         }
-        co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, true);
-        if (!success && (invalidTarget || isRetryableWebhook(response))) {
-            LOG_WARN << "open access webhook delivery moved to dead-letter target=" << target.id
-                     << " event=" << delivery.id << ": " << response.error;
-            co_await delivery::DeliveryService::deadLetter(context, target, delivery, response, std::max<std::size_t>(1, attempts));
-        }
+        // Webhook 失败（含瞬时失败重试耗尽）记录为 failed 投递结果并完成该目标，不再重投。
+        co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success);
     }
 
     static std::vector<std::pair<std::string, std::string>> parseHeaders(std::string_view json) {

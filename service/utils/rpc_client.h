@@ -238,10 +238,15 @@ class RpcReplyMultiplexer final {
                 ruvia::stop_source sessionStop;
                 const ruvia::stop_group subStop({ stop, sessionStop.token() });
                 auto subscription = ruvia::redis(context).with_options({ .stop_token_ = subStop.token() }).subscription();
+                // Ruvia rejects read() before the first subscribe, so open the
+                // session with the current channels before reading starts.
+                if (!co_await subscribePending(subscription)) {
+                    continue;
+                }
                 ruvia::task_scope sessionScope(context.worker());
                 commandWake_.emplace(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 }));
-                sessionScope.spawn(readSession(subscription, sessionStop, subStop.token()));
-                sessionScope.spawn(driveCommands(subscription, sessionStop, subStop.token()));
+                sessionScope.spawn(endSessionOnFailure(readSession(subscription, sessionStop, subStop.token()), sessionStop));
+                sessionScope.spawn(endSessionOnFailure(driveCommands(subscription, sessionStop, subStop.token()), sessionStop));
                 co_await sessionScope.join();
             } catch (const std::exception& error) {
                 if (!stop.stop_requested()) {
@@ -260,6 +265,17 @@ class RpcReplyMultiplexer final {
             }
         }
         idleWake_.reset();
+    }
+
+    // The session tasks wait on the session token, not the scope's, so a
+    // failure in one must end the other before the scope can join.
+    static ruvia::task<void> endSessionOnFailure(ruvia::task<void> work, ruvia::stop_source& sessionStop) {
+        try {
+            co_await std::move(work);
+        } catch (...) {
+            sessionStop.request_stop();
+            throw;
+        }
     }
 
     ruvia::task<void> readSession(ruvia::redis_subscription& subscription, ruvia::stop_source& sessionStop, ruvia::stop_token stop) {
@@ -312,24 +328,32 @@ class RpcReplyMultiplexer final {
                 co_await subscription.unsubscribe(views);
                 continue;
             }
-            std::vector<std::shared_ptr<Waiter>> toSubscribe;
-            for (const auto& [_, waiter] : waiters_) {
-                if (!waiter->subscribeSent && !waiter->removed) {
-                    waiter->subscribeSent = true;
-                    toSubscribe.push_back(waiter);
-                }
-            }
-            if (!toSubscribe.empty()) {
-                std::vector<std::string_view> views;
-                views.reserve(toSubscribe.size());
-                for (const auto& waiter : toSubscribe) {
-                    views.push_back(waiter->channel);
-                }
-                co_await subscription.subscribe(views);
+            if (co_await subscribePending(subscription)) {
                 continue;
             }
             (void)co_await commandWake_->second.receive({ .stop_token_ = stop });
         }
+    }
+
+    // Subscribes every waiter not yet sent on this session; false when none was.
+    ruvia::task<bool> subscribePending(ruvia::redis_subscription& subscription) {
+        std::vector<std::shared_ptr<Waiter>> toSubscribe;
+        for (const auto& [_, waiter] : waiters_) {
+            if (!waiter->subscribeSent && !waiter->removed) {
+                waiter->subscribeSent = true;
+                toSubscribe.push_back(waiter);
+            }
+        }
+        if (toSubscribe.empty()) {
+            co_return false;
+        }
+        std::vector<std::string_view> views;
+        views.reserve(toSubscribe.size());
+        for (const auto& waiter : toSubscribe) {
+            views.push_back(waiter->channel);
+        }
+        co_await subscription.subscribe(views);
+        co_return true;
     }
 
     std::map<std::string, std::shared_ptr<Waiter>, std::less<>> waiters_;

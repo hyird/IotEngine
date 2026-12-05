@@ -398,7 +398,7 @@ ruvia::task<debug::EventResult> EdgeService::terminalEvents(debug::EventContext&
     const auto session = terminalSession(c, body);
     if (!c.state.has_value()) {
         if (!session->outputSubscription.expired()) {
-            throw debug::EventError(17018, "终端已有输出订阅");
+            throw debug::EventError(kTerminalConflictErrorCode, "终端已有输出订阅");
         }
         const auto subscription = std::make_shared<std::string>(c.request.id);
         session->outputSubscription = subscription;
@@ -432,7 +432,7 @@ ruvia::task<debug::EventResult> EdgeService::terminalEvents(debug::EventContext&
 ruvia::task<debug::EventResult> EdgeService::writeTerminal(debug::EventContext& c, const TerminalWriteInput& body) {
     const auto session = terminalSession(c, body);
     if (session->writing) {
-        throw debug::EventError(17018, "上一笔终端输入尚未确认");
+        throw debug::EventError(kTerminalConflictErrorCode, "上一笔终端输入尚未确认");
     }
     session->writing = true;
     std::exception_ptr failure;
@@ -577,7 +577,7 @@ std::shared_ptr<debug::SerialSession> EdgeService::serialSession(debug::EventCon
     const auto found = c.resources.find("serial:" + std::string(id));
     const auto session = found == c.resources.end() ? nullptr : std::dynamic_pointer_cast<debug::SerialSession>(found->second);
     if (!session || session->owner != c.userId || session->node != node || session->lifetime.stop_requested()) {
-        throw debug::EventError(17021, "串口会话已结束或不属于当前连接");
+        throw debug::EventError(kSerialConflictErrorCode, "串口会话已结束或不属于当前连接");
     }
     return session;
 }

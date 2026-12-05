@@ -1041,13 +1041,10 @@ class ConfigService final {
             const auto rows = co_await capabilityBuilder.get_raw_many();
             std::set<std::string, std::less<>> declared;
             if (!rows.empty()) {
-                if (const auto parsed = ruvia::json_value::parse(rows.front()[0].value().value_or("[]")); parsed.has_value() && parsed.value().is_array()) {
-                    (void)parsed.value().for_each_element([&](const ruvia::json_value& entry) {
-                        if (entry.is_string()) {
-                            declared.emplace(entry.view());
-                        }
-                        return true;
-                    });
+                if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(rows.front()[0].value().value_or("[]")); parsed.has_value()) {
+                    for (const auto& entry : parsed.value()) {
+                        declared.emplace(entry.view());
+                    }
                 }
             }
             for (const auto& name : requiredProtocols) {

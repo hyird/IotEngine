@@ -1884,7 +1884,7 @@ class EdgeService {
         const auto found = c.resources.find("terminal:" + std::string(body.template get<"sessionId">().view()));
         const auto session = found == c.resources.end() ? nullptr : std::dynamic_pointer_cast<debug::TerminalSession>(found->second);
         if (!session || session->owner != c.userId || session->node != body.template get<"id">().view() || session->lifetime.stop_requested()) {
-            throw debug::EventError(17018, "终端已结束或不属于当前连接");
+            throw debug::EventError(kTerminalConflictErrorCode, "终端已结束或不属于当前连接");
         }
         c.bindLifetime(session->lifetime);
         return session;

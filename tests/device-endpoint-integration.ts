@@ -47,7 +47,7 @@ try {
     assert.equal((await db`SELECT link_id FROM device WHERE id=${deviceId}`)[0].link_id,firstLink);
     await request('PUT',`/v1/device/${deviceId}`,{...body,edge_connection:{...connection,endpoint:{...endpoint,baud_rate:19200}}});
     assert.equal((await request('GET',`/v1/device/${deviceId}`)).serial_baud_rate,19200);
-    await request('POST','/v1/device',{...body,name:tag+'conflict',device_code:'2',slave_id:2},15002);
+    await request('POST','/v1/device',{...body,name:tag+'conflict',device_code:'2',slave_id:2},15009);
     const count=(await db`SELECT count(*)::int n FROM link WHERE edge_node_id=${node}`)[0].n;
     // Failure after endpoint resolution must roll back its insertion.
     await request('POST','/v1/device',{...body,edge_connection:{...connection,endpoint:{transport:'tcp',interface:'br-lan',mode:'TCP Client',ip:'192.168.1.51',port:502}}},18004);

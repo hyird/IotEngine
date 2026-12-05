@@ -146,10 +146,6 @@ inline std::string deliveryResult() {
     return std::string(kDeliveryResultBase);
 }
 
-inline std::string deliveryDeadLetter() {
-    return "iot:channel:open-access:delivery-dlq";
-}
-
 inline std::string catalogChanges(std::size_t workerIndex) {
     return std::string(kCatalogChangesBase) + ":" + std::to_string(workerIndex);
 }
