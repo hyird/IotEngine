@@ -655,7 +655,8 @@ void configureServer(
             .config_ = namedPool,
         });
     }
-    components.database.pool_size_per_worker_ = 3;
+    // 请求、SSE 快照与 Worker 业务任务共用主池；容量覆盖并发请求峰值，避免取连接超时。
+    components.database.pool_size_per_worker_ = 6;
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()

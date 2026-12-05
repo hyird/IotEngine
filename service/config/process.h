@@ -40,7 +40,7 @@ struct ProcessConfig final {
             config.database.database_.assign(*value);
         }
         config.database.port_ = env.get<std::uint16_t>("DB_PORT").value_or(5432);
-        config.database.acquire_timeout_ = std::chrono::seconds(2);
+        config.database.acquire_timeout_ = std::chrono::seconds(5);
         config.database.connect_timeout_ = std::chrono::seconds(5);
         config.database.command_timeout_ = std::chrono::seconds(30);
         // 保留逐语句超时，不为大型事务和历史迁移新增整段截止时间。

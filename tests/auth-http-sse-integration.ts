@@ -14,7 +14,7 @@ async function request(method: string, path: string, body?: unknown, bearer = to
     const response = await fetch(apiBase + path, {
         method, headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` },
         body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
-    });
+    }).catch((error: unknown) => { throw new Error(`${method} ${path} failed at ${new Date().toISOString()}`, { cause: error }); });
     const result = await response.json();
     assert.equal(response.status, status, `${method} ${path}: ${JSON.stringify(result)}`);
     return result;
