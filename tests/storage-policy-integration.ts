@@ -54,7 +54,7 @@ async function migrate(enabled: boolean, chunkHours: number, expectSuccess = tru
 
 async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
-    assert.deepEqual(history.map(row => row.migration_id), ['0001_initial'], 'migration history must hold only the schema baseline');
+    assert.deepEqual(history.map(row => row.migration_id), ['0001_initial', '0002_device_latest_sequence'], 'migration history must hold only schema migrations');
     const jobs = await db`SELECT (config->>'compress_after')::interval = interval '168 hours' AS age
         FROM timescaledb_information.jobs WHERE hypertable_name='device_data' AND proc_name='policy_compression'`;
     assert.equal(jobs.length, enabled ? 1 : 0, 'unexpected compression policy jobs');

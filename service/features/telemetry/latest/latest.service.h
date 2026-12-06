@@ -209,7 +209,9 @@ ruvia::task<void> signalFreshness(const Redis& redis, const service::message::Re
 
 // Applies one parsed message to the device's latest/runtime hashes.
 // KEYS: online deadlines, freshness wake stream, wake input channel. ARGV: device id, code,
-// protocol, observed at, updated at, source, online window, values JSON.
+// protocol, observed at, updated at, source, online window, values JSON, publication sequence.
+// A point is replaced by a later observation; at the same observation time the
+// later publication sequence wins, so successive derived outputs keep calculation order.
 // Returns 1 when the device's realtime view changed, else 0; the caller
 // publishes one device.realtime change for the whole batch.
 inline constexpr std::string_view kUpdateLatestScript = R"lua(
@@ -299,7 +301,7 @@ for element_id, point in pairs(payload.values or {}) do
       end
     end
     local current = number_or(previous.observedAt, -1)
-    if observed_at >= current then
+    if observed_at > current or (observed_at == current and ARGV[9] >= tostring(previous.sequence or '')) then
       local elementName = tostring(point.name or previous.name or element_id)
       local unit = tostring(point.unit or previous.unit or '')
       local scale = previous.scale
@@ -324,7 +326,8 @@ for element_id, point in pairs(payload.values or {}) do
         protocol = ARGV[3],
         observedAt = observed_at,
         updatedAt = number_or(ARGV[5], observed_at),
-        source = ARGV[6]
+        source = ARGV[6],
+        sequence = ARGV[9]
       })
       redis.call('HSET', latest_key, element_id, document)
       count = count + 1
@@ -350,7 +353,7 @@ ruvia::task<void> update(const Redis& redis, const service::message::RedisChanne
     std::vector<std::vector<std::string>> calls;
     calls.reserve(messages.size());
     for (const auto& parsed : messages) {
-        calls.push_back({ deadlinesKey, wakeStream, inputChannel, parsed.deviceId, parsed.deviceCode, parsed.protocol, std::to_string(parsed.observedAtMs), nowText, parsed.source, std::to_string(parsed.onlineWindowMs), parsed.valuesJson });
+        calls.push_back({ deadlinesKey, wakeStream, inputChannel, parsed.deviceId, parsed.deviceCode, parsed.protocol, std::to_string(parsed.observedAtMs), nowText, parsed.source, std::to_string(parsed.onlineWindowMs), parsed.valuesJson, parsed.sequence });
     }
     const auto touched = co_await evalBatch(redis, kUpdateLatestScript, sha, 3, calls, "device latest update");
     std::set<std::string, std::less<>> deviceIds;
@@ -776,7 +779,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     const auto missing = ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"observed_at">().name(), "point"));
     const auto storedPoint = ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">().name(), "point");
     const auto observedUnit = ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "unit"), defaultText("unit", "") });
-    const auto json = ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("id")).cast(ruvia::db_data_type::text), elementText("id"), (ruvia::db_expr::value("name")).cast(ruvia::db_data_type::text), elementText("name"), (ruvia::db_expr::value("value")).cast(ruvia::db_data_type::text), displayValue, (ruvia::db_expr::value("access")).cast(Type::text), defaultText("access", "ro"), (ruvia::db_expr::value("dataType")).cast(ruvia::db_data_type::text), defaultText("dataType", ""), (ruvia::db_expr::value("unit")).cast(ruvia::db_data_type::text), observedUnit, (ruvia::db_expr::value("visible")).cast(Type::text), (defaultText("visible", "true")).cast(Type::boolean), (ruvia::db_expr::value("quality")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "quality"), ruvia::db_expr::value("missing") }), (ruvia::db_expr::value("scale")).cast(ruvia::db_data_type::text), ruvia::db_expr::value(1), (ruvia::db_expr::value("decimals")).cast(ruvia::db_data_type::text), numericDecimals, (ruvia::db_expr::value("group")).cast(ruvia::db_data_type::text), defaultText("group", ""), (ruvia::db_expr::value("encode")).cast(ruvia::db_data_type::text), defaultText("encode", ""), (ruvia::db_expr::value("sort")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("sort_order", "numbered"), (ruvia::db_expr::value("protocol")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("protocol", "numbered"), (ruvia::db_expr::value("observedAt")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, observedAt), (ruvia::db_expr::value("updatedAt")).cast(ruvia::db_data_type::text), (ruvia::db_expr::binary((ruvia::pg_expr::clock_timestamp()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int), (ruvia::db_expr::value("source")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, (ruvia::db_expr::value("empty")).cast(ruvia::db_data_type::text) } }, (ruvia::db_expr::value("database")).cast(ruvia::db_data_type::text)) });
+    const auto json = ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("id")).cast(ruvia::db_data_type::text), elementText("id"), (ruvia::db_expr::value("name")).cast(ruvia::db_data_type::text), elementText("name"), (ruvia::db_expr::value("value")).cast(ruvia::db_data_type::text), displayValue, (ruvia::db_expr::value("access")).cast(Type::text), defaultText("access", "ro"), (ruvia::db_expr::value("dataType")).cast(ruvia::db_data_type::text), defaultText("dataType", ""), (ruvia::db_expr::value("unit")).cast(ruvia::db_data_type::text), observedUnit, (ruvia::db_expr::value("visible")).cast(Type::text), (defaultText("visible", "true")).cast(Type::boolean), (ruvia::db_expr::value("quality")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "quality"), ruvia::db_expr::value("missing") }), (ruvia::db_expr::value("scale")).cast(ruvia::db_data_type::text), ruvia::db_expr::value(1), (ruvia::db_expr::value("decimals")).cast(ruvia::db_data_type::text), numericDecimals, (ruvia::db_expr::value("group")).cast(ruvia::db_data_type::text), defaultText("group", ""), (ruvia::db_expr::value("encode")).cast(ruvia::db_data_type::text), defaultText("encode", ""), (ruvia::db_expr::value("sort")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("sort_order", "numbered"), (ruvia::db_expr::value("protocol")).cast(ruvia::db_data_type::text), ruvia::db_expr::column("protocol", "numbered"), (ruvia::db_expr::value("observedAt")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, observedAt), (ruvia::db_expr::value("sequence")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, ruvia::db_expr::column(service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"sequence">().name(), "point")), (ruvia::db_expr::value("updatedAt")).cast(ruvia::db_data_type::text), (ruvia::db_expr::binary((ruvia::pg_expr::clock_timestamp()).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(1000))).cast(Type::big_int), (ruvia::db_expr::value("source")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, (ruvia::db_expr::value("empty")).cast(ruvia::db_data_type::text) } }, (ruvia::db_expr::value("database")).cast(ruvia::db_data_type::text)) });
     auto pointsBuilder = db(context).template repository<service::telemetry::latest::persistence::DeviceLatestValueEntity>().query_builder("numbered");
 
     const std::array<ruvia::borrowed_text, 9> sourceColumns6{ { "device_id", "device_code", "protocol", "element", "protocol_order", "function_order", "element_order", "source_order", "point_order" } };
@@ -805,6 +808,7 @@ if existing ~= false and existing ~= nil and existing ~= '' then
     if previous.observedAt ~= nil then incoming.observedAt = previous.observedAt end
     if previous.updatedAt ~= nil then incoming.updatedAt = previous.updatedAt end
     if previous.source ~= nil then incoming.source = previous.source end
+    if previous.sequence ~= nil then incoming.sequence = previous.sequence end
   end
 end
 redis.call('HSET', KEYS[1], element_id, cjson.encode(incoming))

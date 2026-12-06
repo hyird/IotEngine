@@ -127,6 +127,9 @@ struct ParsedDeviceMessage {
     std::int64_t storageIntervalSeconds = 0;
     std::int64_t onlineWindowMs = 300000;
     std::string source = "push";
+    // 进入 parsedStream 的遥测（采集与派生）的发布顺序：条目 ID 的定宽可排序文本，由 Dispatch 扇出时写入。
+    // 派生输出在状态 CAS 内追加到 parsedStream，相同观测时间下以此裁决最新值；直接扇出的边缘原始遥测为空。
+    std::string sequence;
     std::string valuesJson;
     std::vector<std::vector<std::uint8_t>> rawPayloads;
 };
@@ -171,6 +174,29 @@ inline std::int64_t effectiveObservedAt(std::int64_t observedAtMs, std::int64_t 
         return occurredAtMs;
     }
     return observedAtMs;
+}
+
+// 把流条目 ID（<毫秒>-<序号>）转为两段各 20 位补零的文本，字典序与条目顺序一致。
+inline std::string streamSequence(std::string_view entryId) {
+    const auto dash = entryId.find('-');
+    if (dash == std::string_view::npos) {
+        throw std::runtime_error("Invalid stream entry ID");
+    }
+    std::string result(41, '0');
+    result[20] = '-';
+    const auto place = [&result, entryId](std::string_view part, std::size_t end) {
+        std::uint64_t value = 0;
+        const auto [last, error] = std::from_chars(part.data(), part.data() + part.size(), value);
+        if (part.empty() || error != std::errc{} || last != part.data() + part.size()) {
+            throw std::runtime_error("Invalid stream entry ID: " + std::string(entryId));
+        }
+        for (auto position = end; value != 0; value /= 10) {
+            result[--position] = static_cast<char>('0' + value % 10);
+        }
+    };
+    place(entryId.substr(0, dash), 20);
+    place(entryId.substr(dash + 1), 41);
+    return result;
 }
 
 inline std::vector<std::uint8_t> fromHex(std::string_view value) {
@@ -331,6 +357,7 @@ inline std::vector<StreamField> parsedFields(const ParsedDeviceMessage& message)
              { "storage_interval_seconds", std::to_string(message.storageIntervalSeconds) },
              { "online_window_ms", std::to_string(message.onlineWindowMs) },
              { "source", message.source },
+             { "sequence", message.sequence },
              { "values_json", message.valuesJson },
              { "raw_payload_hex", rawPayloadsJson(message.rawPayloads) } };
 }
@@ -419,6 +446,7 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
         parsed.onlineWindowMs = std::clamp<std::int64_t>(result, 1000, 2592000000LL);
     }
     parsed.source = std::string(require("source"));
+    parsed.sequence = std::string(message.get("sequence"));
     parsed.valuesJson = std::string(require("values_json"));
     const auto payload = require("raw_payload_hex");
     parsed.rawPayloads = rawPayloadsFromJson(payload);

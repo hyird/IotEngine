@@ -136,7 +136,7 @@ SL651 的普通要素和应答要素使用同一个 `position` 配置字段：`p
 
 SL651 采集和响应先按收到帧的 function_code / direction / response 选择 occurrence；同一外部 pointId 可以跨函数出现，不被持久化 Hash 合并。完整函数命令按配置顺序选择首个 **请求 ID 与全部普通 DOWN 要素逐项完整匹配、且不含 JPEG** 的函数，返回值保持请求顺序，UP / response 项不遮挡该函数；缺项、跨不相容函数、重复请求 ID 等仍按既有命令错误处理。不根据值内容猜测另一个函数；同一函数中重复 ID 也不能通过重复请求 ID 绕过原有完整函数检查。
 
-实时点位目录按 pointId 聚合：位置取首次出现，名称/单位按最后配置的可展示 UP 定义覆盖。latest Hash 的既有控制能力视图还包含 DOWN / response，初始化/配置刷新按 funcs 顺序、普通要素后接响应要素顺序逐项刷新，同 ID 最后一个定义的元数据生效；这与仅展示 UP 的点位目录是不同执行边界，不人为混为一份重复显示的点位。原生运行定义和固件配置仍保留全部 occurrence。收到遥测时仍使用既有 latest Lua：较新的 observed_at 覆盖，时间相同时后到帧覆盖，较旧帧不覆盖；被接受帧的值、名称、单位来自该帧选中的函数定义，不新增“按函数”拆分的外部点位。
+实时点位目录按 pointId 聚合：位置取首次出现，名称/单位按最后配置的可展示 UP 定义覆盖。latest Hash 的既有控制能力视图还包含 DOWN / response，初始化/配置刷新按 funcs 顺序、普通要素后接响应要素顺序逐项刷新，同 ID 最后一个定义的元数据生效；这与仅展示 UP 的点位目录是不同执行边界，不人为混为一份重复显示的点位。原生运行定义和固件配置仍保留全部 occurrence。收到遥测时仍使用既有 latest Lua：较新的 observed_at 覆盖，时间相同时按进入 parsedStream 的发布顺序（`sequence`）后发布者覆盖，未经 parsedStream 的边缘原始遥测按到达顺序覆盖，较旧帧不覆盖；`device_latest_value` 按（observed_at、sequence、record_id）同样裁决；被接受帧的值、名称、单位来自该帧选中的函数定义，不新增“按函数”拆分的外部点位。
 
 能力边界：`edge.proto` 的 `CommandRequest` 只有 element_id / expected 值和时限等字段，没有 function_code / 原始命令帧。多个 DOWN 函数具有完全相同 ID 集合时，平台选择配置顺序首个完整函数；Collector 的真实命令编码可验证此规则，但不可达固件对此歧义集合的查找实现 **未验证**。不新增 selector、不拒绝原配置输入，也不宣称已证明该歧义硬件命令端到端选择。
 

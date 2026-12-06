@@ -7,7 +7,7 @@
 
 namespace service::config {
 
-// 0001_initial 是全新安装基线，包含当前完整数据库结构与初始种子。
+// 0001_initial 是全新安装基线，包含当前完整数据库结构与初始种子；后续结构变更按序追加。
 // clang-format off
 const std::vector<ruvia::db_migration> kSchemaMigrations{
     ruvia::db_migration({
@@ -2192,6 +2192,11 @@ CREATE TRIGGER refresh_mqtt_device_identity AFTER UPDATE OF config ON public.pro
 CREATE TRIGGER vpn_peer_edge_selection_revision AFTER INSERT OR DELETE OR UPDATE ON public.vpn_peer_edge_selection FOR EACH ROW EXECUTE FUNCTION public.vpn_peer_edge_selection_revision();
 END;
 $initial$;)sql"),
+    }),
+    // 最新值在相同观测时间下按遥测发布顺序裁决（见 ParsedDeviceMessage::sequence）。
+    ruvia::db_migration({
+        .id_ = "0002_device_latest_sequence",
+        .sql_ = "ALTER TABLE public.device_latest_value ADD COLUMN sequence text DEFAULT ''::text NOT NULL;",
     }),
 };
 // clang-format on

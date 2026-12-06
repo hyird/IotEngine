@@ -128,6 +128,29 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     require(floatValue.get<ruvia::string>("value").take_value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
     co_await expectQuiet(redis, subscription, channel);
 
+    // Successive derived outputs can share one observation time; consumers may
+    // apply them out of order. The later publication sequence must stay latest.
+    auto complete = report("device-a", now + 6);
+    complete.source = "derived";
+    complete.sequence = service::message::streamSequence("1700000000000-10");
+    complete.valuesJson = R"({"values":{"sum":{"value":16,"value_text":"16","derived":true,"quality":"good"}}})";
+    auto partial = complete;
+    partial.sequence = service::message::streamSequence("1700000000000-9");
+    partial.valuesJson = R"({"values":{"sum":{"value":null,"derived":true,"quality":"missing"}}})";
+    co_await latest::update(redis, kChannels, { complete }, "collector-test-instance");
+    co_await expectMessage(subscription, channel, "device-a");
+    co_await latest::update(redis, kChannels, { partial }, "collector-test-instance");
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto sum = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).take_value();
+    require(sum.get<ruvia::string>("value").take_value()->view() == "16" && sum.get<ruvia::string>("quality").take_value()->view() == "good", "an earlier publication at the same observation time replaced the latest derived value");
+    auto replacement = complete;
+    replacement.sequence = service::message::streamSequence("1700000000001-0");
+    replacement.valuesJson = R"({"values":{"sum":{"value":17,"value_text":"17","derived":true,"quality":"good"}}})";
+    co_await latest::update(redis, kChannels, { replacement }, "collector-test-instance");
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto replaced = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).take_value();
+    require(replaced.get<ruvia::string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
+
     // Due online deadline: claim, mark stale and publish the expired id once.
     (void)co_await command(redis, { "HSET", service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1" });
     (void)co_await command(redis, { "ZADD", latest::onlineDeadlinesKey(), "1", "device-a" });
