@@ -115,7 +115,8 @@ function(fixture_write_configuration index)
         "GB28181_ENABLED=false"
         "VPN_HUB_ENABLED=false"
         "EDGE_PLATFORM_ID=${fixture_platform_id}"
-        "PACKET_LOG_DIRECTORY=${directory}/logs")
+        "PACKET_LOG_DIRECTORY=${directory}/logs"
+        "HTTP_ACCESS_LOG=true")
     if(NOT db_password STREQUAL "")
         list(APPEND values "DB_PASSWORD=${db_password}")
     endif()

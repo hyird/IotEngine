@@ -362,6 +362,7 @@ struct ApplicationComponents {
     service::edge::config::Config edge;
     std::string host;
     std::uint16_t port{};
+    bool accessLog{ false };
     std::string instanceId;
     std::vector<std::shared_ptr<ServiceWorkerComponents>> workers;
     std::shared_ptr<CollectorWorkers> collectorWorkers;
@@ -402,6 +403,7 @@ ApplicationComponents createComponents(
     components.edge = std::move(edge);
     components.host = std::move(process.host);
     components.port = process.port;
+    components.accessLog = process.accessLog;
     service::common::UuidV7State processUuid;
     components.instanceId = service::utils::nextUuid(processUuid);
     components.collectorWorkers = std::make_shared<CollectorWorkers>();
@@ -639,6 +641,14 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
     };
 }
 
+// 响应头提交时记录；起始时刻为日志时间减去耗时。挂起未响应的请求不会出现。
+void logAccess(const ruvia::access_log_record& record) noexcept {
+    try {
+        LOG_INFO << "access " << record.method() << ' ' << record.path() << " status=" << record.status().value() << " duration_us=" << record.duration_micros();
+    } catch (...) {
+    }
+}
+
 void configureServer(
     ruvia::application& app,
     ApplicationComponents& components,
@@ -657,6 +667,9 @@ void configureServer(
     }
     // 请求、SSE 快照与 Worker 业务任务共用主池；容量覆盖并发请求峰值，避免取连接超时。
     components.database.pool_size_per_worker_ = 6;
+    if (components.accessLog) {
+        app.callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
+    }
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()

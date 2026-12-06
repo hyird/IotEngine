@@ -419,10 +419,19 @@ jobs:
 
       # Concurrent fixtures each run iot-engine with per-worker pools; the
       # default 100 connections are not enough. Services take no command line.
+      # Slow statements, lock waits, checkpoints and autovacuum are logged so
+      # every run keeps the database timeline next to the fixture access logs.
       - name: Prepare integration services
         run: |
           set -euo pipefail
-          docker exec ${{ job.services.postgres.id }} psql -U iot_test -d postgres -c 'ALTER SYSTEM SET max_connections = 500'
+          docker exec ${{ job.services.postgres.id }} psql -U iot_test -d postgres \
+            -c 'ALTER SYSTEM SET max_connections = 500' \
+            -c 'ALTER SYSTEM SET log_min_duration_statement = 500' \
+            -c 'ALTER SYSTEM SET log_lock_waits = on' \
+            -c "ALTER SYSTEM SET deadlock_timeout = '1s'" \
+            -c 'ALTER SYSTEM SET log_checkpoints = on' \
+            -c 'ALTER SYSTEM SET log_autovacuum_min_duration = 1000' \
+            -c "ALTER SYSTEM SET log_line_prefix = '%m [%p] %d %a '"
           docker restart ${{ job.services.postgres.id }}
           until docker exec ${{ job.services.postgres.id }} pg_isready -U iot_test; do sleep 1; done
           docker run -d --name iotci-mqtt -p 127.0.0.1:21883:1883 eclipse-mosquitto:latest mosquitto -c /mosquitto-no-auth.conf
@@ -434,17 +443,29 @@ jobs:
           IOT_TEST_MQTT_URL: mqtt://127.0.0.1:21883
         run: ctest --test-dir build/ci --output-on-failure --build-config "$BUILD_TYPE" --label-regex integration --parallel 4
 
-      - name: Upload integration fixture logs
-        if: ${{ failure() }}
+      - name: Collect integration service logs
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p build/ci/integration
+          docker logs ${{ job.services.postgres.id }} > build/ci/integration/postgres.log 2>&1
+          docker logs ${{ job.services.redis.id }} > build/ci/integration/redis-service.log 2>&1
+
+      # Kept for every run, passing or failing, so intermittent stalls can be
+      # traced afterwards through engine access logs and the database timeline.
+      - name: Upload integration logs
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: integration-fixtures-${{ github.sha }}
+          name: integration-logs-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             build/ci/integration/*/instance-*/engine.*
             build/ci/integration/*/redis.out
             build/ci/integration/*/redis.err
+            build/ci/integration/postgres.log
+            build/ci/integration/redis-service.log
+            build/ci/Testing/Temporary/LastTest*.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 90
 
       - name: Package artifact
         run: |

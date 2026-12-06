@@ -73,7 +73,7 @@ Linux CI 安装该工具并运行真实 Redis 回归；缺少工具的环境会�
 `max_connections` 需提高到 500（默认 100 会报 `too many clients`）。本地使用官方镜像：
 
 ```sh
-docker run -d --name iotci-postgres -p 127.0.0.1:25432:5432 -e POSTGRES_USER=iot_test -e POSTGRES_PASSWORD=iot_test timescale/timescaledb:latest-pg18 -c max_connections=500
+docker run -d --name iotci-postgres -p 127.0.0.1:25432:5432 -e POSTGRES_USER=iot_test -e POSTGRES_PASSWORD=iot_test timescale/timescaledb:latest-pg18 -c max_connections=500 -c log_min_duration_statement=500 -c log_lock_waits=on -c deadlock_timeout=1s -c log_checkpoints=on -c log_autovacuum_min_duration=1000 -c "log_line_prefix=%m [%p] %d %a "
 docker run -d --name iotci-redis -p 127.0.0.1:26379:6379 redis:latest
 docker run -d --name iotci-mqtt -p 127.0.0.1:21883:1883 eclipse-mosquitto:latest mosquitto -c /mosquitto-no-auth.conf
 IOT_TEST_POSTGRES_URL=postgres://iot_test:iot_test@127.0.0.1:25432/postgres \
@@ -82,7 +82,10 @@ IOT_TEST_MQTT_URL=mqtt://127.0.0.1:21883 \
 ctest --test-dir build --build-config Release --output-on-failure -L integration -j 4
 ```
 
-Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L integration`。
+Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L integration`。fixture 的 `.env` 开启 `HTTP_ACCESS_LOG`，
+`engine.out` 为每个已提交响应记录方法、路径、状态与耗时；PostgreSQL 记录 500 ms 以上语句、锁等待、检查点与自动清理。
+CI 每次运行（无论成败）都把 fixture 日志、PostgreSQL 与 Redis 服务日志和 CTest 日志上传为 `integration-logs-<提交>-<尝试次数>`，保留 90 天，
+偶发失败或耗时异常可事后按时间线对照。
 `windows-native-backend-integration` 仅在本地 Windows 构建中注册，
 需 `IOT_ENGINE_WINDOWS_CLIENT_PROBE` 指向 Windows 客户端构建的 `vpn_platform_http_probe.exe`；
 `windows-http-sse-integration` 由 `clients/windows` 的 `windows-native-tests` 运行。

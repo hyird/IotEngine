@@ -22,6 +22,8 @@ struct ProcessConfig final {
     std::uint16_t port{ 1102 };
     std::optional<unsigned> serviceWorkers;
     std::optional<unsigned> collectorWorkers;
+    // 每个已提交响应记一行访问日志（方法、路径、状态、耗时）；集成测试夹具开启用于排查请求时序。
+    bool accessLog{ false };
 
     static ProcessConfig fromEnv(const ruvia::env& env) {
         ProcessConfig config;
@@ -63,6 +65,7 @@ struct ProcessConfig final {
         config.port = env.get<std::uint16_t>("PORT").value_or(1102);
         config.serviceWorkers = env.get<unsigned>("SERVICE_WORKERS");
         config.collectorWorkers = env.get<unsigned>("COLLECTOR_WORKERS");
+        config.accessLog = env.get<bool>("HTTP_ACCESS_LOG").value_or(false);
         return config;
     }
 };
