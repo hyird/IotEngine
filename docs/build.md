@@ -70,10 +70,11 @@ Linux CI 安装该工具并运行真实 Redis 回归；缺少工具的环境会�
 端口块须避开本机临时端口范围（Linux 默认 32768–60999），否则出站连接占用端口会使 fixture 启动失败。
 进程配置、日志与测试状态位于构建目录的 `integration/<fixture>/`。只允许本机地址，禁止指向生产服务。
 缺少变量时用例以返回码 77 明确跳过。并行的 fixture 各自运行带连接池的 `iot-engine`，PostgreSQL 的
-`max_connections` 需提高到 500（默认 100 会报 `too many clients`）。本地使用官方镜像：
+`max_connections` 需提高到 500（默认 100 会报 `too many clients`）。该库只用于测试，关闭 `fsync`、`synchronous_commit` 与 `full_page_writes`：
+每个 fixture 的 `DROP DATABASE` 都会强制检查点，开启时宿主磁盘刷盘可让无关事务的提交停顿十余秒。本地使用官方镜像：
 
 ```sh
-docker run -d --name iotci-postgres -p 127.0.0.1:25432:5432 -e POSTGRES_USER=iot_test -e POSTGRES_PASSWORD=iot_test timescale/timescaledb:latest-pg18 -c max_connections=500 -c log_min_duration_statement=500 -c log_lock_waits=on -c deadlock_timeout=1s -c log_checkpoints=on -c log_autovacuum_min_duration=1000 -c "log_line_prefix=%m [%p] %d %a "
+docker run -d --name iotci-postgres -p 127.0.0.1:25432:5432 -e POSTGRES_USER=iot_test -e POSTGRES_PASSWORD=iot_test timescale/timescaledb:latest-pg18 -c max_connections=500 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c log_min_duration_statement=500 -c log_lock_waits=on -c deadlock_timeout=1s -c log_checkpoints=on -c log_autovacuum_min_duration=1000 -c "log_line_prefix=%m [%p] %d %a "
 docker run -d --name iotci-redis -p 127.0.0.1:26379:6379 redis:latest
 docker run -d --name iotci-mqtt -p 127.0.0.1:21883:1883 eclipse-mosquitto:latest mosquitto -c /mosquitto-no-auth.conf
 IOT_TEST_POSTGRES_URL=postgres://iot_test:iot_test@127.0.0.1:25432/postgres \

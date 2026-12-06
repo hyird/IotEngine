@@ -707,14 +707,14 @@ class VpnEdgeService final {
     }
 
     // Queue a configuration for every edge peer whose last requested enabled
-    // state differs from the current desktop demand. An unchanged demand sends
-    // nothing, so repeated calls are idempotent.
+    // state differs from the given desktop demand. An unchanged demand sends
+    // nothing, so repeated calls are idempotent. The caller must not hold a
+    // "coordination" connection: each queued configuration acquires one.
     template <typename Context>
-    static ruvia::task<DesktopDemand> synchronizeEdgeDemand(Context& context) {
+    static ruvia::task<void> synchronizeEdgeDemand(Context& context, const DesktopDemand& demand) {
         using Op = ruvia::db_binary_operator;
         using PeerRow = persistence::VpnPeerEntity;
         using Task = service::edge::persistence::EdgeTaskEntity;
-        auto demand = co_await VpnRuntimeService::desktopDemand(context);
         ruvia::db_query latest;
         latest
             .select(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(Task::column<"request">().name(), "task"), "enabled"))
@@ -735,7 +735,6 @@ class VpnEdgeService final {
                 co_await queueEdgeConfig(context, peerId, {}, &demand);
             }
         }
-        co_return demand;
     }
 
   private:
@@ -1085,6 +1084,9 @@ class VpnHubService final {
 
     // The host interface and address allocator remain serialized for the entire
     // snapshot application, including removal of keys before address reuse.
+    // Edge configurations are queued only after ownership is released: each
+    // queue takes its own "coordination" connection, and claimHub waiters on
+    // this Worker may hold the rest of that pool while waiting for the lock.
     ruvia::task<wireguard::RuntimeStatus> reconcile(ruvia::web_worker_context& context, ruvia::stop_token stop = {}) {
         auto ownership = co_await VpnRuntimeService::claimHub(context, stop);
         // Persist the attempt while holding ownership: a crash or exception
@@ -1105,7 +1107,7 @@ class VpnHubService final {
             }
         }
         const auto nextReclaimMs = co_await VpnRuntimeService::reclaimUnusedPeers(context);
-        const auto demand = co_await VpnEdgeService::synchronizeEdgeDemand(context);
+        const auto demand = co_await VpnRuntimeService::desktopDemand(context);
         const auto nextExpiryMs = demand.nextExpiryMs && nextReclaimMs
             ? std::optional<std::int64_t>(std::min(*demand.nextExpiryMs, *nextReclaimMs))
             : demand.nextExpiryMs ? demand.nextExpiryMs
@@ -1123,6 +1125,7 @@ class VpnHubService final {
         const bool retry = hubEnabled_ && result.supported && !result.configured && result.code != "hub_config_missing";
         co_await updateSchedule(context, retry ? "failed" : "complete", nextExpiryMs);
         co_await ownership.commit();
+        co_await VpnEdgeService::synchronizeEdgeDemand(context, demand);
         co_return result;
     }
 
