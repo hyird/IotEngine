@@ -48,7 +48,12 @@ try {
     await Bun.sleep(1000);
     assert(await applied(notified), 'dropped-hint fixture unexpectedly delivered the hint');
     console.log('Checking the 60-second missed-hint recovery window...');
-    await until(() => applied(missed), 'trimmed hint left stale config indefinitely', 70000);
+    const missedAt = Date.now();
+    await until(() => applied(missed), 'trimmed hint left stale config indefinitely', 70000).catch(async (error: unknown) => {
+        const states = await Promise.all(collectors.map(async (key) => [key, await redis.send('HGETALL', [key])]));
+        console.error('config recovery diagnostics', JSON.stringify({ activatedAt: new Date(missedAt).toISOString(), active: await redis.get(active), notified, missed, states }));
+        throw error;
+    });
     console.log('PASS connected collectors repair a lost hint within the recovery window');
 } finally {
     await activate(original);

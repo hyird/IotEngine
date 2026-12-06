@@ -335,10 +335,14 @@ auto CollectorWorker::consumeConfig() -> ruvia::task<bool> {
     if (!messages.empty() || needsConfigSnapshot_ || recoverConfig) {
         nextConfigRecovery_ = now + kConfigRecoveryWindow;
     }
-    const bool changed = (!messages.empty() || needsConfigSnapshot_ || recoverConfig ||
+    const bool snapshotRequested = needsConfigSnapshot_;
+    const bool changed = (!messages.empty() || snapshotRequested || recoverConfig ||
                           (nextOwnershipRefresh_ && now >= *nextOwnershipRefresh_))
-        ? co_await refreshConfigState(!messages.empty() || needsConfigSnapshot_ || recoverConfig)
+        ? co_await refreshConfigState(!messages.empty() || snapshotRequested || recoverConfig)
         : false;
+    if (changed && recoverConfig && messages.empty() && !snapshotRequested) {
+        LOG_WARN << "[Collector] runtime config recovered without a notification: version=" << loadedConfigVersion_;
+    }
     if (now >= nextStateRefresh_) {
         co_await renewWorkerState();
     }
@@ -922,7 +926,9 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
             }
             if (now >= nextConfigRecovery_) {
                 nextConfigRecovery_ = now + kConfigRecoveryWindow;
-                (void)co_await refreshConfigState(true);
+                if (co_await refreshConfigState(true)) {
+                    LOG_WARN << "[Collector] runtime config recovered without a notification: version=" << loadedConfigVersion_;
+                }
             }
             if (now >= nextStateRefresh_) {
                 co_await renewWorkerState();
