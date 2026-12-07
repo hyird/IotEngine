@@ -8,13 +8,14 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <ruvia/channel.h>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <string>
 #include <string_view>
-#include <ruvia/task_scope.h>
 #include <vector>
+
+#include <ruvia/channel.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -63,8 +64,11 @@ inline std::string decodeReply(std::string_view reply) {
     service::common::fail(service::common::kBadGatewayErrorCode, "Invalid background operation response", 502);
 }
 
-inline ruvia::task<void> expireAtDeadline(const ruvia::worker_ref& worker, std::int64_t deadline, ruvia::stop_source& expired, ruvia::stop_token stop) {
-    const auto delay = std::chrono::milliseconds(std::max<std::int64_t>(0, deadline - service::message::rpc::Contract::now()));
+inline ruvia::task<void> expireAtDeadline(const ruvia::worker_ref& worker, std::chrono::steady_clock::time_point deadline, ruvia::stop_source& expired, ruvia::stop_token stop) {
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    const auto delay = remaining > std::chrono::steady_clock::duration::zero()
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
+        : std::chrono::milliseconds(0);
     (void)co_await ruvia::sleep_for(worker, delay, stop);
     if (!stop.stop_requested()) {
         expired.request_stop();
@@ -439,13 +443,14 @@ ruvia::task<std::string> callRpc(Context& context, std::string_view component, s
     const auto requestStream = Contract::requests(identity.instanceId, identity.index);
     const auto cancelChannel = Contract::cancellationChannel(identity.channels, identity.instanceId, identity.index);
     const auto deadline = Contract::now() + std::chrono::duration_cast<std::chrono::milliseconds>(Contract::timeout).count();
+    const auto monotonicDeadline = std::chrono::steady_clock::now() + Contract::timeout;
     // Keep the public capability address-stable until the deadline task is joined.
     const auto& worker = context.worker();
     ruvia::stop_source expired;
     ruvia::task_scope timer(worker);
     const ruvia::stop_group stop({ context.stop_token(), expired.token() });
     const ruvia::stop_group timerStop({ context.stop_token(), timer.token() });
-    timer.spawn(rpc_detail::expireAtDeadline(worker, deadline, expired, timerStop.token()));
+    timer.spawn(rpc_detail::expireAtDeadline(worker, monotonicDeadline, expired, timerStop.token()));
     std::optional<std::string> response;
     std::exception_ptr failure;
     try {

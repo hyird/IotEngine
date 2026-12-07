@@ -6,14 +6,16 @@
 #include <charconv>
 #include <chrono>
 #include <initializer_list>
-#include <ruvia/binary_text_encoding.h>
-#include <ruvia/crypto.h>
+#include <memory>
 #include <openssl/evp.h>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/crypto.h>
 
 namespace service::gb28181::sip {
 
@@ -23,11 +25,13 @@ std::string md5Hex(const std::string& input) {
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int digestLength = 0;
 
-    auto* context = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(context, EVP_md5(), nullptr);
-    EVP_DigestUpdate(context, input.data(), input.size());
-    EVP_DigestFinal_ex(context, digest.data(), &digestLength);
-    EVP_MD_CTX_free(context);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!context ||
+        EVP_DigestInit_ex(context.get(), EVP_md5(), nullptr) != 1 ||
+        EVP_DigestUpdate(context.get(), input.data(), input.size()) != 1 ||
+        EVP_DigestFinal_ex(context.get(), digest.data(), &digestLength) != 1) {
+        throw std::runtime_error("MD5 digest computation failed");
+    }
 
     return ruvia::encode_lower_hex(std::as_bytes(std::span(digest).first(digestLength)));
 }

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include "service/common/message_envelope.h"
 #include <array>
 #include <bit>
 #include <cctype>
@@ -20,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "service/common/message_envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
@@ -173,6 +173,9 @@ inline std::vector<std::uint8_t> encodeValue(const ElementDefinition& element, s
     } else if (element.dataType == "LREAL" || element.dataType == "DOUBLE") {
         appendBe(bytes, std::bit_cast<std::uint64_t>(command::decimal(value, element.name)), 8);
     } else if (element.dataType == "STRING") {
+        if (element.size <= 0 || element.size > 4096) {
+            throw std::invalid_argument("command_invalid: S7 STRING size out of range");
+        }
         bytes.assign(value.begin(), value.end());
         bytes.resize(static_cast<std::size_t>(element.size), 0);
     }
@@ -192,6 +195,10 @@ class Session final : public ProtocolSession,
     static std::string decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire);
 
     Session(LinkDefinition link, std::string connectionId, std::string targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
+
+    [[nodiscard]] CommandCapabilitySession* commandCapability() noexcept override { return this; }
+
+    [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
 
     [[nodiscard]] std::vector<ProtocolAction> connected() override;
 
@@ -253,6 +260,7 @@ class Session final : public ProtocolSession,
         bool writeAckMissing = false;
         const ElementDefinition* boolElement = nullptr;
         bool desiredBool = false;
+        std::chrono::steady_clock::time_point totalDeadline{};
     };
 
     struct RegistrationMatch {

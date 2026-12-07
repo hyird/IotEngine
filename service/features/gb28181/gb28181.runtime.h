@@ -6,20 +6,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <ruvia/event_loop.h>
 #include <memory>
 #include <mutex>
-#include <ruvia/one_shot.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
-#include <ruvia/task_scope.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include <ruvia/event_loop.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/message_envelope.h"
@@ -100,6 +101,7 @@ class CollectorRuntime final {
     std::uint64_t lastSipBarrierSequence_{ 0 };
     std::optional<std::uint64_t> activeControlProjection_;
     std::unordered_map<std::string, OwnerLease> ownerLeases_;
+    std::optional<ruvia::stop_source> ownerLeaseWake_;
     std::unordered_map<std::string, std::string> retiredOwnerTokens_;
 
     [[nodiscard]] ruvia::task<std::string>

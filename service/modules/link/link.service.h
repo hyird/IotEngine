@@ -7,17 +7,10 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <exception>
-#include <ruvia/http_client.h>
 #include <map>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <string>
 #include <string_view>
@@ -25,15 +18,23 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/http_client.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/advisory_lock.h"
 #include "service/common/database.h"
-#include "service/common/message_collector.h"
 #include "service/common/http.h"
+#include "service/common/message_collector.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
-#include "service/common/advisory_lock.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.service.h"
@@ -318,14 +319,12 @@ class LinkService {
         if (link.template get<"execution">() && link.template get<"execution">()->view() == "edge") {
             co_await requireOwner(c, link.template get<"createdBy">()->view());
         }
-        auto leaseTransaction = co_await db(c).begin_transaction();
-        auto leaseBuilder = leaseTransaction.template repository<entities::LinkEntity>().query_builder();
-        leaseBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() } }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
+        auto leaseBuilder = db(c).template repository<entities::LinkEntity>().query_builder();
+        leaseBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() } }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null());
         const auto leaseRows = co_await leaseBuilder.get_raw_many();
         if (!leaseRows.empty() && leaseRows.front()[0].value().value_or("") == "t") {
             co_await DebugIdle::touch(redis(c), debugKeys(id));
         }
-        co_await leaseTransaction.commit();
         co_return co_await readDebugPackets(c, service::message::packet_log::linkIndexKey(id));
     }
 
@@ -466,13 +465,9 @@ return result
             (void)co_await queryBuilder.get_raw_many();
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         }
-        if (enabled) {
-            co_await DebugIdle::touch(redis(c), debugKeys(id));
-        } else {
-            co_await DebugIdle::clear(redis(c), debugKeys(id));
-        }
         co_await transaction.commit();
         if (enabled) {
+            co_await DebugIdle::touch(redis(c), debugKeys(id));
             DebugIdle::watch(
                 c.template worker_state<ruvia::web_worker_ref>(),
                 debugKeys(id),
@@ -481,6 +476,8 @@ return result
                     co_await LinkService::instance().disableExpiredDebug(ctx, linkId);
                 }
             );
+        } else {
+            co_await DebugIdle::clear(redis(c), debugKeys(id));
         }
         if (changed && !edgeNodeId.empty() && (enabled || co_await edgeDebugNodeAvailable(c, edgeNodeId))) {
             try {
@@ -523,10 +520,6 @@ return result
         lockedLookup.lock({ .mode_ = ruvia::db_row_lock::update });
         const auto current = co_await lockedLookup.get_raw_many();
         if (current.empty() || current.front()[0].value().value_or("") != "t") {
-            co_await transaction.commit();
-            co_return;
-        }
-        if (co_await DebugIdle::leased(redis(c), debugKeys(id))) {
             co_await transaction.commit();
             co_return;
         }

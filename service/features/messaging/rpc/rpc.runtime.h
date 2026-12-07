@@ -1,8 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <ruvia/redis_executor.h>
-#include <ruvia/channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,13 +11,16 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task_scope.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include <ruvia/channel.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -83,6 +84,7 @@ class RpcConsumerRuntime final {
     struct Pending {
         ruvia::stop_source stop;
         std::int64_t deadline = 0;
+        std::chrono::steady_clock::time_point monotonicDeadline{};
         std::string requestId;
     };
 
@@ -105,7 +107,7 @@ class RpcConsumerRuntime final {
                 message.get("payload").size() > service::message::rpc::Contract::maximumPayload) {
                 service::common::fail(10002, "Invalid background request", 400);
             }
-            if (pending->deadline <= service::message::rpc::Contract::now()) {
+            if (std::chrono::steady_clock::now() >= pending->monotonicDeadline) {
                 service::common::fail(service::common::kGatewayTimeoutErrorCode, "Background operation timed out", 504);
             }
             const auto previous = co_await RpcReceiptService::beginRequest(ruvia::redis(context), id);
@@ -230,10 +232,10 @@ class RpcConsumerRuntime final {
         auto [sender, receiver] = ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 });
         wake_.emplace(Wake{ std::move(sender), std::move(receiver) });
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-        auto nextLeaseAttempt = service::message::rpc::Contract::now() + 60000;
+        auto nextLeaseAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         ready.set_value();
         while (!stop.stop_requested()) {
-            const auto now = service::message::rpc::Contract::now();
+            const auto now = std::chrono::steady_clock::now();
             if (now >= nextLeaseAttempt) {
                 bool leased = false;
                 try {
@@ -244,10 +246,11 @@ class RpcConsumerRuntime final {
                         LOG_WARN << "RPC stream lease: " << error.what();
                     }
                 }
-                nextLeaseAttempt = now + (leased ? 60000 : 1000);
+                nextLeaseAttempt = std::chrono::steady_clock::now() + (leased ? std::chrono::seconds(60) : std::chrono::seconds(1));
             }
+            const auto currentNow = std::chrono::steady_clock::now();
             auto next = nextLeaseAttempt;
-            while (!deadlines_.empty() && deadlines_.begin()->first <= now) {
+            while (!deadlines_.empty() && deadlines_.begin()->first <= currentNow) {
                 const auto entryId = deadlines_.begin()->second;
                 deadlines_.erase(deadlines_.begin());
                 if (const auto it = pending_.find(entryId); it != pending_.end()) {
@@ -255,9 +258,10 @@ class RpcConsumerRuntime final {
                 }
             }
             if (!deadlines_.empty()) {
-                next = std::min(next, deadlines_.begin()->first);
+                next = (std::min)(next, deadlines_.begin()->first);
             }
-            const auto notification = co_await wake_->receiver.receive({ .timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(1, next - now)), .stop_token_ = stop });
+            const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(next - currentNow).count();
+            const auto notification = co_await wake_->receiver.receive({ .timeout_ = std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, remainingMs)), .stop_token_ = stop });
             if (notification.status() == ruvia::wait_status::worker_stopping) {
                 break;
             }
@@ -321,6 +325,8 @@ class RpcConsumerRuntime final {
                                     }
                                     auto pending = std::make_shared<Pending>();
                                     pending->deadline = service::utils::parseInt64(message.get("deadline")).value_or(0);
+                                    const auto remainingMs = (std::max)(std::int64_t{ 0 }, pending->deadline - service::message::rpc::Contract::now());
+                                    pending->monotonicDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(remainingMs);
                                     pending->requestId = std::string(message.get("id"));
                                     const auto messageId = message.id;
                                     insertPending(messageId, pending);
@@ -361,7 +367,7 @@ class RpcConsumerRuntime final {
 
     void insertPending(const std::string& messageId, const std::shared_ptr<Pending>& pending) {
         pending_.emplace(messageId, pending);
-        deadlines_.emplace(pending->deadline, messageId);
+        deadlines_.emplace(pending->monotonicDeadline, messageId);
         byRequestId_[pending->requestId].insert(messageId);
     }
 
@@ -370,7 +376,7 @@ class RpcConsumerRuntime final {
         if (it == pending_.end()) {
             return;
         }
-        deadlines_.erase({ it->second->deadline, messageId });
+        deadlines_.erase({ it->second->monotonicDeadline, messageId });
         if (const auto reqIt = byRequestId_.find(it->second->requestId); reqIt != byRequestId_.end()) {
             reqIt->second.erase(messageId);
             if (reqIt->second.empty()) {
@@ -386,7 +392,7 @@ class RpcConsumerRuntime final {
     std::string stream_;
     std::map<std::string, Handler> handlers_;
     std::unordered_map<std::string, std::shared_ptr<Pending>> pending_;
-    std::set<std::pair<std::int64_t, std::string>> deadlines_;
+    std::set<std::pair<std::chrono::steady_clock::time_point, std::string>> deadlines_;
     std::unordered_map<std::string, std::unordered_set<std::string>> byRequestId_;
     std::optional<Wake> wake_;
     std::unique_ptr<ruvia::stop_source> stop_;

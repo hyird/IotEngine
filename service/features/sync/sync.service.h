@@ -3,26 +3,27 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
-#include <ruvia/http_error.h>
 #include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/http_error.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/uuid.h"
@@ -395,6 +396,7 @@ class SynchronizationService final {
         const RuleDefinition& definition,
         const service::message::ParsedDeviceMessage& message,
         const SourceValue& source,
+        const service::command::SubmissionService::PrefetchedTarget& prefetched,
         ruvia::stop_token stop,
         const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
     ) {
@@ -418,7 +420,7 @@ class SynchronizationService final {
             .elements = { { rule.targetPointId, outcome.targetValue } },
         };
         try {
-            const auto commandIds = co_await service::command::SubmissionService::submit(context, submission, stop);
+            const auto commandIds = co_await service::command::SubmissionService::submitInTransaction(context, transaction, submission, prefetched, stop);
             outcome.commandId = commandIds.empty() ? std::string{} : commandIds.front();
             outcome.status = "SUBMITTED";
         } catch (const ruvia::http_error& error) {
@@ -441,6 +443,7 @@ class SynchronizationService final {
         ruvia::stop_token stop,
         const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
     ) {
+        const auto prefetched = co_await service::command::SubmissionService::prefetchTarget(context, rule.targetDeviceId);
         auto transaction = co_await ruvia::db(context, "background").begin_transaction();
         const auto locked = co_await lockRule(transaction, rule.id);
         if (!locked.active) {
@@ -457,7 +460,7 @@ class SynchronizationService final {
             co_await transaction.commit();
             co_return;
         }
-        const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, stop, preloadedModels);
+        const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, prefetched, stop, preloadedModels);
         co_await recordSynced(transaction, rule.id, message, value, outcome);
         co_await transaction.commit();
     }

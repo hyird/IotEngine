@@ -9,8 +9,6 @@
 #include <chrono>
 #include <cstring>
 #include <future>
-#include <ruvia/asio_bridge.h>
-#include <ruvia/binary_text_encoding.h>
 #include <iostream>
 #include <locale>
 #include <pugixml.hpp>
@@ -19,6 +17,9 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/binary_text_encoding.h>
 
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/utils/log.h"
@@ -35,6 +36,10 @@ namespace {
 
 constexpr std::size_t kMaxSipHeaderBytes = 64 * 1024;
 constexpr std::size_t kMaxSipBodyBytes = 8 * 1024 * 1024;
+constexpr std::size_t kMaxPendingSipBytes = kMaxSipHeaderBytes + 4 + kMaxSipBodyBytes;
+constexpr std::size_t kMaxTcpConnections = 2048;
+constexpr std::size_t kMaxDigestNonceCounts = 16384;
+constexpr auto kTcpIdleTimeout = std::chrono::seconds(180);
 
 struct RemoteEndpoint {
     std::string host;
@@ -845,11 +850,21 @@ void SipServer::acceptTcp() {
             self->acceptTcp();
             return;
         }
+        const auto key = endpointKey(endpoint);
+        if (!self->tcpConnections_.contains(key) &&
+            self->tcpConnections_.size() >= kMaxTcpConnections) {
+            LOG_WARN << "[GB28181][SIP] Rejecting TCP connection from " << key
+                     << ", active_connections=" << self->tcpConnections_.size();
+            socket.close(endpointError);
+            self->acceptTcp();
+            return;
+        }
         auto connection = std::make_shared<TcpConnection>(std::move(socket));
-        connection->key = endpointKey(endpoint);
+        connection->key = key;
         connection->address = endpoint.address().to_string();
         connection->port = endpoint.port();
         self->tcpConnections_[connection->key] = connection;
+        self->scheduleDeadline(DeadlineKind::TcpIdle, connection->key, kTcpIdleTimeout);
         LOG_DEBUG << "[GB28181][SIP] TCP connected from " << connection->key;
         self->readTcp(connection);
         self->acceptTcp();
@@ -877,6 +892,15 @@ void SipServer::readTcp(const TcpConnectionPtr& connection) {
                 self->removeTcpConnection(connection);
                 return;
             }
+            if (connection->pending.size() > kMaxPendingSipBytes ||
+                size > kMaxPendingSipBytes - connection->pending.size()) {
+                LOG_WARN << "[GB28181][SIP] Closing TCP connection exceeding pending buffer limit from "
+                         << connection->key << ", pending_bytes=" << connection->pending.size()
+                         << ", chunk_bytes=" << size;
+                self->removeTcpConnection(connection);
+                return;
+            }
+            self->scheduleDeadline(DeadlineKind::TcpIdle, connection->key, kTcpIdleTimeout);
             connection->pending.append(connection->readBuffer.data(), size);
             self->processTcpPending(connection);
             self->readTcp(connection);
@@ -899,6 +923,7 @@ void SipServer::removeTcpConnection(const TcpConnectionPtr& connection) {
     if (!removed) {
         return;
     }
+    cancelDeadline(DeadlineKind::TcpIdle, connection->key);
 
     LOG_DEBUG << "[GB28181][SIP] TCP disconnected from " << connection->key;
     std::vector<std::string> deviceIds;
@@ -921,50 +946,64 @@ void SipServer::processTcpPending(const TcpConnectionPtr& connection) {
                   << ", pending_bytes=" << connection->pending.size();
     }
     while (true) {
-        const auto headerEnd = connection->pending.find("\r\n\r\n");
-        if (headerEnd == std::string::npos) {
-            if (connection->pending.size() > kMaxSipHeaderBytes) {
+        if (!connection->headerEnd.has_value()) {
+            const auto headerEnd = connection->pending.find("\r\n\r\n", connection->headerScanOffset);
+            if (headerEnd == std::string::npos) {
+                if (connection->pending.size() > kMaxSipHeaderBytes) {
+                    LOG_WARN << "[GB28181][SIP] Closing TCP connection with oversized SIP header from "
+                             << connection->key << ", pending_bytes=" << connection->pending.size();
+                    removeTcpConnection(connection);
+                    return;
+                }
+                connection->headerScanOffset =
+                    connection->pending.size() > 3 ? connection->pending.size() - 3 : 0;
+                break;
+            }
+            if (headerEnd > kMaxSipHeaderBytes) {
                 LOG_WARN << "[GB28181][SIP] Closing TCP connection with oversized SIP header from "
-                         << connection->key << ", pending_bytes=" << connection->pending.size();
+                         << connection->key << ", header_bytes=" << headerEnd;
                 removeTcpConnection(connection);
                 return;
             }
-            break;
+            const auto contentLength =
+                contentLengthOf(connection->pending.substr(0, headerEnd));
+            if (!contentLength.has_value()) {
+                LOG_WARN << "[GB28181][SIP] Closing TCP connection with invalid Content-Length from "
+                         << connection->key << ", header=\""
+                         << compactForLog(connection->pending.substr(0, headerEnd), 300)
+                         << "\"";
+                removeTcpConnection(connection);
+                return;
+            }
+            if (*contentLength > kMaxSipBodyBytes) {
+                LOG_WARN << "[GB28181][SIP] Closing TCP connection with oversized SIP body from "
+                         << connection->key << ", content_length=" << *contentLength;
+                removeTcpConnection(connection);
+                return;
+            }
+            connection->headerEnd = headerEnd;
+            connection->contentLength = *contentLength;
         }
-        if (headerEnd > kMaxSipHeaderBytes) {
-            LOG_WARN << "[GB28181][SIP] Closing TCP connection with oversized SIP header from "
-                     << connection->key << ", header_bytes=" << headerEnd;
-            removeTcpConnection(connection);
-            return;
-        }
-        const auto contentLength =
-            contentLengthOf(connection->pending.substr(0, headerEnd));
-        if (!contentLength.has_value()) {
-            LOG_WARN << "[GB28181][SIP] Closing TCP connection with invalid Content-Length from "
-                     << connection->key << ", header=\""
-                     << compactForLog(connection->pending.substr(0, headerEnd), 300)
-                     << "\"";
-            removeTcpConnection(connection);
-            return;
-        }
-        if (*contentLength > kMaxSipBodyBytes) {
-            LOG_WARN << "[GB28181][SIP] Closing TCP connection with oversized SIP body from "
-                     << connection->key << ", content_length=" << *contentLength;
-            removeTcpConnection(connection);
-            return;
-        }
-        const auto packetSize = headerEnd + 4 + *contentLength;
+        const auto packetSize = *connection->headerEnd + 4 + *connection->contentLength;
         if (connection->pending.size() < packetSize) {
             break;
         }
         auto packet = connection->pending.substr(0, packetSize);
         connection->pending.erase(0, packetSize);
+        connection->headerScanOffset = 0;
+        connection->headerEnd.reset();
+        connection->contentLength.reset();
         SipPeer peer;
         peer.transport = SipTransport::Tcp;
         peer.tcp = connection;
         peer.address = connection->address;
         peer.port = connection->port;
         handlePacket(packet, peer);
+        const auto current = tcpConnections_.find(connection->key);
+        if (current == tcpConnections_.end() || current->second != connection ||
+            !connection->socket.is_open()) {
+            return;
+        }
     }
 }
 
@@ -1188,6 +1227,13 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
         replay = previous != digestNonceCounts_.end() &&
             proof->nonceCount <= previous->second;
         if (!replay) {
+            if (previous == digestNonceCounts_.end() &&
+                digestNonceCounts_.size() >= kMaxDigestNonceCounts) {
+                LOG_WARN << "[GB28181][Register] Nonce replay cache full, rejecting register from "
+                         << transportName(remote.transport) << " " << peerToString(remote);
+                sendResponse(message, remote, 503, "Service Unavailable");
+                return;
+            }
             digestNonceCounts_[replayKey] = proof->nonceCount;
             scheduleDeadline(
                 DeadlineKind::AuthNonce,
@@ -2412,6 +2458,14 @@ void SipServer::expireDeadline(const Deadline& deadline) {
         case DeadlineKind::AuthNonce:
             digestNonceCounts_.erase(deadline.key);
             break;
+        case DeadlineKind::TcpIdle: {
+            const auto found = tcpConnections_.find(deadline.key);
+            if (found != tcpConnections_.end() && found->second) {
+                LOG_DEBUG << "[GB28181][SIP] Closing idle TCP connection " << deadline.key;
+                removeTcpConnection(found->second);
+            }
+            break;
+        }
     }
 }
 

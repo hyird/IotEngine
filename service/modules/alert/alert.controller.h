@@ -1,10 +1,11 @@
 #pragma once
-#include <ruvia/model_binding.h>
-#include <ruvia/controller.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 
 #include "service/common/http.h"
 #include "service/common/message_live.h"
@@ -105,9 +106,9 @@ class AlertController final {
             co_return std::move(answer.payload);
         };
         std::vector<service::middleware::LiveChannel> channels;
-        // 记录行显示规则名与设备名，规则、设备变化只刷新本页引用它们的记录。
-        channels.push_back({ "records", { std::string(topic::kAlert), std::string(topic::kAlertRule), std::string(topic::kDevice) }, recordsSnapshot, recordsUpdate });
-        channels.push_back({ "stats", { std::string(topic::kAlert) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
+        // 记录行显示规则名与设备名，规则、设备与分组授权变化会刷新受影响记录与统计。
+        channels.push_back({ "records", { std::string(topic::kAlert), std::string(topic::kAlertRule), std::string(topic::kDevice), std::string(topic::kDeviceGroup) }, recordsSnapshot, recordsUpdate });
+        channels.push_back({ "stats", { std::string(topic::kAlert), std::string(topic::kDevice), std::string(topic::kDeviceGroup) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                                 co_await service::middleware::requirePermission(request, "iot:alert:query");
                                 co_return service::middleware::dataJson(co_await AlertService::instance().stats(request));
                             },

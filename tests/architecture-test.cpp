@@ -274,6 +274,15 @@ void testFeatureFileLayout() {
         const auto prefix = owner + ".";
         requireFeatureRule(file.starts_with(prefix), path, "feature file name must use its feature/component prefix");
         requireFeatureRule(whitelistedFeatureFile(file, owner), path, "feature file name or extension is not whitelisted");
+        if (isArchitectureSource(path)) {
+            const auto key = pathKey(path);
+            // postgres_notifier isolates libpq's synchronous LISTEN/NOTIFY socket loop.
+            if (key != "service/features/messaging/postgres_notifier/postgres_notifier.transport.h" &&
+                key != "service/features/messaging/postgres_notifier/postgres_notifier.transport.cpp") {
+                const auto code = source(key);
+                requireFeatureRule(!declaresPrivateExecutor(code), path, "feature must use its owning Worker instead of declaring a private thread or event loop");
+            }
+        }
     }
 }
 

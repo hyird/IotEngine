@@ -1,26 +1,29 @@
 #pragma once
 
 #include <algorithm>
-#include <ruvia/channel.h>
 #include <chrono>
-#include <ruvia/controller.h>
 #include <cstddef>
-#include <ruvia/db_executor.h>
 #include <exception>
 #include <functional>
 #include <map>
-#include <ruvia/model_json.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <stdexcept>
-#include <ruvia/streaming.h>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
+
+#include <ruvia/channel.h>
+#include <ruvia/controller.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/model_json.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/streaming.h>
+#include <ruvia/task_scope.h>
+#include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
@@ -224,7 +227,6 @@ class LiveSubscription final {
     [[nodiscard]] bool takeScopeChanged() noexcept { return std::exchange(scopeChanged_, false); }
 
     ruvia::task<void> read(ruvia::stop_token stop) {
-        using namespace std::chrono_literals;
         bool connected = false;
         try {
             std::vector<std::string_view> names;
@@ -288,7 +290,7 @@ class LiveSubscription final {
                     }
                 }
                 if (!stop.stop_requested()) {
-                    (void)co_await ruvia::sleep_for(context_.worker(), 1s, stop);
+                    (void)co_await ruvia::sleep_for(context_.worker(), std::chrono::seconds(1), stop);
                 }
             }
         } catch (...) {
@@ -369,17 +371,6 @@ ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std:
 
 namespace live_detail {
 
-inline bool cancelled(const std::exception& failure) {
-    if (const auto* database = dynamic_cast<const ruvia::db_error*>(&failure)) {
-        return database->code() == ruvia::backend_error_code::cancelled;
-    }
-    if (const auto* redis = dynamic_cast<const ruvia::redis_error*>(&failure)) {
-        return redis->code() == ruvia::backend_error_code::cancelled;
-    }
-    const auto* system = dynamic_cast<const std::system_error*>(&failure);
-    return system != nullptr && system->code() == std::errc::operation_canceled;
-}
-
 inline std::string failurePayload(const ruvia::http_error& failure) {
     const auto info = failure.info();
     return modelJson(service::common::error(service::common::errorCode(info.code(), info.status().value()), info.message()));
@@ -395,6 +386,25 @@ inline service::message::live::ChangeSet relevant(const service::message::live::
         }
     }
     return result;
+}
+
+inline ruvia::task<void> deleteSessionOnWorker(ruvia::context& context, std::string sessionKey) {
+    // Request-bound executors retain the cancelled HTTP stop token even after
+    // with_options(). Clean up the session key on an independent job on the same Worker.
+    auto [complete, done] = ruvia::make_one_shot<int>(context.worker());
+    const auto posted = context.template worker_state<ruvia::web_worker_ref>().post(
+        [complete = std::move(complete), key = std::move(sessionKey)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
+            try {
+                (void)co_await ruvia::redis(worker).with_options({ .timeout_ = std::chrono::seconds(1) }).del(key);
+            } catch (const std::exception&) {
+            }
+            (void)complete.complete(1);
+        }
+    );
+    if (!posted.accepted()) {
+        co_return;
+    }
+    (void)co_await done.wait({ .timeout_ = std::chrono::seconds(2) });
 }
 
 } // namespace live_detail
@@ -421,11 +431,11 @@ return redis.call('PUBLISH', KEYS[2], '')
 )lua";
     const auto key = service::message::live::sessionKey(sessionId);
     const auto channel = service::message::live::sessionChannel(scope, sessionId);
-    const auto ttlText = std::to_string(std::max<std::int64_t>(1, ttl.count()));
+    const auto ttlText = std::to_string((std::max)(std::int64_t{ 1 }, static_cast<std::int64_t>(ttl.count())));
     const std::string_view keys[]{ key, channel };
     const std::string_view args[]{ userId, endpointName, scopeJson, ttlText };
     const auto reply = co_await redis.eval(kPublishScopeScript, keys, args);
-    co_return reply.kind() == ruvia::redis_value::kind_type::integer && reply.integer() >= 1;
+    co_return reply.kind() == ruvia::redis_value::kind_type::integer&& reply.integer() >= 1;
 }
 
 // Serves the page SSE connection. Each channel sends one snapshot on subscription
@@ -446,7 +456,6 @@ ruvia::task<void> serveLiveImpl(
     CheckToken checkToken,
     OnKeepalive onKeepalive
 ) {
-    using namespace std::chrono_literals;
     auto& context = live.context;
     const auto userSnapshot = context.request_state<AuthenticatedUserSnapshot>();
     auto appendUserChannel = [&userSnapshot](std::vector<LiveChannel>& list) {
@@ -473,217 +482,258 @@ ruvia::task<void> serveLiveImpl(
         const auto& scope = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
         sessionChannel = service::message::live::sessionChannel(scope, *sessionId);
     }
-    co_await withLiveSubscription(context, std::move(topics), context.stop_token(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
-        struct ChannelResult final {
-            std::optional<std::string> payload;
-            bool terminal = false;
-        };
-        auto isTerminal = [](const LiveChannel& channel, const ruvia::http_error& failure) {
-            const auto code = failure.status().value();
-            return code == 401 || (channel.closeOnDenied && code == 403) || (channel.closeOnNotFound && code == 404);
-        };
-        auto snapshot = [&](const LiveChannel& channel) -> ruvia::task<ChannelResult> {
-            try {
-                RequestContext request(context, userId, subscription.stop_token());
-                request.shareAuthorization(subscription.authorization);
-                co_return ChannelResult{ co_await channel.snapshot(request), false };
-            } catch (const ruvia::http_error& failure) {
-                if (subscription.stop_token().stop_requested()) {
-                    co_return ChannelResult{};
+    bool sessionInitialized = false;
+    std::exception_ptr failure;
+    try {
+        co_await withLiveSubscription(context, std::move(topics), context.stop_token(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
+            struct ChannelResult final {
+                std::optional<std::string> payload;
+                bool terminal = false;
+            };
+            auto isTerminal = [](const LiveChannel& channel, const ruvia::http_error& error) {
+                const auto code = error.status().value();
+                return code == 401 || (channel.closeOnDenied && code == 403) || (channel.closeOnNotFound && code == 404);
+            };
+            auto snapshot = [&](const LiveChannel& channel) -> ruvia::task<ChannelResult> {
+                try {
+                    RequestContext request(context, userId, subscription.stop_token());
+                    request.shareAuthorization(subscription.authorization);
+                    co_return ChannelResult{ co_await channel.snapshot(request), false };
+                } catch (const ruvia::http_error& error) {
+                    if (subscription.stop_token().stop_requested()) {
+                        co_return ChannelResult{};
+                    }
+                    co_return ChannelResult{ live_detail::failurePayload(error), isTerminal(channel, error) };
+                } catch (const ruvia::db_error& error) {
+                    if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
+                        co_return ChannelResult{};
+                    }
+                    LOG_WARN << "SSE snapshot failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
+                } catch (const ruvia::redis_error& error) {
+                    if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
+                        co_return ChannelResult{};
+                    }
+                    LOG_WARN << "SSE snapshot failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
+                } catch (const std::system_error& error) {
+                    if (subscription.stop_token().stop_requested() && error.code() == std::errc::operation_canceled) {
+                        co_return ChannelResult{};
+                    }
+                    LOG_WARN << "SSE snapshot failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
+                } catch (const std::exception& error) {
+                    LOG_WARN << "SSE snapshot failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
                 }
-                co_return ChannelResult{ live_detail::failurePayload(failure), isTerminal(channel, failure) };
-            } catch (const std::exception& failure) {
-                if (subscription.stop_token().stop_requested() && live_detail::cancelled(failure)) {
-                    co_return ChannelResult{};
+            };
+            auto update = [&](const LiveChannel& channel, const service::message::live::ChangeSet& changes) -> ruvia::task<ChannelResult> {
+                try {
+                    RequestContext request(context, userId, subscription.stop_token());
+                    request.shareAuthorization(subscription.authorization);
+                    co_return ChannelResult{ co_await channel.update(request, changes), false };
+                } catch (const ruvia::http_error& error) {
+                    if (subscription.stop_token().stop_requested()) {
+                        co_return ChannelResult{};
+                    }
+                    co_return ChannelResult{ live_detail::failurePayload(error), isTerminal(channel, error) };
+                } catch (const ruvia::db_error& error) {
+                    if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
+                        co_return ChannelResult{};
+                    }
+                    LOG_WARN << "SSE update failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
+                } catch (const ruvia::redis_error& error) {
+                    if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
+                        co_return ChannelResult{};
+                    }
+                    LOG_WARN << "SSE update failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
+                } catch (const std::system_error& error) {
+                    if (subscription.stop_token().stop_requested() && error.code() == std::errc::operation_canceled) {
+                        co_return ChannelResult{};
+                    }
+                    LOG_WARN << "SSE update failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
+                } catch (const std::exception& error) {
+                    LOG_WARN << "SSE update failed: " << error.what();
+                    co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
                 }
-                LOG_WARN << "SSE snapshot failed: " << failure.what();
-                co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
-            }
-        };
-        auto update = [&](const LiveChannel& channel, const service::message::live::ChangeSet& changes) -> ruvia::task<ChannelResult> {
-            try {
-                RequestContext request(context, userId, subscription.stop_token());
-                request.shareAuthorization(subscription.authorization);
-                co_return ChannelResult{ co_await channel.update(request, changes), false };
-            } catch (const ruvia::http_error& failure) {
-                if (subscription.stop_token().stop_requested()) {
-                    co_return ChannelResult{};
-                }
-                co_return ChannelResult{ live_detail::failurePayload(failure), isTerminal(channel, failure) };
-            } catch (const std::exception& failure) {
-                if (subscription.stop_token().stop_requested() && live_detail::cancelled(failure)) {
-                    co_return ChannelResult{};
-                }
-                LOG_WARN << "SSE update failed: " << failure.what();
-                co_return ChannelResult{ std::string(live_detail::kInterrupted), false };
-            }
-        };
-        checkToken();
-        if (sessionId) {
-            static constexpr std::string_view kInitSessionScript = R"lua(
+            };
+            checkToken();
+            if (sessionId) {
+                static constexpr std::string_view kInitSessionScript = R"lua(
 redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'endpoint', ARGV[2], 'scope', '{}')
 return redis.call('EXPIRE', KEYS[1], ARGV[3])
 )lua";
-            const auto key = service::message::live::sessionKey(*sessionId);
-            const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
-            const std::string_view keys[]{ key };
-            const std::string_view args[]{ userId, endpointName, ttlText };
-            (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).eval(kInitSessionScript, keys, args);
-        }
-        std::vector<ruvia::http_header_view> headers(std::begin(kSseHeaders), std::end(kSseHeaders));
-        if (sessionId) {
-            headers.push_back({ "X-SSE-Session", *sessionId });
-        }
-        auto stream = context.stream_sse({ .headers_ = headers });
-        if (co_await stream.commit() == ruvia::stream_commit_result::completed) {
-            co_return;
-        }
-        std::map<std::string, std::pair<std::string, std::string>, std::less<>> sent;
-        bool initial = true;
-        bool refresh = true;
-        bool recoveryPending = false;
-        while (!stream.aborted() && !subscription.stop_token().stop_requested()) {
-            auto changes = subscription.take();
-            const bool scopeUpdated = subscription.takeScopeChanged();
-            if (!subscription.ready()) {
-                refresh = true;
-                const auto woke = co_await subscription.wait(15s);
-                if (woke == LiveWait::Stopped) {
-                    co_return;
-                }
-                if (woke == LiveWait::TimedOut) {
-                    std::string error;
-                    try {
-                        checkToken();
-                    } catch (const ruvia::http_error& failure) {
-                        error = live_detail::failurePayload(failure);
-                    }
-                    if (!error.empty()) {
-                        co_await stream.write({ .data_ = error, .event_ = "error" });
+                const auto key = service::message::live::sessionKey(*sessionId);
+                const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
+                const std::string_view keys[]{ key };
+                const std::string_view args[]{ userId, endpointName, ttlText };
+                (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).eval(kInitSessionScript, keys, args);
+                sessionInitialized = true;
+            }
+            std::vector<ruvia::http_header_view> headers(std::begin(kSseHeaders), std::end(kSseHeaders));
+            if (sessionId) {
+                headers.push_back({ "X-SSE-Session", *sessionId });
+            }
+            auto stream = context.stream_sse({ .headers_ = headers });
+            if (co_await stream.commit() == ruvia::stream_commit_result::completed) {
+                co_return;
+            }
+            std::map<std::string, std::pair<std::string, std::string>, std::less<>> sent;
+            bool initial = true;
+            bool refresh = true;
+            bool recoveryPending = false;
+            while (!stream.aborted() && !subscription.stop_token().stop_requested()) {
+                auto changes = subscription.take();
+                const bool scopeUpdated = subscription.takeScopeChanged();
+                if (!subscription.ready()) {
+                    refresh = true;
+                    const auto woke = co_await subscription.wait(std::chrono::seconds(15));
+                    if (woke == LiveWait::Stopped) {
                         co_return;
                     }
-                    co_await context.stream().write(": keepalive\n\n");
-                }
-                continue;
-            }
-            if (sessionId && scopeUpdated) {
-                const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("HGET", service::message::live::sessionKey(*sessionId), "scope");
-                if (reply.kind() == ruvia::redis_value::kind_type::string) {
-                    channels = co_await resolveChannels(context, reply.string());
-                    appendUserChannel(channels);
-                    std::set<std::string_view> activeEvents;
-                    for (const auto& channel : channels) {
-                        activeEvents.insert(channel.event);
+                    if (woke == LiveWait::TimedOut) {
+                        std::string error;
+                        try {
+                            checkToken();
+                        } catch (const ruvia::http_error& authError) {
+                            error = live_detail::failurePayload(authError);
+                        }
+                        if (!error.empty()) {
+                            co_await stream.write({ .data_ = error, .event_ = "error" });
+                            co_return;
+                        }
+                        co_await context.stream().write(": keepalive\n\n");
                     }
-                    for (auto it = sent.begin(); it != sent.end();) {
-                        if (!activeEvents.contains(it->first)) {
-                            it = sent.erase(it);
-                        } else {
-                            ++it;
+                    continue;
+                }
+                if (sessionId && scopeUpdated) {
+                    const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("HGET", service::message::live::sessionKey(*sessionId), "scope");
+                    if (reply.kind() == ruvia::redis_value::kind_type::string) {
+                        channels = co_await resolveChannels(context, reply.string());
+                        appendUserChannel(channels);
+                        std::set<std::string_view> activeEvents;
+                        for (const auto& channel : channels) {
+                            activeEvents.insert(channel.event);
+                        }
+                        for (auto it = sent.begin(); it != sent.end();) {
+                            if (!activeEvents.contains(it->first)) {
+                                it = sent.erase(it);
+                            } else {
+                                ++it;
+                            }
                         }
                     }
                 }
-            }
-            recoveryPending = recoveryPending || changes.recovered;
-            const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
-            refresh = false;
-            const auto generation = subscription.generation();
-            std::vector<ChannelResult> payloads(channels.size());
-            std::vector<bool> channelScopeChanged(channels.size(), false);
-            for (std::size_t index = 0; index < channels.size(); ++index) {
+                recoveryPending = recoveryPending || changes.recovered;
+                const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
+                refresh = false;
+                const auto generation = subscription.generation();
+                std::vector<ChannelResult> payloads(channels.size());
+                std::vector<bool> channelScopeChanged(channels.size(), false);
+                for (std::size_t index = 0; index < channels.size(); ++index) {
+                    if (subscription.stop_token().stop_requested()) {
+                        co_return;
+                    }
+                    const auto& channel = channels[index];
+                    const auto prev = sent.find(channel.event);
+                    const bool scopeDiffers = prev == sent.end() || prev->second.first != channel.scopeKey;
+                    channelScopeChanged[index] = scopeDiffers;
+                    const auto relevant = live_detail::relevant(changes, channel);
+                    if (!resend && !scopeDiffers && relevant.topics.empty()) {
+                        continue;
+                    }
+                    if (resend || scopeDiffers || !channel.update) {
+                        payloads[index] = co_await snapshot(channel);
+                    } else {
+                        payloads[index] = co_await update(channel, relevant);
+                    }
+                }
                 if (subscription.stop_token().stop_requested()) {
                     co_return;
                 }
-                const auto& channel = channels[index];
-                const auto prev = sent.find(channel.event);
-                const bool scopeDiffers = prev == sent.end() || prev->second.first != channel.scopeKey;
-                channelScopeChanged[index] = scopeDiffers;
-                const auto relevant = live_detail::relevant(changes, channel);
-                if (!resend && !scopeDiffers && relevant.topics.empty()) {
-                    continue;
-                }
-                if (resend || scopeDiffers || !channel.update) {
-                    payloads[index] = co_await snapshot(channel);
-                } else {
-                    payloads[index] = co_await update(channel, relevant);
-                }
-            }
-            if (subscription.stop_token().stop_requested()) {
-                co_return;
-            }
-            // An auth event or connection loss during an awaited DB query
-            // invalidates its result too, not merely the next cached lookup.
-            if (!subscription.ready() || generation != subscription.generation()) {
-                refresh = true;
-                continue;
-            }
-            bool closeStream = false;
-            for (std::size_t index = 0; index < channels.size(); ++index) {
+                // An auth event or connection loss during an awaited DB query
+                // invalidates its result too, not merely the next cached lookup.
                 if (!subscription.ready() || generation != subscription.generation()) {
                     refresh = true;
-                    break;
-                }
-                const auto& channel = channels[index];
-                const auto& result = payloads[index];
-                const auto& payload = result.payload;
-                if (!payload) {
                     continue;
                 }
-                // Recovery is observable even when the persisted state is
-                // identical; ordinary/auth duplicates remain suppressed unless
-                // the channel was newly added or its scopeKey changed.
-                const auto prev = sent.find(channel.event);
-                if (!result.terminal && !initial && !recoveryPending && !channelScopeChanged[index] &&
-                    prev != sent.end() && prev->second.second == *payload) {
+                bool closeStream = false;
+                for (std::size_t index = 0; index < channels.size(); ++index) {
+                    if (!subscription.ready() || generation != subscription.generation()) {
+                        refresh = true;
+                        break;
+                    }
+                    const auto& channel = channels[index];
+                    const auto& result = payloads[index];
+                    const auto& payload = result.payload;
+                    if (!payload) {
+                        continue;
+                    }
+                    // Recovery is observable even when the persisted state is
+                    // identical; ordinary/auth duplicates remain suppressed unless
+                    // the channel was newly added or its scopeKey changed.
+                    const auto prev = sent.find(channel.event);
+                    if (!result.terminal && !initial && !recoveryPending && !channelScopeChanged[index] &&
+                        prev != sent.end() && prev->second.second == *payload) {
+                        continue;
+                    }
+                    sent.insert_or_assign(channel.event, std::pair<std::string, std::string>{ channel.scopeKey, *payload });
+                    co_await stream.write({ .data_ = *payload, .event_ = channel.event });
+                    if (result.terminal) {
+                        closeStream = true;
+                    }
+                }
+                if (closeStream) {
+                    co_return;
+                }
+                if (refresh) {
                     continue;
                 }
-                sent.insert_or_assign(channel.event, std::pair<std::string, std::string>{ channel.scopeKey, *payload });
-                co_await stream.write({ .data_ = *payload, .event_ = channel.event });
-                if (result.terminal) {
-                    closeStream = true;
+                recoveryPending = false;
+                initial = false;
+                const auto woke = co_await subscription.wait(std::chrono::seconds(15));
+                if (woke == LiveWait::Stopped) {
+                    co_return;
+                }
+                std::string error;
+                try {
+                    checkToken();
+                } catch (const ruvia::http_error& authError) {
+                    error = live_detail::failurePayload(authError);
+                }
+                if (!error.empty()) {
+                    co_await stream.write({ .data_ = error, .event_ = "error" });
+                    co_return;
+                }
+                if (woke == LiveWait::TimedOut && subscription.ready()) {
+                    if (sessionId) {
+                        const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
+                        (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("EXPIRE", service::message::live::sessionKey(*sessionId), ttlText);
+                    }
+                    if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive>) {
+                        co_await onKeepalive();
+                    } else {
+                        onKeepalive();
+                    }
+                    co_await context.stream().write(": keepalive\n\n");
                 }
             }
-            if (closeStream) {
-                co_return;
-            }
-            if (refresh) {
-                continue;
-            }
-            recoveryPending = false;
-            initial = false;
-            const auto woke = co_await subscription.wait(15s);
-            if (woke == LiveWait::Stopped) {
-                co_return;
-            }
-            std::string error;
-            try {
-                checkToken();
-            } catch (const ruvia::http_error& failure) {
-                error = live_detail::failurePayload(failure);
-            }
-            if (!error.empty()) {
-                co_await stream.write({ .data_ = error, .event_ = "error" });
-                co_return;
-            }
-            if (woke == LiveWait::TimedOut && subscription.ready()) {
-                if (sessionId) {
-                    const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
-                    (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("EXPIRE", service::message::live::sessionKey(*sessionId), ttlText);
-                }
-                if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive>) {
-                    co_await onKeepalive();
-                } else {
-                    onKeepalive();
-                }
-                co_await context.stream().write(": keepalive\n\n");
-            }
-        }
-    }, std::move(sessionChannel));
-    if (sessionId) {
+        },
+                                      std::move(sessionChannel));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (sessionId && sessionInitialized) {
         try {
-            (void)co_await ruvia::redis(context).with_options({ .timeout_ = 1s }).del(service::message::live::sessionKey(*sessionId));
+            co_await live_detail::deleteSessionOnWorker(context, service::message::live::sessionKey(*sessionId));
         } catch (const std::exception&) {
         }
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 }
 
@@ -749,7 +799,8 @@ ruvia::task<void> serveLiveDynamic(
         std::move(initialChannels),
         std::move(resolveChannels),
         std::move(checkToken),
-        [] {}
+        [] {
+        }
     );
 }
 

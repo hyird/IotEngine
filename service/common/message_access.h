@@ -3,10 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include <ruvia/model_json.h>
 
 #include "service/common/redis_scope.h"
 #include "service/utils/json.h"
@@ -197,6 +198,10 @@ inline EventPublication eventPublication(const RedisChannelScope& scope, std::st
 } // namespace service::message::access::stream
 
 namespace service::message::access {
+
+inline constexpr std::string_view kRpcComponent{ "access" };
+inline constexpr std::string_view kRefreshOperation{ "refresh" };
+inline constexpr std::string_view kAuditOperation{ "audit" };
 
 // access.audit: open-access request audit forwarded by the module to the feature.
 RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string), RUVIA_OPTIONAL_FIELD(method, ruvia::string), RUVIA_OPTIONAL_FIELD(target, ruvia::string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));

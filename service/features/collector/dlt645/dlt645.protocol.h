@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <ruvia/binary_text_encoding.h>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -10,6 +9,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/binary_text_encoding.h>
 
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/dlt645/dlt645.types.h"
@@ -204,9 +205,10 @@ class Exchange final {
     void acceptHandshake(std::span<const std::uint8_t>) { throw std::invalid_argument("dlt645_unexpected_handshake"); }
 
     void stripPrefix(std::vector<std::uint8_t>& bytes) const {
-        while (!bytes.empty() && bytes.front() == 0xfe) {
-            bytes.erase(bytes.begin());
-        }
+        const auto first = std::find_if(bytes.begin(), bytes.end(), [](std::uint8_t byte) {
+            return byte != 0xfe;
+        });
+        bytes.erase(bytes.begin(), first);
     }
 
     std::optional<std::size_t> frameLength(std::span<const std::uint8_t> bytes) const { return FrameCodec::frameLength(bytes); }
@@ -270,6 +272,9 @@ class Exchange final {
     }
 
     std::vector<std::uint8_t> encode(const ElementDefinition& element, std::string_view value) const {
+        if (element.length <= 0 || element.length > 200) {
+            throw std::invalid_argument("dlt645_point_size_invalid");
+        }
         if (element.dataType == "HEX") {
             auto bytes = FrameCodec::hexBytes(value);
             if (bytes.size() != static_cast<std::size_t>(element.length)) {
@@ -277,12 +282,18 @@ class Exchange final {
             }
             return bytes;
         }
-        return FrameCodec::bcdBytes(value, element.length, static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED");
+        if (element.digits < 0 || element.digits > 8) {
+            throw std::invalid_argument("dlt645_point_digits_invalid");
+        }
+        return FrameCodec::bcdBytes(value, static_cast<std::size_t>(element.length), static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED");
     }
 
     std::string decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
         if (element.dataType == "HEX") {
             return service::utils::jsonQuoted(ruvia::encode_upper_hex(std::as_bytes(data)));
+        }
+        if (element.digits < 0 || element.digits > 8) {
+            throw std::invalid_argument("dlt645_point_digits_invalid");
         }
         return FrameCodec::bcdValue(data, static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED");
     }
@@ -307,7 +318,7 @@ class SessionFactory final : public ProtocolSessionFactory {
         if (bytes.size() >= start + 10 && bytes[start] == 0x68 && bytes[start + 7] == 0x68 &&
             (bytes[start + 8] == 0x14 || bytes[start + 8] == 0x04)) {
             const auto first = start + 10 + (bytes[start + 8] == 0x14 ? 4 : 2);
-            const auto last = std::min(result.size(), first + (bytes[start + 8] == 0x14 ? 8 : 4));
+            const auto last = (std::min)(result.size(), first + (bytes[start + 8] == 0x14 ? 8 : 4));
             if (first < last) {
                 std::fill(result.begin() + first, result.begin() + last, 0);
             }

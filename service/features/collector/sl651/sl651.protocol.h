@@ -1,9 +1,7 @@
 #pragma once
 
 #include <algorithm>
-#include "service/common/message_envelope.h"
 #include <array>
-#include <ruvia/binary_text_encoding.h>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -20,6 +18,9 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/binary_text_encoding.h>
+
+#include "service/common/message_envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/utils/json.h"
@@ -29,8 +30,7 @@ namespace service::collector::sl651 {
 namespace detail {
 
 inline std::uint16_t readBe16(std::span<const std::uint8_t> bytes, std::size_t offset) {
-    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8U) |
-                                      bytes[offset + 1]);
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8U) | bytes[offset + 1]);
 }
 
 inline std::uint16_t crc16Modbus(std::span<const std::uint8_t> bytes) noexcept {
@@ -43,8 +43,9 @@ inline std::optional<std::string> bcd(std::span<const std::uint8_t> bytes) {
     for (const auto byte : bytes) {
         const auto high = static_cast<std::uint8_t>(byte >> 4U);
         const auto low = static_cast<std::uint8_t>(byte & 0x0FU);
-        if (high > 9 || low > 9)
+        if (high > 9 || low > 9) {
             return std::nullopt;
+        }
         result.push_back(static_cast<char>('0' + high));
         result.push_back(static_cast<char>('0' + low));
     }
@@ -52,7 +53,7 @@ inline std::optional<std::string> bcd(std::span<const std::uint8_t> bytes) {
 }
 
 inline std::string hexByte(std::uint8_t byte) {
-    return {ruvia::upper_hex_digit(byte >> 4U), ruvia::upper_hex_digit(byte)};
+    return { ruvia::upper_hex_digit(byte >> 4U), ruvia::upper_hex_digit(byte) };
 }
 
 inline std::uint8_t bcdByte(unsigned value) {
@@ -62,50 +63,59 @@ inline std::uint8_t bcdByte(unsigned value) {
 inline std::vector<std::uint8_t> bcdAddress(std::string_view value, std::size_t bytes) {
     if (value.size() > bytes * 2 || !std::ranges::all_of(value, [](unsigned char character) {
             return std::isdigit(character);
-        }))
+        })) {
         throw std::invalid_argument("command_invalid: SL651 device code is invalid");
+    }
     std::string padded(bytes * 2 - value.size(), '0');
     padded.append(value);
     std::vector<std::uint8_t> result;
     result.reserve(bytes);
-    for (std::size_t index = 0; index < padded.size(); index += 2)
+    for (std::size_t index = 0; index < padded.size(); index += 2) {
         result.push_back(
-            static_cast<std::uint8_t>(((padded[index] - '0') << 4U) | (padded[index + 1] - '0')));
+            static_cast<std::uint8_t>(((padded[index] - '0') << 4U) | (padded[index + 1] - '0'))
+        );
+    }
     return result;
 }
 
-inline std::vector<std::uint8_t> encodeValue(const ElementDefinition& element,
-                                             std::string_view value) {
+inline std::vector<std::uint8_t> encodeValue(const ElementDefinition& element, std::string_view value) {
     const auto length = static_cast<std::size_t>(std::max<std::int64_t>(1, element.length));
     if (element.encoding == "BCD") {
         const auto parsed = command::decimal(value, element.name);
-        if (element.length < 1 || element.length > 31 || element.digits < 0 || element.digits > 7)
+        if (element.length < 1 || element.length > 31 || element.digits < 0 || element.digits > 7) {
             throw std::invalid_argument("command_invalid: SL651 data definition is invalid");
+        }
         const auto capacity = length - (parsed < 0 ? 1 : 0);
         std::ostringstream decimal;
         decimal.imbue(std::locale::classic());
         decimal << std::fixed << std::setprecision(static_cast<int>(element.digits)) << std::abs(parsed);
         auto decimalValue = decimal.str();
         std::erase(decimalValue, '.');
-        if (decimalValue.size() > capacity * 2)
+        if (decimalValue.size() > capacity * 2) {
             throw std::invalid_argument("command_invalid: SL651 BCD is too long");
+        }
         auto result = bcdAddress(decimalValue, capacity);
-        if (parsed < 0) result.insert(result.begin(), 0xFF);
+        if (parsed < 0) {
+            result.insert(result.begin(), 0xFF);
+        }
         return result;
     }
     std::string hex(value);
-    if (hex.size() > length * 2)
+    if (hex.size() > length * 2) {
         throw std::invalid_argument("command_invalid: SL651 HEX is too long");
+    }
     hex.insert(hex.begin(), length * 2 - hex.size(), '0');
     auto result = message::fromHex(hex);
-    if (result.size() != length)
+    if (result.size() != length) {
         throw std::invalid_argument("command_invalid: SL651 HEX is invalid");
+    }
     return result;
 }
 
 inline std::chrono::seconds timezoneOffset(std::string_view timezone) {
-    if (timezone.size() != 6 || (timezone[0] != '+' && timezone[0] != '-') || timezone[3] != ':')
+    if (timezone.size() != 6 || (timezone[0] != '+' && timezone[0] != '-') || timezone[3] != ':') {
         timezone = service::message::device::kDefaultTimezone;
+    }
     const auto hours = (timezone[1] - '0') * 10 + timezone[2] - '0';
     const auto minutes = (timezone[4] - '0') * 10 + timezone[5] - '0';
     const auto seconds = std::chrono::hours(hours) + std::chrono::minutes(minutes);
@@ -113,60 +123,66 @@ inline std::chrono::seconds timezoneOffset(std::string_view timezone) {
 }
 
 inline std::array<std::uint8_t, 6> reportTime(std::string_view timezone) {
-    using namespace std::chrono;
-    const auto local = floor<seconds>(system_clock::now()) + timezoneOffset(timezone);
-    const auto day = floor<days>(local);
-    const year_month_day date{day};
-    const hh_mm_ss time{local - day};
-    return {bcdByte(static_cast<unsigned>(static_cast<int>(date.year()) % 100)),
-            bcdByte(static_cast<unsigned>(date.month())),
-            bcdByte(static_cast<unsigned>(date.day())),
-            bcdByte(static_cast<unsigned>(time.hours().count())),
-            bcdByte(static_cast<unsigned>(time.minutes().count())),
-            bcdByte(static_cast<unsigned>(time.seconds().count()))};
+    const auto local = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) + timezoneOffset(timezone);
+    const auto day = std::chrono::floor<std::chrono::days>(local);
+    const std::chrono::year_month_day date{ day };
+    const std::chrono::hh_mm_ss time{ local - day };
+    return { bcdByte(static_cast<unsigned>(static_cast<int>(date.year()) % 100)),
+             bcdByte(static_cast<unsigned>(date.month())),
+             bcdByte(static_cast<unsigned>(date.day())),
+             bcdByte(static_cast<unsigned>(time.hours().count())),
+             bcdByte(static_cast<unsigned>(time.minutes().count())),
+             bcdByte(static_cast<unsigned>(time.seconds().count())) };
 }
 
-inline std::string elementValue(std::span<const std::uint8_t> bytes,
-                                const ElementDefinition& element) {
+inline std::string elementValue(std::span<const std::uint8_t> bytes, const ElementDefinition& element) {
     if (element.encoding == "BCD") {
         const bool negative = !bytes.empty() && bytes.front() == 0xFF;
-        if (negative) bytes = bytes.subspan(1);
+        if (negative) {
+            bytes = bytes.subspan(1);
+        }
         const auto value = bcd(bytes);
-        if (!value)
+        if (!value) {
             return {};
+        }
         const std::string sign = negative ? "-" : "";
-        if (element.digits <= 0)
+        if (element.digits <= 0) {
             return sign + *value;
+        }
         const auto digits = static_cast<std::size_t>(element.digits);
-        if (digits >= value->size())
+        if (digits >= value->size()) {
             return sign + "0." + std::string(digits - value->size(), '0') + *value;
+        }
         return sign + value->substr(0, value->size() - digits) + '.' +
-               value->substr(value->size() - digits);
+            value->substr(value->size() - digits);
     }
     if (element.encoding == "TIME_YYMMDDHHMMSS") {
         const auto value = bcd(bytes);
-        if (!value || value->size() < 10)
+        if (!value || value->size() < 10) {
             return {};
+        }
         return "20" + value->substr(0, 2) + '-' + value->substr(2, 2) + '-' + value->substr(4, 2) +
-               'T' + value->substr(6, 2) + ':' + value->substr(8, 2) + ':' +
-               (value->size() >= 12 ? value->substr(10, 2) : "00");
+            'T' + value->substr(6, 2) + ':' + value->substr(8, 2) + ':' +
+            (value->size() >= 12 ? value->substr(10, 2) : "00");
     }
     if (element.encoding == "JPEG") {
-        if (bytes.size() <= 2 || bytes[0] != 0xFF || bytes[1] != 0xD8)
+        if (bytes.size() <= 2 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
             return "INVALID_JPEG";
+        }
         return "data:image/jpeg;base64," + ruvia::base64_encode(std::as_bytes(bytes));
     }
     return ruvia::encode_upper_hex(std::as_bytes(bytes));
 }
 
-inline std::optional<std::int64_t> reportTimeMilliseconds(std::span<const std::uint8_t> body,
-                                                          std::string_view timezone) {
+inline std::optional<std::int64_t> reportTimeMilliseconds(std::span<const std::uint8_t> body, std::string_view timezone) {
     if (body.size() < 8 || timezone.size() != 6 ||
-        (timezone.front() != '+' && timezone.front() != '-') || timezone[3] != ':')
+        (timezone.front() != '+' && timezone.front() != '-') || timezone[3] != ':') {
         return std::nullopt;
+    }
     const auto timestamp = bcd(body.subspan(2, 6));
-    if (!timestamp || timestamp->size() != 12)
+    if (!timestamp || timestamp->size() != 12) {
         return std::nullopt;
+    }
     const auto pair = [&](std::size_t offset) {
         return ((*timestamp)[offset] - '0') * 10 + ((*timestamp)[offset + 1] - '0');
     };
@@ -176,12 +192,13 @@ inline std::optional<std::int64_t> reportTimeMilliseconds(std::span<const std::u
     const auto hour = pair(6);
     const auto minute = pair(8);
     const auto second = pair(10);
-    static constexpr std::array<int, 12> monthDays{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    static constexpr std::array<int, 12> monthDays{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     const auto leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     if (month < 1 || month > 12 || day < 1 ||
         day > monthDays[static_cast<std::size_t>(month - 1)] + (month == 2 && leap ? 1 : 0) ||
-        hour > 23 || minute > 59 || second > 59)
+        hour > 23 || minute > 59 || second > 59) {
         return std::nullopt;
+    }
     const auto daysFromCivil = [](int civilYear, unsigned civilMonth, unsigned civilDay) {
         civilYear -= civilMonth <= 2;
         const auto era = (civilYear >= 0 ? civilYear : civilYear - 399) / 400;
@@ -193,11 +210,13 @@ inline std::optional<std::int64_t> reportTimeMilliseconds(std::span<const std::u
     };
     const auto offsetHour = (timezone[1] - '0') * 10 + (timezone[2] - '0');
     const auto offsetMinute = (timezone[4] - '0') * 10 + (timezone[5] - '0');
-    if (offsetHour > 14 || offsetMinute > 59)
+    if (offsetHour > 14 || offsetMinute > 59) {
         return std::nullopt;
+    }
     auto offsetSeconds = (offsetHour * 60 + offsetMinute) * 60;
-    if (timezone.front() == '-')
+    if (timezone.front() == '-') {
         offsetSeconds = -offsetSeconds;
+    }
     const auto localSeconds =
         daysFromCivil(year, static_cast<unsigned>(month), static_cast<unsigned>(day)) * 86400 +
         hour * 3600 + minute * 60 + second;
@@ -207,10 +226,14 @@ inline std::optional<std::int64_t> reportTimeMilliseconds(std::span<const std::u
 // 定时报、加报的标准正文：流水号、发报时间、测站地址/分类、观测时间。
 // 只按结构读取，不能搜索载荷中的 F0F0（图片或自定义数值也可能包含它）。
 inline std::optional<std::int64_t> observationTimeMilliseconds(
-    std::span<const std::uint8_t> body, std::uint8_t functionCode, std::string_view timezone) {
+    std::span<const std::uint8_t> body,
+    std::uint8_t functionCode,
+    std::string_view timezone
+) {
     if ((functionCode != 0x32 && functionCode != 0x33) || body.size() < 23 ||
-        body[8] != 0xF1 || body[9] != 0xF1 || body[16] != 0xF0 || body[17] != 0xF0)
+        body[8] != 0xF1 || body[9] != 0xF1 || body[16] != 0xF0 || body[17] != 0xF0) {
         return std::nullopt;
+    }
     std::array<std::uint8_t, 8> timestamp{};
     std::copy_n(body.begin() + 18, 5, timestamp.begin() + 2);
     return reportTimeMilliseconds(timestamp, timezone);
@@ -222,9 +245,11 @@ class Session final : public ProtocolSession,
                       public CommandCapabilitySession,
                       public DeadlineCapabilitySession {
   public:
-    Session(LinkDefinition link, std::string connectionId,
-            std::shared_ptr<const RuntimeSnapshot> snapshot,
-            std::vector<const DeviceDefinition*> devices);
+    Session(LinkDefinition link, std::string connectionId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
+
+    [[nodiscard]] CommandCapabilitySession* commandCapability() noexcept override { return this; }
+
+    [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
 
     // 恢复已完成业务交换的请求上下文，用于平台离线解码，不产生发送动作。
     void restoreAcquisitionRequest(std::span<const std::uint8_t> bytes, std::string id);
@@ -261,7 +286,7 @@ class Session final : public ProtocolSession,
         std::string deviceCode;
         std::uint8_t functionCode = 0;
         std::uint64_t deadlineToken = 0;
-        std::chrono::milliseconds timeout{3000};
+        std::chrono::milliseconds timeout{ 3000 };
         std::vector<std::uint8_t> retryFrame;
         unsigned retries = 0;
     };
@@ -272,6 +297,7 @@ class Session final : public ProtocolSession,
         std::map<std::uint16_t, std::vector<std::uint8_t>> rawFrames;
         std::map<std::uint16_t, std::string> rawPacketIds;
         std::uint64_t deadlineToken = 0;
+        std::chrono::steady_clock::time_point totalDeadline{};
         ParsedFrame header;
         std::map<std::uint16_t, unsigned> retries;
         std::size_t byteCount = 0;
@@ -285,12 +311,9 @@ class Session final : public ProtocolSession,
         bool confirm = false;
     };
 
-    [[nodiscard]] std::vector<std::uint8_t> confirmation(const ParsedFrame& frame,
-                                                        std::uint8_t ending,
-                                                        std::uint16_t sequence = 0) const;
+    [[nodiscard]] std::vector<std::uint8_t> confirmation(const ParsedFrame& frame, std::uint8_t ending, std::uint16_t sequence = 0) const;
 
-    void appendReportActions(std::vector<ProtocolAction>& actions, const ProtocolInput& input,
-                             const DeviceDefinition& device, const ParsedFrame& frame);
+    void appendReportActions(std::vector<ProtocolAction>& actions, const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame);
 
     [[nodiscard]] std::vector<ProtocolAction> requestMissingPacket(MultiPacket& packet);
 
@@ -301,33 +324,43 @@ class Session final : public ProtocolSession,
 
     void compileElementCommand(const DeviceDefinition& device, ProtocolCommand& command);
 
-    [[nodiscard]] std::vector<ProtocolAction> consumeFrame(const ProtocolInput& input,
-                                                           std::vector<std::uint8_t> frame);
+    [[nodiscard]] std::vector<ProtocolAction> consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t> frame);
 
     [[nodiscard]] std::optional<ParsedFrame> parseFrame(std::vector<std::uint8_t> frame) const;
 
     [[nodiscard]] std::vector<ProtocolAction>
     consumeMulti(const ProtocolInput& input, const DeviceDefinition& device, ParsedFrame frame);
 
-    [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input,
-                                              const DeviceDefinition& device,
-                                              const ParsedFrame& frame) const;
+    [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame) const;
 
-    [[nodiscard]] std::string valuesJson(const DeviceDefinition& device,
-                                         const ParsedFrame& frame) const;
+    [[nodiscard]] std::string valuesJson(const DeviceDefinition& device, const ParsedFrame& frame) const;
 
     static std::string normalizeCode(std::string_view code) {
         return code.size() >= 10 ? std::string(code.substr(code.size() - 10))
                                  : std::string(10 - code.size(), '0') + std::string(code);
     }
 
-    static constexpr std::array<std::uint8_t, 2> kHeader{0x7E, 0x7E};
+    [[nodiscard]] std::optional<std::chrono::milliseconds>
+    remainingMultiPacketIdle(const MultiPacket& packet) const noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= packet.totalDeadline) {
+            return std::nullopt;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            packet.totalDeadline - now
+        );
+        return (std::min)(std::chrono::duration_cast<std::chrono::milliseconds>(kMultiPacketIdleTimeout),
+                          (std::max)(std::chrono::milliseconds(1), remaining));
+    }
+
+    static constexpr std::array<std::uint8_t, 2> kHeader{ 0x7E, 0x7E };
     static constexpr std::size_t kHeaderLength = 13;
     static constexpr std::size_t kMaximumBodyLength = 4095;
     static constexpr std::size_t kMaximumPackets = 4095;
     static constexpr std::size_t kMaximumAssemblyBytes = 8 * 1024 * 1024;
     static constexpr std::size_t kMaximumReceiveBuffer = 1024 * 1024;
     static constexpr auto kMultiPacketIdleTimeout = std::chrono::seconds(30);
+    static constexpr auto kMultiPacketTotalTimeout = std::chrono::seconds(180);
 
     LinkDefinition link_;
     std::string connectionId_;
@@ -347,6 +380,7 @@ class Session final : public ProtocolSession,
     std::map<std::string, std::vector<std::pair<std::string, std::string>>, std::less<>> reportAcquisitions_;
     std::map<std::string, std::map<std::string, std::string>, std::less<>> completedResponses_;
     std::map<std::string, std::set<std::string>, std::less<>> confirmedResponses_;
+
     struct PredecodedGuide final {
         std::vector<std::uint8_t> bytes;
         std::string upperHex;
@@ -366,17 +400,12 @@ class SessionFactory final : public ProtocolSessionFactory {
         return kSl651Protocol;
     }
 
-    [[nodiscard]] bool packetMatchesDevice(const DeviceDefinition& device, std::string_view direction,
-        std::span<const std::uint8_t> bytes) const noexcept override;
+    [[nodiscard]] bool packetMatchesDevice(const DeviceDefinition& device, std::string_view direction, std::span<const std::uint8_t> bytes) const noexcept override;
 
   protected:
     [[nodiscard]] std::unique_ptr<ProtocolSession>
-    createDeviceSession(const LinkDefinition& link, std::string_view connectionId,
-                  std::string_view,
-                  const std::shared_ptr<const RuntimeSnapshot>& snapshot,
-                  std::vector<const DeviceDefinition*> devices) const override {
-        return std::make_unique<Session>(link, std::string(connectionId), snapshot,
-                                         std::move(devices));
+    createDeviceSession(const LinkDefinition& link, std::string_view connectionId, std::string_view, const std::shared_ptr<const RuntimeSnapshot>& snapshot, std::vector<const DeviceDefinition*> devices) const override {
+        return std::make_unique<Session>(link, std::string(connectionId), snapshot, std::move(devices));
     }
 };
 

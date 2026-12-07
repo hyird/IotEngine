@@ -1,15 +1,16 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
 #include <algorithm>
 #include <chrono>
-#include <ruvia/controller.h>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
@@ -175,7 +176,6 @@ class AccessController final {
     // heartbeats are comments; authorization is reloaded only for real changes.
     template <typename Query, typename Relevant>
     static ruvia::task<void> servePublicQuery(ruvia::context& context, std::vector<std::string> topics, Query query, Relevant relevant, std::function<ruvia::task<std::int64_t>()> authorize, std::chrono::milliseconds coalesceDelay = {}) {
-        using namespace std::chrono_literals;
         const auto mediaType = context.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "application/json", "text/event-stream" });
         if (!mediaType) {
             service::common::fail(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406);
@@ -193,8 +193,8 @@ class AccessController final {
         co_await service::middleware::withLiveSubscription(context, std::move(topics), context.stop_token(), [&](service::middleware::LiveSubscription& subscription) -> ruvia::task<void> {
             std::optional<ruvia::sse_writer> stream;
             std::uint64_t revision = 0;
-            const auto expires = std::chrono::steady_clock::now() + (coalesceDelay.count() > 0 ? 1min : 5min);
-            auto heartbeat = std::chrono::steady_clock::now() + 15s;
+            const auto expires = std::chrono::steady_clock::now() + (coalesceDelay.count() > 0 ? std::chrono::minutes(1) : std::chrono::minutes(5));
+            auto heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             bool refresh = true;
             std::int64_t expiresAtMs = 0;
             while ((!stream || !stream->aborted()) && !subscription.stop_token().stop_requested() && std::chrono::steady_clock::now() < expires) {
@@ -268,15 +268,15 @@ class AccessController final {
                         co_return;
                     }
                     const auto id = std::to_string(++revision);
-                    co_await stream->write({ .data_ = next, .event_ = "snapshot", .id_ = id, .retry_ = revision == 1 ? std::optional<std::chrono::milliseconds>(1s) : std::nullopt });
+                    co_await stream->write({ .data_ = next, .event_ = "snapshot", .id_ = id, .retry_ = revision == 1 ? std::optional<std::chrono::milliseconds>(std::chrono::seconds(1)) : std::nullopt });
                     refresh = false;
-                    heartbeat = std::chrono::steady_clock::now() + 15s;
+                    heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(15);
                 }
                 auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(heartbeat - std::chrono::steady_clock::now());
                 if (expiresAtMs > 0) {
-                    remaining = std::min(remaining, std::chrono::milliseconds(expiresAtMs - service::message::utcNowMilliseconds()));
+                    remaining = (std::min)(remaining, std::chrono::milliseconds(expiresAtMs - service::message::utcNowMilliseconds()));
                 }
-                const auto woke = co_await subscription.wait(std::max(remaining, std::chrono::milliseconds(0)));
+                const auto woke = co_await subscription.wait((std::max)(remaining, std::chrono::milliseconds(0)));
                 if (woke == service::middleware::LiveWait::Stopped) {
                     co_return;
                 }
@@ -285,7 +285,7 @@ class AccessController final {
                         co_return;
                     }
                     co_await context.stream().write(": keepalive\n\n");
-                    heartbeat = std::chrono::steady_clock::now() + 15s;
+                    heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(15);
                 }
             }
         });

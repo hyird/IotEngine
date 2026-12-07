@@ -102,12 +102,13 @@ auto Session::consume(const ProtocolInput& input) -> std::vector<ProtocolAction>
         return actions;
     }
 
-    receiveBuffer_.insert(receiveBuffer_.end(), bytes.begin(), bytes.end());
-    if (receiveBuffer_.size() > kMaximumReceiveBuffer) {
+    if (receiveBuffer_.size() > kMaximumReceiveBuffer ||
+        bytes.size() > kMaximumReceiveBuffer - receiveBuffer_.size()) {
         receiveBuffer_.clear();
         actions.push_back({ .kind = ProtocolActionKind::Close, .connectionId = connectionId_, .reason = "s7_receive_buffer_overflow" });
         return actions;
     }
+    receiveBuffer_.insert(receiveBuffer_.end(), bytes.begin(), bytes.end());
     for (auto& frame : extractFrames()) {
         auto next = consumeFrame(input, std::move(frame));
         if (!next.empty()) {
@@ -367,6 +368,10 @@ auto Session::buildElementRead(const ElementDefinition& element, bool byteAccess
 }
 
 auto Session::buildElementWrite(const ElementDefinition& element, std::span<const std::uint8_t> value, bool byteAccess) -> std::vector<std::uint8_t> {
+    const bool isBit = element.dataType == "BOOL" && !byteAccess;
+    if (value.size() > (isBit ? std::size_t{ 65531 } : std::size_t{ 8191 })) {
+        throw std::invalid_argument("command_invalid: S7 write payload exceeds PDU field limit");
+    }
     const auto dataLength = static_cast<std::uint16_t>(4 + value.size());
     auto frame = requestHeader(0, 14, dataLength);
     frame.push_back(kWriteFunction);
@@ -374,9 +379,9 @@ auto Session::buildElementWrite(const ElementDefinition& element, std::span<cons
     const auto item = itemParameter(element, byteAccess);
     frame.insert(frame.end(), item.begin(), item.end());
     frame.push_back(0);
-    frame.push_back(element.dataType == "BOOL" && !byteAccess ? 0x03 : 0x04);
+    frame.push_back(isBit ? 0x03 : 0x04);
     const auto encodedLength = static_cast<std::uint16_t>(
-        element.dataType == "BOOL" && !byteAccess ? value.size() : value.size() * 8
+        isBit ? value.size() : value.size() * 8
     );
     frame.push_back(static_cast<std::uint8_t>(encodedLength >> 8U));
     frame.push_back(static_cast<std::uint8_t>(encodedLength));
@@ -727,12 +732,22 @@ auto Session::consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t>
             finishCompletedOperation(failed.command, actions);
             return actions;
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= inflight_->totalDeadline) {
+            auto failed = std::move(*inflight_);
+            inflight_.reset();
+            actions.push_back(failAction(failed, "s7_response_timeout"));
+            finishCompletedOperation(failed.command, actions);
+            return actions;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(inflight_->totalDeadline - now);
+        const auto deadlineAfter = (std::min)(inflight_->command.timeout, (std::max)(std::chrono::milliseconds(1), remaining));
         inflight_->command.payload = std::move(write);
         inflight_->request = *descriptor;
         inflight_->phase = Phase::Write;
         deadlineToken_ = nextDeadlineToken_++;
         actions.push_back({ .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .deviceId = inflight_->device->id, .deviceCode = inflight_->device->code, .commandId = inflight_->command.id, .bytes = inflight_->command.payload, .acquisitionId = inflight_->command.kind == "poll" ? pollCycle_.id(connectionId_) : inflight_->command.id });
-        actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .commandId = inflight_->command.id, .deadlineToken = deadlineToken_, .deadlineAfter = inflight_->command.timeout });
+        actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .commandId = inflight_->command.id, .deadlineToken = deadlineToken_, .deadlineAfter = deadlineAfter });
         return actions;
     }
     auto parsed = parsedAction(input, *inflight_->device, frame, *payloads, inflight_->request, inflight_->command.id);
@@ -953,7 +968,8 @@ auto Session::failHandshake(std::string_view reason) -> std::vector<ProtocolActi
 
 auto Session::schedulePoll(
     std::vector<ProtocolAction>& actions,
-    std::optional<std::chrono::milliseconds> delay) -> void {
+    std::optional<std::chrono::milliseconds> delay
+) -> void {
     if (!device_ || device_->elements.empty() || pollDeadlineToken_ != 0) {
         return;
     }
@@ -1176,7 +1192,10 @@ auto Session::dispatchNext() -> std::vector<ProtocolAction> {
         : descriptor->functionCode == kWriteFunction ? Phase::Write
                                                      : Phase::Read;
     const auto desiredBool = boolElement && command.expectedValue == "1";
-    inflight_ = Inflight{ device_, std::move(command), *descriptor, phase, false, boolElement, desiredBool };
+    const auto totalDeadline = std::chrono::steady_clock::now() +
+        (phase == Phase::PrepareWrite ? timeout * 3 : phase == Phase::Write ? timeout * 2
+                                                                            : timeout);
+    inflight_ = Inflight{ device_, std::move(command), *descriptor, phase, false, boolElement, desiredBool, totalDeadline };
     deadlineToken_ = nextDeadlineToken_++;
     return { { .kind = ProtocolActionKind::Send,
                .connectionId = connectionId_,
@@ -1205,6 +1224,16 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
         finishCompletedOperation(failed.command, actions);
         return actions;
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= inflight_->totalDeadline) {
+        auto failed = std::move(*inflight_);
+        inflight_.reset();
+        std::vector<ProtocolAction> actions{ failAction(failed, failed.writeAckMissing ? "write_ack_missing:s7_readback_timeout" : "s7_readback_timeout") };
+        finishCompletedOperation(failed.command, actions);
+        return actions;
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(inflight_->totalDeadline - now);
+    const auto deadlineAfter = (std::min)(inflight_->command.timeout, (std::max)(std::chrono::milliseconds(1), remaining));
     inflight_->request = *descriptor;
     inflight_->phase = Phase::Readback;
     deadlineToken_ = nextDeadlineToken_++;
@@ -1219,7 +1248,7 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
                .connectionId = connectionId_,
                .commandId = inflight_->command.id,
                .deadlineToken = deadlineToken_,
-               .deadlineAfter = inflight_->command.timeout } };
+               .deadlineAfter = deadlineAfter } };
 }
 
 auto Session::appendNext(std::vector<ProtocolAction>& actions) -> void {
@@ -1310,8 +1339,8 @@ auto Session::valuesJson(const DeviceDefinition& device, const std::vector<std::
             const auto byteOffset =
                 timerOrCounter ? static_cast<std::size_t>(elementAddress - item.bitAddress) * 2
                                : static_cast<std::size_t>(elementAddress - item.bitAddress) / 8;
-            const auto width = bitAccess ? 1U : static_cast<std::size_t>(std::max<std::int64_t>(1, element.size));
-            if (byteOffset + width > payload.size()) {
+            const auto width = bitAccess ? std::size_t{ 1 } : static_cast<std::size_t>((std::max)(std::int64_t{ 1 }, element.size));
+            if (byteOffset > payload.size() || width > payload.size() - byteOffset) {
                 continue;
             }
             auto interpretation = element;

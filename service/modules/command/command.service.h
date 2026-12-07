@@ -1,14 +1,9 @@
 #pragma once
-#include <ruvia/model_json.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -18,6 +13,12 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/database.h"
@@ -283,7 +284,7 @@ class CommandService final {
             pair.emplace_back(std::string_view(value));
         }
         request.template set<"elements">(std::move(pairs));
-        const auto reply = co_await service::utils::callRpc(context, "command", "submit", service::message::rpc::encode(request));
+        const auto reply = co_await service::utils::callRpc(context, service::message::command::kRpcComponent, service::message::command::kSubmitOperation, service::message::rpc::encode(request));
         const auto parsedSubmission = ruvia::parse_json<service::message::command::SubmitResult>(reply);
         if (!parsedSubmission.has_value()) {
             common::fail(service::common::kBadGatewayErrorCode, "Invalid command submission result", 502);

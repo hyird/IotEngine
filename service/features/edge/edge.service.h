@@ -2,32 +2,33 @@
 
 #include <algorithm>
 #include <array>
-#include <ruvia/model_json.h>
-#include <ruvia/db_executor.h>
-#include <ruvia/binary_text_encoding.h>
 #include <charconv>
 #include <cstdint>
-#include <ruvia/crypto.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <functional>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <limits>
 #include <map>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/crypto.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/database.h"
@@ -48,8 +49,8 @@
 #include "service/features/edge/session/session.service.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.service.h"
-#include "service/utils/log.h"
 #include "service/utils/base64.h"
+#include "service/utils/log.h"
 #include "service/utils/uuid.h"
 
 namespace service::edge {
@@ -239,8 +240,8 @@ inline ruvia::db_expr snapshotEpochIsStale() {
 template <typename Database>
 auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optional<std::uint64_t> observedDesired) {
     using Node = persistence::EdgeNodeEntity;
-    using ruvia::db_expr;
     using ruvia::db_data_type;
+    using ruvia::db_expr;
     using service::common::database::text;
 
     const auto status = Node::column<"status">().to_expr();
@@ -256,14 +257,20 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
 
     const auto config = db_expr::coalesce({ ruvia::pg_expr::json_get(status, "config"), db_expr::value("{}").cast(db_data_type::jsonb) });
     const auto pending = ruvia::pg_expr::jsonb_build_object({
-        text("desiredVersion"), revision,
-        text("state"), text("pending"),
-        text("message"), text(""),
+        text("desiredVersion"),
+        revision,
+        text("state"),
+        text("pending"),
+        text("message"),
+        text(""),
     });
     auto updateBuilder = database.template repository<Node>().update_builder();
     updateBuilder.set({ Node::column<"status">().name(), db_expr::call("jsonb_set", {
-        status, jsonPath("{config}"), ruvia::pg_expr::json_concat(config, pending), db_expr::value(true).cast(db_data_type::boolean),
-    }) })
+                                                                                        status,
+                                                                                        jsonPath("{config}"),
+                                                                                        ruvia::pg_expr::json_concat(config, pending),
+                                                                                        db_expr::value(true).cast(db_data_type::boolean),
+                                                                                    }) })
         .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
         .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(Node::column<"enrollment_status">() == "approved")
@@ -295,25 +302,25 @@ auto requeueDesiredQuery(Database&& database, std::string_view nodeId) {
     using Node = persistence::EdgeNodeEntity;
     using Snapshot = persistence::EdgeAcquisitionSnapshotEntity;
     using Epoch = service::configuration::persistence::AcquisitionEpochEntity;
-    using ruvia::db_expr;
     using ruvia::db_data_type;
+    using ruvia::db_expr;
     const auto status = Node::column<"status">("node").to_expr();
     const auto node = Node::column<"id">("node").to_expr();
     const auto desired = configVersion(status, "desiredVersion");
     const auto hasSnapshot = Snapshot::column<"revision">("snapshot").is_not_null();
     auto queryBuilder = database.template repository<Node>().query_builder("node");
     queryBuilder.select({
-                    { "status", desired },
-                    { "value1", configState(status) },
-                    { "value2", configVersion(status, "activeVersion") },
-                    { "value3", db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "message"), db_expr::value(std::string_view{}) }) },
-                    { "value4", db_expr::case_when({
-                        { hasSnapshot, snapshotEpochIsStale() },
-                    }, db_expr::value(false).cast(db_data_type::boolean)) },
-                    { "value5", hasSnapshot },
-                })
-        .template join<Snapshot>(ruvia::db_join_type::left, "snapshot",
-            (Snapshot::column<"node_id">("snapshot").to_expr() == node) && (Snapshot::column<"revision">("snapshot").to_expr() == desired))
+                            { "status", desired },
+                            { "value1", configState(status) },
+                            { "value2", configVersion(status, "activeVersion") },
+                            { "value3", db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "message"), db_expr::value(std::string_view{}) }) },
+                            { "value4", db_expr::case_when({
+                                                               { hasSnapshot, snapshotEpochIsStale() },
+                                                           },
+                                                           db_expr::value(false).cast(db_data_type::boolean)) },
+                            { "value5", hasSnapshot },
+                        })
+        .template join<Snapshot>(ruvia::db_join_type::left, "snapshot", (Snapshot::column<"node_id">("snapshot").to_expr() == node) && (Snapshot::column<"revision">("snapshot").to_expr() == desired))
         .template join<Epoch>(ruvia::db_join_type::left, "epoch", Epoch::column<"node_id">("epoch").to_expr() == node)
         .where(node == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(Node::column<"enrollment_status">("node") == "approved")
@@ -324,8 +331,8 @@ auto requeueDesiredQuery(Database&& database, std::string_view nodeId) {
 template <typename Database>
 auto requeuePendingQuery(Database&& database, std::string_view nodeId, std::uint64_t revision, std::string_view expectedState, std::string_view expectedMessage) {
     using Node = persistence::EdgeNodeEntity;
-    using ruvia::db_expr;
     using ruvia::db_data_type;
+    using ruvia::db_expr;
     using service::common::database::text;
     const auto status = Node::column<"status">().to_expr();
     const auto statusWithState = ruvia::db_expr::call(
@@ -347,8 +354,8 @@ auto requeuePendingQuery(Database&& database, std::string_view nodeId, std::uint
 template <typename Database>
 auto rejectBuildQuery(Database&& database, std::string_view message, std::string_view nodeId, std::uint64_t revision) {
     using Node = persistence::EdgeNodeEntity;
-    using ruvia::db_expr;
     using ruvia::db_data_type;
+    using ruvia::db_expr;
     using service::common::database::text;
     const auto status = Node::column<"status">().to_expr();
     const auto statusWithState = ruvia::db_expr::call(
@@ -513,29 +520,17 @@ auto catalogQuery(Database&& database, std::optional<std::string_view> nodeId) {
     using DeviceRow = service::configuration::persistence::DeviceEntity;
     using LinkRow = service::configuration::persistence::LinkEntity;
     using ModelRow = service::configuration::persistence::DeviceModelEntity;
-    using ruvia::db_data_type;
     using config::detail::textDefault;
+    using ruvia::db_data_type;
     const auto protocolParams = DeviceRow::column<"protocol_params">("d").to_expr();
     const auto modelConfig = ModelRow::column<"config">("p").to_expr();
     const auto nodeKey = Node::column<"id">("n").to_expr();
     const auto deviceKey = DeviceRow::column<"id">("d").to_expr();
     auto queryBuilder = database.template repository<Node>().query_builder("n");
-    queryBuilder.select({
-                    { "value0", nodeKey.cast(db_data_type::text) },
-                    { "value1", deviceKey.cast(db_data_type::text) },
-                    { "value2", DeviceRow::column<"link_id">("d").to_expr().cast(db_data_type::text) },
-                    { "value3", ruvia::pg_expr::json_get_text(protocolParams, "device_code") },
-                    { "value4", ModelRow::column<"protocol">("p").to_expr() },
-                    { "value6", textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storagePolicy"), "report") },
-                    { "value7", textDefault(ruvia::pg_expr::json_get_text(protocolParams, "online_timeout"), "300") }
-                })
-        .template join<LinkRow>(ruvia::db_join_type::left, "l",
-            (LinkRow::column<"edge_node_id">("l").to_expr() == nodeKey) &&
-            ((LinkRow::column<"execution">("l") == "edge") && LinkRow::column<"deleted_at">("l").is_null()))
-        .template join<DeviceRow>(ruvia::db_join_type::left, "d",
-            (DeviceRow::column<"link_id">("d").to_expr() == LinkRow::column<"id">("l").to_expr()) && DeviceRow::column<"deleted_at">("d").is_null())
-        .template join<ModelRow>(ruvia::db_join_type::left, "p",
-            (ModelRow::column<"device_id">("p").to_expr() == deviceKey) && ModelRow::column<"deleted_at">("p").is_null());
+    queryBuilder.select({ { "value0", nodeKey.cast(db_data_type::text) }, { "value1", deviceKey.cast(db_data_type::text) }, { "value2", DeviceRow::column<"link_id">("d").to_expr().cast(db_data_type::text) }, { "value3", ruvia::pg_expr::json_get_text(protocolParams, "device_code") }, { "value4", ModelRow::column<"protocol">("p").to_expr() }, { "value6", textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storagePolicy"), "report") }, { "value7", textDefault(ruvia::pg_expr::json_get_text(protocolParams, "online_timeout"), "300") } })
+        .template join<LinkRow>(ruvia::db_join_type::left, "l", (LinkRow::column<"edge_node_id">("l").to_expr() == nodeKey) && ((LinkRow::column<"execution">("l") == "edge") && LinkRow::column<"deleted_at">("l").is_null()))
+        .template join<DeviceRow>(ruvia::db_join_type::left, "d", (DeviceRow::column<"link_id">("d").to_expr() == LinkRow::column<"id">("l").to_expr()) && DeviceRow::column<"deleted_at">("d").is_null())
+        .template join<ModelRow>(ruvia::db_join_type::left, "p", (ModelRow::column<"device_id">("p").to_expr() == deviceKey) && ModelRow::column<"deleted_at">("p").is_null());
     queryBuilder.add_select({ { "value8", textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storageIntervalSeconds"), "0") } });
     if (nodeId) {
         queryBuilder.where(nodeKey == ruvia::db_expr::value(*nodeId).cast(db_data_type::uuid));
@@ -987,7 +982,6 @@ class ConfigService final {
         }
         return digest;
     }
-
 
     static void appendWire(std::vector<std::string>& output, const pb::Envelope& envelope) {
         auto wire = protocol::encode(envelope);
@@ -1521,7 +1515,7 @@ class EdgeControlService final {
         if (stop.stop_requested()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "Edge operation cancelled", 503);
         }
-        if (operation == "queue-snapshot") {
+        if (operation == service::message::edge::kQueueSnapshotOperation) {
             const auto request = service::message::rpc::decodeLinePair(payload);
             if (!request) {
                 service::common::fail(10002, "Invalid edge snapshot payload", 400);

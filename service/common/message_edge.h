@@ -2,9 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/model_json.h>
 #include <string>
 #include <string_view>
+
+#include <ruvia/model_json.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
@@ -197,7 +198,16 @@ inline constexpr std::string_view kScheduleCleanupOperation{ "schedule-cleanup" 
 
 } // namespace service::message::edge::firmware
 
+namespace service::message::edge {
+
+inline constexpr std::string_view kRpcComponent{ "edge" };
+inline constexpr std::string_view kQueueSnapshotOperation{ "queue-snapshot" };
+
+} // namespace service::message::edge
+
 namespace service::message::serial_debug {
+
+inline constexpr std::string_view kRpcComponent{ "edge-serial" };
 
 // edge-serial: browser serial debug operations relayed by the edge node module.
 RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_OPTIONAL_FIELD(path, ruvia::string), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(command, ruvia::json_value));
@@ -217,6 +227,8 @@ RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::boxed_array<Event>)
 } // namespace service::message::serial_debug
 
 namespace service::message::terminal {
+
+inline constexpr std::string_view kRpcComponent{ "edge-terminal" };
 
 // edge-terminal: browser terminal operations relayed by the edge node module.
 RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::string), RUVIA_REQUIRED_FIELD(userId, ruvia::string), RUVIA_OPTIONAL_FIELD(columns, std::int64_t), RUVIA_OPTIONAL_FIELD(rows, std::int64_t), RUVIA_OPTIONAL_FIELD(content, ruvia::string), RUVIA_OPTIONAL_FIELD(sequence, std::int64_t), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(ready, bool), RUVIA_OPTIONAL_FIELD(closed, bool));

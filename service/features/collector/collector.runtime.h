@@ -6,23 +6,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
 #include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
-#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/worker.h"
@@ -56,13 +57,20 @@ inline void logShutdownFailure(std::string_view step) noexcept {
 class CollectorWorker final {
   public:
     CollectorWorker(ruvia::event_loop loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity)
-        : identity_(std::move(identity)), loop_(std::move(loop)), workerHandle_(loop_.worker()),
-          scope_(workerHandle_),
-          scheduler_(ruvia::asio_context(loop_)),
+        : identity_(std::move(identity)),
+          workerInstanceId_(service::utils::nextUuid(uuidState_)),
+          consumer_("collector-" + std::to_string(identity_.index)),
+          loop_(std::move(loop)),
+          workerHandle_(loop_.worker()),
           redisClient_(std::move(redisClient)),
           redisBlocking_(redisClient_->redis()),
           redis_(redisClient_->redis().with_options({ .timeout_ = std::chrono::seconds(30) })),
+          commands_(redis_, uuidState_, identity_, collectorGroup(), consumer_, message::deadLetterStream(identity_.index, identity_.instanceId)),
+          derived_(redis_, uuidState_, identity_),
+          packets_(identity_.index, loadedSnapshot_, linkIndexes_, networkConnections_, routes_),
+          scheduler_(ruvia::asio_context(loop_)),
           engine_(protocols()),
+          scope_(workerHandle_),
           tcp_(
               uuidState_,
               ruvia::asio_context(loop_),
@@ -94,11 +102,12 @@ class CollectorWorker final {
               [this](std::string linkId, std::string targetId, std::string connectionId) {
                   releaseTargetLease(std::move(linkId), std::move(targetId), std::move(connectionId));
               }
-          ),
-          consumer_("collector-" + std::to_string(identity_.index)),
-          commands_(redis_, uuidState_, identity_, collectorGroup(), consumer_, message::deadLetterStream(identity_.index, identity_.instanceId)),
-          derived_(redis_, uuidState_, identity_),
-          packets_(identity_.index, loadedSnapshot_, linkIndexes_, networkConnections_, routes_) {}
+          ) {}
+
+    ~CollectorWorker() {
+        stopping_ = true;
+        tcp_.stop();
+    }
 
     CollectorWorker(const CollectorWorker&) = delete;
     CollectorWorker& operator=(const CollectorWorker&) = delete;
@@ -443,19 +452,17 @@ class CollectorWorker final {
     static constexpr std::size_t kEgressStreamCapacity = 10000;
     static constexpr std::size_t kLinkEventStreamCapacity = 1000;
 
+    // 声明顺序按析构逆序排列：tcp_ / scope_ / engine_ / scheduler_ 先停止销毁，
+    // 其回调与协程引用的状态容器及依赖在之后销毁，避免析构期悬空引用。
     const common::WorkerIdentity identity_;
     service::common::UuidV7State uuidState_;
+    std::string workerInstanceId_;
+    std::string consumer_;
     ruvia::event_loop loop_;
     ruvia::worker_ref workerHandle_;
-    ruvia::task_scope scope_;
-    DeadlineScheduler scheduler_;
     std::unique_ptr<ruvia::redis_client> redisClient_;
     ruvia::redis_executor redisBlocking_;
     ruvia::redis_executor redis_;
-    ProtocolEngine engine_;
-    TcpTransport tcp_;
-    std::string workerInstanceId_ = service::utils::nextUuid(uuidState_);
-    std::string consumer_;
     CollectorCommandService commands_;
     CollectorDerivedService derived_;
     std::map<std::pair<std::string, std::uint64_t>, DeadlineScheduler::Token> protocolDeadlines_;
@@ -497,6 +504,10 @@ class CollectorWorker final {
     bool stopping_ = false;
     bool shutdownStarted_ = false;
     CollectorPacketService packets_;
+    DeadlineScheduler scheduler_;
+    ProtocolEngine engine_;
+    ruvia::task_scope scope_;
+    TcpTransport tcp_;
 };
 
 } // namespace service::collector

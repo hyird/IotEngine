@@ -2,13 +2,16 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/model_json.h>
 #include <string>
 #include <string_view>
+
+#include <ruvia/model_json.h>
 
 #include "service/common/redis_scope.h"
 
 namespace service::message::gb28181 {
+
+inline constexpr std::string_view kRpcComponent{ "gb28181" };
 
 // Fixed Hash written by every Collector at startup. Service Workers read the
 // enabled flag and media health from it; the gb28181 module reads media_started
@@ -54,7 +57,6 @@ RUVIA_MODEL(PreviewStartResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVI
 RUVIA_MODEL(PreviewStopResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, PreviewStop));
 
 RUVIA_MODEL(ActionResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, Action));
-
 
 inline constexpr std::string_view kProjectionStream{ "iot:gb28181:projection" };
 inline constexpr std::string_view kProjectionGroup{ "iot-engine:gb28181-projector" };

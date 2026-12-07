@@ -1,19 +1,20 @@
 #pragma once
 
-#include <ruvia/redis_executor.h>
 #include <algorithm>
-#include <ruvia/binary_text_encoding.h>
 #include <cctype>
-#include <ruvia/context.h>
 #include <cstdint>
-#include <ruvia/http_client.h>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <stdexcept>
-#include <ruvia/streaming.h>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/context.h>
+#include <ruvia/http_client.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/streaming.h>
 
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
@@ -157,7 +158,7 @@ class Gb28181Service final {
   private:
     template <typename Context>
     static ruvia::task<std::string> call(Context& c, std::string_view operation, std::string payload) {
-        co_return co_await service::utils::callRpc(c, "gb28181", operation, std::move(payload));
+        co_return co_await service::utils::callRpc(c, service::message::gb28181::kRpcComponent, operation, std::move(payload));
     }
 
     template <typename Context>

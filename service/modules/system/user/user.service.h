@@ -1,15 +1,17 @@
 #pragma once
-#include <ruvia/db_executor.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <ruvia/db_query.h>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_query.h>
 
 #include "service/common/database.h"
 #include "service/common/http.h"
@@ -36,8 +38,11 @@ class UserService {
 
     template <typename Context>
     ruvia::task<UserPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> keyword, std::optional<std::string_view> status) {
-        page = std::max<std::int64_t>(1, page);
+        page = (std::max)(std::int64_t{ 1 }, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
+        if (page - 1 > (std::numeric_limits<std::int64_t>::max)() / pageSize) {
+            service::common::fail(service::common::kBadRequestErrorCode, "分页超出允许范围", 400);
+        }
         ruvia::db_find_options options;
         options.where_ = entities::UserEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
@@ -99,7 +104,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<void> create(Context& c, const CreateUserBody& body) {
+    ruvia::task<void> create(Context& c, const CreateUserBody& body, std::string_view operatorId) {
         const auto username = body.get<"username">().view();
         ruvia::db_find_options exists;
         exists.where_ = entities::UserEntity::column<"username">() == username &&
@@ -107,7 +112,7 @@ class UserService {
         if (co_await db(c).template repository<entities::UserEntity>().exists(exists)) {
             service::common::fail(12002, "用户名已存在", 409);
         }
-        co_await validateRoles(c, body.get<"roleIds">());
+        co_await validateRoles(c, body.get<"roleIds">(), operatorId);
         co_await validateDepartment(c, body.get<"departmentId">());
 
         const std::string passwordHash =
@@ -155,7 +160,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<void> update(Context& c, std::string_view id, const UpdateUserBody& body) {
+    ruvia::task<void> update(Context& c, std::string_view id, const UpdateUserBody& body, std::string_view operatorId) {
         ruvia::db_find_options options;
         options.where_ = sql::activeId<entities::UserEntity>(id);
         const auto existing = co_await db(c).template repository<entities::UserEntity>().find_first(options);
@@ -163,17 +168,18 @@ class UserService {
             service::common::fail(12001, "用户不存在", 404);
         }
         const std::string username(existing->template get<"username">());
+        co_await ensureTargetManageable(c, operatorId, id, username);
         if (username == "admin" && body.get<"status">() &&
             body.get<"status">()->view() != "enabled") {
             service::common::fail(12003, "内置管理员不能被禁用", 400);
         }
         if (body.get<"roleIds">()) {
-            co_await validateRoles(c, *body.get<"roleIds">());
+            co_await validateRoles(c, *body.get<"roleIds">(), operatorId);
             if (username == "admin" && !co_await containsSuperadmin(c, *body.get<"roleIds">())) {
                 service::common::fail(12003, "不能移除内置管理员的超级管理员角色", 400);
             }
         }
-        if (body.get<"departmentId">()) {
+        if (body.is_present<"departmentId">() && !body.is_null<"departmentId">()) {
             co_await validateDepartment(c, body.get<"departmentId">());
         }
 
@@ -183,14 +189,22 @@ class UserService {
             changes.push_back({ column, ruvia::db_expr::value(value) });
             changed = true;
         };
-        if (body.get<"nickname">()) {
-            append(entities::UserEntity::column_name<"nickname">(), body.get<"nickname">()->view());
+        auto appendNullable = [&](std::string_view column, bool isNull, const std::optional<ruvia::string>& value) {
+            if (isNull || !value) {
+                changes.push_back({ column, ruvia::db_expr::null() });
+            } else {
+                changes.push_back({ column, ruvia::db_expr::value(value->view()) });
+            }
+            changed = true;
+        };
+        if (body.is_present<"nickname">()) {
+            appendNullable(entities::UserEntity::column_name<"nickname">(), body.is_null<"nickname">(), body.get<"nickname">());
         }
-        if (body.get<"phone">()) {
-            append(entities::UserEntity::column_name<"phone">(), body.get<"phone">()->view());
+        if (body.is_present<"phone">()) {
+            appendNullable(entities::UserEntity::column_name<"phone">(), body.is_null<"phone">(), body.get<"phone">());
         }
-        if (body.get<"email">()) {
-            append(entities::UserEntity::column_name<"email">(), body.get<"email">()->view());
+        if (body.is_present<"email">()) {
+            appendNullable(entities::UserEntity::column_name<"email">(), body.is_null<"email">(), body.get<"email">());
         }
         if (body.get<"status">()) {
             append(entities::UserEntity::column_name<"status">(), body.get<"status">()->view());
@@ -198,8 +212,12 @@ class UserService {
         if (body.get<"password">()) {
             append(entities::UserEntity::column_name<"password_hash">(), co_await service::utils::hashPasswordAsync(c.worker(), std::string(body.get<"password">()->view()), c.stop_token()));
         }
-        if (body.get<"departmentId">()) {
-            changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::null_if(ruvia::db_expr::value(body.get<"departmentId">()->view()), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid) });
+        if (body.is_present<"departmentId">()) {
+            if (body.is_null<"departmentId">() || !body.get<"departmentId">() || body.get<"departmentId">()->view().empty()) {
+                changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::null() });
+            } else {
+                changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::value(body.get<"departmentId">()->view()).cast(ruvia::db_data_type::uuid) });
+            }
             changed = true;
         }
         auto tx = co_await db(c).begin_transaction();
@@ -224,9 +242,11 @@ class UserService {
         if (!user) {
             service::common::fail(12001, "用户不存在", 404);
         }
-        if (user->template get<"username">() == "admin") {
+        const std::string username(user->template get<"username">());
+        if (username == "admin") {
             service::common::fail(12004, "内置管理员不能删除", 400);
         }
+        co_await ensureTargetManageable(c, operatorId, id, username);
         const ruvia::db_assignment deletionChanges[]{
             { "deleted_at", ruvia::db_expr::now() },
             { "updated_at", ruvia::db_expr::now() }
@@ -240,22 +260,10 @@ class UserService {
   private:
     template <typename Context>
     static ruvia::db_query_builder<entities::UserEntity> userSelect(Context& c) {
-        using namespace ruvia;
         using entities::UserEntity;
         auto query = db(c).template repository<UserEntity>().query_builder("u");
-        query.select({
-            { "id", UserEntity::column<"id">().with_alias("u").to_expr() },
-            { "username", UserEntity::column<"username">().with_alias("u").to_expr() },
-            { "nickname", ruvia::db_expr::coalesce({ UserEntity::column<"nickname">().with_alias("u").to_expr().cast(db_data_type::text), ruvia::db_expr::value("") }) },
-            { "phone", ruvia::db_expr::coalesce({ UserEntity::column<"phone">().with_alias("u").to_expr().cast(db_data_type::text), ruvia::db_expr::value("") }) },
-            { "email", ruvia::db_expr::coalesce({ UserEntity::column<"email">().with_alias("u").to_expr().cast(db_data_type::text), ruvia::db_expr::value("") }) },
-            { "status", UserEntity::column<"status">().with_alias("u").to_expr() },
-            { "department_id", ruvia::db_expr::coalesce({ UserEntity::column<"department_id">().with_alias("u").to_expr().cast(db_data_type::text), ruvia::db_expr::value("") }) },
-            { "department_name", ruvia::db_expr::coalesce({ service::dept::entities::DeptEntity::column<"name">().with_alias("d").to_expr().cast(db_data_type::text), ruvia::db_expr::value("") }) },
-            { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"created_at">().with_alias("u").to_expr() }) },
-            { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"updated_at">().with_alias("u").to_expr() }) }
-        });
-        query.template join<service::dept::entities::DeptEntity>(db_join_type::left, "d", service::dept::entities::DeptEntity::column<"id">().with_alias("d") == UserEntity::column<"department_id">().with_alias("u"));
+        query.select({ { "id", UserEntity::column<"id">().with_alias("u").to_expr() }, { "username", UserEntity::column<"username">().with_alias("u").to_expr() }, { "nickname", ruvia::db_expr::coalesce({ UserEntity::column<"nickname">().with_alias("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "phone", ruvia::db_expr::coalesce({ UserEntity::column<"phone">().with_alias("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "email", ruvia::db_expr::coalesce({ UserEntity::column<"email">().with_alias("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "status", UserEntity::column<"status">().with_alias("u").to_expr() }, { "department_id", ruvia::db_expr::coalesce({ UserEntity::column<"department_id">().with_alias("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "department_name", ruvia::db_expr::coalesce({ service::dept::entities::DeptEntity::column<"name">().with_alias("d").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"created_at">().with_alias("u").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"updated_at">().with_alias("u").to_expr() }) } });
+        query.template join<service::dept::entities::DeptEntity>(ruvia::db_join_type::left, "d", service::dept::entities::DeptEntity::column<"id">().with_alias("d") == UserEntity::column<"department_id">().with_alias("u"));
         return query;
     }
 
@@ -293,7 +301,76 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<void> validateRoles(Context& c, const ruvia::array<ruvia::string>& roleIds) {
+    ruvia::task<bool> isUserSuperadmin(Context& c, std::string_view userId) {
+        if (userId.empty()) {
+            co_return false;
+        }
+        auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
+        query.template join<entities::UserRoleEntity>(
+                 ruvia::db_join_type::inner,
+                 "ur",
+                 entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() ==
+                     service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr()
+        )
+            .where(entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
+            .and_where(service::role::entities::RoleEntity::column<"status">().with_alias("r") == "enabled")
+            .and_where(service::role::entities::RoleEntity::column<"deleted_at">().with_alias("r").is_null())
+            .and_where(service::role::entities::RoleEntity::column<"code">().with_alias("r") == service::role::kSuperAdminRoleCode);
+        co_return co_await query.get_exists();
+    }
+
+    template <typename Context>
+    ruvia::task<std::set<std::string, std::less<>>> loadUserPermissions(Context& c, std::string_view userId) {
+        constexpr char kPermissionColumn[] = "permission";
+        const std::array<ruvia::db_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
+        auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
+        query.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p") } })
+            .distinct()
+            .template join<entities::UserRoleEntity>(
+                ruvia::db_join_type::inner,
+                "ur",
+                entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() ==
+                    service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr()
+            )
+            .join_function(
+                ruvia::db_join_type::cross,
+                ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }),
+                "p",
+                {},
+                { .lateral_ = true, .columns_ = sourceColumns }
+            )
+            .where(entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
+            .and_where(service::role::entities::RoleEntity::column<"status">().with_alias("r") == "enabled")
+            .and_where(service::role::entities::RoleEntity::column<"deleted_at">().with_alias("r").is_null());
+        const auto rows = co_await query.template get_many<service::role::entities::RolePermission>();
+        std::set<std::string, std::less<>> permissions;
+        for (const auto& row : rows) {
+            permissions.emplace(row.template get<"permission">());
+        }
+        co_return permissions;
+    }
+
+    template <typename Context>
+    ruvia::task<void> ensureTargetManageable(Context& c, std::string_view operatorId, std::string_view targetUserId, std::string_view targetUsername) {
+        if (co_await isUserSuperadmin(c, operatorId)) {
+            co_return;
+        }
+        if (targetUsername == "admin" || co_await isUserSuperadmin(c, targetUserId)) {
+            service::common::fail(service::common::kPermissionDeniedErrorCode, "无权操作超级管理员账号", 403);
+        }
+        const auto operatorPermissions = co_await loadUserPermissions(c, operatorId);
+        const auto targetPermissions = co_await loadUserPermissions(c, targetUserId);
+        for (const auto& permission : targetPermissions) {
+            if (permission == "*" || !operatorPermissions.contains(permission)) {
+                service::common::fail(service::common::kPermissionDeniedErrorCode, "无权操作权限范围高于自身的用户", 403);
+            }
+        }
+    }
+
+    template <typename Context>
+    ruvia::task<void> validateRoles(Context& c, const ruvia::array<ruvia::string>& roleIds, std::string_view operatorId) {
+        const bool operatorIsSuperadmin = co_await isUserSuperadmin(c, operatorId);
+        std::optional<std::set<std::string, std::less<>>> operatorPermissions;
         std::set<std::string_view, std::less<>> seenRoleIds;
         for (const auto& roleId : roleIds) {
             const auto roleIdView = roleId.view();
@@ -306,8 +383,36 @@ class UserService {
             ruvia::db_find_options options;
             options.where_ = sql::activeId<service::role::entities::RoleEntity>(roleIdView) &&
                 service::role::entities::RoleEntity::column<"status">() == "enabled";
-            if (!co_await db(c).template repository<service::role::entities::RoleEntity>().exists(options)) {
+            const auto role = co_await db(c).template repository<service::role::entities::RoleEntity>().find_first(options);
+            if (!role) {
                 service::common::fail(12005, "包含无效角色", 400);
+            }
+            if (!operatorIsSuperadmin) {
+                if (role->template get<"code">() == service::role::kSuperAdminRoleCode) {
+                    service::common::fail(service::common::kPermissionDeniedErrorCode, "无权分配超级管理员角色", 403);
+                }
+                if (!operatorPermissions) {
+                    operatorPermissions = co_await loadUserPermissions(c, operatorId);
+                }
+                constexpr char kPermissionColumn[] = "permission";
+                const std::array<ruvia::db_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
+                auto permQuery = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
+                permQuery.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p") } })
+                    .join_function(
+                        ruvia::db_join_type::cross,
+                        ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }),
+                        "p",
+                        {},
+                        { .lateral_ = true, .columns_ = sourceColumns }
+                    )
+                    .where(service::role::entities::RoleEntity::column<"id">().with_alias("r") == roleIdView);
+                const auto rolePerms = co_await permQuery.template get_many<service::role::entities::RolePermission>();
+                for (const auto& perm : rolePerms) {
+                    const auto code = perm.template get<"permission">();
+                    if (code == "*" || !operatorPermissions->contains(code)) {
+                        service::common::fail(service::common::kPermissionDeniedErrorCode, "无权分配超出自身权限范围的角色", 403);
+                    }
+                }
             }
         }
     }

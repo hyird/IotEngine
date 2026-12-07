@@ -3,27 +3,28 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -353,14 +354,44 @@ inline ruvia::task<void> persistAudits(
         co_return;
     }
     ruvia::db_query incoming;
+    std::size_t validCount = 0;
+    const auto boundText = [](std::string_view value, std::size_t limit) -> std::string_view {
+        return value.size() > limit ? value.substr(0, limit) : value;
+    };
+    const auto validJsonOrEmpty = [](std::string_view value) -> std::string_view {
+        if (value.empty()) {
+            return "{}";
+        }
+        return ruvia::json_value::parse(value).has_value() ? value : std::string_view{ "{}" };
+    };
     for (std::size_t index = 0; index < messages.size(); ++index) {
+        const auto logId = messages[index].get("log_id");
+        const auto accessKeyId = messages[index].get("access_key_id");
+        if (!ruvia::uuid::try_parse(logId) || !ruvia::uuid::try_parse(accessKeyId)) {
+            LOG_WARN << "skipping malformed open access audit message id=" << messages[index].id;
+            continue;
+        }
+        auto deviceId = messages[index].get("device_id");
+        if (!deviceId.empty() && !ruvia::uuid::try_parse(deviceId)) {
+            deviceId = {};
+        }
         const auto httpStatus = service::utils::parseInt64(
             std::optional<std::string_view>(messages[index].get("http_status"))
         );
         const auto usedAt = service::utils::parseInt64(
             std::optional<std::string_view>(messages[index].get("used_at_ms"))
         );
-        incoming.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(index))).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value(messages[index].get("log_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("access_key_id"))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("action"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("http_method"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("target"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(messages[index].get("request_ip"))).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpStatus.value_or(0))).cast(ruvia::db_data_type::integer), (ruvia::db_expr::null_if(ruvia::db_expr::value(messages[index].get("device_id")), ruvia::db_expr::value(""))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(messages[index].get("request_payload"))).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(messages[index].get("response_payload"))).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(usedAt.value_or(service::message::utcNowMilliseconds()))).cast(ruvia::db_data_type::big_int) });
+        const auto action = boundText(messages[index].get("action"), 64);
+        const auto httpMethod = boundText(messages[index].get("http_method"), 16);
+        const auto target = boundText(messages[index].get("target"), 255);
+        const auto requestIp = boundText(messages[index].get("request_ip"), 64);
+        const auto requestPayload = validJsonOrEmpty(messages[index].get("request_payload"));
+        const auto responsePayload = validJsonOrEmpty(messages[index].get("response_payload"));
+        incoming.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(index))).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value(logId)).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(accessKeyId)).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(action)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpMethod)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(target)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(requestIp)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpStatus.value_or(0))).cast(ruvia::db_data_type::integer), (ruvia::db_expr::null_if(ruvia::db_expr::value(deviceId), ruvia::db_expr::value(""))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(requestPayload)).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(responsePayload)).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(usedAt.value_or(service::message::utcNowMilliseconds()))).cast(ruvia::db_data_type::big_int) });
+        ++validCount;
+    }
+    if (validCount == 0) {
+        co_return;
     }
     ruvia::pg_query latestUsage;
     latestUsage
@@ -722,15 +753,25 @@ class DeliveryService final {
         const auto due = std::to_string(now + retryDelay(1).count());
         const auto expiresAt = std::to_string(now + kRetryRetention.count());
         const std::string_view arguments[]{
-            id, due, expiresAt,
-            "target_id", target.id,
-            "attempts", "1",
-            "event_id", delivery.id,
-            "event_type", delivery.eventType,
-            "device_id", delivery.deviceId,
-            "device_code", delivery.deviceCode,
-            "occurred_at", delivery.occurredAt,
-            "body", delivery.body,
+            id,
+            due,
+            expiresAt,
+            "target_id",
+            target.id,
+            "attempts",
+            "1",
+            "event_id",
+            delivery.id,
+            "event_type",
+            delivery.eventType,
+            "device_id",
+            delivery.deviceId,
+            "device_code",
+            delivery.deviceCode,
+            "occurred_at",
+            delivery.occurredAt,
+            "body",
+            delivery.body,
         };
         const auto reply = co_await ruvia::redis(context).eval(persistence::kScheduleRetryScript, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
@@ -883,11 +924,11 @@ class AccessOperationService final {
         if (stop.stop_requested()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "Access projection cancelled", 503);
         }
-        if (operation == "refresh") {
+        if (operation == service::message::access::kRefreshOperation) {
             co_await session::refresh(context);
             co_return "{}";
         }
-        if (operation == "audit") {
+        if (operation == service::message::access::kAuditOperation) {
             const auto parsedRequest = ruvia::parse_json<service::message::access::AuditRequest>(payload);
             if (!parsedRequest.has_value()) {
                 throw std::invalid_argument("invalid access audit request");

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ruvia/db_executor.h>
 #include <algorithm>
 #include <any>
 #include <array>
@@ -15,7 +14,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <ruvia/crypto.h>
 #include <optional>
 #include <set>
 #include <span>
@@ -27,6 +25,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ruvia/blocking_pool.h>
+#include <ruvia/crypto.h>
+#include <ruvia/db_executor.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -43,6 +45,7 @@
 #include <unistd.h>
 #endif
 
+#include <ruvia/binary_text_encoding.h>
 #include <ruvia/context.h>
 #include <ruvia/db_pg.h>
 #include <ruvia/db_query.h>
@@ -53,18 +56,18 @@
 #include <ruvia/websocket.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/advisory_lock.h"
 #include "service/common/database.h"
 #include "service/common/http.h"
-#include "service/common/advisory_lock.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/message_rpc.h"
 #include "service/common/message_vpn.h"
+#include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
-#include "service/common/redis_scope.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.entity.h"
@@ -75,7 +78,6 @@
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.service.h"
 #include "service/utils/base64.h"
-#include <ruvia/binary_text_encoding.h>
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
@@ -286,10 +288,11 @@ class EdgeService {
         std::string result = nodes.front()[0].template as<bool>().value_or(false) ? "{\"supported\":true,\"channels\":[" : "{\"supported\":false,\"channels\":[";
         auto queryBuilder = db(c).template repository<entities::EdgeDtuEntity>().query_builder();
         const auto mergedChannel = ruvia::pg_expr::jsonb_set(
-            ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"config">()),
-            { "status" },
-            ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"status">())
-        ).cast(Type::text);
+                                       ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"config">()),
+                                       { "status" },
+                                       ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"status">())
+        )
+                                       .cast(Type::text);
         queryBuilder.select({ { "channel", mergedChannel } }).where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).order_by(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()));
         const auto rows = co_await queryBuilder.get_raw_many();
         bool first = true;
@@ -314,6 +317,10 @@ class EdgeService {
         using Task = entities::EdgeTaskEntity;
         const auto id = body.template get<"idempotencyKey">().view();
         const auto channel = body.template get<"channel">().view();
+        const auto preLease = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
+        if (!preLease || preLease->empty()) {
+            service::common::fail(17004, "节点离线、状态尚未就绪或固件不支持节点 IO 控制", 409);
+        }
         auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         ruvia::db_find_options existing;
@@ -346,8 +353,7 @@ class EdgeService {
         if (!target->template get<"bindings">().empty() || target->template get<"pending">()) {
             service::common::fail(17006, "该 IO 通道已绑定设备或有未完成的控制操作", 409);
         }
-        const auto lease = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
-        if (!lease || std::string_view(*lease) != std::string_view(validatedSession)) {
+        if (std::string_view(*preLease) != std::string_view(validatedSession)) {
             service::common::fail(17019, "节点会话已变化，请刷新后重试", 409);
         }
         ruvia::db_query clock;
@@ -356,7 +362,7 @@ class EdgeService {
         const auto times = co_await transaction.query(statement.sql(), statement.params());
         const auto startBefore = times.front()[0].template as<std::int64_t>().value() + 10000;
         service::message::edge::IoTaskRequest request{};
-        request.template set<"channel">(channel).template set<"value">(body.template get<"value">()).template set<"session">(*lease).template set<"startBeforeMs">(startBefore);
+        request.template set<"channel">(channel).template set<"value">(body.template get<"value">()).template set<"session">(*preLease).template set<"startBeforeMs">(startBefore);
         const auto json = ruvia::to_json(request);
         Task task;
         task.template set<"id">(id).template set<"node_id">(nodeId).template set<"task_type">(service::message::edge::kIoTaskType).template set<"created_by">(c.userId).template set<"request">(std::string_view(json.data(), json.size()));
@@ -381,7 +387,7 @@ class EdgeService {
     }
 
     template <typename Context>
-    ruvia::task<void> saveDtuChannel(Context& c, std::string_view nodeId, const DtuChannelBody& body, std::string_view json) {
+    ruvia::task<void> saveDtuChannel(Context& c, std::string_view nodeId, const DtuChannelBody& body) {
         co_await requireNodeCapability(c, nodeId, "dtu", "DTU 透传");
         const auto stringValue = [](const auto& value, std::string_view fallback) {
             return value ? value->view() : fallback;
@@ -500,7 +506,8 @@ class EdgeService {
         const std::array<std::string_view, 4> saveColumns{ entities::EdgeDtuEntity::column_name<"node_id">(), entities::EdgeDtuEntity::column_name<"channel_id">(), entities::EdgeDtuEntity::column_name<"config">(), entities::EdgeDtuEntity::column_name<"wire_hex">() };
         auto saveBuilder = transaction.template repository<entities::EdgeDtuEntity>().insert_builder();
         ruvia::db_values_builder saveValues(saveColumns);
-        saveValues.row({ ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value(channelId).cast(Type::uuid), ruvia::db_expr::value(json).cast(Type::jsonb), ruvia::db_expr::value(encoded) });
+        const auto serializedConfig = ruvia::to_json(body);
+        saveValues.row({ ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value(channelId).cast(Type::uuid), ruvia::db_expr::value(serializedConfig).cast(Type::jsonb), ruvia::db_expr::value(encoded) });
         ruvia::db_conflict_options conflict;
 
         const std::array<ruvia::borrowed_text, 2> conflictColumns1{ { entities::EdgeDtuEntity::column_name<"node_id">(), entities::EdgeDtuEntity::column_name<"channel_id">() } };
@@ -539,8 +546,8 @@ class EdgeService {
         }
         const auto revision = co_await service::utils::callRpc(
             context,
-            "edge",
-            "queue-snapshot",
+            service::message::edge::kRpcComponent,
+            service::message::edge::kQueueSnapshotOperation,
             service::message::rpc::encodeLinePair(nodeId, userId)
         );
         const auto parsed = service::utils::parseInt64(
@@ -935,15 +942,15 @@ class EdgeService {
                     // fail in those compatible/empty cases; the existing heartbeat retry
                     // and manual sync endpoint remain available.
                     LOG_WARN << "edge enrollment initial config sync skipped: node_id=" << id
-                              << " error=" << error.what();
+                             << " error=" << error.what();
                 } catch (...) {
                     LOG_WARN << "edge enrollment initial config sync skipped: node_id=" << id
-                              << " error=unknown exception";
+                             << " error=unknown exception";
                 }
             }
         } catch (const std::exception& error) {
             LOG_WARN << "edge enrollment update failed: stage=" << stage << " node_id=" << id
-                      << " status=" << status << " error=" << error.what();
+                     << " status=" << status << " error=" << error.what();
             throw;
         }
     }
@@ -987,7 +994,9 @@ class EdgeService {
         if (removed->empty()) {
             service::common::fail(17008, "注册状态已变化，请刷新后重试", 409);
         }
-        const std::array<std::string, 6> keys{
+        co_await transaction.commit();
+        const std::array<std::string, 7> keys{
+            service::message::edge::authKey(imei),
             service::message::edge::sessionKey(id),
             service::message::edge::metadataKey(id),
             service::message::edge::egressKey(id),
@@ -995,12 +1004,9 @@ class EdgeService {
             service::message::edge::configRevisionKey(id),
             service::message::edge::ioStateKey(id),
         };
-        co_await redis(c).set(service::message::edge::authKey(imei), std::string(id) + "|pending");
         for (const auto& key : keys) {
             (void)co_await redis(c).del(key);
         }
-        co_await transaction.commit();
-        (void)co_await redis(c).del(service::message::edge::authKey(imei));
         // 删除节点会级联删除 edge_task，固件可能失去引用；通知固件回收重算最近截止时间。
         co_await scheduleFirmwareCleanup(c, "remove-enrollment");
     }
@@ -1170,8 +1176,7 @@ class EdgeService {
         }
         request.set_request_id(binary(requestId, 16));
         if (preference) {
-            request.set_uplink_preference(preference->view() == service::message::edge::managed_network::k4gFirst
-                ? module_pb::NETWORK_UPLINK_4G_FIRST : module_pb::NETWORK_UPLINK_WIRED_FIRST);
+            request.set_uplink_preference(preference->view() == service::message::edge::managed_network::k4gFirst ? module_pb::NETWORK_UPLINK_4G_FIRST : module_pb::NETWORK_UPLINK_WIRED_FIRST);
         }
         if (switchMode) {
             request.set_switch_mode(true);
@@ -1368,12 +1373,101 @@ class EdgeService {
     template <typename Context>
     ruvia::task<std::filesystem::path> prepareFirmwareUpload(Context& c, std::string_view nodeId) {
         co_await validateFirmwareTarget(c, nodeId);
-        std::error_code error;
-        auto directory = std::filesystem::absolute(c.template worker_state<FirmwareStorageConfig>().directory, error);
-        if (error || (!std::filesystem::create_directories(directory, error) && error)) {
+        const auto configured = c.template worker_state<FirmwareStorageConfig>().directory;
+        const auto directory = (co_await ruvia::run_blocking_joined(
+                                    c.worker(),
+                                    [configured]() -> std::optional<std::filesystem::path> {
+                                        std::error_code error;
+                                        auto path = std::filesystem::absolute(configured, error);
+                                        if (error || (!std::filesystem::create_directories(path, error) && error)) {
+                                            return std::nullopt;
+                                        }
+                                        return path.lexically_normal();
+                                    },
+                                    { .stop_token_ = c.stop_token() }
+                                ))
+                                   .take_value();
+        if (!directory) {
             service::common::fail(17010, "无法创建固件目录", 500);
         }
-        co_return directory.lexically_normal();
+        co_return *directory;
+    }
+
+    template <typename Context, typename BodyReader, typename RecheckAuth>
+    ruvia::task<void> uploadFirmware(
+        Context& c,
+        std::string_view nodeId,
+        const FirmwareUploadBody& configuration,
+        BodyReader& reader,
+        RecheckAuth recheckAuth
+    ) {
+        const auto directory = co_await prepareFirmwareUpload(c, nodeId);
+        const auto uploadId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
+        const auto expectedSize = static_cast<std::uint64_t>(configuration.get<"sizeBytes">());
+        std::shared_ptr<FirmwareUpload> file;
+        std::exception_ptr failure;
+        try {
+            file = (co_await ruvia::run_blocking_joined(
+                        c.worker(),
+                        [uploadId, directory, expectedSize]() {
+                            return std::make_shared<FirmwareUpload>(uploadId, directory, expectedSize);
+                        },
+                        { .stop_token_ = c.stop_token() }
+                    ))
+                       .take_value();
+            while (auto chunk = co_await reader.read()) {
+                auto remaining = *chunk;
+                while (!remaining.empty()) {
+                    const auto bytes = remaining.first((std::min)(remaining.size(), FirmwareUpload::kChunkBytes));
+                    std::string copy(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    try {
+                        (co_await ruvia::run_blocking_joined(
+                             c.worker(),
+                             [file, data = std::move(copy)]() {
+                                 file->appendBytes(data);
+                             },
+                             { .stop_token_ = c.stop_token() }
+                         ))
+                            .take_value();
+                    } catch (const std::invalid_argument&) {
+                        service::common::fail(17017, "固件内容超出声明大小", 400);
+                    }
+                    remaining = remaining.subspan(bytes.size());
+                }
+            }
+            std::string hash;
+            try {
+                hash = (co_await ruvia::run_blocking_joined(
+                            c.worker(),
+                            [file]() {
+                                return file->finish();
+                            },
+                            { .stop_token_ = c.stop_token() }
+                        ))
+                           .take_value();
+            } catch (const std::invalid_argument&) {
+                service::common::fail(17017, "固件上传尚未完成", 400);
+            }
+            co_await recheckAuth();
+            co_await finishFirmwareUpload(c, nodeId, configuration, file->path, hash, static_cast<std::int64_t>(file->received));
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (file) {
+            try {
+                (void)co_await ruvia::run_blocking_joined(
+                    c.worker(),
+                    [file = std::move(file)]() mutable {
+                        file.reset();
+                    }
+                );
+            } catch (...) {
+                file.reset();
+            }
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
     }
 
     // 中断上传恢复：进程启动后由认领本进程实例恢复键（Redis SET NX）的 Service Worker 执行一次，
@@ -1393,7 +1487,14 @@ class EdgeService {
             std::optional<std::size_t> removed;
             std::exception_ptr failure;
             try {
-                removed = FirmwareUpload::recoverAbandoned(directory);
+                removed = (co_await ruvia::run_blocking_joined(
+                               context.worker(),
+                               [directory]() {
+                                   return FirmwareUpload::recoverAbandoned(directory);
+                               },
+                               { .stop_token_ = context.stop_token() }
+                           ))
+                              .take_value();
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -1420,8 +1521,17 @@ class EdgeService {
             hash.size() != 64 || bytes != body.get<"sizeBytes">()) {
             service::common::fail(17017, "固件上传尚未完成", 400);
         }
-        std::error_code error;
-        if (std::filesystem::file_size(source, error) != static_cast<std::uint64_t>(bytes) || error) {
+        const bool sizeMatches = (co_await ruvia::run_blocking_joined(
+                                      c.worker(),
+                                      [source, expected = static_cast<std::uint64_t>(bytes)]() {
+                                          std::error_code error;
+                                          const auto actual = std::filesystem::file_size(source, error);
+                                          return !error && actual == expected;
+                                      },
+                                      { .stop_token_ = c.stop_token() }
+                                  ))
+                                     .take_value();
+        if (!sizeMatches) {
             service::common::fail(17017, "固件大小校验失败", 400);
         }
         bool stored = false;
@@ -1433,8 +1543,17 @@ class EdgeService {
             if (storageId.empty()) {
                 storageId = source.stem().string();
                 const auto destination = directory / (storageId + ".bin");
-                std::filesystem::rename(source, destination, error);
-                if (error) {
+                const bool renamed = (co_await ruvia::run_blocking_joined(
+                                          c.worker(),
+                                          [source, destination]() {
+                                              std::error_code error;
+                                              std::filesystem::rename(source, destination, error);
+                                              return !error;
+                                          },
+                                          { .stop_token_ = c.stop_token() }
+                                      ))
+                                         .take_value();
+                if (!renamed) {
                     service::common::fail(17014, "无法保存固件文件", 500);
                 }
                 stored = true;
@@ -1501,7 +1620,7 @@ class EdgeService {
         service::message::serial_debug::Request request{};
         request.template set<"nodeId">(nodeId).template set<"userId">(c.userId).template set<"connectionId">(connectionId).template set<"sessionId">(sessionId);
         fill(request);
-        co_return co_await service::utils::callRpc(c, "edge-serial", operation, service::message::rpc::encode(request));
+        co_return co_await service::utils::callRpc(c, service::message::serial_debug::kRpcComponent, operation, service::message::rpc::encode(request));
     }
 
     template <typename Context, typename Fill = void (*)(service::message::terminal::Request&)>
@@ -1510,7 +1629,7 @@ class EdgeService {
         service::message::terminal::Request request{};
         request.template set<"nodeId">(nodeId).template set<"sessionId">(sessionId).template set<"connectionId">(connectionId).template set<"userId">(c.userId);
         fill(request);
-        co_return co_await service::utils::callRpc(c, "edge-terminal", operation, service::message::rpc::encode(request));
+        co_return co_await service::utils::callRpc(c, service::message::terminal::kRpcComponent, operation, service::message::rpc::encode(request));
     }
 
     static std::int64_t resolveLogsLimit(const LogsQuery& query) noexcept;
@@ -1933,7 +2052,7 @@ class EdgeService {
         if (!request.SerializeToString(&requestPayload)) {
             service::common::fail(17010, "边缘命令编码失败", 500);
         }
-        (void)co_await service::utils::callRpc(context, "edge", operation, service::message::rpc::encodeLinePair(nodeId, requestPayload));
+        (void)co_await service::utils::callRpc(context, service::message::edge::kRpcComponent, operation, service::message::rpc::encodeLinePair(nodeId, requestPayload));
     }
 
     template <typename Context, typename Database>
@@ -2644,7 +2763,8 @@ class EdgeService {
         using service::common::database::boolean;
         using service::common::database::text;
         std::array<ruvia::db_expr, 6> fields{
-            text("interfaceCount"), ruvia::db_expr::value(request.interfaces_size()).cast(Type::big_int),
+            text("interfaceCount"),
+            ruvia::db_expr::value(request.interfaces_size()).cast(Type::big_int),
         };
         std::size_t fieldCount = 2;
         if (!uplinkPreference.empty()) {

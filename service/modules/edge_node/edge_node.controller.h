@@ -1,16 +1,17 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
 #include <chrono>
-#include <ruvia/controller.h>
 #include <filesystem>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/http.h"
 #include "service/common/message_edge.h"
@@ -234,7 +235,10 @@ class EdgeManagementController final {
                                         break;
                                 }
                                 co_return co_await nodes(request);
-                            }, false, false, "nodes" });
+                            },
+                             false,
+                             false,
+                             "nodes" });
         if (nodeId) {
             const auto id = *nodeId;
             auto detail = [id](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
@@ -246,7 +250,10 @@ class EdgeManagementController final {
                                         co_return std::nullopt;
                                     }
                                     co_return co_await detail(request);
-                                }, false, false, "detail:" + id });
+                                },
+                                 false,
+                                 false,
+                                 "detail:" + id });
             if (ioEnabled) {
                 struct IoView final {
                     std::string payload;
@@ -278,7 +285,10 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return next;
-                                    }, false, false, "io:" + id });
+                                    },
+                                     false,
+                                     false,
+                                     "io:" + id });
             }
             if (dtuEnabled) {
                 auto dtu = [id](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
@@ -290,7 +300,10 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return co_await dtu(request);
-                                    }, false, false, "dtu:" + id });
+                                    },
+                                     false,
+                                     false,
+                                     "dtu:" + id });
             }
             if (logsEnabled) {
                 const auto logLimit = logsScope.limit;
@@ -313,7 +326,10 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return co_await logs(request);
-                                    }, false, false, "logs:" + id + ":" + logLevel + ":" + logSource + ":" + std::to_string(logLimit) });
+                                    },
+                                     false,
+                                     false,
+                                     "logs:" + id + ":" + logLevel + ":" + logSource + ":" + std::to_string(logLimit) });
             }
             if (vpnEnabled) {
                 // VPN changes carry network ids: the view changes when the node
@@ -334,7 +350,10 @@ class EdgeManagementController final {
                                             co_return std::nullopt;
                                         }
                                         co_return co_await vpn(request);
-                                    }, false, false, "vpn:" + id });
+                                    },
+                                     false,
+                                     false,
+                                     "vpn:" + id });
             }
         }
         return channels;
@@ -517,8 +536,7 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> saveDtuChannel(ruvia::context& c, const EdgeIdParams& params, const DtuChannelBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto raw = co_await c.request().body_text();
-        co_await EdgeService::instance().saveDtuChannel(request, params.get<"id">().view(), body, raw);
+        co_await EdgeService::instance().saveDtuChannel(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
@@ -544,37 +562,22 @@ class EdgeManagementController final {
     }
 
     ruvia::task<ruvia::http_response> uploadFirmware(ruvia::context& c, const EdgeIdParams& params, const FirmwareUploadBody& configuration) {
-
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         if (c.request().header("Content-Type").value_or("") != "application/octet-stream") {
             service::common::fail(17015, "固件上传需要 application/octet-stream", 415);
         }
         const auto id = params.get<"id">().view();
         try {
-            const auto directory = co_await EdgeService::instance().prepareFirmwareUpload(request, id);
-            service::edge_node::FirmwareUpload file(service::utils::nextUuid(request.template worker_state<service::common::UuidV7State>()), directory, static_cast<std::uint64_t>(configuration.get<"sizeBytes">()));
-            auto& reader = c.request_body();
-            while (auto chunk = co_await reader.read()) {
-                auto remaining = *chunk;
-                while (!remaining.empty()) {
-                    const auto bytes = remaining.first(std::min(remaining.size(), service::edge_node::FirmwareUpload::kChunkBytes));
-                    try {
-                        file.appendBytes(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-                    } catch (const std::invalid_argument&) {
-                        service::common::fail(17017, "固件内容超出声明大小", 400);
-                    }
-                    remaining = remaining.subspan(bytes.size());
+            co_await EdgeService::instance().uploadFirmware(
+                request,
+                id,
+                configuration,
+                c.request_body(),
+                [&]() -> ruvia::task<void> {
+                    (void)service::middleware::requireAuth(c);
+                    co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:firmware");
                 }
-            }
-            std::string hash;
-            try {
-                hash = file.finish();
-            } catch (const std::invalid_argument&) {
-                service::common::fail(17017, "固件上传尚未完成", 400);
-            }
-            (void)service::middleware::requireAuth(c);
-            co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:firmware");
-            co_await EdgeService::instance().finishFirmwareUpload(request, id, configuration, file.path, hash, static_cast<std::int64_t>(file.received));
+            );
         } catch (const ruvia::http_error&) {
             throw;
         } catch (const std::exception& error) {

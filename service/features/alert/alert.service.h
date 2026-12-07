@@ -5,29 +5,30 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -406,7 +407,7 @@ inline ruvia::task<std::string> executeRefreshOperation(ruvia::web_worker_contex
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "Alert operation cancelled", 503);
     }
-    if (operation != "refresh") {
+    if (operation != service::message::alert::kRefreshOperation) {
         service::common::fail(10002, "Unknown alert operation", 400);
     }
     co_await refresh(context);

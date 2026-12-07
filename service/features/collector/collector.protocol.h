@@ -136,11 +136,20 @@ class AcquisitionCycle final {
     bool started_ = false;
 };
 
+class CommandCapabilitySession;
+class DeadlineCapabilitySession;
+
 class ProtocolSession {
   public:
     virtual ~ProtocolSession() = default;
 
     virtual void inheritTransportState(const ProtocolSession&) {}
+
+    [[nodiscard]] virtual std::optional<std::uint16_t> transportTransactionId() const noexcept { return std::nullopt; }
+
+    [[nodiscard]] virtual CommandCapabilitySession* commandCapability() noexcept { return nullptr; }
+
+    [[nodiscard]] virtual DeadlineCapabilitySession* deadlineCapability() noexcept { return nullptr; }
 
     [[nodiscard]] virtual std::vector<ProtocolAction> connected() { return {}; }
 
@@ -218,11 +227,11 @@ class ProtocolSessionFactory {
             throw std::runtime_error("protocol factory returned a null session");
         }
         if (definition().capabilities.has(ProtocolCapability::Commands) &&
-            !dynamic_cast<CommandCapabilitySession*>(session.get())) {
+            !session->commandCapability()) {
             throw std::logic_error("protocol declares commands without a command session");
         }
         if (definition().capabilities.has(ProtocolCapability::Polling) &&
-            !dynamic_cast<DeadlineCapabilitySession*>(session.get())) {
+            !session->deadlineCapability()) {
             throw std::logic_error("protocol declares polling without a deadline session");
         }
         return session;

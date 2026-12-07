@@ -233,7 +233,9 @@ auto Session::consume(const ProtocolInput& input) -> std::vector<ProtocolAction>
     publishedAcks_.clear();
     std::vector<ProtocolAction> actions;
     try {
-        if (buffer_.size() + input.bytes.size() > 2 * kMaxPacket + 10) {
+        constexpr std::size_t kMaximumReceiveBuffer = 2 * kMaxPacket + 10;
+        if (buffer_.size() > kMaximumReceiveBuffer ||
+            input.bytes.size() > kMaximumReceiveBuffer - buffer_.size()) {
             throw std::invalid_argument("MQTT receive buffer overflow");
         }
         buffer_.insert(buffer_.end(), input.bytes.begin(), input.bytes.end());

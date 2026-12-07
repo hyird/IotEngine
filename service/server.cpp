@@ -1,33 +1,34 @@
 #include <algorithm>
 #include <array>
-#include <ruvia/app.h>
-#include <ruvia/blocking_pool.h>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_migration.h>
-#include <ruvia/event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <future>
-#include <ruvia/http_error.h>
 #include <iostream>
 #include <memory>
-#include <ruvia/one_shot.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/app.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_migration.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/http_error.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/worker_ref.h>
 
 #include "service/common/http.h"
-#include "service/common/worker.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
+#include "service/common/worker.h"
 #include "service/config/process.h"
 #include "service/config/schema.h"
 #include "service/config/storage.h"
@@ -213,7 +214,8 @@ class CollectorWorkers final {
                     redis,
                     gb28181,
                     service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } },
-                    std::move(ready), std::move(stopped)
+                    std::move(ready),
+                    std::move(stopped)
                 ));
                 if (!submitted.accepted()) {
                     throw std::runtime_error("Collector Worker rejected startup");
@@ -373,14 +375,14 @@ struct ApplicationComponents {
 void registerRpcHandlers(
     const std::shared_ptr<service::messaging::rpc::RpcConsumerRuntime>& rpcConsumer
 ) {
-    rpcConsumer->add("telemetry", service::telemetry::TelemetryService::executeProjection);
-    rpcConsumer->add("alert", service::alert::metadata::executeRefreshOperation);
-    rpcConsumer->add("access", service::access::AccessOperationService::executeOperation);
-    rpcConsumer->add("command", service::command::SubmissionService::executeOperation);
-    rpcConsumer->add("gb28181", service::gb28181::GbControlService::executeOperation);
-    rpcConsumer->add("edge", service::edge::EdgeControlService::executeOperation);
-    rpcConsumer->add("edge-serial", service::edge::serial_debug::Service::executeBrowserOperation);
-    rpcConsumer->add("edge-terminal", service::edge::terminal_state::TerminalService::executeBrowserOperation);
+    rpcConsumer->add(std::string(service::message::telemetry::kRpcComponent), service::telemetry::TelemetryService::executeProjection);
+    rpcConsumer->add(std::string(service::message::alert::kRpcComponent), service::alert::metadata::executeRefreshOperation);
+    rpcConsumer->add(std::string(service::message::access::kRpcComponent), service::access::AccessOperationService::executeOperation);
+    rpcConsumer->add(std::string(service::message::command::kRpcComponent), service::command::SubmissionService::executeOperation);
+    rpcConsumer->add(std::string(service::message::gb28181::kRpcComponent), service::gb28181::GbControlService::executeOperation);
+    rpcConsumer->add(std::string(service::message::edge::kRpcComponent), service::edge::EdgeControlService::executeOperation);
+    rpcConsumer->add(std::string(service::message::serial_debug::kRpcComponent), service::edge::serial_debug::Service::executeBrowserOperation);
+    rpcConsumer->add(std::string(service::message::terminal::kRpcComponent), service::edge::terminal_state::TerminalService::executeBrowserOperation);
     rpcConsumer->add(std::string(service::message::edge::firmware::kRpcComponent), service::edge::gateway::GatewayService::scheduleFirmwareCleanup);
     rpcConsumer->add(std::string(service::message::sync::kRpcComponent), service::sync::projection::executeRefreshOperation);
 }
@@ -661,9 +663,9 @@ void configureServer(
     namedPool.pool_size_per_worker_ = 2;
     for (const auto alias : { "coordination", "fence", "background" }) {
         ruvia::use_db(app, ruvia::db_registration_config{
-            .alias_ = alias,
-            .config_ = namedPool,
-        });
+                               .alias_ = alias,
+                               .config_ = namedPool,
+                           });
     }
     // 请求、SSE 快照与 Worker 业务任务共用主池；容量覆盖并发请求峰值，避免取连接超时。
     components.database.pool_size_per_worker_ = 6;

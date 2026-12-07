@@ -3,31 +3,32 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/redis_executor.h>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_value.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/message_rpc.h"
 #include "service/common/redis_scope.h"
-#include <ruvia/model_value.h>
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
 #include "service/features/configuration/configuration.entity.h"
@@ -192,14 +193,14 @@ class TelemetryService {
         if (!ruvia::uuid::try_parse(id)) {
             service::common::fail(10002, "Invalid telemetry object identifier", 400);
         }
-        if (operation == "initialize" && pair) {
+        if (operation == service::message::telemetry::kInitializeOperation && pair) {
             co_await latest::initializeDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id, pair->second);
             co_await latest::projectDevice(context, id);
-        } else if (operation == "project-device") {
+        } else if (operation == service::message::telemetry::kProjectDeviceOperation) {
             co_await latest::projectDevice(context, id);
-        } else if (operation == "project-protocol") {
+        } else if (operation == service::message::telemetry::kProjectProtocolOperation) {
             co_await latest::projectProtocol(context, id);
-        } else if (operation == "erase-device") {
+        } else if (operation == service::message::telemetry::kEraseDeviceOperation) {
             co_await latest::eraseDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id);
         } else {
             service::common::fail(10002, "Unknown telemetry operation", 400);

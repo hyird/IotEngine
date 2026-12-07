@@ -3,10 +3,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/model_json.h>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/model_json.h>
 
 namespace service::message::configuration {
 
@@ -52,7 +53,6 @@ inline std::string linkOwnerKey(std::string_view linkId) {
 inline std::string linkRuntimePrefix(std::string_view linkId) {
     return "iot:runtime:link:" + std::string(linkId) + ":worker:";
 }
-
 
 inline constexpr std::string_view kTargetOwnerPrefix{ "iot:v2:owner:target:" };
 inline constexpr std::string_view kCommandSentPrefix{ "iot:v2:command:sent:" };
@@ -124,7 +124,6 @@ inline constexpr std::string_view kSyncStream{ "iot:v3:telemetry:sync" };
 // 每条遥测 messageId 的复制回执：<prefix><messageId>，7 天过期。
 inline constexpr std::string_view kFanoutReceiptPrefix{ "iot:telemetry:fanout:" };
 
-
 inline constexpr std::string_view kOnlineDeadlinesBase{ "iot:v2:schedule:device:online-deadlines" };
 inline constexpr std::string_view kDerivedReceiptPrefix{ "iot:derived:receipt:" };
 
@@ -132,13 +131,21 @@ inline std::string derivedReceiptKey(std::string_view messageId) {
     return std::string(kDerivedReceiptPrefix) + std::string(messageId);
 }
 
+inline constexpr std::string_view kRpcComponent{ "telemetry" };
+inline constexpr std::string_view kInitializeOperation{ "initialize" };
+inline constexpr std::string_view kProjectDeviceOperation{ "project-device" };
+inline constexpr std::string_view kEraseDeviceOperation{ "erase-device" };
+inline constexpr std::string_view kProjectProtocolOperation{ "project-protocol" };
+
 } // namespace service::message::telemetry
 
 namespace service::message::alert {
 
+inline constexpr std::string_view kRpcComponent{ "alert" };
+inline constexpr std::string_view kRefreshOperation{ "refresh" };
+
 // 设备配置变更通知：configuration 消费运行配置变更后发布，alert 消费后刷新告警元数据。
 inline constexpr std::string_view kMetadataChangesStream{ "iot:alert:metadata-changes" };
-
 
 inline constexpr std::string_view kRuleDevicesKey{ "iot:alert:rule-devices" };
 inline constexpr std::string_view kOfflineRulesKey{ "iot:alert:offline-rules" };
@@ -238,6 +245,9 @@ namespace service::message::command {
 RUVIA_MODEL(SubmitRequest, RUVIA_REQUIRED_FIELD(actor, ruvia::string), RUVIA_REQUIRED_FIELD(idempotencyKey, ruvia::string), RUVIA_REQUIRED_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::string), RUVIA_REQUIRED_FIELD(elements, ruvia::array<ruvia::array<ruvia::string>>));
 
 RUVIA_MODEL(SubmitResult, RUVIA_REQUIRED_FIELD(commandIds, ruvia::array<ruvia::string>));
+
+inline constexpr std::string_view kRpcComponent{ "command" };
+inline constexpr std::string_view kSubmitOperation{ "submit" };
 
 // Collector 命令结果与 Service 命令投影共享的状态语义。
 inline constexpr std::array<std::string_view, 2> kResultAcceptingStatuses{ "DISPATCHING", "AWAITING_RESULT" };

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include "service/common/message_envelope.h"
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -20,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "service/common/message_envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
@@ -30,8 +30,7 @@ namespace service::collector::modbus {
 namespace detail {
 
 inline std::uint16_t readBe16(std::span<const std::uint8_t> bytes, std::size_t offset) {
-    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8U) |
-                                      bytes[offset + 1]);
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8U) | bytes[offset + 1]);
 }
 
 inline std::uint16_t crc16(std::span<const std::uint8_t> bytes) noexcept {
@@ -39,11 +38,12 @@ inline std::uint16_t crc16(std::span<const std::uint8_t> bytes) noexcept {
 }
 
 inline bool validRtu(std::span<const std::uint8_t> frame) noexcept {
-    if (frame.size() < 4)
+    if (frame.size() < 4) {
         return false;
+    }
     const auto expected = crc16(frame.first(frame.size() - 2));
     return frame[frame.size() - 2] == static_cast<std::uint8_t>(expected & 0xFFU) &&
-           frame.back() == static_cast<std::uint8_t>(expected >> 8U);
+        frame.back() == static_cast<std::uint8_t>(expected >> 8U);
 }
 
 } // namespace detail
@@ -53,19 +53,23 @@ class Session final : public ProtocolSession,
                       public DeadlineCapabilitySession {
   public:
     // 解码已完成的业务交换，不创建连接、调度或握手状态。
-    static std::string decodeRead(const DeviceDefinition& device,
-                                  std::span<const std::uint8_t> requestWire,
-                                  std::span<const std::uint8_t> responseWire);
+    static std::string decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire);
 
-    Session(LinkDefinition link, std::string connectionId, std::string targetId,
-            std::shared_ptr<const RuntimeSnapshot> snapshot,
-            std::vector<const DeviceDefinition*> devices);
+    Session(LinkDefinition link, std::string connectionId, std::string targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
 
     void inheritTransportState(const ProtocolSession& previous) override {
-        const auto* session = dynamic_cast<const Session*>(&previous);
-        if (session)
-            nextTransactionId_ = session->nextTransactionId_;
+        if (const auto nextId = previous.transportTransactionId()) {
+            nextTransactionId_ = *nextId;
+        }
     }
+
+    [[nodiscard]] std::optional<std::uint16_t> transportTransactionId() const noexcept override {
+        return nextTransactionId_;
+    }
+
+    [[nodiscard]] CommandCapabilitySession* commandCapability() noexcept override { return this; }
+
+    [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
 
     [[nodiscard]] std::vector<ProtocolAction> connected() override;
 
@@ -108,7 +112,9 @@ class Session final : public ProtocolSession,
         std::vector<std::uint8_t> raw;
     };
 
-    enum class Phase { Request, Write, Readback };
+    enum class Phase { Request,
+                       Write,
+                       Readback };
 
     struct Inflight {
         const DeviceDefinition* device = nullptr;
@@ -117,6 +123,7 @@ class Session final : public ProtocolSession,
         Phase phase = Phase::Request;
         std::uint64_t deadlineToken = 0;
         bool writeAckMissing = false;
+        std::chrono::steady_clock::time_point totalDeadline{};
     };
 
     struct RegistrationMatch {
@@ -136,15 +143,14 @@ class Session final : public ProtocolSession,
         return functionCode == 5 || functionCode == 6 || functionCode == 15 || functionCode == 16;
     }
 
-    [[nodiscard]] std::vector<std::uint8_t> buildFrame(const DeviceDefinition& device,
-                                                       std::span<const std::uint8_t> pdu);
+    [[nodiscard]] std::vector<std::uint8_t> buildFrame(const DeviceDefinition& device, std::span<const std::uint8_t> pdu);
 
     void compileElementCommand(const DeviceDefinition& device, ProtocolCommand& command);
 
     static ProtocolAction bindAction(const DeviceDefinition& device) {
-        return {.kind = ProtocolActionKind::BindDevice,
-                .deviceId = device.id,
-                .deviceCode = device.code};
+        return { .kind = ProtocolActionKind::BindDevice,
+                 .deviceId = device.id,
+                 .deviceCode = device.code };
     }
 
     void schedulePoll(const DeviceDefinition& device, std::vector<ProtocolAction>& actions);
@@ -157,9 +163,11 @@ class Session final : public ProtocolSession,
     [[nodiscard]] std::vector<ProtocolCommand> pollCommands(const DeviceDefinition& device);
 
     void bindClientTarget() {
-        for (const auto* device : devices_)
-            if (device->targetId == targetId_)
+        for (const auto* device : devices_) {
+            if (device->targetId == targetId_) {
                 boundDevices_.push_back(device);
+            }
+        }
     }
 
     void bindRegistration(const DeviceDefinition& matched);
@@ -169,8 +177,7 @@ class Session final : public ProtocolSession,
 
     [[nodiscard]] bool isHeartbeat(const std::vector<std::uint8_t>& bytes) const;
 
-    [[nodiscard]] const DeviceDefinition* identifyByUnit(std::uint8_t unit,
-                                                         bool tcp) const noexcept;
+    [[nodiscard]] const DeviceDefinition* identifyByUnit(std::uint8_t unit, bool tcp) const noexcept;
 
     [[nodiscard]] const DeviceDefinition* boundByUnit(std::uint8_t unit, bool tcp) const noexcept;
 
@@ -184,19 +191,15 @@ class Session final : public ProtocolSession,
 
     [[nodiscard]] std::vector<ResponseFrame> extractFrames(std::optional<bool> expectedTcp);
 
-    [[nodiscard]] static bool matches(const Inflight& inflight,
-                                      const ResponseFrame& response) noexcept;
+    [[nodiscard]] static bool matches(const Inflight& inflight, const ResponseFrame& response) noexcept;
 
-    [[nodiscard]] static bool matches(const RequestDescriptor& request,
-                                      const ResponseFrame& response) noexcept {
+    [[nodiscard]] static bool matches(const RequestDescriptor& request, const ResponseFrame& response) noexcept {
         return request.tcp == response.tcp &&
-               (!response.tcp || request.transactionId == response.transactionId) &&
-               request.functionCode == response.functionCode;
+            (!response.tcp || request.transactionId == response.transactionId) &&
+            request.functionCode == response.functionCode;
     }
 
-    [[nodiscard]] std::vector<ProtocolAction> consumeResponse(const ProtocolInput& input,
-                                                              const DeviceDefinition& device,
-                                                              ResponseFrame frame);
+    [[nodiscard]] std::vector<ProtocolAction> consumeResponse(const ProtocolInput& input, const DeviceDefinition& device, ResponseFrame frame);
 
     [[nodiscard]] std::vector<ProtocolAction> startReadback();
 
@@ -204,26 +207,16 @@ class Session final : public ProtocolSession,
 
     void appendNext(std::vector<ProtocolAction>& actions) {
         auto next = dispatchNext();
-        actions.insert(actions.end(), std::make_move_iterator(next.begin()),
-                       std::make_move_iterator(next.end()));
+        actions.insert(actions.end(), std::make_move_iterator(next.begin()), std::make_move_iterator(next.end()));
     }
 
-    void finishCompletedOperation(const ProtocolCommand& completed,
-                                  const DeviceDefinition& device,
-                                  std::vector<ProtocolAction>& actions);
+    void finishCompletedOperation(const ProtocolCommand& completed, const DeviceDefinition& device, std::vector<ProtocolAction>& actions);
 
-    static void appendQueueFailures(std::deque<ProtocolCommand>& queue, std::string_view reason,
-                                    std::vector<ProtocolAction>& actions);
+    static void appendQueueFailures(std::deque<ProtocolCommand>& queue, std::string_view reason, std::vector<ProtocolAction>& actions);
 
-    [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input,
-                                              const DeviceDefinition& device,
-                                              const ResponseFrame& frame,
-                                              const RequestDescriptor& request,
-                                              std::string_view causationId) const;
+    [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request, std::string_view causationId) const;
 
-    [[nodiscard]] static std::string valuesJson(const DeviceDefinition& device,
-                                                const ResponseFrame& frame,
-                                                const RequestDescriptor& request);
+    [[nodiscard]] static std::string valuesJson(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request);
 
     static constexpr std::size_t kMaximumReceiveBuffer = 64 * 1024;
     static constexpr std::size_t kMaximumDeviceQueue = 256;
@@ -260,21 +253,20 @@ class SessionFactory final : public ProtocolSessionFactory {
         return device.modbusMode == "TCP";
     }
 
-    [[nodiscard]] bool packetMatchesDevice(const DeviceDefinition& device, std::string_view,
-        std::span<const std::uint8_t> bytes) const noexcept override {
-        if (bytes.empty()) return true;
-        if (device.modbusMode == "RTU") return bytes[0] == device.slaveId;
+    [[nodiscard]] bool packetMatchesDevice(const DeviceDefinition& device, std::string_view, std::span<const std::uint8_t> bytes) const noexcept override {
+        if (bytes.empty()) {
+            return true;
+        }
+        if (device.modbusMode == "RTU") {
+            return bytes[0] == device.slaveId;
+        }
         return bytes.size() < 7 || bytes[2] != 0 || bytes[3] != 0 || bytes[6] == device.slaveId;
     }
 
   protected:
     [[nodiscard]] std::unique_ptr<ProtocolSession>
-    createDeviceSession(const LinkDefinition& link, std::string_view connectionId,
-                  std::string_view targetId,
-                  const std::shared_ptr<const RuntimeSnapshot>& snapshot,
-                  std::vector<const DeviceDefinition*> devices) const override {
-        return std::make_unique<Session>(link, std::string(connectionId), std::string(targetId),
-                                         snapshot, std::move(devices));
+    createDeviceSession(const LinkDefinition& link, std::string_view connectionId, std::string_view targetId, const std::shared_ptr<const RuntimeSnapshot>& snapshot, std::vector<const DeviceDefinition*> devices) const override {
+        return std::make_unique<Session>(link, std::string(connectionId), std::string(targetId), snapshot, std::move(devices));
     }
 };
 

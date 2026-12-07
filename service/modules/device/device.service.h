@@ -7,26 +7,27 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <exception>
 #include <map>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
 
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+
+#include "service/common/advisory_lock.h"
 #include "service/common/database.h"
 #include "service/common/device_parameter.h"
 #include "service/common/http.h"
-#include "service/common/advisory_lock.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
@@ -629,7 +630,7 @@ class DeviceService {
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
         try {
-            (void)co_await service::utils::callRpc(c, "telemetry", "initialize", service::message::rpc::encodeLinePair(id, deviceCode));
+            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kInitializeOperation, service::message::rpc::encodeLinePair(id, deviceCode));
         } catch (const std::exception& error) {
             // PostgreSQL is authoritative; startup hydration or the first report repairs Redis.
             LOG_WARN << "device telemetry initialize RPC failed: device=" << id << " error=" << error.what();
@@ -917,7 +918,7 @@ class DeviceService {
             co_await transaction.commit();
         }
         try {
-            (void)co_await service::utils::callRpc(c, "telemetry", "project-device", std::string(id));
+            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kProjectDeviceOperation, std::string(id));
         } catch (const std::exception& error) {
             // PostgreSQL remains authoritative; startup hydration repairs Redis read models.
             LOG_WARN << "device telemetry project RPC failed: device=" << id << " error=" << error.what();
@@ -959,7 +960,7 @@ class DeviceService {
         }
         co_await transaction.commit();
         try {
-            (void)co_await service::utils::callRpc(c, "telemetry", "erase-device", std::string(id));
+            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kEraseDeviceOperation, std::string(id));
         } catch (const std::exception& error) {
             // The next startup hydration removes stale Redis state for deleted devices.
             LOG_WARN << "device telemetry erase RPC failed: device=" << id << " error=" << error.what();

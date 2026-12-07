@@ -48,7 +48,7 @@ ruvia::task<void> AccessService::audit(
             .set<"deviceId">(deviceId);
         payload.set<"requestPayload">(ruvia::json_value::parse(requestPayload).take_value());
         payload.set<"responsePayload">(ruvia::json_value::parse(responsePayload).take_value());
-        (void)co_await service::utils::callRpc(c, "access", "audit", service::message::rpc::encode(payload));
+        (void)co_await service::utils::callRpc(c, service::message::access::kRpcComponent, service::message::access::kAuditOperation, service::message::rpc::encode(payload));
     } catch (const std::exception& error) {
         // Open-access audit is best effort.
         LOG_WARN << "open access audit failed: " << error.what();

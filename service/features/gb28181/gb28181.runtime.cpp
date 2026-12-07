@@ -3,18 +3,19 @@
 #include <algorithm>
 #include <charconv>
 #include <exception>
-#include <ruvia/model_json.h>
-#include <ruvia/asio_bridge.h>
-#include <ruvia/redis_executor.h>
-#include <ruvia/http_error.h>
 #include <stdexcept>
 #include <utility>
 
+#include <ruvia/asio_bridge.h>
+#include <ruvia/http_error.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+
 #include "service/common/http.h"
-#include "service/common/timestamp.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
 #include "service/common/redis_scope.h"
+#include "service/common/timestamp.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
@@ -646,6 +647,17 @@ ruvia::task<bool> CollectorRuntime::publishStream(const StreamProjection& projec
 ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
     requireCurrentLoop();
     while (!scope_.stop_requested()) {
+        if (ownerLeases_.empty()) {
+            ownerLeaseWake_.emplace();
+            const ruvia::stop_group wakeStop{ scope_.token(), ownerLeaseWake_->token() };
+            (void)co_await ruvia::sleep_for(
+                worker_,
+                std::chrono::steady_clock::duration::max(),
+                wakeStop.token()
+            );
+            ownerLeaseWake_.reset();
+            continue;
+        }
         const auto sleep = co_await ruvia::sleep_for(
             worker_,
             std::chrono::seconds(5),
@@ -838,6 +850,9 @@ ruvia::task<bool> CollectorRuntime::retainOwner(
         current->second.renewing = false;
     }
     armOwnerLeaseTimer(current->first);
+    if (ownerLeaseWake_) {
+        ownerLeaseWake_->request_stop();
+    }
     co_return true;
 }
 

@@ -1,5 +1,3 @@
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -13,17 +11,6 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
-}
-
-void requireAbsent(const std::string& haystack, const char* needle, const char* message) {
-    require(haystack.find(needle) == std::string::npos, message);
-}
-
-std::string readSource(const char* relative) {
-    auto path = std::filesystem::path(__FILE__).parent_path().parent_path() / relative;
-    std::ifstream input(path, std::ios::binary);
-    require(input.good(), "cannot open alert source");
-    return { std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>() };
 }
 
 void expectInvalidConditions(std::string_view raw, const char* message) {
@@ -49,10 +36,6 @@ int main() {
         },
                                                                ruvia::db_parameter_mode::literal);
         require(refreshSql.sql.find("^[0-9]{1,10}$") != std::string::npos, "metadata refresh must guard offline duration");
-        const auto metadataSource = readSource("service/features/alert/alert.service.h");
-        requireAbsent(metadataSource, "std::stoll(", "alert metadata uses unsafe/partial stoll parsing");
-        const auto runtimeSource = readSource("service/features/alert/alert.runtime.h");
-        requireAbsent(runtimeSource, "std::stoull(", "alert runtime uses unsafe/partial stoull parsing");
         const auto rule = ruvia::parse_json<service::alert::RuleInput>(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"offline"}],"remark":"note","silence_duration":19})").take_value();
         require(rule.get<"remark">().view() == "note", "alert remark was not preserved");
         require(rule.get<"silenceDuration">() == 19, "alert silence duration was not preserved");

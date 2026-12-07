@@ -6,29 +6,30 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <exception>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task_scope.h>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
 #include "service/common/redis_scope.h"
@@ -1297,11 +1298,15 @@ class GbControlService final {
     // command publication, Redis reads and reconnects.
     static ruvia::task<void> cancelControlAtDeadline(
         const ruvia::worker_ref& worker,
-        std::chrono::system_clock::time_point deadline,
+        std::chrono::steady_clock::time_point deadline,
         ruvia::stop_source& expired,
         ruvia::stop_token stop
     ) {
-        (void)co_await ruvia::sleep_for(worker, deadline - std::chrono::system_clock::now(), stop);
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        const auto delay = remaining > std::chrono::steady_clock::duration::zero()
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
+            : std::chrono::milliseconds(0);
+        (void)co_await ruvia::sleep_for(worker, delay, stop);
         if (!stop.stop_requested()) {
             expired.request_stop();
         }
@@ -1406,6 +1411,7 @@ class GbControlService final {
         const auto cancelKey = control_protocol::stream::cancel(requestId);
         const auto now = std::chrono::system_clock::now();
         const auto deadline = now + std::chrono::seconds(15);
+        const auto monotonicDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         const auto deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     deadline.time_since_epoch()
         )
@@ -1427,7 +1433,7 @@ class GbControlService final {
         const ruvia::stop_group timerStop{ stop, context.stop_token() };
         const ruvia::stop_group operationStop{ timerStop.token(), expired.token() };
         const ruvia::stop_group deadlineStop{ timerStop.token(), timer.token() };
-        timer.spawn(cancelControlAtDeadline(context.worker(), deadline, expired, deadlineStop.token()));
+        timer.spawn(cancelControlAtDeadline(context.worker(), monotonicDeadline, expired, deadlineStop.token()));
         std::optional<ControlResultRecord> response;
         std::exception_ptr failure;
         try {

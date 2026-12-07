@@ -2,22 +2,21 @@
 
 #include <algorithm>
 #include <cerrno>
-
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
-#include <ruvia/binary_text_encoding.h>
 #include <limits>
-#include <ruvia/crypto.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <ruvia/worker_ref.h>
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/crypto.h>
 #include <ruvia/model_json.h>
+#include <ruvia/worker_ref.h>
 
 #include "service/utils/log.h"
 
@@ -625,10 +624,12 @@ void ZlmSdk::stop() noexcept {
     // synchronizing readers. Keep our process-lifetime handlers installed so
     // shutdown cannot race worker threads reading a partially cleared table.
     // activeCallbacks_ already makes every handler a no-op after this point.
+    decltype(rtpServers_) serversToClose;
     {
         std::lock_guard lock(rtpMutex_);
-        rtpServers_.clear();
+        serversToClose = std::exchange(rtpServers_, {});
     }
+    serversToClose.clear();
     mk_stop_all_server();
     ports_ = {};
     LOG_INFO << "[GB28181][ZLM SDK] Stopped";
@@ -694,22 +695,24 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
                 mk_rtp_server_update_ssrc(server.get(), parsedSsrc);
             }
 
-            auto* detachState = new RtpCallbackState{
+            auto detachState = std::make_unique<RtpCallbackState>(RtpCallbackState{
                 .callbacks = callbacks_,
                 .stream = streamId,
-                .owner = owner
-            };
-            mk_rtp_server_set_on_detach2(server.get(), &ZlmSdk::handleRtpDetached, detachState, &ZlmSdk::releaseRtpCallback);
+                .owner = owner });
+            mk_rtp_server_set_on_detach2(server.get(), &ZlmSdk::handleRtpDetached, detachState.get(), &ZlmSdk::releaseRtpCallback);
+            detachState.release();
 
             const auto actualPort = mk_rtp_server_port(server.get());
+            bool inserted = false;
             {
                 std::lock_guard lock(rtpMutex_);
-                if (!rtpServers_.emplace(streamId, std::move(server)).second) {
-                    LOG_WARN << "[GB28181][ZLM SDK] Refusing duplicate RTP "
-                             << "stream id, stream=" << streamId;
-                    releaseStreamOwner();
-                    return std::nullopt;
-                }
+                inserted = rtpServers_.emplace(streamId, std::move(server)).second;
+            }
+            if (!inserted) {
+                LOG_WARN << "[GB28181][ZLM SDK] Refusing duplicate RTP "
+                         << "stream id, stream=" << streamId;
+                releaseStreamOwner();
+                return std::nullopt;
             }
 
             LOG_INFO << "[GB28181][ZLM SDK] RTP server opened, stream=" << streamId
@@ -904,20 +907,28 @@ std::string ZlmSdk::sdkIni() const {
 }
 
 void API_CALL ZlmSdk::handleMediaPlay(const mk_media_info media, const mk_auth_invoker invoker, const mk_sock_info) {
-    const auto state = activeCallbacks();
-    if (!state) {
-        mk_auth_invoker_do(invoker, "media service unavailable");
-        return;
+    try {
+        const auto state = activeCallbacks();
+        if (!state) {
+            mk_auth_invoker_do(invoker, "media service unavailable");
+            return;
+        }
+        const auto app = std::string_view(safe(mk_media_info_get_app(media)));
+        const auto stream = std::string_view(safe(mk_media_info_get_stream(media)));
+        const auto query = std::string_view(safe(mk_media_info_get_params(media)));
+        const auto expires = parseExpiry(queryParameter(query, "expires"));
+        const auto token = queryParameter(query, "token");
+        const auto allowed =
+            app == kRtpApp && expires &&
+            authorizePlay(*state, stream, token, *expires);
+        mk_auth_invoker_do(invoker, allowed ? nullptr : "invalid or expired play token");
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleMediaPlay exception: " << error.what();
+        mk_auth_invoker_do(invoker, "media authorization error");
+    } catch (...) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleMediaPlay unknown exception";
+        mk_auth_invoker_do(invoker, "media authorization error");
     }
-    const auto app = std::string_view(safe(mk_media_info_get_app(media)));
-    const auto stream = std::string_view(safe(mk_media_info_get_stream(media)));
-    const auto query = std::string_view(safe(mk_media_info_get_params(media)));
-    const auto expires = parseExpiry(queryParameter(query, "expires"));
-    const auto token = queryParameter(query, "token");
-    const auto allowed =
-        app == kRtpApp && expires &&
-        authorizePlay(*state, stream, token, *expires);
-    mk_auth_invoker_do(invoker, allowed ? nullptr : "invalid or expired play token");
 }
 
 std::shared_ptr<ZlmSdk::CallbackState> ZlmSdk::activeCallbacks() {
@@ -927,27 +938,33 @@ std::shared_ptr<ZlmSdk::CallbackState> ZlmSdk::activeCallbacks() {
 }
 
 void API_CALL ZlmSdk::handleMediaChanged(int registered, const mk_media_source source) {
-    const auto state = activeCallbacks();
-    if (!state) {
-        return;
-    }
-    const auto online = registered != 0;
-    const auto app = safe(mk_media_source_get_app(source));
-    const auto stream = safe(mk_media_source_get_stream(source));
-    const auto schema = safe(mk_media_source_get_schema(source));
-    const int readers = online ? mk_media_source_get_total_reader_count(source) : 0;
-    decltype(state->callbacks.onStreamChanged) handler;
-    OwnerIndex owner = kUnassignedOwner;
-    {
-        std::lock_guard invocationLock(state->invocationMutex);
-        if (!state->active.load() || !state->callbacks.onStreamChanged) {
+    try {
+        const auto state = activeCallbacks();
+        if (!state) {
             return;
         }
-        handler = state->callbacks.onStreamChanged;
-        const auto found = state->streamOwners.find(stream);
-        owner = found == state->streamOwners.end() ? kUnassignedOwner : found->second;
+        const auto online = registered != 0;
+        const auto app = safe(mk_media_source_get_app(source));
+        const auto stream = safe(mk_media_source_get_stream(source));
+        const auto schema = safe(mk_media_source_get_schema(source));
+        const int readers = online ? mk_media_source_get_total_reader_count(source) : 0;
+        decltype(state->callbacks.onStreamChanged) handler;
+        OwnerIndex owner = kUnassignedOwner;
+        {
+            std::lock_guard invocationLock(state->invocationMutex);
+            if (!state->active.load() || !state->callbacks.onStreamChanged) {
+                return;
+            }
+            handler = state->callbacks.onStreamChanged;
+            const auto found = state->streamOwners.find(stream);
+            owner = found == state->streamOwners.end() ? kUnassignedOwner : found->second;
+        }
+        handler(app, stream, schema, online, readers, owner);
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleMediaChanged exception: " << error.what();
+    } catch (...) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleMediaChanged unknown exception";
     }
-    handler(app, stream, schema, online, readers, owner);
 }
 
 void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_response_invoker invoker, int* consumed, const mk_sock_info) {
@@ -955,53 +972,77 @@ void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_re
         return;
     }
     *consumed = 0;
-    if (!activeCallbacks() ||
-        std::string_view(safe(mk_parser_get_url(parser))) != kWebRtcPath) {
-        return;
-    }
+    try {
+        if (!activeCallbacks() ||
+            std::string_view(safe(mk_parser_get_url(parser))) != kWebRtcPath) {
+            return;
+        }
 
-    *consumed = 1;
-    const auto state = activeCallbacks();
-    const auto app = std::string(safe(mk_parser_get_url_param(parser, "app")));
-    const auto stream = std::string(safe(mk_parser_get_url_param(parser, "stream")));
-    const auto type = std::string(safe(mk_parser_get_url_param(parser, "type")));
-    const auto token = std::string(safe(mk_parser_get_url_param(parser, "token")));
-    const auto expires = parseExpiry(safe(mk_parser_get_url_param(parser, "expires")));
-    std::size_t contentLength = 0;
-    const auto* offer = mk_parser_get_content(parser, &contentLength);
-    if (!state || app != kRtpApp || type != "play" || !expires ||
-        !authorizePlay(*state, stream, token, *expires) || offer == nullptr ||
-        contentLength == 0) {
-        const char* headers[] = { "Content-Type", "application/json", nullptr };
-        WebRtcResponseModel body;
-        body.set<"code">(-1).set<"msg">("invalid WebRTC play request");
-        const auto serialized = ruvia::to_json(body);
-        mk_http_response_invoker_do_string(invoker, 400, headers, serialized.c_str());
-        return;
-    }
+        *consumed = 1;
+        const auto state = activeCallbacks();
+        const auto app = std::string(safe(mk_parser_get_url_param(parser, "app")));
+        const auto stream = std::string(safe(mk_parser_get_url_param(parser, "stream")));
+        const auto type = std::string(safe(mk_parser_get_url_param(parser, "type")));
+        const auto token = std::string(safe(mk_parser_get_url_param(parser, "token")));
+        const auto expires = parseExpiry(safe(mk_parser_get_url_param(parser, "expires")));
+        std::size_t contentLength = 0;
+        const auto* offer = mk_parser_get_content(parser, &contentLength);
+        if (!state || app != kRtpApp || type != "play" || !expires ||
+            !authorizePlay(*state, stream, token, *expires) || offer == nullptr ||
+            contentLength == 0) {
+            const char* headers[] = { "Content-Type", "application/json", nullptr };
+            WebRtcResponseModel body;
+            body.set<"code">(-1).set<"msg">("invalid WebRTC play request");
+            const auto serialized = ruvia::to_json(body);
+            mk_http_response_invoker_do_string(invoker, 400, headers, serialized.c_str());
+            return;
+        }
 
-    const auto rtcUrl =
-        "rtc://" + std::string(kDefaultVhost) + "/" + app + "/" + stream;
-    auto* cloned = mk_http_response_invoker_clone(invoker);
-    mk_webrtc_get_answer_sdp2(cloned, &ZlmSdk::releaseHttpInvoker, &ZlmSdk::handleWebRtcAnswer, type.c_str(), offer, rtcUrl.c_str());
+        const auto rtcUrl =
+            "rtc://" + std::string(kDefaultVhost) + "/" + app + "/" + stream;
+        auto* cloned = mk_http_response_invoker_clone(invoker);
+        mk_webrtc_get_answer_sdp2(cloned, &ZlmSdk::releaseHttpInvoker, &ZlmSdk::handleWebRtcAnswer, type.c_str(), offer, rtcUrl.c_str());
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleHttpRequest exception: " << error.what();
+        if (*consumed != 0) {
+            const char* headers[] = { "Content-Type", "application/json", nullptr };
+            mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+        }
+    } catch (...) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleHttpRequest unknown exception";
+        if (*consumed != 0) {
+            const char* headers[] = { "Content-Type", "application/json", nullptr };
+            mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+        }
+    }
 }
 
 void API_CALL ZlmSdk::handleWebRtcAnswer(void* userData, const char* answer, const char* error) {
     const auto invoker = static_cast<mk_http_response_invoker>(userData);
-    const auto state = activeCallbacks();
-    const char* headers[5] = { "Content-Type", "application/json", nullptr, nullptr, nullptr };
-    if (state && !state->corsOrigin.empty()) {
-        headers[2] = "Access-Control-Allow-Origin";
-        headers[3] = state->corsOrigin.c_str();
+    try {
+        const auto state = activeCallbacks();
+        const char* headers[5] = { "Content-Type", "application/json", nullptr, nullptr, nullptr };
+        if (state && !state->corsOrigin.empty()) {
+            headers[2] = "Access-Control-Allow-Origin";
+            headers[3] = state->corsOrigin.c_str();
+        }
+        WebRtcResponseModel body;
+        if (answer != nullptr) {
+            body.set<"code">(0).set<"type">("answer").set<"sdp">(answer);
+        } else {
+            body.set<"code">(-1).set<"msg">(safe(error));
+        }
+        const auto serialized = ruvia::to_json(body);
+        mk_http_response_invoker_do_string(invoker, 200, headers, serialized.c_str());
+    } catch (const std::exception& failure) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleWebRtcAnswer exception: " << failure.what();
+        const char* headers[] = { "Content-Type", "application/json", nullptr };
+        mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+    } catch (...) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleWebRtcAnswer unknown exception";
+        const char* headers[] = { "Content-Type", "application/json", nullptr };
+        mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
     }
-    WebRtcResponseModel body;
-    if (answer != nullptr) {
-        body.set<"code">(0).set<"type">("answer").set<"sdp">(answer);
-    } else {
-        body.set<"code">(-1).set<"msg">(safe(error));
-    }
-    const auto serialized = ruvia::to_json(body);
-    mk_http_response_invoker_do_string(invoker, 200, headers, serialized.c_str());
 }
 
 void API_CALL ZlmSdk::releaseHttpInvoker(void* userData) {
@@ -1013,23 +1054,29 @@ void API_CALL ZlmSdk::releaseHttpInvoker(void* userData) {
 }
 
 void API_CALL ZlmSdk::handleRtpDetached(void* userData) {
-    const auto* detached = static_cast<RtpCallbackState*>(userData);
-    if (detached == nullptr) {
-        return;
-    }
-    const auto state = detached->callbacks.lock();
-    if (!state) {
-        return;
-    }
-    decltype(state->callbacks.onRtpDetached) handler;
-    {
-        std::lock_guard invocationLock(state->invocationMutex);
-        if (!state->active.load() || !state->callbacks.onRtpDetached) {
+    try {
+        const auto* detached = static_cast<RtpCallbackState*>(userData);
+        if (detached == nullptr) {
             return;
         }
-        handler = state->callbacks.onRtpDetached;
+        const auto state = detached->callbacks.lock();
+        if (!state) {
+            return;
+        }
+        decltype(state->callbacks.onRtpDetached) handler;
+        {
+            std::lock_guard invocationLock(state->invocationMutex);
+            if (!state->active.load() || !state->callbacks.onRtpDetached) {
+                return;
+            }
+            handler = state->callbacks.onRtpDetached;
+        }
+        handler(detached->stream, detached->owner);
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleRtpDetached exception: " << error.what();
+    } catch (...) {
+        LOG_ERROR << "[GB28181][ZLM SDK] handleRtpDetached unknown exception";
     }
-    handler(detached->stream, detached->owner);
 }
 
 void API_CALL ZlmSdk::releaseRtpCallback(void* userData) {

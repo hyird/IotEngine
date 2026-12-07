@@ -393,28 +393,52 @@ auto ProjectionRuntime::scheduleDerivedExpiry(ruvia::web_worker_context& context
     if (!deadline || !running_.load() || leaseLost_.load()) {
         return;
     }
-    auto stop = std::make_shared<ruvia::stop_source>();
-    derivedExpiry_[id] = { parsed.connectionId, stop };
-    leaseScope_->spawn(expireDerived(context, std::move(parsed), std::move(config), *deadline, stop));
+    const auto delay = std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, *deadline - service::message::utcNowMilliseconds()));
+    scheduleDerivedExpiryAfter(context, std::move(parsed), std::move(config), delay);
 }
 
-auto ProjectionRuntime::expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::int64_t deadline, std::shared_ptr<ruvia::stop_source> stop) -> ruvia::task<void> {
+auto ProjectionRuntime::scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay) -> void {
+    const auto id = parsed.deviceId;
+    if (const auto old = derivedExpiry_.find(id); old != derivedExpiry_.end()) {
+        old->second.stop->request_stop();
+        derivedExpiry_.erase(old);
+    }
+    if (!running_.load() || leaseLost_.load()) {
+        return;
+    }
+    const auto generation = ++derivedGeneration_;
+    auto stop = std::make_shared<ruvia::stop_source>();
+    derivedExpiry_[id] = { parsed.connectionId, generation, stop };
+    leaseScope_->spawn(expireDerived(context, std::move(parsed), std::move(config), (std::max)(std::chrono::milliseconds(1), delay), generation, std::move(stop)));
+}
+
+auto ProjectionRuntime::expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay, std::uint64_t generation, std::shared_ptr<ruvia::stop_source> stop) -> ruvia::task<void> {
     const ruvia::stop_group expiryStop{ stop_, leaseScope_->token(), stop->token() };
     (void)co_await ruvia::sleep_for(
         context.worker(),
-        std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, deadline - service::message::utcNowMilliseconds())),
+        delay,
         expiryStop.token()
     );
     if (expiryStop.token().stop_requested() || !running_.load() || leaseLost_.load()) {
         co_return;
     }
-    derivedExpiry_.erase(parsed.deviceId);
+    const auto current = derivedExpiry_.find(parsed.deviceId);
+    if (current == derivedExpiry_.end() || current->second.generation != generation) {
+        co_return;
+    }
+    derivedExpiry_.erase(current);
     try {
         const auto next = co_await ProjectionService::expireDerived(context, parsed, config);
-        scheduleDerivedExpiry(context, std::move(parsed), std::move(config), next);
+        if (!expiryStop.token().stop_requested() && running_.load() && !leaseLost_.load() &&
+            !derivedExpiry_.contains(parsed.deviceId)) {
+            scheduleDerivedExpiry(context, std::move(parsed), std::move(config), next);
+        }
     } catch (const std::exception& error) {
         LOG_WARN << "edge derived expiry failed: " << error.what();
-        scheduleDerivedExpiry(context, std::move(parsed), std::move(config), service::message::utcNowMilliseconds() + 1000);
+        if (!expiryStop.token().stop_requested() && running_.load() && !leaseLost_.load() &&
+            !derivedExpiry_.contains(parsed.deviceId)) {
+            scheduleDerivedExpiryAfter(context, std::move(parsed), std::move(config), std::chrono::seconds(1));
+        }
     }
 }
 

@@ -6,24 +6,25 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/redis_executor.h>
-#include <ruvia/db_executor.h>
 #include <exception>
 #include <functional>
 #include <map>
 #include <memory>
-#include <ruvia/one_shot.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
-#include <ruvia/task_scope.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -35,9 +36,9 @@
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
 #include "service/features/access/access.transport.h"
-#include "service/utils/log.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
+#include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/text.h"
 #include "service/utils/worker_task.h"
@@ -113,7 +114,7 @@ class DeliveryRuntime final {
             streams.push_back(streamName);
         }
         co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
-            DeliveryClient http;
+            DeliveryClient http(context.worker());
             co_await session::ensure(context);
             auto catalog = co_await delivery::loadCatalog(context);
             ready.set_value();
@@ -204,27 +205,45 @@ class DeliveryRuntime final {
                         if (streamKinds.at(batch.stream) != StreamKind::DeliveryResult) {
                             continue;
                         }
-                        co_await delivery::persistResults(context, batch.messages);
-                        co_await utils::redis::acknowledgeAndDeleteMany(
-                            redis,
-                            context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-                            batch.stream,
-                            kGroup,
-                            batch.messages
-                        );
+                        try {
+                            co_await delivery::persistResults(context, batch.messages);
+                            co_await utils::redis::acknowledgeAndDeleteMany(
+                                redis,
+                                context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+                                batch.stream,
+                                kGroup,
+                                batch.messages
+                            );
+                        } catch (const std::exception& error) {
+                            if (stop.stop_requested()) {
+                                throw;
+                            }
+                            LOG_WARN << "open access delivery result persistence failed: " << error.what();
+                            recovering = true;
+                            failed = true;
+                        }
                     }
                     for (const auto& batch : batches) {
                         if (streamKinds.at(batch.stream) != StreamKind::Audit) {
                             continue;
                         }
-                        co_await delivery::persistAudits(context, batch.messages);
-                        co_await utils::redis::acknowledgeAndDeleteMany(
-                            redis,
-                            context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-                            batch.stream,
-                            kGroup,
-                            batch.messages
-                        );
+                        try {
+                            co_await delivery::persistAudits(context, batch.messages);
+                            co_await utils::redis::acknowledgeAndDeleteMany(
+                                redis,
+                                context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+                                batch.stream,
+                                kGroup,
+                                batch.messages
+                            );
+                        } catch (const std::exception& error) {
+                            if (stop.stop_requested()) {
+                                throw;
+                            }
+                            LOG_WARN << "open access audit persistence failed: " << error.what();
+                            recovering = true;
+                            failed = true;
+                        }
                     }
                     for (const auto& batch : batches) {
                         if (streamKinds.at(batch.stream) != StreamKind::Event) {
@@ -475,17 +494,7 @@ class DeliveryRuntime final {
                 const auto clientId = "iot-" + service::utils::sha256Hex(target.id + delivery.id).substr(0, 19);
                 const auto topic = service::message::openMqttTopic(delivery.deviceId);
                 try {
-                    auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
-                    auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(std::move(completion));
-                    http.publishMqtt(broker, clientId, target.mqtt->username, target.mqtt->password, topic, delivery.body, std::chrono::seconds(target.timeout), [shared](DeliveryResponse result) mutable {
-                        (void)shared->complete(std::move(result));
-                    });
-                    auto outcome = co_await receiver.wait({ .stop_token_ = stop });
-                    if (outcome.has_value()) {
-                        response = std::move(outcome).take_value();
-                    } else {
-                        response.error = "MQTT publish was cancelled";
-                    }
+                    response = co_await http.publishMqtt(broker, clientId, target.mqtt->username, target.mqtt->password, topic, delivery.body, std::chrono::seconds(target.timeout), stop);
                 } catch (const std::exception& error) {
                     response.error = error.what();
                 }
@@ -512,19 +521,7 @@ class DeliveryRuntime final {
             }
             if (!invalidTarget) {
                 try {
-                    auto [completion, receiver] = ruvia::make_one_shot<DeliveryResponse>(context.worker());
-                    auto shared = std::make_shared<ruvia::one_shot_completion<DeliveryResponse>>(
-                        std::move(completion)
-                    );
-                    http.post(parsedUrl, requestWire, std::chrono::seconds(target.timeout), target.skipTlsVerify, [shared](DeliveryResponse result) mutable {
-                        (void)shared->complete(std::move(result));
-                    });
-                    auto outcome = co_await receiver.wait({ .stop_token_ = stop });
-                    if (outcome.has_value()) {
-                        response = std::move(outcome).take_value();
-                    } else {
-                        response.error = "Webhook request was cancelled";
-                    }
+                    response = co_await http.post(parsedUrl, requestWire, std::chrono::seconds(target.timeout), target.skipTlsVerify, stop);
                 } catch (const std::exception& error) {
                     response.error = error.what();
                 }

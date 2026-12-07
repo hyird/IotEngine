@@ -5,15 +5,10 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <span>
@@ -23,10 +18,17 @@
 #include <tuple>
 #include <vector>
 
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+
+#include "service/common/advisory_lock.h"
 #include "service/common/database.h"
 #include "service/common/derived_point.h"
 #include "service/common/http.h"
-#include "service/common/advisory_lock.h"
+#include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
 #include "service/common/mqtt_report.h"
@@ -40,9 +42,9 @@
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/log.h"
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
+#include "service/utils/log.h"
 #include "service/utils/payload.h"
 #include "service/utils/rpc_client.h"
 #include "service/utils/uuid.h"
@@ -528,7 +530,7 @@ class ProtocolService {
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
         try {
-            (void)co_await service::utils::callRpc(c, "telemetry", "project-protocol", std::string(id));
+            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kProjectProtocolOperation, std::string(id));
         } catch (const std::exception& error) {
             logPostUpdateFailure("telemetry-projection", id, error.what());
         }
@@ -638,7 +640,7 @@ class ProtocolService {
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
         try {
-            (void)co_await service::utils::callRpc(c, "telemetry", "project-protocol", std::string(id));
+            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kProjectProtocolOperation, std::string(id));
         } catch (const std::exception& error) {
             logPostUpdateFailure("telemetry-projection", id, error.what());
         }
@@ -713,7 +715,7 @@ class ProtocolService {
                 (void)co_await service::edge_node::EdgeService::queueSnapshot(c, nodeId, c.userId);
             } catch (const std::exception& error) {
                 LOG_WARN << "protocol edge config sync failed: node=" << nodeId
-                          << " config=" << configId << " error=" << error.what();
+                         << " config=" << configId << " error=" << error.what();
             }
         }
     }

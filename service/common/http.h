@@ -1,14 +1,16 @@
 #pragma once
 
 #include <algorithm>
-#include <ruvia/context.h>
 #include <cstdint>
-#include <ruvia/http_error.h>
-#include <ruvia/model_schema.h>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <ruvia/context.h>
+#include <ruvia/http_error.h>
+#include <ruvia/model_schema.h>
 
 #include "service/utils/number.h"
 #include "service/utils/text.h"
@@ -40,17 +42,6 @@ struct Page final {
     std::int64_t offset{ 0 };
 };
 
-inline Page page(const ruvia::context_request& request) {
-    const auto integer = [&request](std::string_view name, std::int64_t fallback) {
-        return service::utils::parseInt64(request.query(name)).value_or(fallback);
-    };
-    Page result;
-    result.page = std::max<std::int64_t>(1, integer("page", 1));
-    result.pageSize = std::clamp<std::int64_t>(integer("pageSize", 20), 1, 100);
-    result.offset = (result.page - 1) * result.pageSize;
-    return result;
-}
-
 [[noreturn]] inline void fail(std::int64_t code, std::string_view message, std::uint16_t status) {
     const auto codeText = std::to_string(code);
     throw ruvia::http_error(ruvia::http_error_info_options{
@@ -58,6 +49,20 @@ inline Page page(const ruvia::context_request& request) {
         .code_ = codeText,
         .message_ = message,
     });
+}
+
+inline Page page(const ruvia::context_request& request) {
+    const auto integer = [&request](std::string_view name, std::int64_t fallback) {
+        return service::utils::parseInt64(request.query(name)).value_or(fallback);
+    };
+    Page result;
+    result.page = (std::max)(std::int64_t{ 1 }, integer("page", 1));
+    result.pageSize = std::clamp<std::int64_t>(integer("pageSize", 20), 1, 100);
+    if (result.page - 1 > (std::numeric_limits<std::int64_t>::max)() / result.pageSize) {
+        fail(kBadRequestErrorCode, "分页超出允许范围", 400);
+    }
+    result.offset = (result.page - 1) * result.pageSize;
+    return result;
 }
 
 inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
@@ -129,13 +134,7 @@ inline void requireUuid(std::int64_t code, std::string_view value, std::string_v
 }
 
 inline std::string clientIp(const ruvia::context& context) {
-    if (const auto value = context.request().header("X-Real-IP")) {
-        const auto resolved = service::utils::trim(*value);
-        if (!resolved.empty()) {
-            return resolved;
-        }
-    }
-    return context.connection().remote().address().to_string();
+    return context.connection().client().address().to_string();
 }
 
 } // namespace service::common

@@ -1,6 +1,5 @@
 #pragma once
 #include <cstdint>
-
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,7 +40,7 @@ inline std::string permissionsJson(const std::optional<ruvia::array<ruvia::strin
 
 RUVIA_MODEL(CreateRoleBody, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(2, "角色名称长度需在 2 - 128 之间"), RUVIA_MAX_BYTES(128, "角色名称长度需在 2 - 128 之间")), RUVIA_REQUIRED_FIELD(code, ruvia::string, RUVIA_MIN_BYTES(2, "角色编码长度需在 2 - 64 之间"), RUVIA_MAX_BYTES(64, "角色编码长度需在 2 - 64 之间")), RUVIA_OPTIONAL_FIELD(description, ruvia::string, RUVIA_MAX_BYTES(500, "角色描述不能超过 500 个字符")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(permissions, ruvia::array<ruvia::string>));
 
-RUVIA_MODEL(UpdateRoleBody, RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(2, "角色名称长度需在 2 - 128 之间"), RUVIA_MAX_BYTES(128, "角色名称长度需在 2 - 128 之间")), RUVIA_OPTIONAL_FIELD(code, ruvia::string, RUVIA_MIN_BYTES(2, "角色编码长度需在 2 - 64 之间"), RUVIA_MAX_BYTES(64, "角色编码长度需在 2 - 64 之间")), RUVIA_OPTIONAL_FIELD(description, ruvia::string, RUVIA_MAX_BYTES(500, "角色描述不能超过 500 个字符")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(permissions, ruvia::array<ruvia::string>));
+RUVIA_MODEL(UpdateRoleBody, RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(2, "角色名称长度需在 2 - 128 之间"), RUVIA_MAX_BYTES(128, "角色名称长度需在 2 - 128 之间")), RUVIA_OPTIONAL_FIELD(code, ruvia::string, RUVIA_MIN_BYTES(2, "角色编码长度需在 2 - 64 之间"), RUVIA_MAX_BYTES(64, "角色编码长度需在 2 - 64 之间")), RUVIA_OPTIONAL_FIELD(description, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(500, "角色描述不能超过 500 个字符")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(permissions, ruvia::array<ruvia::string>));
 
 RUVIA_MODEL(RoleListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("状态无效", "enabled", "disabled")));
 

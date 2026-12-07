@@ -22,13 +22,16 @@ namespace service::collector {
 class ProtocolSessionFactoryRegistry final {
   public:
     void add(std::unique_ptr<ProtocolSessionFactory> factory) {
-        if (!factory)
+        if (!factory) {
             throw std::invalid_argument("protocol factory is null");
+        }
         const std::string name(factory->definition().name);
-        if (name.empty())
+        if (name.empty()) {
             throw std::invalid_argument("protocol factory name is empty");
-        if (!factories_.emplace(name, std::move(factory)).second)
+        }
+        if (!factories_.emplace(name, std::move(factory)).second) {
             throw std::invalid_argument("duplicate protocol factory: " + name);
+        }
     }
 
     [[nodiscard]] const ProtocolSessionFactory* find(std::string_view protocol) const noexcept {
@@ -38,9 +41,9 @@ class ProtocolSessionFactoryRegistry final {
 
     [[nodiscard]] const ProtocolSessionFactory& require(std::string_view protocol) const {
         const auto* factory = find(protocol);
-        if (!factory)
-            throw std::runtime_error("protocol factory is not registered: " +
-                                     std::string(protocol));
+        if (!factory) {
+            throw std::runtime_error("protocol factory is not registered: " + std::string(protocol));
+        }
         return *factory;
     }
 
@@ -54,32 +57,50 @@ class ProtocolEngine final {
   public:
     explicit ProtocolEngine(ProtocolSessionFactoryRegistry registry) : registry_(std::move(registry)) {}
 
-    [[nodiscard]] std::vector<std::uint8_t> packetForLogging(std::string_view protocol,
-        std::span<const std::uint8_t> bytes) const {
+    [[nodiscard]] std::vector<std::uint8_t> packetForLogging(std::string_view protocol, std::span<const std::uint8_t> bytes) const {
         const auto* factory = registry_.find(protocol);
         return factory ? factory->packetForLogging(bytes) : std::vector<std::uint8_t>(bytes.begin(), bytes.end());
     }
 
     [[nodiscard]] const DeviceDefinition* identifyDebugDevice(
-        const RuntimeSnapshot& snapshot, const DebugPacketIdentity& packet) const {
-        const auto link = std::find_if(snapshot.links.begin(), snapshot.links.end(),
-            [&](const auto& candidate) { return candidate.id == packet.linkId; });
-        if (link == snapshot.links.end()) return nullptr;
+        const RuntimeSnapshot& snapshot,
+        const DebugPacketIdentity& packet
+    ) const {
+        const auto link = std::find_if(snapshot.links.begin(), snapshot.links.end(), [&](const auto& candidate) {
+            return candidate.id == packet.linkId;
+        });
+        if (link == snapshot.links.end()) {
+            return nullptr;
+        }
         const auto& factory = registry_.require(link->protocol);
         const auto attribution = factory.definition().packetAttribution;
         // 主动上报协议的传输片段不能代替已通过完整帧校验的设备身份。
         if (attribution == PacketAttribution::ParsedFrame && packet.direction == "RX" &&
-            !packet.deviceOnly && packet.knownDevice.empty()) return nullptr;
+            !packet.deviceOnly && packet.knownDevice.empty()) {
+            return nullptr;
+        }
         const DeviceDefinition* selected = nullptr;
         for (const auto& device : snapshot.devices) {
-            if (device.linkId != packet.linkId || device.protocol != link->protocol) continue;
-            if (!packet.knownDevice.empty() && device.id != packet.knownDevice) continue;
-            if (!packet.targetId.empty() && device.targetId != packet.targetId) continue;
+            if (device.linkId != packet.linkId || device.protocol != link->protocol) {
+                continue;
+            }
+            if (!packet.knownDevice.empty() && device.id != packet.knownDevice) {
+                continue;
+            }
+            if (!packet.targetId.empty() && device.targetId != packet.targetId) {
+                continue;
+            }
             if (attribution == PacketAttribution::Connection && packet.knownDevice.empty() &&
                 packet.boundDevices && !packet.boundDevices->empty() &&
-                !packet.boundDevices->contains(device.id)) continue;
-            if (!factory.packetMatchesDevice(device, packet.direction, packet.bytes)) continue;
-            if (selected) return nullptr;
+                !packet.boundDevices->contains(device.id)) {
+                continue;
+            }
+            if (!factory.packetMatchesDevice(device, packet.direction, packet.bytes)) {
+                continue;
+            }
+            if (selected) {
+                return nullptr;
+            }
             selected = &device;
         }
         return selected;
@@ -87,8 +108,7 @@ class ProtocolEngine final {
 
     [[nodiscard]] bool expectsResponse(std::string_view protocol, std::string_view causationId) const {
         const auto* factory = registry_.find(protocol);
-        return factory && (factory->definition().responseTracking == ResponseTracking::EverySend ||
-                           !causationId.empty());
+        return factory && (factory->definition().responseTracking == ResponseTracking::EverySend || !causationId.empty());
     }
 
     [[nodiscard]] RuntimeReconcilePlan
@@ -98,42 +118,58 @@ class ProtocolEngine final {
         std::map<std::string, DeviceDefinition, std::less<>> previousDevices;
         std::map<std::string, DeviceDefinition, std::less<>> nextDevices;
 
-        for (const auto& link : previous.links)
+        for (const auto& link : previous.links) {
             previousLinks.insert_or_assign(link.id, link);
-        for (auto& [id, link] : previousLinks) link.debugEnabled = false;
-        for (const auto& link : next.links)
+        }
+        for (auto& [id, link] : previousLinks) {
+            link.debugEnabled = false;
+        }
+        for (const auto& link : next.links) {
             nextLinks.insert_or_assign(link.id, link);
-        for (auto& [id, link] : nextLinks) link.debugEnabled = false;
-        for (const auto& device : previous.devices)
+        }
+        for (auto& [id, link] : nextLinks) {
+            link.debugEnabled = false;
+        }
+        for (const auto& device : previous.devices) {
             previousDevices.insert_or_assign(device.id, device);
-        for (auto& [id, device] : previousDevices) device.debugEnabled = false;
-        for (const auto& device : next.devices)
+        }
+        for (auto& [id, device] : previousDevices) {
+            device.debugEnabled = false;
+        }
+        for (const auto& device : next.devices) {
             nextDevices.insert_or_assign(device.id, device);
-        for (auto& [id, device] : nextDevices) device.debugEnabled = false;
+        }
+        for (auto& [id, device] : nextDevices) {
+            device.debugEnabled = false;
+        }
 
         RuntimeReconcilePlan plan;
         for (const auto& [id, link] : previousLinks) {
             const auto current = nextLinks.find(id);
-            if (current == nextLinks.end() || current->second != link)
+            if (current == nextLinks.end() || current->second != link) {
                 plan.affectedLinks.insert(id);
+            }
         }
         for (const auto& [id, link] : nextLinks) {
             const auto old = previousLinks.find(id);
-            if (old == previousLinks.end() || old->second != link)
+            if (old == previousLinks.end() || old->second != link) {
                 plan.affectedLinks.insert(id);
+            }
         }
 
         for (const auto& [id, device] : previousDevices) {
             const auto current = nextDevices.find(id);
             if (current == nextDevices.end() || current->second != device) {
                 addChangedDeviceTransport(plan, previousLinks, device);
-                if (current != nextDevices.end())
+                if (current != nextDevices.end()) {
                     addChangedDeviceTransport(plan, nextLinks, current->second);
+                }
             }
         }
         for (const auto& [id, device] : nextDevices) {
-            if (!previousDevices.contains(id))
+            if (!previousDevices.contains(id)) {
                 addChangedDeviceTransport(plan, nextLinks, device);
+            }
         }
         for (auto current = plan.refreshClientSessions.begin();
              current != plan.refreshClientSessions.end();) {
@@ -168,126 +204,128 @@ class ProtocolEngine final {
         std::vector<ProtocolSessionRefresh> refreshed;
         for (auto& [connectionId, entry] : sessions_) {
             if (entry.info.targetId.empty() ||
-                !targets.contains({entry.info.linkId, entry.info.targetId}))
+                !targets.contains({ entry.info.linkId, entry.info.targetId })) {
                 continue;
+            }
 
             const auto link = links_.find(entry.info.linkId);
             if (link == links_.end() || link->second->mode != "TCP Client" ||
-                link->second->status != "enabled")
+                link->second->status != "enabled") {
                 continue;
+            }
             const auto target = std::find_if(
-                link->second->targets.begin(), link->second->targets.end(),
+                link->second->targets.begin(),
+                link->second->targets.end(),
                 [&entry](const auto& candidate) {
                     return candidate.id == entry.info.targetId && candidate.status == "enabled";
-                });
+                }
+            );
             // A removed or disabled target is being closed by TcpTransport. Let its real disconnected
             // event retire the protocol session and connection epoch in the normal order.
-            if (target == link->second->targets.end())
+            if (target == link->second->targets.end()) {
                 continue;
+            }
 
             const auto& factory = registry_.require(link->second->protocol);
-            auto nextSession = factory.createSession(*link->second, connectionId,
-                                                     entry.info.targetId, snapshot_);
+            auto nextSession = factory.createSession(*link->second, connectionId, entry.info.targetId, snapshot_);
             nextSession->inheritTransportState(*entry.session);
             auto startedActions = nextSession->connected();
             auto retiredActions = entry.session->disconnected("configuration_reloaded");
             entry.session = std::move(nextSession);
-            refreshed.push_back({.connectionId = connectionId,
-                                 .retiredActions = std::move(retiredActions),
-                                 .startedActions = std::move(startedActions)});
+            refreshed.push_back({ .connectionId = connectionId, .retiredActions = std::move(retiredActions), .startedActions = std::move(startedActions) });
         }
         return refreshed;
     }
 
     [[nodiscard]] std::vector<ProtocolAction> connected(ProtocolConnectionInfo info) {
         const auto link = links_.find(info.linkId);
-        if (link == links_.end())
-            return {{.kind = ProtocolActionKind::Close,
-                     .connectionId = info.connectionId,
-                     .reason = "link_config_not_found"}};
+        if (link == links_.end()) {
+            return { { .kind = ProtocolActionKind::Close,
+                       .connectionId = info.connectionId,
+                       .reason = "link_config_not_found" } };
+        }
         const auto& factory = registry_.require(link->second->protocol);
         auto session =
             factory.createSession(*link->second, info.connectionId, info.targetId, snapshot_);
         auto actions = session->connected();
         auto connectionId = info.connectionId;
-        sessions_.insert_or_assign(std::move(connectionId),
-                                   SessionEntry{std::move(info), std::move(session)});
+        sessions_.insert_or_assign(std::move(connectionId), SessionEntry{ std::move(info), std::move(session) });
         return actions;
     }
 
     [[nodiscard]] std::vector<ProtocolAction> consume(const IngressPacket& packet) {
         const auto current = sessions_.find(packet.connectionId);
-        if (current == sessions_.end())
-            return {{.kind = ProtocolActionKind::Close,
-                     .connectionId = packet.connectionId,
-                     .reason = "protocol_session_not_found"}};
-        ProtocolInput input{.messageId = packet.messageId,
-                            .linkId = packet.linkId,
-                            .connectionId = packet.connectionId,
-                            .remoteAddress = packet.remoteAddress,
-                            .receivedAtMs = packet.occurredAtMs,
-                            .bytes = packet.payload};
+        if (current == sessions_.end()) {
+            return { { .kind = ProtocolActionKind::Close,
+                       .connectionId = packet.connectionId,
+                       .reason = "protocol_session_not_found" } };
+        }
+        ProtocolInput input{ .messageId = packet.messageId,
+                             .linkId = packet.linkId,
+                             .connectionId = packet.connectionId,
+                             .remoteAddress = packet.remoteAddress,
+                             .receivedAtMs = packet.occurredAtMs,
+                             .bytes = packet.payload };
         return current->second.session->consume(input);
     }
 
-    [[nodiscard]] std::vector<ProtocolAction> disconnected(std::string_view connectionId,
-                                                           std::string_view reason) {
+    [[nodiscard]] std::vector<ProtocolAction> disconnected(std::string_view connectionId, std::string_view reason) {
         const auto current = sessions_.find(connectionId);
-        if (current == sessions_.end())
+        if (current == sessions_.end()) {
             return {};
+        }
         auto actions = current->second.session->disconnected(reason);
         sessions_.erase(current);
         return actions;
     }
 
-    [[nodiscard]] std::vector<ProtocolAction> execute(std::string_view connectionId,
-                                                      ProtocolCommand command) {
+    [[nodiscard]] std::vector<ProtocolAction> execute(std::string_view connectionId, ProtocolCommand command) {
         const auto current = sessions_.find(connectionId);
-        if (current == sessions_.end())
-            return {{.kind = ProtocolActionKind::FailCommand,
-                     .connectionId = std::string(connectionId),
-                     .commandId = std::move(command.id),
-                     .reason = "engine_device_offline"}};
+        if (current == sessions_.end()) {
+            return { { .kind = ProtocolActionKind::FailCommand,
+                       .connectionId = std::string(connectionId),
+                       .commandId = std::move(command.id),
+                       .reason = "engine_device_offline" } };
+        }
         const auto link = links_.find(current->second.info.linkId);
-        if (link == links_.end() || (!command.protocol.empty() &&
-            link->second->protocol != command.protocol))
-            return {{.kind = ProtocolActionKind::FailCommand,
-                     .connectionId = std::string(connectionId),
-                     .commandId = std::move(command.id),
-                     .reason = "protocol_route_mismatch"}};
+        if (link == links_.end() || (!command.protocol.empty() && link->second->protocol != command.protocol)) {
+            return { { .kind = ProtocolActionKind::FailCommand,
+                       .connectionId = std::string(connectionId),
+                       .commandId = std::move(command.id),
+                       .reason = "protocol_route_mismatch" } };
+        }
         const auto& definition = registry_.require(link->second->protocol).definition();
         const auto supported = command.kind == "discovery" ? ProtocolCapability::Discovery
-                                                          : ProtocolCapability::Commands;
-        if (!definition.capabilities.has(supported))
-            return {{.kind = ProtocolActionKind::FailCommand,
-                     .connectionId = std::string(connectionId),
-                     .commandId = std::move(command.id),
-                     .reason = "protocol_command_not_supported"}};
-        const auto capability =
-            dynamic_cast<CommandCapabilitySession*>(current->second.session.get());
-        if (!capability)
-            return {{.kind = ProtocolActionKind::FailCommand,
-                     .connectionId = std::string(connectionId),
-                     .commandId = std::move(command.id),
-                     .reason = "protocol_command_not_supported"}};
+                                                           : ProtocolCapability::Commands;
+        if (!definition.capabilities.has(supported)) {
+            return { { .kind = ProtocolActionKind::FailCommand,
+                       .connectionId = std::string(connectionId),
+                       .commandId = std::move(command.id),
+                       .reason = "protocol_command_not_supported" } };
+        }
+        const auto capability = current->second.session->commandCapability();
+        if (!capability) {
+            return { { .kind = ProtocolActionKind::FailCommand,
+                       .connectionId = std::string(connectionId),
+                       .commandId = std::move(command.id),
+                       .reason = "protocol_command_not_supported" } };
+        }
         return capability->execute(std::move(command));
     }
 
-    [[nodiscard]] std::vector<ProtocolAction> deadline(std::string_view connectionId,
-                                                       std::uint64_t token) {
+    [[nodiscard]] std::vector<ProtocolAction> deadline(std::string_view connectionId, std::uint64_t token) {
         const auto current = sessions_.find(connectionId);
-        if (current == sessions_.end())
+        if (current == sessions_.end()) {
             return {};
-        const auto capability =
-            dynamic_cast<DeadlineCapabilitySession*>(current->second.session.get());
+        }
+        const auto capability = current->second.session->deadlineCapability();
         return capability ? capability->deadline(token) : std::vector<ProtocolAction>{};
     }
 
-    [[nodiscard]] std::vector<ProtocolAction> parsedPublished(std::string_view connectionId,
-                                                            std::uint64_t publicationToken) {
+    [[nodiscard]] std::vector<ProtocolAction> parsedPublished(std::string_view connectionId, std::uint64_t publicationToken) {
         const auto current = sessions_.find(connectionId);
         return current == sessions_.end() ? std::vector<ProtocolAction>{}
-                                         : current->second.session->parsedPublished(publicationToken);
+                                          : current->second.session->parsedPublished(publicationToken);
     }
 
     [[nodiscard]] bool contains(std::string_view connectionId) const noexcept {
@@ -329,8 +367,9 @@ class ProtocolEngine final {
         }
         snapshot_ = std::make_shared<RuntimeSnapshot>(std::move(snapshot));
         links_.clear();
-        for (const auto& link : snapshot_->links)
+        for (const auto& link : snapshot_->links) {
             links_.emplace(link.id, &link);
+        }
     }
 
     ProtocolSessionFactoryRegistry registry_;

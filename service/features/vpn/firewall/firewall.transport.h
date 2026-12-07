@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -146,20 +147,43 @@ inline bool writeAll(int fd, std::string_view value) {
     return true;
 }
 
-inline bool runNft(const std::vector<std::string>& arguments) {
+inline bool runNft(const std::vector<std::string>& arguments, std::optional<std::string_view> stdinContent = std::nullopt) {
     std::vector<char*> argv;
     argv.reserve(arguments.size() + 1);
     for (const auto& argument : arguments) {
         argv.push_back(const_cast<char*>(argument.c_str()));
     }
     argv.push_back(nullptr);
-    posix_spawn_file_actions_t actions;
-    if (::posix_spawn_file_actions_init(&actions) != 0) {
+    int pipeFds[2]{ -1, -1 };
+    if (stdinContent.has_value() && ::pipe2(pipeFds, O_CLOEXEC) != 0) {
         return false;
     }
-    if (::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
-        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
+    const auto closePipe = [&]() noexcept {
+        if (pipeFds[0] >= 0) {
+            (void)::close(pipeFds[0]);
+            pipeFds[0] = -1;
+        }
+        if (pipeFds[1] >= 0) {
+            (void)::close(pipeFds[1]);
+            pipeFds[1] = -1;
+        }
+    };
+    posix_spawn_file_actions_t actions;
+    if (::posix_spawn_file_actions_init(&actions) != 0) {
+        closePipe();
+        return false;
+    }
+    bool actionsOk =
+        ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
+        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0;
+    if (actionsOk && stdinContent.has_value()) {
+        actionsOk = ::posix_spawn_file_actions_adddup2(&actions, pipeFds[0], STDIN_FILENO) == 0 &&
+            ::posix_spawn_file_actions_addclose(&actions, pipeFds[0]) == 0 &&
+            ::posix_spawn_file_actions_addclose(&actions, pipeFds[1]) == 0;
+    }
+    if (!actionsOk) {
         (void)::posix_spawn_file_actions_destroy(&actions);
+        closePipe();
         return false;
     }
     pid_t process = -1;
@@ -167,7 +191,16 @@ inline bool runNft(const std::vector<std::string>& arguments) {
         ::posix_spawnp(&process, "nft", &actions, nullptr, argv.data(), environ);
     (void)::posix_spawn_file_actions_destroy(&actions);
     if (spawned != 0) {
+        closePipe();
         return false;
+    }
+    bool wroteAll = true;
+    if (stdinContent.has_value()) {
+        (void)::close(pipeFds[0]);
+        pipeFds[0] = -1;
+        wroteAll = writeAll(pipeFds[1], *stdinContent);
+        wroteAll = (::close(pipeFds[1]) == 0) && wroteAll;
+        pipeFds[1] = -1;
     }
     int status = 0;
     while (::waitpid(process, &status, 0) < 0) {
@@ -176,7 +209,7 @@ inline bool runNft(const std::vector<std::string>& arguments) {
         }
         return false;
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return wroteAll && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 inline Result apply(std::string_view interfaceName, const std::vector<ClientAccess>& clients) {
@@ -187,16 +220,7 @@ inline Result apply(std::string_view interfaceName, const std::vector<ClientAcce
     }
 
     (void)runNft({ "nft", "add", "table", "inet", "iot_vpn" });
-    char path[] = "/tmp/iot-vpn-nft.XXXXXX";
-    const int fd = ::mkstemp(path);
-    if (fd < 0) {
-        return { .configured = false, .message = "cannot create VPN firewall input" };
-    }
-    (void)::fchmod(fd, S_IRUSR | S_IWUSR);
-    const bool written = writeAll(fd, script);
-    const bool closed = ::close(fd) == 0;
-    const bool applied = written && closed && runNft({ "nft", "-f", path });
-    (void)::unlink(path);
+    const bool applied = runNft({ "nft", "-f", "-" }, std::string_view(script));
     return applied ? Result{ .configured = true, .message = "VPN firewall is configured" }
                    : Result{ .configured = false, .message = "cannot configure VPN firewall" };
 }

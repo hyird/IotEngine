@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <set>
+
 #include <ruvia/model_json.h>
 
 #include "service/common/mqtt_report.h"
@@ -69,6 +70,10 @@ inline Bytes acknowledgement(std::uint8_t header, std::uint16_t id) {
 class Session final : public ProtocolSession, public CommandCapabilitySession, public DeadlineCapabilitySession {
   public:
     Session(const LinkDefinition& link, std::string connectionId, std::string_view targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
+
+    [[nodiscard]] CommandCapabilitySession* commandCapability() noexcept override { return this; }
+
+    [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
 
     std::vector<ProtocolAction> connected() override;
 

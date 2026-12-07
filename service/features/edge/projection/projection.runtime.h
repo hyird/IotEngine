@@ -12,13 +12,14 @@
 #include <set>
 #include <span>
 #include <stdexcept>
-#include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -81,6 +82,7 @@ class ProjectionRuntime final {
 
     struct DerivedExpiry final {
         std::string nodeId;
+        std::uint64_t generation = 0;
         std::shared_ptr<ruvia::stop_source> stop;
     };
 
@@ -156,11 +158,14 @@ class ProjectionRuntime final {
 
     void scheduleDerivedExpiry(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::optional<std::int64_t> deadline);
 
-    ruvia::task<void> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::int64_t deadline, std::shared_ptr<ruvia::stop_source> stop);
+    void scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay);
+
+    ruvia::task<void> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay, std::uint64_t generation, std::shared_ptr<ruvia::stop_source> stop);
 
     observability::RuntimeDiagnostics& diagnostics_;
     ProjectionState state_;
     std::map<std::string, DerivedExpiry> derivedExpiry_;
+    std::uint64_t derivedGeneration_ = 0;
     std::string instance_;
     std::optional<ruvia::stop_source> stopSource_;
     ruvia::stop_token stop_;

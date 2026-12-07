@@ -1,20 +1,21 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
-#include <ruvia/redis_executor.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <ruvia/controller.h>
 #include <functional>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
 
 #include "service/common/http.h"
 #include "service/common/message_live.h"
@@ -121,9 +122,22 @@ class DeviceController final {
         return channels;
     }
 
+    static ruvia::task<void> requireAnyDeviceEventsPermission(service::middleware::RequestContext& request) {
+        try {
+            co_await service::middleware::requirePermission(request, "iot:device:query");
+            co_return;
+        } catch (const ruvia::http_error& error) {
+            if (error.status().value() != 403) {
+                throw;
+            }
+        }
+        co_await service::middleware::requirePermission(request, "iot:device-group:query");
+    }
+
     ruvia::task<ruvia::http_response> updateEventsScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body) {
         const auto userId = service::middleware::requireAuth(c).userId;
         service::middleware::RequestContext request(c, userId);
+        co_await requireAnyDeviceEventsPermission(request);
         if (const auto& debugId = body.get<"debugDeviceId">(); debugId && !debugId->view().empty()) {
             co_await service::middleware::requirePermission(request, "iot:device:edit");
         }
@@ -148,6 +162,7 @@ class DeviceController final {
 
     ruvia::task<void> deviceEvents(ruvia::context& c, const DeviceEventsQuery& events) {
         namespace topic = service::message::live::topic;
+        (void)service::middleware::requireAuth(c);
         auto baseChannels = std::make_shared<std::vector<service::middleware::LiveChannel>>();
         baseChannels->push_back(deviceRows<DevicePageResponse>("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, [](service::middleware::RequestContext& request, const std::vector<std::string>* ids) {
             return DeviceService::instance().list(request, ids);
@@ -155,9 +170,9 @@ class DeviceController final {
         baseChannels->back().scopeKey = "devices";
         // 分组树的设备计数随设备增删、换组变化；设备主题只来自配置写入，不含遥测。
         baseChannels->push_back({ "groups", { std::string(topic::kDeviceGroup), std::string(topic::kDevice) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
-                                      co_await service::middleware::requirePermission(request, "iot:device-group:query");
-                                      co_return service::middleware::modelJson(service::common::ok<DeviceGroupListResponse>(co_await DeviceService::instance().listGroups(request)));
-                                  },
+                                     co_await service::middleware::requirePermission(request, "iot:device-group:query");
+                                     co_return service::middleware::modelJson(service::common::ok<DeviceGroupListResponse>(co_await DeviceService::instance().listGroups(request)));
+                                 },
                                   {},
                                   false,
                                   false,
@@ -461,9 +476,7 @@ class ModbusDeviceController final {
         const auto read = [](service::middleware::RequestContext& request, const std::vector<std::string>* scope) {
             return DeviceService::instance().realtime(request, scope, true);
         };
-        channels.push_back(DeviceController::deviceRows<DeviceRealtimeResponse>(
-            "realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, read, std::move(ids)
-        ));
+        channels.push_back(DeviceController::deviceRows<DeviceRealtimeResponse>("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, read, std::move(ids)));
         co_await serve(c, std::move(channels));
     }
 

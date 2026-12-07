@@ -1,10 +1,5 @@
 #pragma once
 
-#include "service/utils/mqtt.h"
-#include "service/utils/network.h"
-#include "service/utils/number.h"
-#include "service/features/access/access.types.h"
-
 #include <algorithm>
 #include <array>
 #include <asio.hpp>
@@ -13,19 +8,26 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <openssl/ssl.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
-
+#include <system_error>
+#include <utility>
 #include <vector>
 
+#include <ruvia/asio_bridge.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
+#include <ruvia/worker_ref.h>
+#include <ruvia/worker_timer.h>
 
+#include "service/features/access/access.types.h"
+#include "service/utils/mqtt.h"
+#include "service/utils/network.h"
+#include "service/utils/number.h"
 
 namespace service::access {
 
@@ -139,48 +141,37 @@ inline WebhookUrl parseWebhookUrl(std::string_view value) {
 
 class DeliveryClient final {
   public:
-    DeliveryClient()
-        : tls_(asio::ssl::context::tls_client), work_(asio::make_work_guard(io_)) {
+    explicit DeliveryClient(const ruvia::worker_ref& worker)
+        : worker_(worker), executor_(ruvia::asio_executor(worker)), tls_(asio::ssl::context::tls_client) {
         tls_.set_default_verify_paths();
         tls_.set_verify_mode(asio::ssl::verify_peer);
-        thread_ = std::thread([this] {
-            io_.run();
-        });
     }
 
-    ~DeliveryClient() {
-        work_.reset();
-        io_.stop();
-        if (thread_.joinable()) {
-            thread_.join();
-        }
-    }
+    ~DeliveryClient() = default;
 
     DeliveryClient(const DeliveryClient&) = delete;
     DeliveryClient& operator=(const DeliveryClient&) = delete;
 
-    void post(WebhookUrl url, std::string request, std::chrono::seconds timeout, bool skipTlsVerify, std::function<void(DeliveryResponse)> done) {
-        asio::co_spawn(
-            io_,
-            [this, url = std::move(url), request = std::move(request), timeout, skipTlsVerify]() -> asio::awaitable<DeliveryResponse> {
-                if (url.tls) {
-                    co_return co_await exchangeTls(url, request, timeout, skipTlsVerify);
-                }
-                co_return co_await exchangePlain(url, request, timeout);
-            },
-            [done = std::move(done)](std::exception_ptr error, DeliveryResponse response) {
-                if (error) {
-                    try {
-                        std::rethrow_exception(error);
-                    } catch (const std::exception& exception) {
-                        response.error = exception.what();
-                    } catch (...) {
-                        response.error = "unknown outbound HTTP error";
-                    }
-                }
-                done(std::move(response));
+    [[nodiscard]] ruvia::task<DeliveryResponse> post(
+        WebhookUrl url,
+        std::string request,
+        std::chrono::seconds timeout,
+        bool skipTlsVerify,
+        ruvia::stop_token stop = {}
+    ) {
+        DeliveryResponse response;
+        try {
+            if (url.tls) {
+                response = co_await exchangeTls(url, request, timeout, skipTlsVerify, stop);
+            } else {
+                response = co_await exchangePlain(url, request, timeout, stop);
             }
-        );
+        } catch (const std::exception& exception) {
+            response.error = exception.what();
+        } catch (...) {
+            response.error = "unknown outbound HTTP error";
+        }
+        co_return response;
     }
 
   private:
@@ -229,29 +220,29 @@ class DeliveryClient final {
     }
 
     template <typename Stream>
-    static asio::awaitable<bool> readChunkMore(Stream& stream, std::string& response) {
+    static ruvia::task<bool> readChunkMore(Stream& stream, std::string& response) {
         constexpr std::size_t kMaxResponseBytes = 65536;
         if (response.size() >= kMaxResponseBytes) {
             co_return false;
         }
         std::array<char, 8192> buffer{};
-        std::error_code error;
-        const auto size = co_await stream.async_read_some(
-            asio::buffer(buffer),
-            asio::redirect_error(asio::use_awaitable, error)
-        );
+        const auto completion = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            stream.async_read_some(asio::buffer(buffer), std::forward<decltype(handler)>(handler));
+        });
+        const auto error = completion.code();
+        const auto size = completion.value();
         if (error == asio::error::eof || error == asio::ssl::error::stream_truncated || size == 0) {
             co_return false;
         }
         if (error) {
             throw std::system_error(error);
         }
-        response.append(buffer.data(), std::min<std::size_t>(size, kMaxResponseBytes - response.size()));
+        response.append(buffer.data(), (std::min)(size, kMaxResponseBytes - response.size()));
         co_return true;
     }
 
     template <typename Stream>
-    static asio::awaitable<std::string> readResponse(Stream& stream) {
+    static ruvia::task<std::string> readResponse(Stream& stream) {
         constexpr std::size_t kMaxResponseBytes = 65536;
         std::string response;
         std::size_t headerOffset = 0;
@@ -334,20 +325,35 @@ class DeliveryClient final {
                     response.replace(bodyStart, std::string::npos, decodedBody);
                     co_return response;
                 }
-                while (response.size() < cursor + chunkSize + 2) {
+                if (chunkSize > kMaxResponseBytes || cursor > kMaxResponseBytes ||
+                    chunkSize > kMaxResponseBytes - cursor || kMaxResponseBytes - cursor - chunkSize < 2) {
+                    while (response.size() < kMaxResponseBytes) {
+                        if (!co_await readChunkMore(stream, response)) {
+                            break;
+                        }
+                    }
+                    const auto available = response.size() > cursor ? (std::min)(chunkSize, response.size() - cursor) : 0;
+                    if (decodedBody.size() < maxDecoded) {
+                        decodedBody.append(response, cursor, (std::min)(available, maxDecoded - decodedBody.size()));
+                    }
+                    response.replace(bodyStart, std::string::npos, decodedBody);
+                    co_return response;
+                }
+                const std::size_t chunkEnd = cursor + chunkSize + 2;
+                while (response.size() < chunkEnd) {
                     if (!co_await readChunkMore(stream, response)) {
-                        const auto available = response.size() > cursor ? std::min(chunkSize, response.size() - cursor) : 0;
+                        const auto available = response.size() > cursor ? (std::min)(chunkSize, response.size() - cursor) : 0;
                         if (decodedBody.size() < maxDecoded) {
-                            decodedBody.append(response, cursor, std::min(available, maxDecoded - decodedBody.size()));
+                            decodedBody.append(response, cursor, (std::min)(available, maxDecoded - decodedBody.size()));
                         }
                         response.replace(bodyStart, std::string::npos, decodedBody);
                         co_return response;
                     }
                 }
                 if (decodedBody.size() < maxDecoded) {
-                    decodedBody.append(response, cursor, std::min(chunkSize, maxDecoded - decodedBody.size()));
+                    decodedBody.append(response, cursor, (std::min)(chunkSize, maxDecoded - decodedBody.size()));
                 }
-                cursor += chunkSize + 2;
+                cursor = chunkEnd;
             }
         }
         if (const auto contentLengthHeader = findHeaderValue(headersView, "Content-Length")) {
@@ -358,7 +364,8 @@ class DeliveryClient final {
                 contentLength
             );
             if (ec == std::errc{} && ptr == contentLengthHeader->data() + contentLengthHeader->size()) {
-                const std::size_t targetSize = std::min<std::size_t>(kMaxResponseBytes, bodyStart + contentLength);
+                const std::size_t remainingBudget = kMaxResponseBytes > bodyStart ? kMaxResponseBytes - bodyStart : 0;
+                const std::size_t targetSize = bodyStart + (std::min)(remainingBudget, contentLength);
                 while (response.size() < targetSize) {
                     if (!co_await readChunkMore(stream, response)) {
                         break;
@@ -433,75 +440,134 @@ class DeliveryClient final {
         return host + (defaultPort ? "" : ":" + url.port);
     }
 
-    asio::awaitable<DeliveryResponse>
-    exchangePlain(const WebhookUrl& url, const std::string& request, std::chrono::seconds timeout) {
-        auto executor = co_await asio::this_coro::executor;
-        auto socket = std::make_shared<asio::ip::tcp::socket>(executor);
-        auto resolver = std::make_shared<asio::ip::tcp::resolver>(executor);
-        auto timer = std::make_shared<asio::steady_timer>(executor, timeout);
-        timer->async_wait([resolver, socket](const std::error_code& error) {
-            if (!error) {
-                resolver->cancel();
-                std::error_code ignored;
-                socket->cancel(ignored);
+    template <typename CancelFn>
+    struct OperationGuard final {
+        ruvia::worker_timer_registration timer;
+        ruvia::stop_registration stopReg;
+        bool timedOut{ false };
+        bool cancelled{ false };
+
+        OperationGuard(const ruvia::worker_ref& worker, std::chrono::seconds timeout, const ruvia::stop_token& stop, CancelFn cancel) {
+            if (stop.stop_requested()) {
+                cancelled = true;
+                cancel();
+                return;
             }
-        });
-        try {
-            const auto endpoints =
-                co_await resolver->async_resolve(url.host, url.port, asio::use_awaitable);
-            co_await asio::async_connect(*socket, endpoints, asio::use_awaitable);
-            co_await asio::async_write(*socket, asio::buffer(request), asio::use_awaitable);
-            auto response = co_await readResponse(*socket);
-            timer->cancel();
-            std::error_code ignored;
-            socket->close(ignored);
-            co_return parseResponse(std::move(response));
-        } catch (...) {
-            timer->cancel();
-            std::error_code ignored;
-            socket->close(ignored);
-            throw;
+            (void)timer.schedule(worker, ruvia::deadline_after(timeout), [this, cancel](ruvia::worker_timer_status status) noexcept {
+                if (status == ruvia::worker_timer_status::expired) {
+                    timedOut = true;
+                    cancel();
+                }
+            });
+            stop.register_callback(stopReg, [this, cancel]() noexcept {
+                cancelled = true;
+                cancel();
+            });
         }
+
+        ~OperationGuard() {
+            stopReg.reset();
+            timer.cancel();
+        }
+    };
+
+    static void checkCompletion(const std::error_code& error, bool timedOut, bool cancelled, const char* context) {
+        if (!error) {
+            return;
+        }
+        if (cancelled) {
+            throw std::runtime_error(std::string(context) + " was cancelled");
+        }
+        if (timedOut) {
+            throw std::runtime_error(std::string(context) + " timed out");
+        }
+        throw std::system_error(error);
     }
 
-    asio::awaitable<DeliveryResponse>
-    exchangeTls(const WebhookUrl& url, const std::string& request, std::chrono::seconds timeout, bool skipTlsVerify) {
-        auto executor = co_await asio::this_coro::executor;
+    ruvia::task<DeliveryResponse>
+    exchangePlain(const WebhookUrl& url, const std::string& request, std::chrono::seconds timeout, const ruvia::stop_token& stop) {
+        asio::ip::tcp::socket socket(executor_);
+        asio::ip::tcp::resolver resolver(executor_);
+        auto cancel = [&resolver, &socket]() noexcept {
+            resolver.cancel();
+            std::error_code ignored;
+            socket.close(ignored);
+        };
+        OperationGuard guard(worker_, timeout, stop, cancel);
+        if (guard.cancelled) {
+            throw std::runtime_error("Webhook request was cancelled");
+        }
+        const auto resolved = co_await ruvia::async_asio<asio::ip::tcp::resolver::results_type>([&](auto&& handler) {
+            resolver.async_resolve(url.host, url.port, std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(resolved.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        const auto connected = co_await ruvia::async_asio<asio::ip::tcp::endpoint>([&](auto&& handler) {
+            asio::async_connect(socket, resolved.value(), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(connected.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        const auto written = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_write(socket, asio::buffer(request), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(written.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        auto response = co_await readResponse(socket);
+        if (guard.cancelled) {
+            throw std::runtime_error("Webhook request was cancelled");
+        }
+        if (guard.timedOut) {
+            throw std::runtime_error("Webhook request timed out");
+        }
+        std::error_code ignored;
+        socket.close(ignored);
+        co_return parseResponse(std::move(response));
+    }
+
+    ruvia::task<DeliveryResponse>
+    exchangeTls(const WebhookUrl& url, const std::string& request, std::chrono::seconds timeout, bool skipTlsVerify, const ruvia::stop_token& stop) {
         using Stream = asio::ssl::stream<asio::ip::tcp::socket>;
-        auto stream = std::make_shared<Stream>(executor, tls_);
-        auto resolver = std::make_shared<asio::ip::tcp::resolver>(executor);
-        if (SSL_set_tlsext_host_name(stream->native_handle(), url.host.c_str()) != 1) {
+        Stream stream(executor_, tls_);
+        asio::ip::tcp::resolver resolver(executor_);
+        if (SSL_set_tlsext_host_name(stream.native_handle(), url.host.c_str()) != 1) {
             throw std::runtime_error("Webhook TLS SNI setup failed");
         }
-        stream->set_verify_mode(tlsVerifyMode(skipTlsVerify));
+        stream.set_verify_mode(tlsVerifyMode(skipTlsVerify));
         if (!skipTlsVerify) {
-            stream->set_verify_callback(asio::ssl::host_name_verification(url.host));
+            stream.set_verify_callback(asio::ssl::host_name_verification(url.host));
         }
-        auto timer = std::make_shared<asio::steady_timer>(executor, timeout);
-        timer->async_wait([resolver, stream](const std::error_code& error) {
-            if (!error) {
-                resolver->cancel();
-                std::error_code ignored;
-                stream->next_layer().cancel(ignored);
-            }
+        auto cancel = [&resolver, &stream]() noexcept {
+            resolver.cancel();
+            std::error_code ignored;
+            stream.next_layer().close(ignored);
+        };
+        OperationGuard guard(worker_, timeout, stop, cancel);
+        if (guard.cancelled) {
+            throw std::runtime_error("Webhook request was cancelled");
+        }
+        const auto resolved = co_await ruvia::async_asio<asio::ip::tcp::resolver::results_type>([&](auto&& handler) {
+            resolver.async_resolve(url.host, url.port, std::forward<decltype(handler)>(handler));
         });
-        try {
-            const auto endpoints =
-                co_await resolver->async_resolve(url.host, url.port, asio::use_awaitable);
-            co_await asio::async_connect(stream->next_layer(), endpoints, asio::use_awaitable);
-            co_await stream->async_handshake(asio::ssl::stream_base::client, asio::use_awaitable);
-            co_await asio::async_write(*stream, asio::buffer(request), asio::use_awaitable);
-            auto response = co_await readResponse(*stream);
-            timer->cancel();
-            std::error_code ignored;
-            stream->next_layer().close(ignored);
-            co_return parseResponse(std::move(response));
-        } catch (...) {
-            timer->cancel();
-            std::error_code ignored;
-            stream->next_layer().close(ignored);
-            throw;
+        checkCompletion(resolved.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        const auto connected = co_await ruvia::async_asio<asio::ip::tcp::endpoint>([&](auto&& handler) {
+            asio::async_connect(stream.next_layer(), resolved.value(), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(connected.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        const auto handshaked = co_await ruvia::async_asio<void>([&](auto&& handler) {
+            stream.async_handshake(asio::ssl::stream_base::client, std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(handshaked.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        const auto written = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_write(stream, asio::buffer(request), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(written.code(), guard.timedOut, guard.cancelled, "Webhook request");
+        auto response = co_await readResponse(stream);
+        if (guard.cancelled) {
+            throw std::runtime_error("Webhook request was cancelled");
         }
+        if (guard.timedOut) {
+            throw std::runtime_error("Webhook request timed out");
+        }
+        std::error_code ignored;
+        stream.next_layer().close(ignored);
+        co_return parseResponse(std::move(response));
     }
 
   public:
@@ -519,85 +585,108 @@ class DeliveryClient final {
         return result;
     }
 
-  public:
-    void publishMqtt(service::utils::mqtt::BrokerAddress address, std::string clientId,
-                     std::string username, std::string password, std::string topic,
-                     std::string payload, std::chrono::seconds timeout,
-                     std::function<void(DeliveryResponse)> done) {
-        auto connectPacket = service::utils::mqtt::connect(clientId, username, password);
-        auto publishPacket = service::utils::mqtt::publish(topic, payload);
-        asio::co_spawn(io_,
-            [this, address = std::move(address), connectPacket = std::move(connectPacket),
-             publishPacket = std::move(publishPacket), timeout]() -> asio::awaitable<void> {
-                if (address.tls) {
-                    using Stream = asio::ssl::stream<asio::ip::tcp::socket>;
-                    auto stream = std::make_shared<Stream>(io_, tls_);
-                    stream->set_verify_mode(asio::ssl::verify_peer);
-                    stream->set_verify_callback(asio::ssl::host_name_verification(address.host));
-                    if (SSL_set_tlsext_host_name(stream->native_handle(), address.host.c_str()) != 1)
-                        throw std::runtime_error("MQTT TLS SNI setup failed");
-                    co_await connectMqtt(stream, address, connectPacket, publishPacket, timeout);
-                } else {
-                    auto stream = std::make_shared<asio::ip::tcp::socket>(io_);
-                    co_await connectMqtt(stream, address, connectPacket, publishPacket, timeout);
+    [[nodiscard]] ruvia::task<DeliveryResponse> publishMqtt(
+        service::utils::mqtt::BrokerAddress address,
+        std::string clientId,
+        std::string username,
+        std::string password,
+        std::string topic,
+        std::string payload,
+        std::chrono::seconds timeout,
+        ruvia::stop_token stop = {}
+    ) {
+        DeliveryResponse response;
+        try {
+            const auto connectPacket = service::utils::mqtt::connect(clientId, username, password);
+            const auto publishPacket = service::utils::mqtt::publish(topic, payload);
+            if (address.tls) {
+                using Stream = asio::ssl::stream<asio::ip::tcp::socket>;
+                Stream stream(executor_, tls_);
+                stream.set_verify_mode(asio::ssl::verify_peer);
+                stream.set_verify_callback(asio::ssl::host_name_verification(address.host));
+                if (SSL_set_tlsext_host_name(stream.native_handle(), address.host.c_str()) != 1) {
+                    throw std::runtime_error("MQTT TLS SNI setup failed");
                 }
-            },
-            [done = std::move(done)](std::exception_ptr error) {
-                DeliveryResponse response;
-                if (error) {
-                    try { std::rethrow_exception(error); }
-                    catch (const std::exception& exception) { response.error = exception.what(); }
-                    catch (...) { response.error = "unknown MQTT publish failure"; }
-                }
-                done(std::move(response));
-            });
+                co_await connectMqtt(stream, address, connectPacket, publishPacket, timeout, stop);
+            } else {
+                asio::ip::tcp::socket stream(executor_);
+                co_await connectMqtt(stream, address, connectPacket, publishPacket, timeout, stop);
+            }
+        } catch (const std::exception& exception) {
+            response.error = exception.what();
+        } catch (...) {
+            response.error = "unknown MQTT publish failure";
+        }
+        co_return response;
     }
 
   private:
     template <typename Stream>
-    asio::awaitable<void> connectMqtt(std::shared_ptr<Stream> stream,
-        const service::utils::mqtt::BrokerAddress& address, const std::string& connectPacket,
-        const std::string& publishPacket, std::chrono::seconds timeout) {
-        auto resolver = std::make_shared<asio::ip::tcp::resolver>(io_);
-        auto timer = std::make_shared<asio::steady_timer>(io_, timeout);
-        timer->async_wait([resolver, stream](const std::error_code& error) {
-            if (!error) {
-                resolver->cancel();
-                std::error_code ignored;
-                stream->lowest_layer().close(ignored);
-            }
-        });
-        try {
-            const auto endpoints = co_await resolver->async_resolve(address.host, address.port, asio::use_awaitable);
-            co_await asio::async_connect(stream->lowest_layer(), endpoints, asio::use_awaitable);
-            if constexpr (requires { stream->async_handshake(asio::ssl::stream_base::client, asio::use_awaitable); })
-                co_await stream->async_handshake(asio::ssl::stream_base::client, asio::use_awaitable);
-            co_await asio::async_write(*stream, asio::buffer(connectPacket), asio::use_awaitable);
-            std::array<char, 4> acknowledgement{};
-            co_await asio::async_read(*stream, asio::buffer(acknowledgement), asio::use_awaitable);
-            service::utils::mqtt::checkConnack({acknowledgement.data(), acknowledgement.size()});
-            co_await asio::async_write(*stream, asio::buffer(publishPacket), asio::use_awaitable);
-            co_await asio::async_read(*stream, asio::buffer(acknowledgement), asio::use_awaitable);
-            service::utils::mqtt::checkPuback({acknowledgement.data(), acknowledgement.size()});
-            // PUBACK is the delivery boundary; a failed best-effort DISCONNECT cannot undo it.
+    ruvia::task<void> connectMqtt(
+        Stream& stream,
+        const service::utils::mqtt::BrokerAddress& address,
+        const std::string& connectPacket,
+        const std::string& publishPacket,
+        std::chrono::seconds timeout,
+        const ruvia::stop_token& stop
+    ) {
+        asio::ip::tcp::resolver resolver(executor_);
+        auto cancel = [&resolver, &stream]() noexcept {
+            resolver.cancel();
             std::error_code ignored;
-            const std::array<char, 2> disconnect{static_cast<char>(0xe0), 0};
-            co_await asio::async_write(*stream, asio::buffer(disconnect), asio::redirect_error(asio::use_awaitable, ignored));
-            timer->cancel();
-            stream->lowest_layer().close(ignored);
-        } catch (...) {
-            timer->cancel();
-            std::error_code ignored;
-            stream->lowest_layer().close(ignored);
-            throw;
+            stream.lowest_layer().close(ignored);
+        };
+        OperationGuard guard(worker_, timeout, stop, cancel);
+        if (guard.cancelled) {
+            throw std::runtime_error("MQTT publish was cancelled");
         }
+        const auto resolved = co_await ruvia::async_asio<asio::ip::tcp::resolver::results_type>([&](auto&& handler) {
+            resolver.async_resolve(address.host, address.port, std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(resolved.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        const auto connected = co_await ruvia::async_asio<asio::ip::tcp::endpoint>([&](auto&& handler) {
+            asio::async_connect(stream.lowest_layer(), resolved.value(), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(connected.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        if constexpr (requires { stream.async_handshake(asio::ssl::stream_base::client, [](std::error_code) {
+                                 }); }) {
+            const auto handshaked = co_await ruvia::async_asio<void>([&](auto&& handler) {
+                stream.async_handshake(asio::ssl::stream_base::client, std::forward<decltype(handler)>(handler));
+            });
+            checkCompletion(handshaked.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        }
+        const auto connectWritten = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_write(stream, asio::buffer(connectPacket), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(connectWritten.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        std::array<char, 4> acknowledgement{};
+        const auto connackRead = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_read(stream, asio::buffer(acknowledgement), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(connackRead.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        service::utils::mqtt::checkConnack({ acknowledgement.data(), acknowledgement.size() });
+        const auto publishWritten = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_write(stream, asio::buffer(publishPacket), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(publishWritten.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        const auto pubackRead = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_read(stream, asio::buffer(acknowledgement), std::forward<decltype(handler)>(handler));
+        });
+        checkCompletion(pubackRead.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+        service::utils::mqtt::checkPuback({ acknowledgement.data(), acknowledgement.size() });
+        // PUBACK is the delivery boundary; a failed best-effort DISCONNECT cannot undo it.
+        const std::array<char, 2> disconnect{ static_cast<char>(0xe0), 0 };
+        (void)co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
+            asio::async_write(stream, asio::buffer(disconnect), std::forward<decltype(handler)>(handler));
+        });
+        std::error_code ignored;
+        stream.lowest_layer().close(ignored);
     }
 
   private:
-    asio::io_context io_;
+    ruvia::worker_ref worker_;
+    asio::io_context::executor_type executor_;
     asio::ssl::context tls_;
-    asio::executor_work_guard<asio::io_context::executor_type> work_;
-    std::thread thread_;
 };
 
 } // namespace service::access

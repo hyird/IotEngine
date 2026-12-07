@@ -21,6 +21,8 @@ namespace service::edge::gateway {
 
 class GatewayProtocol final {
   public:
+    static constexpr std::size_t kMaxOutboundFrames = 512;
+
     struct TelemetryReceipt {
         std::array<std::uint8_t, 16> recordId{};
         std::uint64_t acknowledgedAtMs{};
@@ -36,6 +38,7 @@ class GatewayProtocol final {
         std::uint64_t inboundSequence{};
         std::uint64_t outboundSequence{};
         std::uint64_t configSentAtMs{};
+
         struct OutboundFrame {
             std::string wire;
             bool needsDatabaseTime{ false };
@@ -114,6 +117,9 @@ class GatewayProtocol final {
     }
 
     static void enqueue(Session& session, const pb::Envelope& envelope) {
+        if (session.outbound.size() >= kMaxOutboundFrames) {
+            throw std::runtime_error("edge outbound queue overflow");
+        }
         const bool needsDbTime = envelope.has_heartbeat_ack() && envelope.heartbeat_ack().has_nonce();
         session.outbound.push_back({ serialize(envelope), needsDbTime });
     }

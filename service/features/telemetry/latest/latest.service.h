@@ -4,24 +4,25 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <limits>
 #include <map>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <tuple>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
@@ -551,9 +552,9 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     const auto nowMs = co_await deadlineTimeMilliseconds(redisExecutor);
     const auto now = std::to_string(nowMs);
     const auto timeout = ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "online_timeout");
-    const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^-?[0-9]{1,18}$"), (timeout).cast(Type::big_int) } });
+    const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^[0-9]{1,8}$"), ruvia::db_expr::least({ ruvia::db_expr::greatest({ (timeout).cast(Type::big_int), ruvia::db_expr::value(std::int64_t{ 1 }) }), ruvia::db_expr::value(std::int64_t{ 31536000 }) }) } });
     auto deviceQueryBuilder = db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d")).cast(Type::text) }, { "protocol_params", ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "device_code") }, { "value2", ruvia::db_expr::binary(ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(300) }), Op::multiply, ruvia::db_expr::value(1000)) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name(), "d").is_null()).and_where(selected().is_true()).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d"));
+    deviceQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d")).cast(Type::text) }, { "protocol_params", ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"protocol_params">().name(), "d"), "device_code") }, { "value2", ruvia::db_expr::binary(ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(std::int64_t{ 300 }) }), Op::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name(), "d").is_null()).and_where(selected().is_true()).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name(), "d"));
     const auto devices = co_await deviceQueryBuilder.get_raw_many();
     if (devices.empty()) {
         co_return;
@@ -815,11 +816,13 @@ redis.call('HSET', KEYS[1], element_id, cjson.encode(incoming))
 return 1
 )lua";
     std::map<std::string, std::int64_t, std::less<>> lastReports;
+
     struct ElementRefreshItem final {
         std::string key;
         std::string elementId;
         std::string payload;
     };
+
     std::vector<ElementRefreshItem> refreshItems;
     refreshItems.reserve(elements.size());
     for (const auto& row : elements) {
@@ -868,9 +871,12 @@ return 1
     if (!lastReports.empty()) {
         auto reportPipeline = redisExecutor.pipeline();
         for (const auto& [deviceId, lastReport] : lastReports) {
-            const auto window =
-                onlineWindows.contains(deviceId) ? onlineWindows.at(deviceId) : 300000;
-            const auto onlineUntil = lastReport + window;
+            const auto rawWindow =
+                onlineWindows.contains(deviceId) ? onlineWindows.at(deviceId) : std::int64_t{ 300000 };
+            const auto window = std::clamp<std::int64_t>(rawWindow, 1000, std::int64_t{ 31536000 } * 1000);
+            const auto onlineUntil = lastReport > (std::numeric_limits<std::int64_t>::max)() - window
+                ? (std::numeric_limits<std::int64_t>::max)()
+                : lastReport + window;
             const auto online = onlineUntil >= nowMs;
             const auto state = online ? std::string_view("online") : std::string_view("offline");
             const auto reason = online ? std::string_view{} : std::string_view("data_stale");

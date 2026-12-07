@@ -30,9 +30,9 @@
 #include <unistd.h>
 #endif
 
-#include "service/common/wireguard.h"
 #include "service/common/advisory_lock.h"
 #include "service/common/message_vpn.h"
+#include "service/common/wireguard.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
 #include "service/utils/network.h"
@@ -420,6 +420,10 @@ class NetlinkClient final {
             close();
             return false;
         }
+        timeval timeout{};
+        timeout.tv_sec = 5;
+        timeout.tv_usec = 0;
+        (void)::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         return true;
     }
 
@@ -464,11 +468,20 @@ inline bool addWireGuardInterface(NetlinkClient& client, std::string_view interf
     return reply.ok;
 }
 
+inline unsigned int lookupInterfaceIndex(std::string_view interfaceName, int& savedErrno) {
+    const std::string name(interfaceName);
+    errno = 0;
+    const auto index = ::if_nametoindex(name.c_str());
+    savedErrno = errno;
+    return index;
+}
+
 inline bool replaceAddress(NetlinkClient& client, std::string_view interfaceName, std::string_view address, int& errorCode) {
     const auto cidr = parseCidr(address, 1, 32);
-    const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
+    int lookupError = 0;
+    const auto ifindex = lookupInterfaceIndex(interfaceName, lookupError);
     if (!cidr || ifindex == 0) {
-        errorCode = ifindex == 0 ? (errno != 0 ? errno : ENODEV) : EINVAL;
+        errorCode = ifindex == 0 ? (lookupError != 0 ? lookupError : ENODEV) : EINVAL;
         return false;
     }
     if (!client.ensureOpen()) {
@@ -491,9 +504,10 @@ inline bool replaceAddress(NetlinkClient& client, std::string_view interfaceName
 }
 
 inline bool setInterfaceUp(NetlinkClient& client, std::string_view interfaceName, int& errorCode) {
-    const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
+    int lookupError = 0;
+    const auto ifindex = lookupInterfaceIndex(interfaceName, lookupError);
     if (ifindex == 0) {
-        errorCode = errno != 0 ? errno : ENODEV;
+        errorCode = lookupError != 0 ? lookupError : ENODEV;
         return false;
     }
     if (!client.ensureOpen()) {
@@ -568,9 +582,10 @@ inline bool replaceRoute(
     std::uint32_t tableId = kVpnRouteTable
 ) {
     const auto cidr = parseCidr(destination, 0, 32);
-    const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
+    int lookupError = 0;
+    const auto ifindex = lookupInterfaceIndex(interfaceName, lookupError);
     if (!cidr || ifindex == 0) {
-        errorCode = ifindex == 0 ? (errno != 0 ? errno : ENODEV) : EINVAL;
+        errorCode = ifindex == 0 ? (lookupError != 0 ? lookupError : ENODEV) : EINVAL;
         return false;
     }
     if (!client.ensureOpen()) {
@@ -603,9 +618,10 @@ inline std::optional<std::vector<Ipv4Cidr>> managedRoutes(
     int& errorCode,
     std::uint32_t tableId = kVpnRouteTable
 ) {
-    const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
+    int lookupError = 0;
+    const auto ifindex = lookupInterfaceIndex(interfaceName, lookupError);
     if (ifindex == 0) {
-        errorCode = errno != 0 ? errno : ENODEV;
+        errorCode = lookupError != 0 ? lookupError : ENODEV;
         return std::nullopt;
     }
     if (!client.ensureOpen()) {
@@ -672,9 +688,10 @@ inline bool deleteRoute(
     int& errorCode,
     std::uint32_t tableId = kVpnRouteTable
 ) {
-    const auto ifindex = ::if_nametoindex(std::string(interfaceName).c_str());
+    int lookupError = 0;
+    const auto ifindex = lookupInterfaceIndex(interfaceName, lookupError);
     if (ifindex == 0) {
-        errorCode = errno != 0 ? errno : ENODEV;
+        errorCode = lookupError != 0 ? lookupError : ENODEV;
         return false;
     }
     if (!client.ensureOpen()) {

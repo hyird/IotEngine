@@ -1,9 +1,10 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
-#include <ruvia/controller.h>
 #include <optional>
 #include <string>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -40,17 +41,20 @@ class RoleController final {
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateRoleBody& body) {
-        co_await RoleService::instance().create(c, body);
+        const auto principal = service::middleware::requireAuth(c);
+        co_await RoleService::instance().create(c, body, principal.userId);
         co_return c.json(service::common::operation("创建成功"));
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::context& c, const RoleIdParams& params, const UpdateRoleBody& body) {
-        co_await RoleService::instance().update(c, params.get<"id">().view(), body);
+        const auto principal = service::middleware::requireAuth(c);
+        co_await RoleService::instance().update(c, params.get<"id">().view(), body, principal.userId);
         co_return c.json(service::common::operation("更新成功"));
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::context& c, const RoleIdParams& params) {
-        co_await RoleService::instance().remove(c, params.get<"id">().view());
+        const auto principal = service::middleware::requireAuth(c);
+        co_await RoleService::instance().remove(c, params.get<"id">().view(), principal.userId);
         co_return c.json(service::common::operation("删除成功"));
     }
 };

@@ -1,6 +1,14 @@
 #include "service/features/collector/tcp/tcp.transport.h"
 
+#include "service/utils/log.h"
+
 namespace service::collector {
+
+namespace {
+
+constexpr std::size_t kMaxTcpConnections = 4096;
+
+} // namespace
 
 auto TcpTransport::reload(const RuntimeSnapshot& snapshot) -> void {
     stopTransports();
@@ -169,6 +177,13 @@ auto TcpTransport::startServer(const LinkDefinition& link) -> void {
                 if (stopped_ || definition == definitions_.end() ||
                     definition->second.mode != "TCP Server" ||
                     definition->second.status != "enabled") {
+                    return;
+                }
+                if (connections_.size() >= kMaxTcpConnections) {
+                    LOG_WARN << "[Collector][TCP] Rejecting excess connection from " << remote
+                             << ", active_connections=" << connections_.size();
+                    std::error_code ignored;
+                    socket.close(ignored);
                     return;
                 }
                 addConnection(definition->second, {}, service::utils::nextUuid(uuidState_), std::move(remote), std::move(socket));

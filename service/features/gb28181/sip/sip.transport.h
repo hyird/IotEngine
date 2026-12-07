@@ -95,6 +95,9 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         std::uint16_t port{ 0 };
         std::array<char, 8192> readBuffer{};
         std::string pending;
+        std::size_t headerScanOffset{ 0 };
+        std::optional<std::size_t> headerEnd;
+        std::optional<std::size_t> contentLength;
         std::deque<std::shared_ptr<std::string>> writes;
         bool writeInProgress{ false };
     };
@@ -116,6 +119,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         Invite,
         ViewerLease,
         AuthNonce,
+        TcpIdle,
     };
 
     struct Deadline {

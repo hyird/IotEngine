@@ -1,35 +1,36 @@
 #pragma once
 
 #include <algorithm>
-#include <ruvia/blocking_pool.h>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <ruvia/crypto.h>
 #include <optional>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <ruvia/task.h>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ruvia/blocking_pool.h>
+#include <ruvia/crypto.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
@@ -359,12 +360,12 @@ class GatewayService final {
             co_return chunk;
         }
         auto value = (co_await ruvia::run_blocking_joined(
-                        c.worker(),
-                        [path = transfer.path, size = transfer.size, offset = request.offset()]() {
-                            return readFirmwareChunk(path, size, offset);
-                        },
-                        { .stop_token_ = c.stop_token() }
-                    ))
+                          c.worker(),
+                          [path = transfer.path, size = transfer.size, offset = request.offset()]() {
+                              return readFirmwareChunk(path, size, offset);
+                          },
+                          { .stop_token_ = c.stop_token() }
+                      ))
                          .take_value();
         if (!value.error.empty()) {
             chunk.set_error(value.error);
@@ -495,8 +496,7 @@ class GatewayService final {
         using ruvia::db_expr;
         auto firmwareBuilder = db(context).template repository<Task>().query_builder("task");
         firmwareBuilder.select({ Firmware::column<"storage_path">("firmware").select(), Firmware::column<"size_bytes">("firmware").select() })
-            .template join<Firmware>(ruvia::db_join_type::inner, "firmware",
-                Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id"))
+            .template join<Firmware>(ruvia::db_join_type::inner, "firmware", Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id"))
             .and_where(Task::column<"id">("task").to_expr() == db_expr::value(requestId).cast(db_data_type::uuid))
             .and_where(Task::column<"node_id">("task").to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
             .and_where(Task::column<"task_type">("task") == "firmware")
@@ -569,11 +569,7 @@ class GatewayService final {
         using Type = ruvia::db_data_type;
         ruvia::db_query active;
         const auto cutoff = ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, ruvia::pg_expr::interval(kRetentionInterval));
-        active.select(ruvia::db_expr::value(1)).from(Task::table_name(), "task")
-            .where(Task::column<"task_type">("task") == "firmware")
-            .and_where(ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text))
-            .and_where(Task::column<"status">("task").not_in({ "succeeded", "failed" }) ||
-                (ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }) >= cutoff));
+        active.select(ruvia::db_expr::value(1)).from(Task::table_name(), "task").where(Task::column<"task_type">("task") == "firmware").and_where(ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)).and_where(Task::column<"status">("task").not_in({ "succeeded", "failed" }) || (ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }) >= cutoff));
         auto candidatesBuilder = database.template repository<Firmware>().query_builder("firmware");
         candidatesBuilder.select({ Firmware::column<"id">("firmware").to_expr().cast(Type::text).as("id"), Firmware::column<"storage_path">("firmware").select() })
             .where(Firmware::column<"created_at">("firmware").to_expr() < cutoff)
@@ -623,9 +619,7 @@ class GatewayService final {
         const auto delayMilliseconds = (ruvia::db_expr::call("ceil", { ruvia::db_expr::binary((ruvia::db_expr::binary(collectableAt, Op::subtract, ruvia::db_expr::call("now"))).extract(ruvia::db_date_part::epoch), Op::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })) })).cast(Type::big_int);
         auto scheduleBuilder = database.template repository<Firmware>().query_builder("firmware");
         scheduleBuilder.select({ Firmware::column<"storage_path">("firmware").select(), { "value1", activeTasks }, { "value2", delayMilliseconds } })
-            .template join<Task>(ruvia::db_join_type::left, "task",
-                (Task::column<"task_type">("task") == "firmware") &&
-                (ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)))
+            .template join<Task>(ruvia::db_join_type::left, "task", (Task::column<"task_type">("task") == "firmware") && (ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)))
             .group_by({ Firmware::column<"id">("firmware").to_expr(), Firmware::column<"storage_path">("firmware").to_expr(), Firmware::column<"created_at">("firmware").to_expr() });
         return scheduleBuilder;
     }
@@ -691,7 +685,9 @@ class GatewayService final {
         if constexpr (requires { context.worker(); }) {
             dirExists = (co_await ruvia::run_blocking_joined(
                              context.worker(),
-                             [directory]() { return firmwareDirectoryExists(directory); },
+                             [directory]() {
+                                 return firmwareDirectoryExists(directory);
+                             },
                              { .stop_token_ = context.stop_token() }
                          ))
                             .take_value();
@@ -778,17 +774,34 @@ class GatewayService final {
             }
             consider(std::chrono::milliseconds(*milliseconds));
         }
-        if (!firmwareDirectoryExists(directory)) {
-            co_return delay;
-        }
-        const auto now = std::filesystem::file_time_type::clock::now();
-        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            const auto path = entry.path().lexically_normal();
-            if (!managedFirmwareFile(path, directory) || referenced.contains(path.string()) ||
-                !std::filesystem::is_regular_file(entry.symlink_status())) {
-                continue;
+        auto scanDisk = [directory, referenced = std::move(referenced)]() -> std::optional<std::chrono::milliseconds> {
+            if (!firmwareDirectoryExists(directory)) {
+                return std::nullopt;
             }
-            consider(std::chrono::ceil<std::chrono::milliseconds>(entry.last_write_time() + kFirmwareRetention - now));
+            std::optional<std::chrono::milliseconds> earliest;
+            const auto now = std::filesystem::file_time_type::clock::now();
+            for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+                const auto path = entry.path().lexically_normal();
+                if (!managedFirmwareFile(path, directory) || referenced.contains(path.string()) ||
+                    !std::filesystem::is_regular_file(entry.symlink_status())) {
+                    continue;
+                }
+                auto candidate = std::chrono::ceil<std::chrono::milliseconds>(entry.last_write_time() + kFirmwareRetention - now);
+                candidate = (std::max)(candidate, std::chrono::milliseconds::zero());
+                if (!earliest || candidate < *earliest) {
+                    earliest = candidate;
+                }
+            }
+            return earliest;
+        };
+        std::optional<std::chrono::milliseconds> diskDelay;
+        if constexpr (requires { context.worker(); }) {
+            diskDelay = (co_await ruvia::run_blocking_joined(context.worker(), std::move(scanDisk))).take_value();
+        } else {
+            diskDelay = scanDisk();
+        }
+        if (diskDelay) {
+            consider(*diskDelay);
         }
         co_return delay;
     }
