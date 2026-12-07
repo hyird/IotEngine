@@ -85,7 +85,7 @@ ctest --test-dir build --build-config Release --output-on-failure -L integration
 
 Linux CI 以 GitHub Actions `services:` 提供同样镜像并运行 `ctest -L integration`。fixture 的 `.env` 开启 `HTTP_ACCESS_LOG`，
 `engine.out` 为每个已提交响应记录方法、路径、状态与耗时；PostgreSQL 记录 500 ms 以上语句、锁等待、检查点与自动清理。
-CI 每次运行（无论成败）都把 fixture 日志、PostgreSQL 与 Redis 服务日志和 CTest 日志上传为 `integration-logs-<提交>-<尝试次数>`，保留 90 天，
+CI 每次运行（无论成败）都把 fixture 日志、PostgreSQL 与 Redis 服务日志，以及单元测试与集成测试各自的 CTest 控制台日志和完整 `LastTest.log` 上传为 `test-logs-<提交>-<尝试次数>`（Windows 为 `windows-test-logs-<提交>-<尝试次数>`），保留 90 天，
 偶发失败或耗时异常可事后按时间线对照。
 `windows-native-backend-integration` 仅在本地 Windows 构建中注册，
 需 `IOT_ENGINE_WINDOWS_CLIENT_PROBE` 指向 Windows 客户端构建的 `vpn_platform_http_probe.exe`；

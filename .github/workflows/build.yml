@@ -243,7 +243,24 @@ jobs:
       # containers and run in ubuntu_build. Redis-backed unit tests skip without
       # a local redis-server.
       - name: Test
-        run: ctest --test-dir build/ci --output-on-failure --build-config $env:BUILD_TYPE --label-exclude integration
+        run: ctest --test-dir build/ci --output-on-failure --build-config $env:BUILD_TYPE --label-exclude integration --output-log build/ci/Testing/unit-tests.log
+
+      - name: Keep unit test log
+        if: ${{ !cancelled() }}
+        run: Copy-Item build/ci/Testing/Temporary/LastTest.log build/ci/Testing/unit-LastTest.log -ErrorAction SilentlyContinue
+
+      # Every run keeps the complete per-test output, so intermittent unit
+      # failures can be read afterwards even when the job passed on retry.
+      - name: Upload test logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-test-logs-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            build/ci/Testing/unit-tests.log
+            build/ci/Testing/unit-LastTest.log
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: Package artifact
         run: |
@@ -415,7 +432,11 @@ jobs:
       - name: Test
         # Hosted runners do not reliably deliver the IPv6 UDP loopback packet
         # used by gb28181-sip; keep that test available for local/targeted runs.
-        run: ctest --test-dir build/ci --output-on-failure --build-config "$BUILD_TYPE" --label-exclude integration --exclude-regex '^gb28181-sip$'
+        run: ctest --test-dir build/ci --output-on-failure --build-config "$BUILD_TYPE" --label-exclude integration --exclude-regex '^gb28181-sip$' --output-log build/ci/Testing/unit-tests.log
+
+      - name: Keep unit test log
+        if: ${{ !cancelled() }}
+        run: cp build/ci/Testing/Temporary/LastTest.log build/ci/Testing/unit-LastTest.log || true
 
       # Concurrent fixtures each run iot-engine with per-worker pools; the
       # default 100 connections are not enough. Services take no command line.
@@ -442,11 +463,16 @@ jobs:
           docker run -d --name iotci-mqtt -p 127.0.0.1:21883:1883 eclipse-mosquitto:latest mosquitto -c /mosquitto-no-auth.conf
 
       - name: Integration tests
+        id: integration
         env:
           IOT_TEST_POSTGRES_URL: postgres://iot_test:iot_test@127.0.0.1:25432/postgres
           IOT_TEST_REDIS_URL: redis://127.0.0.1:26379
           IOT_TEST_MQTT_URL: mqtt://127.0.0.1:21883
-        run: ctest --test-dir build/ci --output-on-failure --build-config "$BUILD_TYPE" --label-regex integration --parallel 4
+        run: ctest --test-dir build/ci --output-on-failure --build-config "$BUILD_TYPE" --label-regex integration --parallel 4 --output-log build/ci/Testing/integration-tests.log
+
+      - name: Keep integration test log
+        if: ${{ !cancelled() && steps.integration.conclusion != 'skipped' }}
+        run: cp build/ci/Testing/Temporary/LastTest.log build/ci/Testing/integration-LastTest.log || true
 
       - name: Collect integration service logs
         if: ${{ !cancelled() }}
@@ -456,19 +482,21 @@ jobs:
           docker logs ${{ job.services.redis.id }} > build/ci/integration/redis-service.log 2>&1
 
       # Kept for every run, passing or failing, so intermittent stalls can be
-      # traced afterwards through engine access logs and the database timeline.
-      - name: Upload integration logs
+      # traced afterwards through engine access logs, the database timeline and
+      # the complete CTest output of both unit and integration tests.
+      - name: Upload test logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: integration-logs-${{ github.sha }}-${{ github.run_attempt }}
+          name: test-logs-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             build/ci/integration/*/instance-*/engine.*
             build/ci/integration/*/redis.out
             build/ci/integration/*/redis.err
             build/ci/integration/postgres.log
             build/ci/integration/redis-service.log
-            build/ci/Testing/Temporary/LastTest*.log
+            build/ci/Testing/*-tests.log
+            build/ci/Testing/*-LastTest.log
           if-no-files-found: ignore
           retention-days: 90
 
