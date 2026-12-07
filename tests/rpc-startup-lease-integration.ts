@@ -35,8 +35,12 @@ const settings = {
     EDGE_PLATFORM_ID: '00000000-0000-7000-8000-000000000001',
     PACKET_LOG_DIRECTORY: join(fixtureDirectory, 'logs'),
 };
-await Bun.write(join(fixtureDirectory, '.env'),
-    Object.entries(settings).map(([name, value]) => `${name}=${value}\n`).join(''));
+await Bun.write(
+    join(fixtureDirectory, '.env'),
+    Object.entries(settings)
+        .map(([name, value]) => `${name}=${value}\n`)
+        .join('')
+);
 
 // Observe the server's real group and expiry in one Redis command. No product
 // source is read and no command can interleave between these observations.
@@ -74,12 +78,14 @@ return #KEYS`;
 type LeaseSnapshot = [stream: string, pttl: number, control: number];
 const redis = new Bun.RedisClient(redisUrl);
 const snapshots = async () =>
-    await redis.send('EVAL', [kSnapshotRpcLeasesScript, '0']) as LeaseSnapshot[];
+    (await redis.send('EVAL', [kSnapshotRpcLeasesScript, '0'])) as LeaseSnapshot[];
 function assertLeased(streams: LeaseSnapshot[]) {
     for (const [stream, pttl, control] of streams) {
         assert.equal(Number(control), 1, `${stream} has no own control group`);
-        assert(Number(pttl) > 0 && Number(pttl) <= 86400000,
-            `${stream} is visible without its bounded initial lease: PTTL=${pttl}`);
+        assert(
+            Number(pttl) > 0 && Number(pttl) <= 86400000,
+            `${stream} is visible without its bounded initial lease: PTTL=${pttl}`
+        );
     }
 }
 async function waitFor<T>(promise: Promise<T>, message: string): Promise<T> {
@@ -100,25 +106,55 @@ async function probeMissingStream(stream: string) {
     const replyKey = `iot:rpc:reply:${request}`;
     const subscriber = new Bun.RedisClient(redisUrl);
     let notify!: () => void;
-    const notified = new Promise<void>((resolve) => { notify = resolve; });
+    const notified = new Promise<void>((resolve) => {
+        notify = resolve;
+    });
     try {
-        assert.equal(await subscriber.subscribe(sharedChannel(redisUrl, `rpc:reply:${request}`), () => notify()), 1);
+        assert.equal(
+            await subscriber.subscribe(sharedChannel(redisUrl, `rpc:reply:${request}`), () =>
+                notify()
+            ),
+            1
+        );
         await redis.send('DEL', [stream]);
-        await redis.send('EVAL', [kEnqueueRpcProbeScript,
-            '2', stream, sharedChannel(redisUrl, `consumer:input:${stream}`),
-            'version', '1', 'id', request, 'component', 'startup-lease-probe',
-            'operation', 'unavailable', 'payload', '{}', 'deadline', String(Date.now() + 30000)]);
+        await redis.send('EVAL', [
+            kEnqueueRpcProbeScript,
+            '2',
+            stream,
+            sharedChannel(redisUrl, `consumer:input:${stream}`),
+            'version',
+            '1',
+            'id',
+            request,
+            'component',
+            'startup-lease-probe',
+            'operation',
+            'unavailable',
+            'payload',
+            '{}',
+            'deadline',
+            String(Date.now() + 30000),
+        ]);
         await waitFor(notified, 'RPC consumer did not repair its missing request group');
-        assert.equal(await redis.send('GET', [replyKey]),
+        assert.equal(
+            await redis.send('GET', [replyKey]),
             'ERR\n503\n10009\nBackground component is unavailable',
-            'the recovered own consumer did not persist its real RPC result');
+            'the recovered own consumer did not persist its real RPC result'
+        );
         const recovered = await snapshots();
         assertLeased(recovered);
-        assert(recovered.some(([key]) => key === stream), 'repair changed the own request stream identity');
+        assert(
+            recovered.some(([key]) => key === stream),
+            'repair changed the own request stream identity'
+        );
     } finally {
         await subscriber.unsubscribe().catch(() => {});
         subscriber.close();
-        await redis.send('DEL', [replyKey, `iot:rpc:claim:${request}`, `iot:rpc:cancelled:${request}`]);
+        await redis.send('DEL', [
+            replyKey,
+            `iot:rpc:claim:${request}`,
+            `iot:rpc:cancelled:${request}`,
+        ]);
     }
 }
 
@@ -129,46 +165,75 @@ let completed = false;
 let firstStreamAt = 0;
 try {
     let initial: LeaseSnapshot[] = [];
-    await until(async () => {
-        assert.equal(child.exitCode, null, 'new fixture exited before readiness');
-        const observed = await snapshots();
-        if (observed.length && !firstStreamAt) firstStreamAt = Date.now();
-        assertLeased(observed);
-        const response = await fetch(`${apiBase}/internal/health/ready`, {
-            signal: AbortSignal.timeout(1000),
-        }).catch(() => undefined);
-        if (!response) return false;
-        const ready = response.status === 200;
-        await response.text();
-        if (!ready) return false;
-        // This is the first successful readiness observation, before any RPC.
-        initial = await snapshots();
-        assertLeased(initial);
-        assert.equal(initial.length, 2, 'new fixture did not create both own RPC streams');
-        return true;
-    }, 'new fixture did not become ready with leased RPC streams', 120000);
-    assert(Date.now() - firstStreamAt < 60000,
-        'initial lease assertion ran after the first periodic renewal');
+    await until(
+        async () => {
+            assert.equal(child.exitCode, null, 'new fixture exited before readiness');
+            const observed = await snapshots();
+            if (observed.length && !firstStreamAt) firstStreamAt = Date.now();
+            assertLeased(observed);
+            const response = await fetch(`${apiBase}/internal/health/ready`, {
+                signal: AbortSignal.timeout(1000),
+            }).catch(() => undefined);
+            if (!response) return false;
+            const ready = response.status === 200;
+            await response.text();
+            if (!ready) return false;
+            // This is the first successful readiness observation, before any RPC.
+            initial = await snapshots();
+            assertLeased(initial);
+            assert.equal(initial.length, 2, 'new fixture did not create both own RPC streams');
+            return true;
+        },
+        'new fixture did not become ready with leased RPC streams',
+        120000
+    );
+    assert(
+        Date.now() - firstStreamAt < 60000,
+        'initial lease assertion ran after the first periodic renewal'
+    );
     console.log('PASS every new RPC stream has its initial TTL before business readiness');
 
     await probeMissingStream(initial[0][0]);
-    assert.deepEqual((await snapshots()).map(([stream]) => stream), initial.map(([stream]) => stream),
-        'missing-group repair replaced or added another Worker request stream');
+    assert.deepEqual(
+        (await snapshots()).map(([stream]) => stream),
+        initial.map(([stream]) => stream),
+        'missing-group repair replaced or added another Worker request stream'
+    );
     console.log('PASS missing RPC stream recovery restores its group and TTL before replying');
 
-    assert(Date.now() - firstStreamAt < 60000, 'crash must occur before the first periodic renewal');
+    assert(
+        Date.now() - firstStreamAt < 60000,
+        'crash must occur before the first periodic renewal'
+    );
     assert.equal(child.exitCode, null, 'fixture exited before the abnormal shutdown');
     child.kill('SIGKILL');
     assert.notEqual(await child.exited, 0, 'fixture did not exit abnormally');
     const residual = await snapshots();
-    assert.deepEqual(residual.map(([stream]) => stream), initial.map(([stream]) => stream),
-        'abnormal exit did not leave the actual Worker request streams to expire');
+    assert.deepEqual(
+        residual.map(([stream]) => stream),
+        initial.map(([stream]) => stream),
+        'abnormal exit did not leave the actual Worker request streams to expire'
+    );
     assertLeased(residual);
-    assert.equal(Number(await redis.send('EVAL', [kShortenExistingLeasesScript,
-        String(residual.length), ...residual.map(([stream]) => stream), '250'])), residual.length);
-    await until(async () => (await snapshots()).length === 0,
-        'abnormally stopped RPC request streams did not expire without a running owner', 3000);
-    console.log('PASS abnormal first-minute exit leaves bounded leases that expire without cleanup');
+    assert.equal(
+        Number(
+            await redis.send('EVAL', [
+                kShortenExistingLeasesScript,
+                String(residual.length),
+                ...residual.map(([stream]) => stream),
+                '250',
+            ])
+        ),
+        residual.length
+    );
+    await until(
+        async () => (await snapshots()).length === 0,
+        'abnormally stopped RPC request streams did not expire without a running owner',
+        3000
+    );
+    console.log(
+        'PASS abnormal first-minute exit leaves bounded leases that expire without cleanup'
+    );
     completed = true;
 } finally {
     if (child.exitCode === null) child.kill('SIGKILL');

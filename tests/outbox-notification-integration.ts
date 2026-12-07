@@ -14,7 +14,9 @@ async function restoreSessionStream() {
     if (!liveStreamPaused) return;
     await redis.send('EVAL', [
         "redis.call('DEL', KEYS[1]); if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('RENAME', KEYS[2], KEYS[1]) end; return 1",
-        '2', sessionStream, savedSessionStream,
+        '2',
+        sessionStream,
+        savedSessionStream,
     ]);
     liveStreamPaused = false;
 }
@@ -30,10 +32,14 @@ async function insert(delaySeconds = 0) {
     return id;
 }
 async function checks() {
-    const response = await fetch(apiBase + '/internal/metrics', { signal: AbortSignal.timeout(5000) });
+    const response = await fetch(apiBase + '/internal/metrics', {
+        signal: AbortSignal.timeout(5000),
+    });
     assert.equal(response.status, 200);
     const text = await response.text();
-    const matches = [...text.matchAll(/^iot_engine_outbox_dispatch_checks_total(?:\{[^}]*\})?\s+(\d+)/gm)];
+    const matches = [
+        ...text.matchAll(/^iot_engine_outbox_dispatch_checks_total(?:\{[^}]*\})?\s+(\d+)/gm),
+    ];
     assert(matches.length > 0, 'outbox dispatch counter is missing');
     return matches.reduce((sum, match) => sum + Number(match[1]), 0);
 }
@@ -44,8 +50,14 @@ try {
             WHERE datname=current_database() AND application_name='iot-engine-outbox-listener' AND state='idle'`;
         return rows[0].n >= 1;
     }, 'LISTEN connection not established');
-    await until(async () => (await db`SELECT count(*)::int AS n FROM outbox_event
-        WHERE published_at IS NULL AND dead_lettered_at IS NULL`)[0].n === 0, 'fixture outbox did not drain');
+    await until(
+        async () =>
+            (
+                await db`SELECT count(*)::int AS n FROM outbox_event
+        WHERE published_at IS NULL AND dead_lettered_at IS NULL`
+            )[0].n === 0,
+        'fixture outbox did not drain'
+    );
     // Statistics timers still run, but an empty queue must not cause dispatch SQL.
     // Worker metrics are exported in five-second snapshots.
     await Bun.sleep(5500);
@@ -67,7 +79,9 @@ try {
             assert.equal(await checks(), idle, 'uncommitted INSERT woke dispatch');
             throw rollback;
         });
-    } catch (error) { if (error !== rollback) throw error; }
+    } catch (error) {
+        if (error !== rollback) throw error;
+    }
     assert.equal((await db`SELECT id FROM outbox_event WHERE id=${rolledBack}`).length, 0);
     const immediate = await insert();
     await until(() => published(immediate), 'committed event was not dispatched');
@@ -75,19 +89,32 @@ try {
 
     // Schema 2 query changes carry entity ids into the live change; schema 1
     // rows (table names in aggregate_id) publish the whole topic.
-    const entityTopic = `test-${crypto.randomUUID()}`, legacyTopic = `test-${crypto.randomUUID()}`;
-    const entityId = crypto.randomUUID(), legacyId = crypto.randomUUID();
+    const entityTopic = `test-${crypto.randomUUID()}`,
+        legacyTopic = `test-${crypto.randomUUID()}`;
+    const entityId = crypto.randomUUID(),
+        legacyId = crypto.randomUUID();
     ids.push(entityId, legacyId);
     const liveSubscriber = new Bun.RedisClient(redisUrl);
     const receivedTopics: Record<string, string> = {};
     try {
         const entityChannel = sharedChannel(redisUrl, `live:topic:${entityTopic}`);
         const legacyChannel = sharedChannel(redisUrl, `live:topic:${legacyTopic}`);
-        await liveSubscriber.subscribe(entityChannel, (payload) => { receivedTopics[entityTopic] = payload; });
-        await liveSubscriber.subscribe(legacyChannel, (payload) => { receivedTopics[legacyTopic] = payload; });
+        await liveSubscriber.subscribe(entityChannel, (payload) => {
+            receivedTopics[entityTopic] = payload;
+        });
+        await liveSubscriber.subscribe(legacyChannel, (payload) => {
+            receivedTopics[legacyTopic] = payload;
+        });
         await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
             VALUES(${entityId},'query.changed',${entityTopic},'a,b','test',2),(${legacyId},'query.changed',${legacyTopic},'device','test',1)`;
-        await until(async () => (await published(entityId)) && (await published(legacyId)) && entityTopic in receivedTopics && legacyTopic in receivedTopics, 'query changes were not dispatched');
+        await until(
+            async () =>
+                (await published(entityId)) &&
+                (await published(legacyId)) &&
+                entityTopic in receivedTopics &&
+                legacyTopic in receivedTopics,
+            'query changes were not dispatched'
+        );
         assert.equal(receivedTopics[entityTopic], 'a,b');
         assert.equal(receivedTopics[legacyTopic], '');
     } finally {
@@ -117,20 +144,35 @@ try {
     await db`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database()
         AND application_name='iot-engine-outbox-listener'`;
     const recovering = await insert();
-    await until(() => published(recovering), 'reconnected listener did not catch up durable work', 15000);
-    await until(async () => {
-        const now = await db`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+    await until(
+        () => published(recovering),
+        'reconnected listener did not catch up durable work',
+        15000
+    );
+    await until(
+        async () => {
+            const now = await db`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
             AND application_name='iot-engine-outbox-listener' AND state='idle'`;
-        return now.length >= old.length && now.every((row: { pid: number }) =>
-            !old.some((previous: { pid: number }) => previous.pid === row.pid));
-    }, 'LISTEN sessions did not reconnect', 15000);
+            return (
+                now.length >= old.length &&
+                now.every(
+                    (row: { pid: number }) =>
+                        !old.some((previous: { pid: number }) => previous.pid === row.pid)
+                )
+            );
+        },
+        'LISTEN sessions did not reconnect',
+        15000
+    );
     console.log('PASS listener disconnect/reconnect catches up committed events');
 
     // This fixture owns Redis. Temporarily make the destination reject XADD to
     // exercise the actual failure update, backoff and terminal attempt boundary.
     await redis.send('EVAL', [
         "if redis.call('EXISTS', KEYS[1]) == 1 then redis.call('RENAME', KEYS[1], KEYS[2]) end; redis.call('SET', KEYS[1], 'outbox-test'); return 1",
-        '2', sessionStream, savedSessionStream,
+        '2',
+        sessionStream,
+        savedSessionStream,
     ]);
     liveStreamPaused = true;
     const retryId = crypto.randomUUID();
@@ -163,7 +205,10 @@ try {
         return true;
     }, 'twentieth failed attempt was not dead-lettered');
     await restoreSessionStream();
-    await until(() => published(retryId), 'recovered destination did not publish the retried event');
+    await until(
+        () => published(retryId),
+        'recovered destination did not publish the retried event'
+    );
     const retried = await db`SELECT attempts, last_error FROM outbox_event WHERE id=${retryId}`;
     assert(retried[0].attempts >= 2);
     assert.equal(retried[0].last_error, null);

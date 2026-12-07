@@ -1,11 +1,28 @@
 import { expect, spyOn, test } from 'bun:test';
-import { buildEdgeNodeGroupView, queryEdgeSelectionList } from '../web/pages/edge_node/edge_node.service';
+import {
+    buildEdgeNodeGroupView,
+    queryEdgeSelectionList,
+} from '../web/pages/edge_node/edge_node.service';
 import request from '../web/lib/http';
 import { type Edge } from '../web/pages/edge_node/edge_node.types';
 
-const groups = [{ id: 'parent', name: '父组', children: [{ id: 'child', name: '子组', children: [] }] }] as Edge.GroupTreeItem[];
-const node = (id: string, groupId: string, online: boolean) => ({ id, groupId, name: id, imei: id, enrollmentStatus: 'approved', status: { online } }) as Edge.Node;
-const nodes = [node('parent-node', 'parent', true), node('child-node', 'child', false), node('loose-node', '', true)];
+const groups = [
+    { id: 'parent', name: '父组', children: [{ id: 'child', name: '子组', children: [] }] },
+] as Edge.GroupTreeItem[];
+const node = (id: string, groupId: string, online: boolean) =>
+    ({
+        id,
+        groupId,
+        name: id,
+        imei: id,
+        enrollmentStatus: 'approved',
+        status: { online },
+    }) as Edge.Node;
+const nodes = [
+    node('parent-node', 'parent', true),
+    node('child-node', 'child', false),
+    node('loose-node', '', true),
+];
 
 test('parent selection includes descendants once and aggregates their status', () => {
     const result = buildEdgeNodeGroupView(groups, nodes, 'parent', '');
@@ -43,8 +60,12 @@ test('node selection loads every HTTP page once and passes cancellation to each 
     try {
         const result = await queryEdgeSelectionList(controller.signal);
         expect(pages).toEqual([1, 2, 3]);
-        expect(result.map(item => item.id)).toEqual(['node-1', 'duplicate', 'node-2', 'node-3']);
-        get.mockImplementation(async () => { throw new DOMException('Cancelled', 'AbortError'); });
+        expect(result.map((item) => item.id)).toEqual(['node-1', 'duplicate', 'node-2', 'node-3']);
+        get.mockImplementation(async () => {
+            throw new DOMException('Cancelled', 'AbortError');
+        });
         await expect(queryEdgeSelectionList(controller.signal)).rejects.toThrow('Cancelled');
-    } finally { get.mockRestore(); }
+    } finally {
+        get.mockRestore();
+    }
 });

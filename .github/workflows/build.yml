@@ -321,6 +321,9 @@ jobs:
       - name: Lint
         run: bun run lint
 
+      - name: Format check
+        run: bun run format:check
+
       - name: Typecheck
         run: bun run typecheck
 
@@ -526,7 +529,7 @@ jobs:
 
   ubuntu_package:
     name: Linux deployment package
-    needs: [vcpkg_revision, ubuntu_build, windows_server, windows_client, web_quality]
+    needs: [vcpkg_revision, ubuntu_build, windows_server, windows_client, windows_modbus, web_quality]
     runs-on: ubuntu-24.04
     steps:
       - name: Download Linux build output
@@ -564,7 +567,7 @@ jobs:
 
   windows_package:
     name: Windows deployment package
-    needs: [vcpkg_revision, ubuntu_build, windows_server, windows_client, web_quality]
+    needs: [vcpkg_revision, ubuntu_build, windows_server, windows_client, windows_modbus, web_quality]
     runs-on: windows-2025
     defaults:
       run:

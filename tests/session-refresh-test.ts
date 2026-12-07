@@ -5,11 +5,18 @@ import { useAuthStore } from '../web/store/auth_store';
 
 const storage = new Map<string, string>();
 const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
-Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => { storage.set(key, value); },
-    removeItem: (key: string) => { storage.delete(key); },
-}});
+Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+            storage.set(key, value);
+        },
+        removeItem: (key: string) => {
+            storage.delete(key);
+        },
+    },
+});
 const send = spyOn(request, 'post');
 const user = { id: 'user', username: 'tester', status: 'enabled', roles: [], permissions: [] };
 
@@ -22,14 +29,18 @@ test('concurrent refresh requests share one request and update the persisted ses
     useAuthStore.getState().setAuth('old-access', 'old-refresh', user);
     let calls = 0;
     let complete!: () => void;
-    const gate = new Promise<void>(resolve => { complete = resolve; });
+    const gate = new Promise<void>((resolve) => {
+        complete = resolve;
+    });
     send.mockImplementation(async (event, data) => {
         expect(event).toBe('/v1/auth/refresh');
         expect(data).toEqual({ refresh_token: 'old-refresh' });
         calls++;
         await gate;
         return {
-            token: 'new-access', refresh_token: 'new-refresh', user,
+            token: 'new-access',
+            refresh_token: 'new-refresh',
+            user,
         };
     });
     const first = refreshAccessToken();
@@ -44,7 +55,10 @@ test('concurrent refresh requests share one request and update the persisted ses
 
 test('failed refresh clears the session and no token means no request', async () => {
     let calls = 0;
-    send.mockImplementation(async () => { calls++; throw new HttpRequestError('refresh failed', 401, 11006); });
+    send.mockImplementation(async () => {
+        calls++;
+        throw new HttpRequestError('refresh failed', 401, 11006);
+    });
     expect(await refreshAccessToken()).toBeFalse();
     expect(calls).toBe(0);
     useAuthStore.getState().setAuth('access', 'refresh', user);
@@ -63,7 +77,9 @@ afterAll(() => {
 
 test('network failure preserves credentials for reconnect', async () => {
     useAuthStore.getState().setAuth('access', 'refresh', user);
-    send.mockImplementation(async () => { throw new Error('network failed'); });
+    send.mockImplementation(async () => {
+        throw new Error('network failed');
+    });
     expect(await refreshAccessToken()).toBeFalse();
     expect(useAuthStore.getState().token).toBe('access');
 });
@@ -71,7 +87,9 @@ test('network failure preserves credentials for reconnect', async () => {
 test('a late refresh cannot overwrite a replacement account', async () => {
     useAuthStore.getState().setAuth('old-access', 'old-refresh', user);
     let complete!: () => void;
-    const gate = new Promise<void>(resolve => { complete = resolve; });
+    const gate = new Promise<void>((resolve) => {
+        complete = resolve;
+    });
     send.mockImplementation(async () => {
         await gate;
         return { token: 'stale-access', refresh_token: 'stale-refresh', user };

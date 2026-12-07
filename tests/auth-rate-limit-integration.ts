@@ -6,7 +6,8 @@ const username = `rate_test_${crypto.randomUUID()}`;
 const key = `iot:auth:login-failures:${username}`;
 async function login() {
     const response = await fetch(`${apiBase}/v1/auth/login`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password: 'invalid-test-password' }),
         signal: AbortSignal.timeout(10000),
     });
@@ -31,7 +32,9 @@ try {
     const fresh = await login();
     assert.equal(fresh.code, 11001);
     assert.equal(await redis.send('GET', [key]), '1');
-    console.log('PASS login failure storage mapping, lock threshold, fixed expiry and fresh window');
+    console.log(
+        'PASS login failure storage mapping, lock threshold, fixed expiry and fresh window'
+    );
 } finally {
     await redis.send('DEL', [key]);
     redis.close();

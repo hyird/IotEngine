@@ -164,9 +164,7 @@ describe('device history chart series', () => {
     });
 
     test('numeric points without a unit share one unitless axis', () => {
-        const unitless = [
-            record('2026-01-01T00:00:00Z', { first: number(1), second: number(2) }),
-        ];
+        const unitless = [record('2026-01-01T00:00:00Z', { first: number(1), second: number(2) })];
         const { axes, series } = buildHistoryChartSeries(
             unitless,
             getHistoryChartPoints(unitless, buildHistoryPointColumns({}, unitless))

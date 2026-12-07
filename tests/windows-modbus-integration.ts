@@ -21,7 +21,14 @@ const extraMappings = [
 const commandMappings = [
     { elementId: 'request-number', address: commandAddress },
     { elementId: 'command-setpoint', address: commandAddress + 1 },
-].map((point) => ({ ...point, area: 'holding', type: 'UINT16', readable: false, writable: true, mqttMessageId }));
+].map((point) => ({
+    ...point,
+    area: 'holding',
+    type: 'UINT16',
+    readable: false,
+    writable: true,
+    mqttMessageId,
+}));
 type CatalogPoint = {
     id: string;
     name: string;
@@ -32,14 +39,34 @@ type CatalogPoint = {
 };
 const catalog: CatalogPoint[] = [
     // Older platforms omitted readable.
-    { id: 'setpoint', name: 'Setpoint', unit: 'V', dataType: 'UINT16', operations: [{ id: '', name: 'Write' }] },
-    { id: 'signed-reading', name: 'Signed reading', unit: '', dataType: 'BCD_SIGNED', operations: [] },
+    {
+        id: 'setpoint',
+        name: 'Setpoint',
+        unit: 'V',
+        dataType: 'UINT16',
+        operations: [{ id: '', name: 'Write' }],
+    },
+    {
+        id: 'signed-reading',
+        name: 'Signed reading',
+        unit: '',
+        dataType: 'BCD_SIGNED',
+        operations: [],
+    },
     ...extraMappings.map((point) => ({
-        id: point.elementId, name: point.elementId, unit: '', dataType: point.type, readable: true,
+        id: point.elementId,
+        name: point.elementId,
+        unit: '',
+        dataType: point.type,
+        readable: true,
         operations: point.writable ? [{ id: '', name: 'Write' }] : [],
     })),
     ...commandMappings.map((point) => ({
-        id: point.elementId, name: point.elementId, unit: '', dataType: point.type, readable: point.readable,
+        id: point.elementId,
+        name: point.elementId,
+        unit: '',
+        dataType: point.type,
+        readable: point.readable,
         operations: [{ id: point.mqttMessageId, name: 'Set target' }],
     })),
 ];
@@ -51,30 +78,62 @@ const realtimeRow = (id: string, values: Record<string, string>, canCommand = tr
     connected: true,
     runtimeState: 'online',
     can_command: canCommand,
-    elements: Object.entries(values).map(([id, value]) => ({ id, value, visible: true, quality: 'good' })),
+    elements: Object.entries(values).map(([id, value]) => ({
+        id,
+        value,
+        visible: true,
+        quality: 'good',
+    })),
 });
-const deviceRow = (value: string, canCommand = true) => realtimeRow(device, {
-    setpoint: value,
-    'coil-a': 'true',
-    'coil-b': 'false',
-    'coil-c': 'true',
-    'contact-a': 'false',
-    'contact-b': 'true',
-    wide: '305419896',
-    trim: '9',
-    'signed-reading': '-12.375',
-}, canCommand);
+const deviceRow = (value: string, canCommand = true) =>
+    realtimeRow(
+        device,
+        {
+            setpoint: value,
+            'coil-a': 'true',
+            'coil-b': 'false',
+            'coil-c': 'true',
+            'contact-a': 'false',
+            'contact-b': 'true',
+            wide: '305419896',
+            trim: '9',
+            'signed-reading': '-12.375',
+        },
+        canCommand
+    );
 type EventStream = ReadableStreamDefaultController<Uint8Array>;
 type CommandElement = { elementId: string; value: string };
 type CommandReceipt = (stream: EventStream, ids: string[]) => void;
 function sendReceipt(stream: EventStream, ids: string[], complete = true, status = 'SUCCEEDED') {
-    stream.enqueue(streamPayload('commands', {
-        code: 0, data: { complete, statuses: ids.map((id) => ({ command_id: id, device_id: device, status })) },
-    }));
+    stream.enqueue(
+        streamPayload('commands', {
+            code: 0,
+            data: {
+                complete,
+                statuses: ids.map((id) => ({ command_id: id, device_id: device, status })),
+            },
+        })
+    );
 }
-let expectedWrite: { elements: CommandElement[]; receipt: CommandReceipt; commandCount: number; mqttMessageId?: string } | undefined;
-function expectWrite(elements: CommandElement[], receipt: CommandReceipt = sendReceipt, commandCount = 1, mqttMessageId?: string) {
-    assert.equal(expectedWrite, undefined, 'the previous expected write must have submitted its command');
+let expectedWrite:
+    | {
+          elements: CommandElement[];
+          receipt: CommandReceipt;
+          commandCount: number;
+          mqttMessageId?: string;
+      }
+    | undefined;
+function expectWrite(
+    elements: CommandElement[],
+    receipt: CommandReceipt = sendReceipt,
+    commandCount = 1,
+    mqttMessageId?: string
+) {
+    assert.equal(
+        expectedWrite,
+        undefined,
+        'the previous expected write must have submitted its command'
+    );
     expectedWrite = { elements, receipt, commandCount, mqttMessageId };
 }
 let realtime: EventStream | null = null;
@@ -98,8 +157,14 @@ const platform = Bun.serve({
     async fetch(request) {
         const url = new URL(request.url);
         if (url.pathname === '/v1/auth/login') {
-            assert.deepEqual(await request.json(), { username: 'fixture', password: 'fixture-only' });
-            return Response.json({ code: 0, data: { token: 'test-first', refresh_token: 'test-refresh' } });
+            assert.deepEqual(await request.json(), {
+                username: 'fixture',
+                password: 'fixture-only',
+            });
+            return Response.json({
+                code: 0,
+                data: { token: 'test-first', refresh_token: 'test-refresh' },
+            });
         }
         if (url.pathname === '/v1/auth/refresh') {
             if (sessionRevoked) {
@@ -111,15 +176,28 @@ const platform = Bun.serve({
             if (refreshCount === 1) {
                 assert.deepEqual(body, { refresh_token: 'test-refresh' });
                 refreshed = true;
-                return Response.json({ code: 0, data: { token: 'test-next', refresh_token: 'test-next-refresh' } });
+                return Response.json({
+                    code: 0,
+                    data: { token: 'test-next', refresh_token: 'test-next-refresh' },
+                });
             }
             assert.deepEqual(body, { refresh_token: 'test-next-refresh' });
-            return Response.json({ code: 0, data: { token: 'test-third', refresh_token: 'test-third-refresh' } });
+            return Response.json({
+                code: 0,
+                data: { token: 'test-third', refresh_token: 'test-third-refresh' },
+            });
         }
         const token = request.headers.get('authorization');
-        assert.ok(token === 'Bearer test-first' || token === 'Bearer test-next' || token === 'Bearer test-third');
+        assert.ok(
+            token === 'Bearer test-first' ||
+                token === 'Bearer test-next' ||
+                token === 'Bearer test-third'
+        );
         if (url.pathname === '/v1/modbus-server/devices') {
-            return Response.json({ code: 0, data: [{ id: device, name: 'Authorized device', device_code: 'fixture' }] });
+            return Response.json({
+                code: 0,
+                data: [{ id: device, name: 'Authorized device', device_code: 'fixture' }],
+            });
         }
         if (url.pathname === '/v1/modbus-server/devices/' + device + '/points') {
             return Response.json({ code: 0, data: catalog });
@@ -143,8 +221,16 @@ const platform = Bun.serve({
             }
             assert.match(body.idempotency_key, /^[0-9a-f-]{36}$/i);
             if (lastExpiredCommandKey) {
-                assert.equal(body.idempotency_key, lastExpiredCommandKey, 'retried POST after 401 refresh must reuse idempotency_key');
-                assert.equal(token, 'Bearer test-third', 'retried POST must use refreshed access token');
+                assert.equal(
+                    body.idempotency_key,
+                    lastExpiredCommandKey,
+                    'retried POST after 401 refresh must reuse idempotency_key'
+                );
+                assert.equal(
+                    token,
+                    'Bearer test-third',
+                    'retried POST must use refreshed access token'
+                );
                 lastExpiredCommandKey = '';
             }
             assert.ok(expectedWrite, 'unexpected platform command');
@@ -158,25 +244,43 @@ const platform = Bun.serve({
         }
         assert.equal(request.headers.get('accept'), 'text/event-stream');
         const id = url.searchParams.get('commandIds');
-        assert.equal(url.pathname, id ? '/v1/modbus-server/commands/events' : '/v1/modbus-server/events');
-        if (!id) assert.deepEqual(url.searchParams.get('deviceIds')?.split(','), [device, unsharedDevice]);
+        assert.equal(
+            url.pathname,
+            id ? '/v1/modbus-server/commands/events' : '/v1/modbus-server/events'
+        );
+        if (!id)
+            assert.deepEqual(url.searchParams.get('deviceIds')?.split(','), [
+                device,
+                unsharedDevice,
+            ]);
         if (!id && sessionRevoked) return Response.json({ code: 11006 }, { status: 401 });
-        if (!id && reads && token === 'Bearer test-first') return Response.json({ code: 11006 }, { status: 401 });
+        if (!id && reads && token === 'Bearer test-first')
+            return Response.json({ code: 11006 }, { status: 401 });
         const commandStream = id ? commandStreams.get(id.split(',').sort().join(',')) : undefined;
-        if (id) assert.ok(commandStream, 'command SSE must subscribe to exactly the accepted command IDs');
-        return new Response(new ReadableStream<Uint8Array>({
-            start(controller) {
-                if (!id) {
-                    reads++;
-                    realtime = controller;
-                    controller.enqueue(streamPayload('realtime', {
-                        code: 0, data: { list: reads === 1 ? [] : [deviceRow('15')] },
-                    }));
-                    return;
-                }
-                commandStream!(controller);
-            },
-        }), { headers: { 'content-type': 'text/event-stream' } });
+        if (id)
+            assert.ok(
+                commandStream,
+                'command SSE must subscribe to exactly the accepted command IDs'
+            );
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    if (!id) {
+                        reads++;
+                        realtime = controller;
+                        controller.enqueue(
+                            streamPayload('realtime', {
+                                code: 0,
+                                data: { list: reads === 1 ? [] : [deviceRow('15')] },
+                            })
+                        );
+                        return;
+                    }
+                    commandStream!(controller);
+                },
+            }),
+            { headers: { 'content-type': 'text/event-stream' } }
+        );
     },
 });
 
@@ -187,52 +291,91 @@ async function reservePort() {
     const address = reservation.address();
     assert.ok(address && typeof address !== 'string');
     const reserved = address.port;
-    await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+    await new Promise<void>((resolve, reject) =>
+        reservation.close((error) => (error ? reject(error) : resolve()))
+    );
     return reserved;
 }
 const port = await reservePort();
 const secondPort = await reservePort();
 const process = Bun.spawn([probe], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });
-process.stdin.write(JSON.stringify({
-    platformPort: platform.port,
-    unsharedDevice,
-    settings: {
-        writeTimeout: 2,
-        slaves: [
-            {
-                name: '从站 1',
-                address: '127.0.0.1',
-                port,
-                unit: 1,
-                points: [
-                    { deviceId: device, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: true },
-                    { deviceId: device, elementId: 'setpoint', area: 'input', address: 0, type: 'UINT16', writable: false },
-                    { deviceId: device, elementId: 'signed-reading', area: 'input', address: 1, type: 'FLOAT64', writable: false },
-                    ...extraMappings.map((point) => ({ deviceId: device, ...point })),
-                    ...commandMappings.map((point) => ({ deviceId: device, ...point })),
-                ],
-            },
-            {
-                name: '从站 2',
-                address: '127.0.0.1',
-                port: secondPort,
-                unit: 2,
-                points: [
-                    { deviceId: device, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: true },
-                ],
-            },
-            {
-                name: '从站 3',
-                address: '127.0.0.1',
-                port,
-                unit: otherUnit,
-                points: [
-                    { deviceId: unsharedDevice, elementId: 'setpoint', area: 'holding', address: otherAddress, type: 'UINT16', writable: true },
-                ],
-            },
-        ],
-    },
-}) + '\n');
+process.stdin.write(
+    JSON.stringify({
+        platformPort: platform.port,
+        unsharedDevice,
+        settings: {
+            writeTimeout: 2,
+            slaves: [
+                {
+                    name: '从站 1',
+                    address: '127.0.0.1',
+                    port,
+                    unit: 1,
+                    points: [
+                        {
+                            deviceId: device,
+                            elementId: 'setpoint',
+                            area: 'holding',
+                            address: 0,
+                            type: 'UINT16',
+                            writable: true,
+                        },
+                        {
+                            deviceId: device,
+                            elementId: 'setpoint',
+                            area: 'input',
+                            address: 0,
+                            type: 'UINT16',
+                            writable: false,
+                        },
+                        {
+                            deviceId: device,
+                            elementId: 'signed-reading',
+                            area: 'input',
+                            address: 1,
+                            type: 'FLOAT64',
+                            writable: false,
+                        },
+                        ...extraMappings.map((point) => ({ deviceId: device, ...point })),
+                        ...commandMappings.map((point) => ({ deviceId: device, ...point })),
+                    ],
+                },
+                {
+                    name: '从站 2',
+                    address: '127.0.0.1',
+                    port: secondPort,
+                    unit: 2,
+                    points: [
+                        {
+                            deviceId: device,
+                            elementId: 'setpoint',
+                            area: 'holding',
+                            address: 0,
+                            type: 'UINT16',
+                            writable: true,
+                        },
+                    ],
+                },
+                {
+                    name: '从站 3',
+                    address: '127.0.0.1',
+                    port,
+                    unit: otherUnit,
+                    points: [
+                        {
+                            deviceId: unsharedDevice,
+                            elementId: 'setpoint',
+                            area: 'holding',
+                            address: otherAddress,
+                            type: 'UINT16',
+                            writable: true,
+                        },
+                    ],
+                },
+            ],
+        },
+    }) + '\n'
+);
 process.stdin.flush();
 
 async function until(check: () => boolean | Promise<boolean>) {
@@ -247,7 +390,12 @@ let socket: Socket | undefined;
 let observer: Socket | undefined;
 let secondSocket: Socket | undefined;
 try {
-    const started = await Promise.race([reader.read(), Bun.sleep(10000).then(() => { throw new Error('gateway startup timed out'); })]);
+    const started = await Promise.race([
+        reader.read(),
+        Bun.sleep(10000).then(() => {
+            throw new Error('gateway startup timed out');
+        }),
+    ]);
     assert.match(new TextDecoder().decode(started.value), /listening/);
     await until(() => reads === 1);
     socket = connect({ host: '127.0.0.1', port });
@@ -264,7 +412,11 @@ try {
     function exchangeTcp(client: Socket, pdu: number[], unit = 1) {
         return exchangeFrames(client, [{ pdu, unit }]).then(([reply]) => reply);
     }
-    function exchangeFrames(client: Socket, requests: { pdu: number[]; unit: number }[], splitSecondFrame = false) {
+    function exchangeFrames(
+        client: Socket,
+        requests: { pdu: number[]; unit: number }[],
+        splitSecondFrame = false
+    ) {
         const frames = requests.map(({ pdu, unit }) => {
             const tid = ++transaction;
             return Buffer.from([tid >> 8, tid & 255, 0, 0, 0, pdu.length + 1, unit, ...pdu]);
@@ -304,10 +456,15 @@ try {
                     assert.equal(pending[6], request[6]);
                     replies.push(Array.from(pending.subarray(7, 6 + size)));
                     pending = pending.subarray(6 + size);
-                    if (splitSecondFrame && replies.length === 1) client.write(outgoing.subarray(split));
+                    if (splitSecondFrame && replies.length === 1)
+                        client.write(outgoing.subarray(split));
                 }
                 if (replies.length === frames.length) {
-                    assert.equal(pending.length, 0, 'unexpected trailing bytes after Modbus replies');
+                    assert.equal(
+                        pending.length,
+                        0,
+                        'unexpected trailing bytes after Modbus replies'
+                    );
                     cleanup();
                     resolve(replies);
                 }
@@ -330,45 +487,98 @@ try {
     const writeCommand = [0x10, 0, commandAddress, 0, 2, 4, 0, 42, 0x01, 0x2c];
     async function assertCommandReadsRejected(state: string) {
         for (const { address, elementId } of commandMappings) {
-            assert.deepEqual(await exchange([0x03, 0, address, 0, 1]), [0x83, 0x02],
-                `${elementId} must not be readable ${state}`);
+            assert.deepEqual(
+                await exchange([0x03, 0, address, 0, 1]),
+                [0x83, 0x02],
+                `${elementId} must not be readable ${state}`
+            );
         }
-        assert.deepEqual(await exchange(readAcrossCommandBoundary), [0x83, 0x02],
-            `a read crossing into the command area must fail as a whole ${state}`);
+        assert.deepEqual(
+            await exchange(readAcrossCommandBoundary),
+            [0x83, 0x02],
+            `a read crossing into the command area must fail as a whole ${state}`
+        );
     }
     async function waitForRead(expected: number[], connection?: Socket, pdu = read, unit = 1) {
         await until(async () => {
-            const reply = await (connection ? exchangeTcp(connection, pdu, unit) : exchange(pdu, unit));
+            const reply = await (connection
+                ? exchangeTcp(connection, pdu, unit)
+                : exchange(pdu, unit));
             return JSON.stringify(reply) === JSON.stringify(expected);
         });
     }
     await waitForRead([0x83, 11]);
     await assertCommandReadsRejected('before the device reports');
-    assert.deepEqual(await exchange(write), [0x86, 11], 'a logged-in account without a share cannot write');
+    assert.deepEqual(
+        await exchange(write),
+        [0x86, 11],
+        'a logged-in account without a share cannot write'
+    );
     assert.equal(requests.length, 0);
     const authorized = realtime as ReadableStreamDefaultController<Uint8Array> | null;
     assert.ok(authorized);
     const serial = deviceRow('12');
-    authorized.enqueue(streamPayload('realtime', {
-        code: 0, delta: { upsert: [{
-            ...serial, connected: false, runtimeState: 'online',
-            elements: serial.elements.filter(({ id }) => id !== 'trim'),
-        }], remove: [] },
-    }));
+    authorized.enqueue(
+        streamPayload('realtime', {
+            code: 0,
+            delta: {
+                upsert: [
+                    {
+                        ...serial,
+                        connected: false,
+                        runtimeState: 'online',
+                        elements: serial.elements.filter(({ id }) => id !== 'trim'),
+                    },
+                ],
+                remove: [],
+            },
+        })
+    );
     await waitForRead([3, 2, 0, 12]);
-    assert.deepEqual(await exchange([4, 0, 0, 0, 1]), [4, 2, 0, 12], 'online serial telemetry does not require MQTT connectivity');
-    assert.deepEqual(await exchange([4, 0, 0, 0, 5]), [4, 10, 0, 12, 0xc0, 0x28, 0xc0, 0, 0, 0, 0, 0],
-        'signed BCD telemetry must follow the adjacent UINT16 as an IEEE-754 double, retaining sign and fraction');
-    assert.deepEqual(await exchange(readRegisters), [0x83, 0x0b], 'an online device with a missing value cannot return a partial read');
+    assert.deepEqual(
+        await exchange([4, 0, 0, 0, 1]),
+        [4, 2, 0, 12],
+        'online serial telemetry does not require MQTT connectivity'
+    );
+    assert.deepEqual(
+        await exchange([4, 0, 0, 0, 5]),
+        [4, 10, 0, 12, 0xc0, 0x28, 0xc0, 0, 0, 0, 0, 0],
+        'signed BCD telemetry must follow the adjacent UINT16 as an IEEE-754 double, retaining sign and fraction'
+    );
+    assert.deepEqual(
+        await exchange(readRegisters),
+        [0x83, 0x0b],
+        'an online device with a missing value cannot return a partial read'
+    );
     await assertCommandReadsRejected('when the preceding readable area has a missing sample');
     assert.deepEqual(await exchange(read, 2), [0x83, 10]);
-    assert.deepEqual(await exchangeTcp(secondSocket, read, 2), [3, 2, 0, 12], 'second port slave responds on its own unit');
-    assert.deepEqual(await exchangeTcp(secondSocket, read, 1), [0x83, 10], 'second port rejects unconfigured unit');
+    assert.deepEqual(
+        await exchangeTcp(secondSocket, read, 2),
+        [3, 2, 0, 12],
+        'second port slave responds on its own unit'
+    );
+    assert.deepEqual(
+        await exchangeTcp(secondSocket, read, 1),
+        [0x83, 10],
+        'second port rejects unconfigured unit'
+    );
     assert.deepEqual(await exchange([3, 0, 2, 0, 1]), [0x83, 2]);
-    assert.deepEqual(await exchange(readOther, otherUnit), [0x83, 0x0b], 'an unshared device cannot be read through a stale mapping');
-    assert.deepEqual(await exchange(writeOther, otherUnit), [0x86, 0x0b], 'an unshared device cannot be written through a stale mapping');
+    assert.deepEqual(
+        await exchange(readOther, otherUnit),
+        [0x83, 0x0b],
+        'an unshared device cannot be read through a stale mapping'
+    );
+    assert.deepEqual(
+        await exchange(writeOther, otherUnit),
+        [0x86, 0x0b],
+        'an unshared device cannot be written through a stale mapping'
+    );
     commandDenied = true;
-    assert.deepEqual(await exchange(write), [0x86, 4], 'the server can deny a write before the SSE permission update arrives');
+    assert.deepEqual(
+        await exchange(write),
+        [0x86, 4],
+        'the server can deny a write before the SSE permission update arrives'
+    );
     assert.equal(rejectedPosts, 1);
     assert.equal(requests.length, 0);
     commandDenied = false;
@@ -384,7 +594,10 @@ try {
         }
     });
     let replied = false;
-    const first = exchange(write).then((reply) => { replied = true; return reply; });
+    const first = exchange(write).then((reply) => {
+        replied = true;
+        return reply;
+    });
     await until(() => !!releaseFirstCommand);
     assert.equal(replied, false);
     const closeFirst = releaseFirstCommand!;
@@ -392,8 +605,14 @@ try {
     assert.deepEqual(await first, write);
     assert.equal(reconnects, 2);
     assert.deepEqual(requests[0], [{ elementId: 'setpoint', value: '21' }]);
-    assert.deepEqual(await exchange(read), [3, 2, 0, 12], 'write target must not replace telemetry');
-    expectWrite(setpoint, (controller, ids) => sendReceipt(controller, ids, true, 'READBACK_MISMATCH'));
+    assert.deepEqual(
+        await exchange(read),
+        [3, 2, 0, 12],
+        'write target must not replace telemetry'
+    );
+    expectWrite(setpoint, (controller, ids) =>
+        sendReceipt(controller, ids, true, 'READBACK_MISMATCH')
+    );
     assert.deepEqual(await exchange(write), [0x86, 4]);
     expectWrite(setpoint, (controller, ids) => sendReceipt(controller, ids, false, 'ACCEPTED'));
     assert.deepEqual(await exchange(write), [0x86, 11]);
@@ -408,10 +627,19 @@ try {
     });
     const late = exchange(write);
     await until(() => !!releaseLateCommand);
-    stream.enqueue(streamPayload('realtime', { code: 0, delta: { upsert: [deviceRow('13', false)], remove: [] } }));
+    stream.enqueue(
+        streamPayload('realtime', {
+            code: 0,
+            delta: { upsert: [deviceRow('13', false)], remove: [] },
+        })
+    );
     await waitForRead([3, 2, 0, 13], observer);
     releaseLateCommand!();
-    assert.deepEqual(await late, [0x86, 4], 'a success event arriving after revocation must not acknowledge a write');
+    assert.deepEqual(
+        await late,
+        [0x86, 4],
+        'a success event arriving after revocation must not acknowledge a write'
+    );
     assert.deepEqual(await exchange(read), [3, 2, 0, 13]);
     assert.deepEqual(await exchange(write), [0x86, 2]);
     assert.equal(requests.length, 4, 'revoked command permission must not submit a new write');
@@ -424,18 +652,24 @@ try {
     assert.ok(recovered);
     const other = realtimeRow(unsharedDevice, { setpoint: '17' });
     const otherTelemetry = [3, 2, 0, 17];
-    recovered.enqueue(streamPayload('realtime', { code: 0, delta: { upsert: [other], remove: [] } }));
+    recovered.enqueue(
+        streamPayload('realtime', { code: 0, delta: { upsert: [other], remove: [] } })
+    );
     await waitForRead(otherTelemetry, undefined, readOther, otherUnit);
     const readCoils = [0x01, 0, 0, 0, 3];
-    assert.deepEqual(await exchangeFrames(socket, [
-        { pdu: readCoils, unit: 1 },
-        { pdu: [0x02, 0, 0, 0, 2], unit: 1 },
-        { pdu: readOther, unit: otherUnit },
-    ], true), [
-        [0x01, 1, 0b101],
-        [0x02, 1, 0b10],
-        otherTelemetry,
-    ], 'fragmented and pipelined requests must return each frame with its own transaction and unit');
+    assert.deepEqual(
+        await exchangeFrames(
+            socket,
+            [
+                { pdu: readCoils, unit: 1 },
+                { pdu: [0x02, 0, 0, 0, 2], unit: 1 },
+                { pdu: readOther, unit: otherUnit },
+            ],
+            true
+        ),
+        [[0x01, 1, 0b101], [0x02, 1, 0b10], otherTelemetry],
+        'fragmented and pipelined requests must return each frame with its own transaction and unit'
+    );
 
     const forceCoil = [0x05, 0, 1, 0xff, 0];
     expectWrite([{ elementId: 'coil-b', value: '1' }]);
@@ -446,58 +680,112 @@ try {
         { elementId: 'coil-c', value: '0' },
     ]);
     assert.deepEqual(await exchange([0x0f, 0, 0, 0, 3, 1, 0b010]), [0x0f, 0, 0, 0, 3]);
-    assert.deepEqual(await exchange(readCoils), [0x01, 1, 0b101], 'coil writes must not replace telemetry');
+    assert.deepEqual(
+        await exchange(readCoils),
+        [0x01, 1, 0b101],
+        'coil writes must not replace telemetry'
+    );
 
     const registerTelemetry = [0x03, 6, 0x12, 0x34, 0x56, 0x78, 0, 9];
-    assert.deepEqual(await exchange(readRegisters), registerTelemetry, 'missing samples in the command area must not affect a readable frame');
+    assert.deepEqual(
+        await exchange(readRegisters),
+        registerTelemetry,
+        'missing samples in the command area must not affect a readable frame'
+    );
     await assertCommandReadsRejected('when only the readable area has samples');
     const beforeRejectedWrites = requests.length;
-    assert.deepEqual(await exchange([0x03, 0, 0, 0, 2]), [0x83, 0x02],
-        'a read ending at a register mapped only on another unit must fail as a whole');
-    assert.deepEqual(await exchange([0x10, 0, 0, 0, 2, 4, 0, 19, 0, 21]), [0x90, 0x02],
-        'a write ending at a register mapped only on another unit must not submit a command');
-    assert.deepEqual(await exchange([0x06, 0, 3, 0x89, 0xab]), [0x86, 0x02],
-        'a single-register write cannot replace the first word of a UINT32 point');
-    assert.deepEqual(await exchange([0x10, 0, 3, 0, 1, 2, 0x89, 0xab]), [0x90, 0x02],
-        'a multi-register write cannot end midway through a UINT32 point');
-    assert.deepEqual(await exchange([0x10, 0, 4, 0, 2, 4, 0xcd, 0xef, 0x24, 0x68]), [0x90, 0x02],
-        'a multi-register write cannot start midway through a UINT32 point');
-    assert.equal(requests.length, beforeRejectedWrites, 'invalid ranges must not submit any command');
+    assert.deepEqual(
+        await exchange([0x03, 0, 0, 0, 2]),
+        [0x83, 0x02],
+        'a read ending at a register mapped only on another unit must fail as a whole'
+    );
+    assert.deepEqual(
+        await exchange([0x10, 0, 0, 0, 2, 4, 0, 19, 0, 21]),
+        [0x90, 0x02],
+        'a write ending at a register mapped only on another unit must not submit a command'
+    );
+    assert.deepEqual(
+        await exchange([0x06, 0, 3, 0x89, 0xab]),
+        [0x86, 0x02],
+        'a single-register write cannot replace the first word of a UINT32 point'
+    );
+    assert.deepEqual(
+        await exchange([0x10, 0, 3, 0, 1, 2, 0x89, 0xab]),
+        [0x90, 0x02],
+        'a multi-register write cannot end midway through a UINT32 point'
+    );
+    assert.deepEqual(
+        await exchange([0x10, 0, 4, 0, 2, 4, 0xcd, 0xef, 0x24, 0x68]),
+        [0x90, 0x02],
+        'a multi-register write cannot start midway through a UINT32 point'
+    );
+    assert.equal(
+        requests.length,
+        beforeRejectedWrites,
+        'invalid ranges must not submit any command'
+    );
     assert.deepEqual(await exchange(readOther, otherUnit), otherTelemetry);
 
-    recovered.enqueue(streamPayload('realtime', {
-        code: 0, delta: { upsert: [{ ...other, connected: true, runtimeState: 'offline' }], remove: [] },
-    }));
+    recovered.enqueue(
+        streamPayload('realtime', {
+            code: 0,
+            delta: { upsert: [{ ...other, connected: true, runtimeState: 'offline' }], remove: [] },
+        })
+    );
     await waitForRead([0x83, 0x0b], undefined, readOther, otherUnit);
-    assert.deepEqual(await exchange(writeOther, otherUnit), [0x86, 0x0b], 'an MQTT-connected but offline device cannot accept writes');
-    assert.deepEqual(await exchange([0x03, 0, otherAddress, 0, 2], otherUnit), [0x83, 0x02],
-        'a range ending at an unmapped address is invalid even when the target device is offline');
-    assert.equal(requests.length, beforeRejectedWrites, 'an offline write must not reach the platform');
-    assert.deepEqual(await exchange(readRegisters), registerTelemetry, 'an offline device does not prevent reads from another unit');
+    assert.deepEqual(
+        await exchange(writeOther, otherUnit),
+        [0x86, 0x0b],
+        'an MQTT-connected but offline device cannot accept writes'
+    );
+    assert.deepEqual(
+        await exchange([0x03, 0, otherAddress, 0, 2], otherUnit),
+        [0x83, 0x02],
+        'a range ending at an unmapped address is invalid even when the target device is offline'
+    );
+    assert.equal(
+        requests.length,
+        beforeRejectedWrites,
+        'an offline write must not reach the platform'
+    );
+    assert.deepEqual(
+        await exchange(readRegisters),
+        registerTelemetry,
+        'an offline device does not prevent reads from another unit'
+    );
 
     let registerSubscriptions = 0;
     let releaseRegisters: (() => void) | undefined;
-    expectWrite([
-        { elementId: 'wide', value: '2309737967' },
-        { elementId: 'trim', value: '9320' },
-    ], (controller, ids) => {
-        if (registerSubscriptions++ === 0) {
-            // Neither an unfinished snapshot nor an incomplete set of IDs
-            // (even one marked complete) proves that the entire write succeeded.
-            sendReceipt(controller, ids, false);
-            sendReceipt(controller, ids.slice(0, 1));
-            controller.close();
-        } else {
-            sendReceipt(controller, ids, false, 'ACCEPTED');
-            releaseRegisters = () => sendReceipt(controller, ids.slice().reverse());
-        }
-    }, 2);
+    expectWrite(
+        [
+            { elementId: 'wide', value: '2309737967' },
+            { elementId: 'trim', value: '9320' },
+        ],
+        (controller, ids) => {
+            if (registerSubscriptions++ === 0) {
+                // Neither an unfinished snapshot nor an incomplete set of IDs
+                // (even one marked complete) proves that the entire write succeeded.
+                sendReceipt(controller, ids, false);
+                sendReceipt(controller, ids.slice(0, 1));
+                controller.close();
+            } else {
+                sendReceipt(controller, ids, false, 'ACCEPTED');
+                releaseRegisters = () => sendReceipt(controller, ids.slice().reverse());
+            }
+        },
+        2
+    );
     let registerReply: number[] | undefined;
-    const registerWrite = exchange([0x10, 0, 3, 0, 3, 6, 0x89, 0xab, 0xcd, 0xef, 0x24, 0x68])
-        .then((reply) => (registerReply = reply));
+    const registerWrite = exchange([0x10, 0, 3, 0, 3, 6, 0x89, 0xab, 0xcd, 0xef, 0x24, 0x68]).then(
+        (reply) => (registerReply = reply)
+    );
     // Re-subscription establishes that the runtime consumed both insufficient snapshots.
     await until(() => !!releaseRegisters || !!registerReply);
-    assert.equal(registerReply, undefined, '0x10 must wait for complete success for every command ID');
+    assert.equal(
+        registerReply,
+        undefined,
+        '0x10 must wait for complete success for every command ID'
+    );
     assert.equal(registerSubscriptions, 2);
     const [[busy, offlineRead, offlineWrite], busyAlias] = await Promise.all([
         exchangeFrames(observer, [
@@ -507,48 +795,111 @@ try {
         ]),
         exchangeTcp(secondSocket, write, 2),
     ]);
-    assert.deepEqual(busy, [0x86, 0x06], 'a concurrent write to the same online device gets Server Device Busy');
-    assert.deepEqual(busyAlias, [0x86, 0x06], 'a different unit for the same device shares the busy response');
-    assert.deepEqual(offlineRead, [0x83, 0x0b], 'an offline unit returns 0B while another device waits for a write receipt');
-    assert.deepEqual(offlineWrite, [0x86, 0x0b], 'an offline write gets Gateway Target Failed to Respond, not Server Device Busy');
-    assert.equal(requests.length, beforeRejectedWrites + 1, 'offline and busy writes and command SSE reconnects must not POST again');
+    assert.deepEqual(
+        busy,
+        [0x86, 0x06],
+        'a concurrent write to the same online device gets Server Device Busy'
+    );
+    assert.deepEqual(
+        busyAlias,
+        [0x86, 0x06],
+        'a different unit for the same device shares the busy response'
+    );
+    assert.deepEqual(
+        offlineRead,
+        [0x83, 0x0b],
+        'an offline unit returns 0B while another device waits for a write receipt'
+    );
+    assert.deepEqual(
+        offlineWrite,
+        [0x86, 0x0b],
+        'an offline write gets Gateway Target Failed to Respond, not Server Device Busy'
+    );
+    assert.equal(
+        requests.length,
+        beforeRejectedWrites + 1,
+        'offline and busy writes and command SSE reconnects must not POST again'
+    );
     assert.equal(registerReply, undefined);
     releaseRegisters!();
     assert.deepEqual(await registerWrite, [0x10, 0, 3, 0, 3]);
-    assert.deepEqual(await exchange(readRegisters), registerTelemetry, 'register writes must not replace telemetry');
-    recovered.enqueue(streamPayload('realtime', { code: 0, delta: { upsert: [other], remove: [] } }));
+    assert.deepEqual(
+        await exchange(readRegisters),
+        registerTelemetry,
+        'register writes must not replace telemetry'
+    );
+    recovered.enqueue(
+        streamPayload('realtime', { code: 0, delta: { upsert: [other], remove: [] } })
+    );
     await waitForRead(otherTelemetry, undefined, readOther, otherUnit);
 
     const beforeCommandWrite = requests.length;
-    expectWrite([
-        { elementId: 'request-number', value: '42' },
-        { elementId: 'command-setpoint', value: '300' },
-    ], sendReceipt, 1, mqttMessageId);
+    expectWrite(
+        [
+            { elementId: 'request-number', value: '42' },
+            { elementId: 'command-setpoint', value: '300' },
+        ],
+        sendReceipt,
+        1,
+        mqttMessageId
+    );
     assert.deepEqual(await exchange(writeCommand), [0x10, 0, commandAddress, 0, 2]);
-    assert.equal(requests.length, beforeCommandWrite + 1, 'one FC16 must submit both arguments in a single MQTT command POST');
-    assert.deepEqual(await exchange(readRegisters), registerTelemetry, 'a successful command must not change the readable cache');
+    assert.equal(
+        requests.length,
+        beforeCommandWrite + 1,
+        'one FC16 must submit both arguments in a single MQTT command POST'
+    );
+    assert.deepEqual(
+        await exchange(readRegisters),
+        registerTelemetry,
+        'a successful command must not change the readable cache'
+    );
 
     const reported = deviceRow('16');
-    recovered.enqueue(streamPayload('realtime', {
-        code: 0, delta: { upsert: [{
-            ...reported,
-            elements: [
-                ...reported.elements,
-                ...realtimeRow(device, { 'request-number': '41', 'command-setpoint': '250' }).elements,
-            ],
-        }], remove: [] },
-    }));
+    recovered.enqueue(
+        streamPayload('realtime', {
+            code: 0,
+            delta: {
+                upsert: [
+                    {
+                        ...reported,
+                        elements: [
+                            ...reported.elements,
+                            ...realtimeRow(device, {
+                                'request-number': '41',
+                                'command-setpoint': '250',
+                            }).elements,
+                        ],
+                    },
+                ],
+                remove: [],
+            },
+        })
+    );
     await waitForRead([3, 2, 0, 16]);
     await assertCommandReadsRejected('even if SSE reports good values for command points');
 
-    recovered.enqueue(streamPayload('realtime', {
-        code: 0, delta: { upsert: [{ ...reported, runtimeState: 'offline' }], remove: [] },
-    }));
+    recovered.enqueue(
+        streamPayload('realtime', {
+            code: 0,
+            delta: { upsert: [{ ...reported, runtimeState: 'offline' }], remove: [] },
+        })
+    );
     await waitForRead([0x83, 0x0b]);
-    assert.deepEqual(await exchange(writeCommand), [0x90, 0x0b], 'a valid command range cannot be written while the device is offline');
+    assert.deepEqual(
+        await exchange(writeCommand),
+        [0x90, 0x0b],
+        'a valid command range cannot be written while the device is offline'
+    );
     await assertCommandReadsRejected('while the device is offline');
-    assert.equal(requests.length, beforeCommandWrite + 1, 'offline commands must not reach the platform');
-    recovered.enqueue(streamPayload('realtime', { code: 0, delta: { upsert: [reported], remove: [] } }));
+    assert.equal(
+        requests.length,
+        beforeCommandWrite + 1,
+        'offline commands must not reach the platform'
+    );
+    recovered.enqueue(
+        streamPayload('realtime', { code: 0, delta: { upsert: [reported], remove: [] } })
+    );
     await waitForRead([3, 2, 0, 16]);
 
     // Verify concurrent TCP clients beyond the legacy 8-connection limit (12 concurrent clients).
@@ -559,9 +910,15 @@ try {
             await once(client, 'connect');
             concurrentClients.push(client);
         }
-        const concurrentReplies = await Promise.all(concurrentClients.map((client) => exchangeTcp(client, read, 1)));
+        const concurrentReplies = await Promise.all(
+            concurrentClients.map((client) => exchangeTcp(client, read, 1))
+        );
         for (const reply of concurrentReplies) {
-            assert.deepEqual(reply, [3, 2, 0, 16], 'all 12 concurrent Modbus TCP clients must succeed');
+            assert.deepEqual(
+                reply,
+                [3, 2, 0, 16],
+                'all 12 concurrent Modbus TCP clients must succeed'
+            );
         }
     } finally {
         for (const client of concurrentClients) {
@@ -572,13 +929,26 @@ try {
     // Verify a write hitting a 401 token-expired window automatically refreshes and retries once with the same idempotency_key.
     expireNextCommandPost = true;
     expectWrite(setpoint);
-    assert.deepEqual(await exchange(write), write, 'write must auto-refresh token on 401 and succeed');
+    assert.deepEqual(
+        await exchange(write),
+        write,
+        'write must auto-refresh token on 401 and succeed'
+    );
     assert.equal(expiredCommandPosts, 1);
     assert.equal(refreshCount, 2);
 
-    recovered.enqueue(streamPayload('realtime', { code: 0, delta: { upsert: [], remove: [device, unsharedDevice] } }));
+    recovered.enqueue(
+        streamPayload('realtime', {
+            code: 0,
+            delta: { upsert: [], remove: [device, unsharedDevice] },
+        })
+    );
     await waitForRead([0x83, 11]);
-    assert.deepEqual(await exchange(write), [0x86, 11], 'removed device must not accept a new write');
+    assert.deepEqual(
+        await exchange(write),
+        [0x86, 11],
+        'removed device must not accept a new write'
+    );
     assert.equal(requests.length, 9);
     sessionRevoked = true;
     recovered.enqueue(streamPayload('error', { code: 11006, message: 'session revoked' }));
@@ -586,7 +956,9 @@ try {
     assert.deepEqual(await exchange(read), [0x83, 10], 'revoked session cannot read');
     assert.deepEqual(await exchange(write), [0x86, 10], 'revoked session cannot write');
     assert.equal(requests.length, 9);
-    console.log('PASS TCP and WinHTTP: coils, discrete inputs, single and multiple writes, write-only MQTT commands, TCP framing, unit isolation, offline and busy responses, command receipts, access control and recovery');
+    console.log(
+        'PASS TCP and WinHTTP: coils, discrete inputs, single and multiple writes, write-only MQTT commands, TCP framing, unit isolation, offline and busy responses, command receipts, access control and recovery'
+    );
 } finally {
     socket?.destroy();
     observer?.destroy();

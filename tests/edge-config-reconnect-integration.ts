@@ -30,7 +30,8 @@ function decode(buffer: Buffer) {
     const fields = new Map<number, bigint | Buffer>();
     let offset = 0;
     function read() {
-        let value = 0n, shift = 0n;
+        let value = 0n,
+            shift = 0n;
         for (;;) {
             const byte = buffer[offset++];
             assert(byte !== undefined);
@@ -59,13 +60,25 @@ function imei() {
         if (digit > 9) digit -= 9;
         sum += digit;
     }
-    return prefix + String((10 - sum % 10) % 10);
+    return prefix + String((10 - (sum % 10)) % 10);
 }
 
-async function reconnect(applied: bigint, desired: bigint, expectConfig: boolean, supportsConfig = true) {
-    const node = uuid(), serial = imei();
+async function reconnect(
+    applied: bigint,
+    desired: bigint,
+    expectConfig: boolean,
+    supportsConfig = true
+) {
+    const node = uuid(),
+        serial = imei();
     const revision = desired.toString();
-    const status = { config: { desiredVersion: Number(desired), activeVersion: Number(desired), state: 'applied' } };
+    const status = {
+        config: {
+            desiredVersion: Number(desired),
+            activeVersion: Number(desired),
+            state: 'applied',
+        },
+    };
     let socket: WebSocket | undefined;
     try {
         await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability,status)
@@ -78,25 +91,60 @@ async function reconnect(applied: bigint, desired: bigint, expectConfig: boolean
         const seen: number[] = [];
         const result = new Promise<void>((resolve, reject) => {
             let timeout: Timer | undefined;
-            socket!.onerror = () => { clearTimeout(timeout); reject(new Error('edge WebSocket failed')); };
-            socket!.onclose = () => { clearTimeout(timeout); reject(new Error('edge WebSocket closed')); };
-            socket!.onopen = () => {
-                const hello = Buffer.concat([field(1, serial), field(2, 'fixture'), field(3, '0.3.70'),
-                    field(8, applied), field(23, Number(supportsConfig)), field(37, 1)]);
-                socket!.send(Buffer.concat([field(1, 6), field(2, bytes(uuid())), field(3, bytes(node)),
-                    field(4, bytes(platform)), field(5, 0), field(6, Date.now()), field(8, 1), field(20, hello)]));
+            socket!.onerror = () => {
+                clearTimeout(timeout);
+                reject(new Error('edge WebSocket failed'));
             };
-            socket!.onmessage = event => {
+            socket!.onclose = () => {
+                clearTimeout(timeout);
+                reject(new Error('edge WebSocket closed'));
+            };
+            socket!.onopen = () => {
+                const hello = Buffer.concat([
+                    field(1, serial),
+                    field(2, 'fixture'),
+                    field(3, '0.3.70'),
+                    field(8, applied),
+                    field(23, Number(supportsConfig)),
+                    field(37, 1),
+                ]);
+                socket!.send(
+                    Buffer.concat([
+                        field(1, 6),
+                        field(2, bytes(uuid())),
+                        field(3, bytes(node)),
+                        field(4, bytes(platform)),
+                        field(5, 0),
+                        field(6, Date.now()),
+                        field(8, 1),
+                        field(20, hello),
+                    ])
+                );
+            };
+            socket!.onmessage = (event) => {
                 const message = decode(Buffer.from(event.data as ArrayBuffer));
                 if (message.has(21)) {
                     // Restoration follows the capability report (80a3426) so the
                     // configuration is validated against the reported protocol set.
-                    socket!.send(Buffer.concat([field(1, 6), field(2, bytes(uuid())), field(3, bytes(node)),
-                        field(4, bytes(platform)), field(5, message.get(5) as bigint), field(6, Date.now()),
-                        field(8, 2), field(26, Buffer.alloc(0))]));
-                    timeout = setTimeout(() => expectConfig
-                        ? reject(new Error('stale configuration waited for heartbeat'))
-                        : resolve(), expectConfig ? 5000 : 750);
+                    socket!.send(
+                        Buffer.concat([
+                            field(1, 6),
+                            field(2, bytes(uuid())),
+                            field(3, bytes(node)),
+                            field(4, bytes(platform)),
+                            field(5, message.get(5) as bigint),
+                            field(6, Date.now()),
+                            field(8, 2),
+                            field(26, Buffer.alloc(0)),
+                        ])
+                    );
+                    timeout = setTimeout(
+                        () =>
+                            expectConfig
+                                ? reject(new Error('stale configuration waited for heartbeat'))
+                                : resolve(),
+                        expectConfig ? 5000 : 750
+                    );
                 }
                 if (message.has(30) || message.has(32)) seen.push(message.has(30) ? 30 : 32);
                 if (expectConfig && seen.includes(30) && seen.includes(32)) {
@@ -119,16 +167,23 @@ async function reconnect(applied: bigint, desired: bigint, expectConfig: boolean
         }
     } finally {
         socket?.close();
-        await redis.send('DEL', [`iot:edge:auth:${serial}`, `iot:edge:config:${node}`,
-            `iot:edge:config-revision:${node}`, `iot:edge:metadata:${node}`]);
+        await redis.send('DEL', [
+            `iot:edge:auth:${serial}`,
+            `iot:edge:config:${node}`,
+            `iot:edge:config-revision:${node}`,
+            `iot:edge:metadata:${node}`,
+        ]);
         await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;
         await db`DELETE FROM edge_node WHERE id=${node}`;
     }
 }
 
-
 async function repairSnapshots(initial: bigint) {
-    const node = uuid(), serial = imei(), model = uuid(), link = uuid(), device = uuid();
+    const node = uuid(),
+        serial = imei(),
+        model = uuid(),
+        link = uuid(),
+        device = uuid();
     const deviceStatusKey = `iot:runtime:edge:${node}:device:${device}`;
     let socket: WebSocket | undefined;
     async function connect(applied: bigint) {
@@ -136,18 +191,36 @@ async function repairSnapshots(initial: bigint) {
         const connection = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
         socket = connection;
         connection.binaryType = 'arraybuffer';
-        let epoch = 0n, sequence = 0;
+        let epoch = 0n,
+            sequence = 0;
         const commits: { revision: bigint; digest: Buffer }[] = [];
         let heartbeatAck = 0n;
-        const send = (tag: number, value: Buffer) => connection.send(Buffer.concat([
-            field(1, 6), field(2, bytes(uuid())), field(3, bytes(node)), field(4, bytes(platform)),
-            field(5, epoch), field(6, Date.now()), field(8, ++sequence), field(tag, value),
-        ]));
-        connection.onopen = () => send(20, Buffer.concat([
-            field(1, serial), field(2, 'fixture'), field(3, '0.3.70'),
-            field(8, applied), field(23, 1), field(37, 1),
-        ]));
-        connection.onmessage = event => {
+        const send = (tag: number, value: Buffer) =>
+            connection.send(
+                Buffer.concat([
+                    field(1, 6),
+                    field(2, bytes(uuid())),
+                    field(3, bytes(node)),
+                    field(4, bytes(platform)),
+                    field(5, epoch),
+                    field(6, Date.now()),
+                    field(8, ++sequence),
+                    field(tag, value),
+                ])
+            );
+        connection.onopen = () =>
+            send(
+                20,
+                Buffer.concat([
+                    field(1, serial),
+                    field(2, 'fixture'),
+                    field(3, '0.3.70'),
+                    field(8, applied),
+                    field(23, 1),
+                    field(37, 1),
+                ])
+            );
+        connection.onmessage = (event) => {
             const message = decode(Buffer.from(event.data as ArrayBuffer));
             if (message.has(21)) {
                 epoch = message.get(5) as bigint;
@@ -159,28 +232,53 @@ async function repairSnapshots(initial: bigint) {
             }
             if (message.has(32)) {
                 const commit = decode(message.get(32) as Buffer);
-                commits.push({ revision: commit.get(1) as bigint, digest: commit.get(2) as Buffer });
+                commits.push({
+                    revision: commit.get(1) as bigint,
+                    digest: commit.get(2) as Buffer,
+                });
             }
         };
         async function heartbeat(revision: bigint, marker: number) {
             send(24, Buffer.concat([field(2, revision), field(5, marker), field(26, marker)]));
             // Wait for both gateway requeue and ordered projection, even if no config is sent.
-            await until(async () => heartbeatAck === BigInt(marker) && (await db`SELECT 1 FROM edge_node WHERE id=${node}
-                AND status#>>'{outbox,records}'=${String(marker)}`).length > 0, 'heartbeat was not acknowledged and projected');
+            await until(
+                async () =>
+                    heartbeatAck === BigInt(marker) &&
+                    (
+                        await db`SELECT 1 FROM edge_node WHERE id=${node}
+                AND status#>>'{outbox,records}'=${String(marker)}`
+                    ).length > 0,
+                'heartbeat was not acknowledged and projected'
+            );
         }
         async function projectThrough(marker: string) {
             // This ordered frame does not overwrite activeVersion like a heartbeat would.
-            send(27, field(1, Buffer.concat([field(1, bytes(device)), field(2, 'online'), field(3, marker)])));
-            await until(async () => await redis.send('HGET', [deviceStatusKey, 'reason']) === marker, 'device status marker was not projected');
+            send(
+                27,
+                field(
+                    1,
+                    Buffer.concat([field(1, bytes(device)), field(2, 'online'), field(3, marker)])
+                )
+            );
+            await until(
+                async () => (await redis.send('HGET', [deviceStatusKey, 'reason'])) === marker,
+                'device status marker was not projected'
+            );
         }
         await until(() => epoch > 0n, 'node did not connect');
         return { send, commits, heartbeat, projectThrough };
     }
     async function applied(revision: bigint) {
-        await until(async () => (await db`SELECT 1 FROM edge_node WHERE id=${node}
+        await until(
+            async () =>
+                (
+                    await db`SELECT 1 FROM edge_node WHERE id=${node}
             AND status#>>'{config,desiredVersion}'=${revision.toString()}
             AND status#>>'{config,activeVersion}'=${revision.toString()}
-            AND status#>>'{config,state}'='applied'`).length > 0, 'configuration was not applied');
+            AND status#>>'{config,state}'='applied'`
+                ).length > 0,
+            'configuration was not applied'
+        );
     }
     async function configuration(revision: bigint) {
         const [row] = await db`SELECT node.status#>>'{config,desiredVersion}' AS desired,
@@ -192,15 +290,38 @@ async function repairSnapshots(initial: bigint) {
         return [row.desired, row.active, row.state, row.message, row.receipt];
     }
     try {
-        const status = { config: { desiredVersion: Number(initial), activeVersion: Number(initial), state: 'applied' } };
+        const status = {
+            config: {
+                desiredVersion: Number(initial),
+                activeVersion: Number(initial),
+                state: 'applied',
+            },
+        };
         await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability,status)
             VALUES(${node},${platform},${serial},'approved','{"deviceConfig":true}'::jsonb,${status}::jsonb)`;
         const config = {
-            storagePolicy: 'report', readInterval: 1, byteOrder: 'BIG_ENDIAN',
-            registers: [{ id: uuid(), name: 'pressure', registerType: 'HOLDING_REGISTER', dataType: 'UINT16', address: 100, quantity: 1 }],
+            storagePolicy: 'report',
+            readInterval: 1,
+            byteOrder: 'BIG_ENDIAN',
+            registers: [
+                {
+                    id: uuid(),
+                    name: 'pressure',
+                    registerType: 'HOLDING_REGISTER',
+                    dataType: 'UINT16',
+                    address: 100,
+                    quantity: 1,
+                },
+            ],
         };
         await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
-        const endpoint = { transport: 'tcp', interface: 'lo', mode: 'TCP Client', ip: '127.0.0.1', port: 502 };
+        const endpoint = {
+            transport: 'tcp',
+            interface: 'lo',
+            mode: 'TCP Client',
+            ip: '127.0.0.1',
+            port: 502,
+        };
         await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by)
             VALUES(${link},${link},'Modbus',${endpoint}::jsonb,'enabled','edge',${node},${admin})`;
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
@@ -213,7 +334,8 @@ async function repairSnapshots(initial: bigint) {
         assert.equal(original.revision, initial);
         bootstrap.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
         await applied(original.revision);
-        const [oldSnapshot] = await db`SELECT payload->>'epoch' AS epoch FROM edge_acquisition_snapshot
+        const [oldSnapshot] =
+            await db`SELECT payload->>'epoch' AS epoch FROM edge_acquisition_snapshot
             WHERE node_id=${node} AND revision=${initial.toString()}::bigint`;
 
         const live = await connect(initial);
@@ -221,12 +343,16 @@ async function repairSnapshots(initial: bigint) {
         assert.deepEqual(live.commits, [], 'a current snapshot was replayed');
         // Simulate a committed writer change whose configuration notification was missed.
         await db`UPDATE device SET name=${`reconfigured ${device}`} WHERE id=${device}`;
-        const [epoch] = await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
+        const [epoch] =
+            await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
         assert(BigInt(epoch.epoch) > BigInt(oldSnapshot.epoch));
         await applied(initial);
 
         await live.heartbeat(initial, 2);
-        await until(() => live.commits.length > 0, 'heartbeat did not repair the stale applied snapshot');
+        await until(
+            () => live.commits.length > 0,
+            'heartbeat did not repair the stale applied snapshot'
+        );
         const repaired = live.commits[0];
         assert(repaired.revision > initial, 'stale revision was replayed rather than replaced');
         assert.notDeepEqual(repaired.digest, original.digest);
@@ -234,22 +360,45 @@ async function repairSnapshots(initial: bigint) {
         badDigest[0] ^= 1;
         live.send(33, Buffer.concat([field(1, repaired.revision), field(2, badDigest)]));
         await live.projectThrough('wrong digest');
-        const pending = [repaired.revision.toString(), initial.toString(), 'pending', '', 'pending'];
-        assert.deepEqual(await configuration(repaired.revision), pending, 'wrong digest changed configuration state');
+        const pending = [
+            repaired.revision.toString(),
+            initial.toString(),
+            'pending',
+            '',
+            'pending',
+        ];
+        assert.deepEqual(
+            await configuration(repaired.revision),
+            pending,
+            'wrong digest changed configuration state'
+        );
 
         live.send(33, Buffer.concat([field(1, repaired.revision + 1n), field(2, repaired.digest)]));
         await live.projectThrough('unknown revision');
-        assert.deepEqual(await configuration(repaired.revision), pending, 'unknown revision changed configuration state');
+        assert.deepEqual(
+            await configuration(repaired.revision),
+            pending,
+            'unknown revision changed configuration state'
+        );
 
         live.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
         await live.projectThrough('delayed receipt while pending');
-        assert.deepEqual(await configuration(repaired.revision), pending, 'delayed receipt replaced the pending revision');
+        assert.deepEqual(
+            await configuration(repaired.revision),
+            pending,
+            'delayed receipt replaced the pending revision'
+        );
         live.send(33, Buffer.concat([field(1, repaired.revision), field(2, repaired.digest)]));
         await applied(repaired.revision);
         live.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
         await live.projectThrough('delayed receipt after newer apply');
-        assert.deepEqual(await configuration(repaired.revision),
-            [repaired.revision.toString(), repaired.revision.toString(), 'applied', '', 'applied']);
+        assert.deepEqual(await configuration(repaired.revision), [
+            repaired.revision.toString(),
+            repaired.revision.toString(),
+            'applied',
+            '',
+            'applied',
+        ]);
 
         const current = await connect(repaired.revision);
         await current.heartbeat(repaired.revision, 3);
@@ -260,42 +409,108 @@ async function repairSnapshots(initial: bigint) {
         await until(() => current.commits.length > 0, 'updated snapshot not sent');
         const rejected = current.commits[0];
         assert(rejected.revision > repaired.revision);
-        current.send(34, Buffer.concat([field(1, rejected.revision), field(2, 'fixture'), field(3, 'rejected')]));
+        current.send(
+            34,
+            Buffer.concat([field(1, rejected.revision), field(2, 'fixture'), field(3, 'rejected')])
+        );
         await current.projectThrough('configuration rejected');
-        const rejection = [rejected.revision.toString(), repaired.revision.toString(), 'rejected', 'fixture: rejected', 'rejected'];
+        const rejection = [
+            rejected.revision.toString(),
+            repaired.revision.toString(),
+            'rejected',
+            'fixture: rejected',
+            'rejected',
+        ];
         assert.deepEqual(await configuration(rejected.revision), rejection);
-        const [rejectedEpoch] = await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
+        const [rejectedEpoch] =
+            await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
 
         const retry = await connect(repaired.revision);
         await retry.heartbeat(repaired.revision, 5);
-        assert.deepEqual(retry.commits, [], 'a rejected configuration was retried in the same epoch');
-        assert.deepEqual(await configuration(rejected.revision), rejection, 'same-epoch rejection was superseded');
+        assert.deepEqual(
+            retry.commits,
+            [],
+            'a rejected configuration was retried in the same epoch'
+        );
+        assert.deepEqual(
+            await configuration(rejected.revision),
+            rejection,
+            'same-epoch rejection was superseded'
+        );
 
         await db`UPDATE device SET name=${`recovered ${device}`} WHERE id=${device}`;
-        const [recoveryEpoch] = await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
+        const [recoveryEpoch] =
+            await db`SELECT epoch::text AS epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
         assert(BigInt(recoveryEpoch.epoch) > BigInt(rejectedEpoch.epoch));
         await retry.heartbeat(repaired.revision, 6);
-        await until(() => retry.commits.length > 0, 'new epoch did not supersede a rejected snapshot');
+        await until(
+            () => retry.commits.length > 0,
+            'new epoch did not supersede a rejected snapshot'
+        );
         const recovered = retry.commits[0];
-        assert(recovered.revision > rejected.revision, 'the rejected revision was replayed rather than replaced');
+        assert(
+            recovered.revision > rejected.revision,
+            'the rejected revision was replayed rather than replaced'
+        );
         // A 0.3.70 node can still confirm the current revision with a version-only heartbeat.
         await retry.heartbeat(recovered.revision, 7);
-        await until(async () => (await configuration(recovered.revision))[4] === 'applied', 'legacy heartbeat did not complete the revision');
+        await until(
+            async () => (await configuration(recovered.revision))[4] === 'applied',
+            'legacy heartbeat did not complete the revision'
+        );
         await applied(recovered.revision);
         const revisions = await db`SELECT revision.revision::text AS revision, snapshot.digest,
             snapshot.payload->>'epoch' AS epoch, revision.created_by, revision.status
             FROM edge_config_revision revision JOIN edge_acquisition_snapshot snapshot USING (node_id, revision)
             WHERE revision.node_id=${node} ORDER BY revision.revision`;
-        assert.deepEqual(revisions.map(row => [row.revision, row.digest, row.epoch, row.created_by, row.status]), [
-            [initial.toString(), original.digest.toString('hex'), oldSnapshot.epoch, null, 'applied'],
-            [repaired.revision.toString(), repaired.digest.toString('hex'), epoch.epoch, null, 'applied'],
-            [rejected.revision.toString(), rejected.digest.toString('hex'), rejectedEpoch.epoch, null, 'rejected'],
-            [recovered.revision.toString(), recovered.digest.toString('hex'), recoveryEpoch.epoch, null, 'applied'],
-        ]);
+        assert.deepEqual(
+            revisions.map((row) => [
+                row.revision,
+                row.digest,
+                row.epoch,
+                row.created_by,
+                row.status,
+            ]),
+            [
+                [
+                    initial.toString(),
+                    original.digest.toString('hex'),
+                    oldSnapshot.epoch,
+                    null,
+                    'applied',
+                ],
+                [
+                    repaired.revision.toString(),
+                    repaired.digest.toString('hex'),
+                    epoch.epoch,
+                    null,
+                    'applied',
+                ],
+                [
+                    rejected.revision.toString(),
+                    rejected.digest.toString('hex'),
+                    rejectedEpoch.epoch,
+                    null,
+                    'rejected',
+                ],
+                [
+                    recovered.revision.toString(),
+                    recovered.digest.toString('hex'),
+                    recoveryEpoch.epoch,
+                    null,
+                    'applied',
+                ],
+            ]
+        );
     } finally {
         socket?.close();
-        await redis.send('DEL', [`iot:edge:auth:${serial}`, `iot:edge:config:${node}`,
-            `iot:edge:config-revision:${node}`, `iot:edge:metadata:${node}`, deviceStatusKey]);
+        await redis.send('DEL', [
+            `iot:edge:auth:${serial}`,
+            `iot:edge:config:${node}`,
+            `iot:edge:config-revision:${node}`,
+            `iot:edge:metadata:${node}`,
+            deviceStatusKey,
+        ]);
         await db`DELETE FROM device WHERE id=${device}`;
         await db`DELETE FROM link WHERE id=${link}`;
         await db`DELETE FROM protocol_config WHERE id=${model}`;
@@ -311,7 +526,9 @@ try {
     await reconnect(revision + 1n, revision, false);
     await reconnect(0n, revision, false, false);
     await repairSnapshots(revision);
-    console.log('PASS configuration receipts, heartbeat fallback and epoch repair for applied and rejected snapshots');
+    console.log(
+        'PASS configuration receipts, heartbeat fallback and epoch repair for applied and rejected snapshots'
+    );
 } finally {
     await db.close();
     redis.close();

@@ -41,7 +41,9 @@ test('keeps non-PLMN values and unknown codes unchanged, also before the table l
 
 test('the table is fetched from the static asset path and HTTP failures are reported', async () => {
     const requests: string[] = [];
-    const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
+    const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (
+        url: string | URL | Request
+    ) => {
         requests.push(String(url));
         return requests.length === 1
             ? Response.json({ '46011': '中国电信' })
@@ -51,5 +53,7 @@ test('the table is fetched from the static asset path and HTTP failures are repo
         expect(await getPlmnNames()).toEqual({ '46011': '中国电信' });
         await expect(getPlmnNames()).rejects.toThrow('运营商名称表加载失败');
         expect(requests).toEqual(['/plmn_names.json', '/plmn_names.json']);
-    } finally { fetch.mockRestore(); }
+    } finally {
+        fetch.mockRestore();
+    }
 });

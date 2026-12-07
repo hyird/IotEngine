@@ -1,9 +1,6 @@
 import { expect, test } from 'bun:test';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
-import {
-    WebTerminalFrameSchema,
-    WebTerminalResizeSchema,
-} from '../web/generated/edge/terminal-pb';
+import { WebTerminalFrameSchema, WebTerminalResizeSchema } from '../web/generated/edge/terminal-pb';
 
 test('web terminal protobuf matches the server golden vector', () => {
     const resize = create(WebTerminalResizeSchema, { columns: 120, rows: 30 });

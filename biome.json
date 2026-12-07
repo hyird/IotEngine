@@ -23,6 +23,6 @@
         }
     },
     "files": {
-        "includes": ["web/**/*", "!!build"]
+        "includes": ["web/**/*", "tests/**/*.ts", "tests/**/*.tsx", "!!build"]
     }
 }

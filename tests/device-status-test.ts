@@ -80,7 +80,9 @@ test('MQTT cards exclude control-only values even when they have cached telemetr
         ],
     });
     expect(getDeviceCardElements(value).map((item) => item.id)).toEqual([
-        'report-a', 'report-b', 'derived',
+        'report-a',
+        'report-b',
+        'derived',
     ]);
     expect(getDeviceCardElements({ ...value, cardPointIds: [] })).toEqual([]);
     expect(getDeviceCardElements({ ...value, cardPointIds: undefined })).toHaveLength(4);
@@ -90,7 +92,15 @@ test('cached realtime values do not replace configured card metadata or point me
     const value = device({
         cardPointIds: ['raw', 'shown', 'hidden', 'derived'],
         elements: [
-            { id: 'raw', name: '新名称', value: 1, unit: 'm', group: '新分组', decimals: 2, scale: 0.01 },
+            {
+                id: 'raw',
+                name: '新名称',
+                value: 1,
+                unit: 'm',
+                group: '新分组',
+                decimals: 2,
+                scale: 0.01,
+            },
             { id: 'shown', name: '已显示', value: 2 },
             { id: 'hidden', name: '已隐藏', value: 3, visible: false },
             { id: 'derived', name: '新派生值', value: null, unit: 'm', group: '派生值' },
@@ -100,7 +110,15 @@ test('cached realtime values do not replace configured card metadata or point me
         id: value.id,
         elements: [
             { id: 'hidden', name: '旧隐藏名', value: 30, visible: true },
-            { id: 'raw', name: '旧名称', value: 10, unit: 'cm', group: '旧分组', decimals: 0, scale: 1 },
+            {
+                id: 'raw',
+                name: '旧名称',
+                value: 10,
+                unit: 'cm',
+                group: '旧分组',
+                decimals: 0,
+                scale: 1,
+            },
             { id: 'removed', name: '已删除', value: 99 },
             { id: 'shown', name: '旧显示名', value: 20, visible: false },
         ],
@@ -110,7 +128,12 @@ test('cached realtime values do not replace configured card metadata or point me
         { ...value.elements?.[1], value: 20 },
         value.elements?.[3],
     ]);
-    expect(merged.elements?.map((element) => element.id)).toEqual(['raw', 'shown', 'hidden', 'derived']);
+    expect(merged.elements?.map((element) => element.id)).toEqual([
+        'raw',
+        'shown',
+        'hidden',
+        'derived',
+    ]);
     expect(merged.elements?.[3]).toBe(value.elements?.[3]);
     expect(value.elements?.[0].value).toBe(1);
     expect(mergeDeviceRealtimeSnapshot(value, undefined)).toBe(value);
@@ -163,7 +186,12 @@ test('external IO cards locate derived values after all configured native points
         ],
     });
     const visible = getDeviceCardElements(value);
-    expect(visible.map((element) => element.id)).toEqual(['raw-a', 'raw-b', 'derived-a', 'derived-b']);
+    expect(visible.map((element) => element.id)).toEqual([
+        'raw-a',
+        'raw-b',
+        'derived-a',
+        'derived-b',
+    ]);
     expect(getExternalIoDerivedStart(value, visible)).toBe(2);
     expect(getExternalIoDerivedStart({ ...value, protocol_type: 'Modbus' }, visible)).toBe(-1);
     expect(getExternalIoDerivedStart({ ...value, element_count: undefined }, visible)).toBe(-1);
@@ -179,11 +207,9 @@ test('device cards sort by preferred drag order then persisted sort_order while 
         third.id,
         first.id,
     ]);
-    expect(sortDevices([first, second, third], [first.id, second.id]).map((item) => item.id)).toEqual([
-        first.id,
-        second.id,
-        third.id,
-    ]);
+    expect(
+        sortDevices([first, second, third], [first.id, second.id]).map((item) => item.id)
+    ).toEqual([first.id, second.id, third.id]);
     expect(
         reorderDevicesSchema.safeParse({ device_ids: [first.id, second.id, third.id] }).success
     ).toBe(true);
@@ -196,8 +222,10 @@ test('status-only realtime updates preserve configured points and optional metad
     const elements: Device.Element[] = [{ id: 'raw', name: '配置名称', value: 1 }];
     const value = device({ elements });
     expect(mergeDeviceRealtimeSnapshot(value, { id: value.id }).elements).toBe(elements);
-    expect(mergeDeviceRealtimeSnapshot(value, { id: value.id, elements: [] }).elements).toBe(elements);
-    expect(
-        mergeDeviceRealtimeSnapshot(device({}), { id: value.id, elements }).elements
-    ).toBe(elements);
+    expect(mergeDeviceRealtimeSnapshot(value, { id: value.id, elements: [] }).elements).toBe(
+        elements
+    );
+    expect(mergeDeviceRealtimeSnapshot(device({}), { id: value.id, elements }).elements).toBe(
+        elements
+    );
 });

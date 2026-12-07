@@ -131,14 +131,15 @@ test('每种协议的基础设置校验一致：整数范围、存储策略枚�
             expect(createWith(protocol, basics).success).toBe(false);
         accepts({});
         accepts({ storagePolicy: 'change' });
-        for (const storageIntervalSeconds of [0, 1, 300, 86400]) accepts({ storageIntervalSeconds });
+        for (const storageIntervalSeconds of [0, 1, 300, 86400])
+            accepts({ storageIntervalSeconds });
         for (const storageIntervalSeconds of [-1, 86401, 1.5, '60', null])
             rejects({ storageIntervalSeconds });
         for (const storagePolicy of ['interval', '', undefined]) rejects({ storagePolicy });
         rejects({ storageInterval: 60 });
-        expect(deviceTypeBasicSchema(protocol).safeParse({ storageIntervalSeconds: 0 }).success).toBe(
-            false
-        );
+        expect(
+            deviceTypeBasicSchema(protocol).safeParse({ storageIntervalSeconds: 0 }).success
+        ).toBe(false);
         if (readInterval) {
             for (const value of [1, 300, 3600]) accepts({ readInterval: value });
             for (const value of [0, 3601, 2.5, '300']) rejects({ readInterval: value });
@@ -156,8 +157,9 @@ test('每种协议的基础设置校验一致：整数范围、存储策略枚�
 
 test('局部更新只校验出现的基础设置字段', () => {
     expect(protocolUpdateSchema.safeParse({ config: { registers: [] } }).success).toBe(true);
-    expect(protocolUpdateSchema.safeParse({ config: { storageIntervalSeconds: 86400 } }).success)
-        .toBe(true);
+    expect(
+        protocolUpdateSchema.safeParse({ config: { storageIntervalSeconds: 86400 } }).success
+    ).toBe(true);
     for (const config of [
         { storageIntervalSeconds: 86401 },
         { storagePolicy: 'always' },
@@ -222,16 +224,38 @@ test('MQTT 属性表格编辑不改变主页面顺序，新增属性追加到末
 });
 
 test('外部 IO 与采集协议平级，校验点位类型、单位和唯一标识', () => {
-    const point = { id: '00000000-0000-4000-8000-000000000001', name: '电流', kind: 'AI', channel: 'AI0', unit: 'uA' };
-    const input = { name: '外部 IO', protocol: 'ExternalIO', config: { storagePolicy: 'report', points: [point] } };
+    const point = {
+        id: '00000000-0000-4000-8000-000000000001',
+        name: '电流',
+        kind: 'AI',
+        channel: 'AI0',
+        unit: 'uA',
+    };
+    const input = {
+        name: '外部 IO',
+        protocol: 'ExternalIO',
+        config: { storagePolicy: 'report', points: [point] },
+    };
     const withPoints = (points: unknown[]) => ({ ...input, config: { ...input.config, points } });
     expect(protocolCreateSchema.safeParse(input).success).toBe(true);
     expect(protocolCreateSchema.safeParse(withPoints([point, point])).success).toBe(false);
-    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, channel: 'di0' }])).success).toBe(false);
-    expect(protocolCreateSchema.safeParse(withPoints([point, { ...point, id: '00000000-0000-4000-8000-000000000002' }])).success).toBe(false);
-    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, unit: 'mA' }])).success).toBe(true);
-    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, unit: 'A' }])).success).toBe(false);
-    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, kind: 'DO' }])).success).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, channel: 'di0' }])).success).toBe(
+        false
+    );
+    expect(
+        protocolCreateSchema.safeParse(
+            withPoints([point, { ...point, id: '00000000-0000-4000-8000-000000000002' }])
+        ).success
+    ).toBe(false);
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, unit: 'mA' }])).success).toBe(
+        true
+    );
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, unit: 'A' }])).success).toBe(
+        false
+    );
+    expect(protocolCreateSchema.safeParse(withPoints([{ ...point, kind: 'DO' }])).success).toBe(
+        false
+    );
 });
 
 test('工业协议解析、导入和电表新增点位保留可选分组', () => {
@@ -270,12 +294,20 @@ test('外部 IO 导入保留分组，缺省和空字符串兼容且拒绝非字�
             channel: 'di0',
             ...(group === undefined ? {} : { group }),
         };
-        const input = { name: '外部 IO', protocol: 'ExternalIO', config: { storagePolicy: 'report', points: [point] } };
-        expect(parseProtocolImport(JSON.stringify([input]), 'ExternalIO')[0].config.points)
-            .toEqual([point]);
-        expect(protocolCreateSchema.safeParse({
-            ...input, config: { ...input.config, points: [{ ...point, group: 42 }] },
-        }).success).toBe(false);
+        const input = {
+            name: '外部 IO',
+            protocol: 'ExternalIO',
+            config: { storagePolicy: 'report', points: [point] },
+        };
+        expect(parseProtocolImport(JSON.stringify([input]), 'ExternalIO')[0].config.points).toEqual(
+            [point]
+        );
+        expect(
+            protocolCreateSchema.safeParse({
+                ...input,
+                config: { ...input.config, points: [{ ...point, group: 42 }] },
+            }).success
+        ).toBe(false);
     }
 });
 
@@ -286,7 +318,10 @@ test('读取上报缺省为五分钟，显式间隔与命令快速读取保持�
         expect(form().commandFastReadInterval).toBe(1);
         for (const interval of [1, 5, 60, 300, 3600]) {
             const value = form({
-                id: 'test', name: 'test', protocol: 'Modbus', enabled: true,
+                id: 'test',
+                name: 'test',
+                protocol: 'Modbus',
+                enabled: true,
                 config: { readInterval: interval, commandFastReadInterval: 2 },
             });
             expect(value.readInterval).toBe(interval);
@@ -314,9 +349,9 @@ test('派生值结构校验把缺失公式、重复变量、窗口输入和单�
         return result.success ? [] : result.error.issues.map((issue) => issue.path);
     };
     expect(issuePaths({ ...point, expression: ' ' })).toEqual([['expression']]);
-    expect(
-        issuePaths({ ...point, inputs: [point.inputs[0], { ...point.inputs[0] }] })
-    ).toEqual([['inputs']]);
+    expect(issuePaths({ ...point, inputs: [point.inputs[0], { ...point.inputs[0] }] })).toEqual([
+        ['inputs'],
+    ]);
     // 公式常量名（true/false/pi）是保留名，不能作为输入变量名；函数名不跟括号时仍可作为变量。
     for (const alias of ['true', 'false', 'pi'])
         expect(issuePaths({ ...point, inputs: [{ ...point.inputs[0], alias }] })).toContainEqual([
@@ -418,20 +453,24 @@ test('派生值分组保存后重开和协议导入保留，清空返回未分�
         const reopened = derivedPointSchema.parse(JSON.parse(JSON.stringify(saved)));
         expect(reopened.group).toBe(expectedGroup);
         const [imported] = parseProtocolImport(
-            JSON.stringify([{
-                name: '派生值分组',
-                protocol: 'ExternalIO',
-                config: {
-                    storagePolicy: 'report',
-                    points: [{
-                        id: point.inputs[0].pointId,
-                        name: '原始压力',
-                        kind: 'AI',
-                        channel: 'AI0',
-                    }],
-                    derivedPoints: [saved],
+            JSON.stringify([
+                {
+                    name: '派生值分组',
+                    protocol: 'ExternalIO',
+                    config: {
+                        storagePolicy: 'report',
+                        points: [
+                            {
+                                id: point.inputs[0].pointId,
+                                name: '原始压力',
+                                kind: 'AI',
+                                channel: 'AI0',
+                            },
+                        ],
+                        derivedPoints: [saved],
+                    },
                 },
-            }]),
+            ]),
             'ExternalIO'
         );
         expect(imported.config.derivedPoints).toEqual([JSON.parse(JSON.stringify(saved))]);
@@ -455,29 +494,53 @@ test('派生输出数据类型经保存、重开、导出导入后仍供真实�
         visible: false,
     };
     for (const dataType of DERIVED_DATA_TYPES) {
-        for (const rounding of isDerivedInteger(dataType) ? ['round', 'truncate'] as const : [undefined]) {
+        for (const rounding of isDerivedInteger(dataType)
+            ? (['round', 'truncate'] as const)
+            : [undefined]) {
             const saved = derivedPointSchema.parse({
-                ...definition, dataType, rounding,
+                ...definition,
+                dataType,
+                rounding,
                 valueType: dataType === 'BOOL' ? 'boolean' : 'number',
             });
             const reopened = derivedPointSchema.parse(JSON.parse(JSON.stringify(saved)));
-            const [imported] = parseProtocolImport(JSON.stringify([{
-                name: '输出类型', protocol: 'ExternalIO',
-                config: {
-                    storagePolicy: 'report',
-                    points: [{ id: definition.inputs[0].pointId, name: '压力', kind: 'AI', channel: 'AI0' }],
-                    derivedPoints: [reopened],
-                },
-            }]), 'ExternalIO');
+            const [imported] = parseProtocolImport(
+                JSON.stringify([
+                    {
+                        name: '输出类型',
+                        protocol: 'ExternalIO',
+                        config: {
+                            storagePolicy: 'report',
+                            points: [
+                                {
+                                    id: definition.inputs[0].pointId,
+                                    name: '压力',
+                                    kind: 'AI',
+                                    channel: 'AI0',
+                                },
+                            ],
+                            derivedPoints: [reopened],
+                        },
+                    },
+                ]),
+                'ExternalIO'
+            );
             const [consumed] = protocolDerivedPoints({
-                ...imported, id: 'model', enabled: true,
+                ...imported,
+                id: 'model',
+                enabled: true,
             } as Protocol.Item);
             expect(consumed.dataType).toBe(dataType);
             expect(consumed.rounding).toBe(rounding);
             expect(consumed.visible).toBe(false);
             expect(convertDerivedOutput(1.75, consumed)).toBe(
-                dataType === 'BOOL' ? 'true' : isDerivedInteger(dataType)
-                    ? rounding === 'truncate' ? '1' : '2' : '1.75'
+                dataType === 'BOOL'
+                    ? 'true'
+                    : isDerivedInteger(dataType)
+                      ? rounding === 'truncate'
+                          ? '1'
+                          : '2'
+                      : '1.75'
             );
         }
     }
@@ -490,18 +553,28 @@ test('派生输出数据类型经保存、重开、导出导入后仍供真实�
     }
     expect(derivedPointSchema.safeParse({ ...definition, dataType: 'BOOL' }).success).toBe(false);
     for (const dataType of ['FLOAT64', 'FLOAT32', 'BOOL'] as const) {
-        expect(derivedPointSchema.safeParse({
-            ...definition, dataType, rounding: 'round',
-            valueType: dataType === 'BOOL' ? 'boolean' : 'number',
-        }).success).toBe(false);
+        expect(
+            derivedPointSchema.safeParse({
+                ...definition,
+                dataType,
+                rounding: 'round',
+                valueType: dataType === 'BOOL' ? 'boolean' : 'number',
+            }).success
+        ).toBe(false);
     }
 });
 
 test('派生输出真实转换覆盖负半值、转换后越界和 64 位排他上限', () => {
-    const convert = (value: number, dataType: typeof DERIVED_DATA_TYPES[number],
-        rounding?: 'round' | 'truncate') => convertDerivedOutput(value, {
-        valueType: dataType === 'BOOL' ? 'boolean' : 'number', dataType, rounding,
-    });
+    const convert = (
+        value: number,
+        dataType: (typeof DERIVED_DATA_TYPES)[number],
+        rounding?: 'round' | 'truncate'
+    ) =>
+        convertDerivedOutput(value, {
+            valueType: dataType === 'BOOL' ? 'boolean' : 'number',
+            dataType,
+            rounding,
+        });
     expect(convert(-1.5, 'INT16')).toBe('-2');
     expect(convert(1.5, 'INT16')).toBe('2');
     expect(convert(-1.9, 'INT16', 'truncate')).toBe('-1');
@@ -511,9 +584,12 @@ test('派生输出真实转换覆盖负半值、转换后越界和 64 位排他�
     expect(convert(-0.9, 'UINT16', 'truncate')).toBe('0');
     expect(() => convert(-0.5, 'UINT16')).toThrow('overflow');
     for (const [dataType, minimum, upper] of [
-        ['INT8', -128, 128], ['UINT8', 0, 256],
-        ['INT16', -32768, 32768], ['UINT16', 0, 65536],
-        ['INT32', -(2 ** 31), 2 ** 31], ['UINT32', 0, 2 ** 32],
+        ['INT8', -128, 128],
+        ['UINT8', 0, 256],
+        ['INT16', -32768, 32768],
+        ['UINT16', 0, 65536],
+        ['INT32', -(2 ** 31), 2 ** 31],
+        ['UINT32', 0, 2 ** 32],
     ] as const) {
         expect(convert(minimum, dataType)).toBe(String(minimum));
         expect(convert(upper - 1, dataType)).toBe(String(upper - 1));
@@ -537,22 +613,36 @@ test('派生输出真实转换覆盖负半值、转换后越界和 64 位排他�
 test('设备级派生值保存 DTO 保留标准类型与整数处理并拒绝冲突', () => {
     const id = '00000000-0000-4000-8000-000000000001';
     const point = {
-        id, name: '计数', kind: 'expression', valueType: 'number',
-        dataType: 'INT8', rounding: 'truncate', expression: 'x',
-        unitMode: 'fixed', inputs: [{ alias: 'x', pointId: id }],
-        maxAgeSeconds: 300, visible: true,
+        id,
+        name: '计数',
+        kind: 'expression',
+        valueType: 'number',
+        dataType: 'INT8',
+        rounding: 'truncate',
+        expression: 'x',
+        unitMode: 'fixed',
+        inputs: [{ alias: 'x', pointId: id }],
+        maxAgeSeconds: 300,
+        visible: true,
     };
     const request = {
-        name: '设备', device_code: 'typed_output', link_id: id, protocol_config_id: id,
+        name: '设备',
+        device_code: 'typed_output',
+        link_id: id,
+        protocol_config_id: id,
         externalIo: { protocolConfigId: id, derivedPoints: [point] },
     };
     const saved = saveDeviceSchema.parse(request);
     const reopened = saveDeviceSchema.parse(JSON.parse(JSON.stringify(saved)));
     expect(reopened.externalIo?.derivedPoints?.[0]).toMatchObject({
-        dataType: 'INT8', rounding: 'truncate', valueType: 'number',
+        dataType: 'INT8',
+        rounding: 'truncate',
+        valueType: 'number',
     });
-    expect(saveDeviceSchema.safeParse({
-        ...request,
-        externalIo: { protocolConfigId: id, derivedPoints: [{ ...point, dataType: 'BOOL' }] },
-    }).success).toBe(false);
+    expect(
+        saveDeviceSchema.safeParse({
+            ...request,
+            externalIo: { protocolConfigId: id, derivedPoints: [{ ...point, dataType: 'BOOL' }] },
+        }).success
+    ).toBe(false);
 });

@@ -121,7 +121,9 @@ describe('edge network configuration', () => {
     test('does not send the retired switch preset in a browser request', () => {
         const request = { ...managedRequest, uplinkPreference: 'wired_first' };
         expect(networkSchema.parse({ ...request, switchMode: true })).toStrictEqual(request);
-        expect(networkSchema.safeParse({ ...managedRequest, switchMode: true }).success).toBe(false);
+        expect(networkSchema.safeParse({ ...managedRequest, switchMode: true }).success).toBe(
+            false
+        );
     });
 
     test('rejects empty, invalid, and mixed manual and managed requests', () => {

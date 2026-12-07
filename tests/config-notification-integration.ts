@@ -9,7 +9,7 @@ const copied: string[] = [];
 const prefix = (version: string) => `iot:config:runtime:${version}`;
 async function clone(version: string) {
     const next = crypto.randomUUID();
-    const keys = await redis.send('KEYS', [`${prefix(version)}:*`]) as string[];
+    const keys = (await redis.send('KEYS', [`${prefix(version)}:*`])) as string[];
     assert(keys.length > 0, 'runtime snapshot is missing');
     for (const key of keys) {
         const target = prefix(next) + key.slice(prefix(version).length);
@@ -24,22 +24,31 @@ async function activate(version: string, dropHint = false) {
         `redis.call('SET',KEYS[1],ARGV[1]);
          local id=redis.call('XADD',KEYS[2],'*','schema_version','2','topic','runtime-config','ids','');
          if ARGV[2]=='1' then redis.call('XDEL',KEYS[2],id) end; return id`,
-        '2', active, stream, version, dropHint ? '1' : '0']);
+        '2',
+        active,
+        stream,
+        version,
+        dropHint ? '1' : '0',
+    ]);
 }
 
 const original = await redis.get(active);
 assert(original, 'start both disposable API instances before this test');
-const collectors = await redis.send('KEYS', ['iot:runtime:collector:*']) as string[];
+const collectors = (await redis.send('KEYS', ['iot:runtime:collector:*'])) as string[];
 assert(collectors.length >= 2, 'multiple collector workers are required');
 const instances = new Set(collectors.map((key) => key.split(':').slice(0, -1).join(':')));
 assert.equal(instances.size, 2, 'use a clean Redis fixture with exactly two live instances');
-const applied = async (version: string) => (await Promise.all(collectors.map((key) =>
-    redis.send('HGET', [key, 'version'])))).every((value) => value === version);
+const applied = async (version: string) =>
+    (await Promise.all(collectors.map((key) => redis.send('HGET', [key, 'version'])))).every(
+        (value) => value === version
+    );
 try {
     const notified = await clone(original);
     await activate(notified);
     await until(() => applied(notified), 'runtime change did not reach every instance/collector');
-    console.log(`PASS config notification reached ${collectors.length} collectors across two instances`);
+    console.log(
+        `PASS config notification reached ${collectors.length} collectors across two instances`
+    );
 
     const missed = await clone(original);
     // Delete the hint atomically before readers can consume it. Connections stay
@@ -49,11 +58,24 @@ try {
     assert(await applied(notified), 'dropped-hint fixture unexpectedly delivered the hint');
     console.log('Checking the 60-second missed-hint recovery window...');
     const missedAt = Date.now();
-    await until(() => applied(missed), 'trimmed hint left stale config indefinitely', 70000).catch(async (error: unknown) => {
-        const states = await Promise.all(collectors.map(async (key) => [key, await redis.send('HGETALL', [key])]));
-        console.error('config recovery diagnostics', JSON.stringify({ activatedAt: new Date(missedAt).toISOString(), active: await redis.get(active), notified, missed, states }));
-        throw error;
-    });
+    await until(() => applied(missed), 'trimmed hint left stale config indefinitely', 70000).catch(
+        async (error: unknown) => {
+            const states = await Promise.all(
+                collectors.map(async (key) => [key, await redis.send('HGETALL', [key])])
+            );
+            console.error(
+                'config recovery diagnostics',
+                JSON.stringify({
+                    activatedAt: new Date(missedAt).toISOString(),
+                    active: await redis.get(active),
+                    notified,
+                    missed,
+                    states,
+                })
+            );
+            throw error;
+        }
+    );
     console.log('PASS connected collectors repair a lost hint within the recovery window');
 } finally {
     await activate(original);

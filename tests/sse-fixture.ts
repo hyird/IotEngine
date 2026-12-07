@@ -11,10 +11,19 @@ export interface SnapshotSubscription {
     close(): Promise<void>;
 }
 
-export async function openSnapshotSubscription(path: string, bearer: string, options?: { includeUser?: boolean }): Promise<SnapshotSubscription> {
+export async function openSnapshotSubscription(
+    path: string,
+    bearer: string,
+    options?: { includeUser?: boolean }
+): Promise<SnapshotSubscription> {
     const controller = new AbortController();
     const response = await fetch(apiBase + path, {
-        headers: { Accept: 'text/event-stream', Authorization: `Bearer ${bearer}`, ...(options?.includeUser ? { 'X-SSE-User': '1' } : {}) }, signal: controller.signal,
+        headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${bearer}`,
+            ...(options?.includeUser ? { 'X-SSE-User': '1' } : {}),
+        },
+        signal: controller.signal,
     });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/);
@@ -23,31 +32,55 @@ export async function openSnapshotSubscription(path: string, bearer: string, opt
     let commentCount = 0;
     let lineBuffer = '';
     const wireText = new TextDecoder();
-    const observedBody = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, output) {
-            lineBuffer += wireText.decode(chunk, { stream: true });
-            let newline: number;
-            while ((newline = lineBuffer.indexOf('\n')) >= 0) {
-                if (lineBuffer.slice(0, newline).startsWith(':')) commentCount++;
-                lineBuffer = lineBuffer.slice(newline + 1);
-            }
-            output.enqueue(chunk);
-        },
-    }));
+    const observedBody = response.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, output) {
+                lineBuffer += wireText.decode(chunk, { stream: true });
+                let newline = lineBuffer.indexOf('\n');
+                while (newline >= 0) {
+                    if (lineBuffer.slice(0, newline).startsWith(':')) commentCount++;
+                    lineBuffer = lineBuffer.slice(newline + 1);
+                    newline = lineBuffer.indexOf('\n');
+                }
+                output.enqueue(chunk);
+            },
+        })
+    );
     let wake: (() => void) | undefined;
     let failure: unknown;
     let ended = false;
-    const reading = consumeServerSentEvents(observedBody, event => { events.push(event); wake?.(); }, controller.signal)
-        .catch(error => { if (!controller.signal.aborted) failure = error; })
-        .finally(() => { ended = true; wake?.(); });
+    const reading = consumeServerSentEvents(
+        observedBody,
+        (event) => {
+            events.push(event);
+            wake?.();
+        },
+        controller.signal
+    )
+        .catch((error) => {
+            if (!controller.signal.aborted) failure = error;
+        })
+        .finally(() => {
+            ended = true;
+            wake?.();
+        });
     return {
-        get commentCount() { return commentCount; },
+        get commentCount() {
+            return commentCount;
+        },
         async next(timeoutMs = 20000): Promise<ServerSentEvent> {
             if (!events.length && !ended) {
                 const timeoutError = new Error('SSE event timeout');
                 await new Promise<void>((resolve, reject) => {
-                    const timeout = setTimeout(() => { wake = undefined; reject(timeoutError); }, timeoutMs);
-                    wake = () => { clearTimeout(timeout); wake = undefined; resolve(); };
+                    const timeout = setTimeout(() => {
+                        wake = undefined;
+                        reject(timeoutError);
+                    }, timeoutMs);
+                    wake = () => {
+                        clearTimeout(timeout);
+                        wake = undefined;
+                        resolve();
+                    };
                 });
             }
             if (failure) throw failure;
@@ -61,17 +94,30 @@ export async function openSnapshotSubscription(path: string, bearer: string, opt
         async expectQuiet(durationMs = 16000) {
             assert.equal(events.length, 0, 'unexpected queued SSE business event');
             await new Promise<void>((resolve, reject) => {
-                const timeout = setTimeout(() => { wake = undefined; resolve(); }, durationMs);
+                const timeout = setTimeout(() => {
+                    wake = undefined;
+                    resolve();
+                }, durationMs);
                 wake = () => {
                     clearTimeout(timeout);
                     wake = undefined;
-                    reject(failure ?? new Error(ended ? 'SSE ended during idle observation' : `unexpected SSE business event: ${events[0]?.event}`));
+                    reject(
+                        failure ??
+                            new Error(
+                                ended
+                                    ? 'SSE ended during idle observation'
+                                    : `unexpected SSE business event: ${events[0]?.event}`
+                            )
+                    );
                 };
             });
             if (failure) throw failure;
             assert.equal(ended, false, 'SSE must remain connected while idle');
             assert.equal(events.length, 0, 'unexpected SSE business event');
         },
-        async close() { controller.abort(); await reading; },
+        async close() {
+            controller.abort();
+            await reading;
+        },
     };
 }

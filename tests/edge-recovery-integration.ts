@@ -84,16 +84,18 @@ try {
     await redis.send('SADD', [registry, oldStream, activeStream]);
     await redis.send('SET', [oldLease, oldToken, 'PX', '80', 'NX']);
     await redis.send('XGROUP', ['CREATE', oldStream, group, '0', 'MKSTREAM']);
-    const oldMessage = String(await redis.send('XADD', [
-        oldStream,
-        '*',
-        'kind',
-        'ingress',
-        'wire',
-        'old-owner-entry',
-        'received_at_ms',
-        String(Date.now()),
-    ]));
+    const oldMessage = String(
+        await redis.send('XADD', [
+            oldStream,
+            '*',
+            'kind',
+            'ingress',
+            'wire',
+            'old-owner-entry',
+            'received_at_ms',
+            String(Date.now()),
+        ])
+    );
     const pending = await redis.send('XREADGROUP', [
         'GROUP',
         group,
@@ -143,19 +145,36 @@ try {
     assert.deepEqual(await redis.send('EVAL', [dueStreams, '1', recoveryDeadlines]), []);
     assert(Number(await redis.send('EVAL', [nextDeadline, '1', recoveryDeadlines])) > 0);
     const staleRenew = await redis.send('EVAL', [
-        renewLease, '2', oldLease, recoveryDeadlines, oldToken, '4000', oldStream,
+        renewLease,
+        '2',
+        oldLease,
+        recoveryDeadlines,
+        oldToken,
+        '4000',
+        oldStream,
     ]);
     assert.equal(Number(staleRenew), 0, 'stale owner renewed recovery lease');
-    assert.equal(Number(await redis.send('ZSCORE', [recoveryDeadlines, oldStream])), initialDeadline);
+    assert.equal(
+        Number(await redis.send('ZSCORE', [recoveryDeadlines, oldStream])),
+        initialDeadline
+    );
     const renewed = await redis.send('EVAL', [
-        renewLease, '2', oldLease, recoveryDeadlines, recoveryToken, '4000', oldStream,
+        renewLease,
+        '2',
+        oldLease,
+        recoveryDeadlines,
+        recoveryToken,
+        '4000',
+        oldStream,
     ]);
     assert.equal(Number(renewed), 1);
     assert(Number(await redis.send('ZSCORE', [recoveryDeadlines, oldStream])) > initialDeadline);
 
     // The deadline query returns only expired candidates, not the registry.
     await redis.send('ZADD', [recoveryDeadlines, String(Date.now() - 1), activeStream]);
-    assert.deepEqual(await redis.send('EVAL', [dueStreams, '1', recoveryDeadlines]), [activeStream]);
+    assert.deepEqual(await redis.send('EVAL', [dueStreams, '1', recoveryDeadlines]), [
+        activeStream,
+    ]);
     await redis.send('ZREM', [recoveryDeadlines, activeStream]);
 
     // The crashed gateway still has the old token.  Its ingress write must be
@@ -182,16 +201,29 @@ try {
     ]);
     assert.equal(Number(staleWrite), 0, 'stale gateway write crossed the fence');
     assert.deepEqual(await drainNotices(), [], 'a fenced-out producer must not publish');
-    assert.equal(Number(await redis.send('EVAL', [
-        fencedAck, '4', oldLease, oldStream, pendingDeadlines, deadlineChannel,
-        oldToken, group, oldMessage,
-    ])), 0, 'stale owner crossed the acknowledgement fence');
+    assert.equal(
+        Number(
+            await redis.send('EVAL', [
+                fencedAck,
+                '4',
+                oldLease,
+                oldStream,
+                pendingDeadlines,
+                deadlineChannel,
+                oldToken,
+                group,
+                oldMessage,
+            ])
+        ),
+        0,
+        'stale owner crossed the acknowledgement fence'
+    );
     assert.notEqual(await redis.send('ZSCORE', [pendingDeadlines, oldMessage]), null);
     assert.deepEqual(await drainNotices(), [], 'stale acknowledgement published a deadline change');
 
     // Recovery claims the crashed consumer's pending entry and processes it
     // through the real stream before the fenced acknowledgement removes it.
-    const claimedEntries = await redis.send('XAUTOCLAIM', [
+    const claimedEntries = (await redis.send('XAUTOCLAIM', [
         oldStream,
         group,
         'recovery-consumer',
@@ -199,10 +231,11 @@ try {
         '0-0',
         'COUNT',
         '10',
-    ]) as unknown[];
+    ])) as unknown[];
     assert(Array.isArray(claimedEntries) && Array.isArray(claimedEntries[1]));
     const recoveredIds = (claimedEntries[1] as unknown[]).map((entry) =>
-        Array.isArray(entry) ? String(entry[0]) : '');
+        Array.isArray(entry) ? String(entry[0]) : ''
+    );
     assert(recoveredIds.includes(oldMessage), 'old pending entry was not recovered');
     await redis.send('ZADD', [pendingDeadlines, String(Date.now()), oldMessage]);
 
@@ -219,7 +252,7 @@ try {
     ]);
     assert.equal(Number(acknowledged), 1, 'recovery acknowledgement was rejected');
     assert.equal(Number(await redis.send('XLEN', [oldStream])), 0);
-    const pendingSummary = await redis.send('XPENDING', [oldStream, group]) as unknown[];
+    const pendingSummary = (await redis.send('XPENDING', [oldStream, group])) as unknown[];
     assert.equal(Number(pendingSummary[0]), 0);
     assert.equal(await redis.send('ZSCORE', [pendingDeadlines, oldMessage]), null);
     const ackNotices = await drainNotices();
@@ -250,11 +283,15 @@ try {
         String(Date.now()),
     ]);
     assert.notEqual(String(capacityFirst), '0');
-    const [wakeEntry] = await redis.send('XRANGE', [wake, '-', '+']) as [string, string[]][];
-    assert.deepEqual(await drainNotices(), [
-        { payload: String(capacityFirst), channel: inputChannel },
-        { payload: wakeEntry[0], channel: wakeChannel },
-    ], 'durable data and task appends must each publish their actual ID');
+    const [wakeEntry] = (await redis.send('XRANGE', [wake, '-', '+'])) as [string, string[]][];
+    assert.deepEqual(
+        await drainNotices(),
+        [
+            { payload: String(capacityFirst), channel: inputChannel },
+            { payload: wakeEntry[0], channel: wakeChannel },
+        ],
+        'durable data and task appends must each publish their actual ID'
+    );
     const capacitySecond = await redis.send('EVAL', [
         fencedPublish,
         '6',
@@ -278,7 +315,11 @@ try {
     assert.equal(Number(capacitySecond), 0, 'full data stream was trimmed instead of rejected');
     assert.equal(Number(await redis.send('XLEN', [oldStream])), 1);
     assert.deepEqual(await drainNotices(), [], 'a full stream must not emit input notifications');
-    const retainedCapacityEntry = await redis.send('XRANGE', [oldStream, '-', '+']) as unknown[][];
+    const retainedCapacityEntry = (await redis.send('XRANGE', [
+        oldStream,
+        '-',
+        '+',
+    ])) as unknown[][];
     assert.equal(String(retainedCapacityEntry[0]?.[0]), String(capacityFirst));
     await redis.send('XDEL', [oldStream, String(capacityFirst)]);
 

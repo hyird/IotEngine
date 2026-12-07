@@ -26,7 +26,7 @@ async function until(check: () => Promise<boolean>, message: string, timeout = 4
 }
 
 try {
-    const candidates = await redis.send('KEYS', ['iot:v3:edge:projector:lease:*']) as string[];
+    const candidates = (await redis.send('KEYS', ['iot:v3:edge:projector:lease:*'])) as string[];
     const liveLeases: Array<{ key: string; token: string }> = [];
     for (const key of candidates) {
         if (key.includes(instance)) continue;
@@ -51,7 +51,10 @@ try {
     await redis.send('ZADD', [recoveryDeadlines, '0', stream]);
     for (const { key } of liveLeases) {
         const streamName = key.replace(':lease:', ':');
-        await redis.send('PUBLISH', [sharedChannel(redisUrl, `consumer:input:${streamName}`), '0-0']);
+        await redis.send('PUBLISH', [
+            sharedChannel(redisUrl, `consumer:input:${streamName}`),
+            '0-0',
+        ]);
     }
     await Bun.sleep(1000);
     const aclLog = await redis.send('ACL', ['LOG']);
@@ -64,8 +67,16 @@ try {
     await redis.send('ZREM', [recoveryDeadlines, stream]);
 
     for (const { key, token } of liveLeases) {
-        assert.equal(Number(await redis.send('EXISTS', [key])), 1, `projector lease disappeared: ${key}`);
-        assert.equal(await redis.send('GET', [key]), token, `projector lease token changed: ${key}`);
+        assert.equal(
+            Number(await redis.send('EXISTS', [key])),
+            1,
+            `projector lease disappeared: ${key}`
+        );
+        assert.equal(
+            await redis.send('GET', [key]),
+            token,
+            `projector lease token changed: ${key}`
+        );
     }
     await until(
         async () => {
@@ -83,9 +94,16 @@ try {
     await redis.send('SET', [lease, `${instance}:${worker}`, 'PX', '30000']);
     await redis.send('XADD', [stream, '*', 'kind', 'application-recovery-probe']);
     await redis.send('XGROUP', ['CREATE', stream, group, '0']);
-    const pending = await redis.send('XREADGROUP', [
-        'GROUP', group, 'crashed-owner', 'COUNT', '1', 'STREAMS', stream, '>',
-    ]) as Record<string, unknown>;
+    const pending = (await redis.send('XREADGROUP', [
+        'GROUP',
+        group,
+        'crashed-owner',
+        'COUNT',
+        '1',
+        'STREAMS',
+        stream,
+        '>',
+    ])) as Record<string, unknown>;
     const rows = pending[stream] as unknown[][];
     assert(Array.isArray(rows) && rows.length === 1, 'fixture entry was not left pending');
     await redis.send('SADD', [registry, stream]);
@@ -95,7 +113,10 @@ try {
     await redis.send('ZADD', [recoveryDeadlines, '0', stream]);
     for (const { key } of liveLeases) {
         const streamName = key.replace(':lease:', ':');
-        await redis.send('PUBLISH', [sharedChannel(redisUrl, `consumer:input:${streamName}`), '0-0']);
+        await redis.send('PUBLISH', [
+            sharedChannel(redisUrl, `consumer:input:${streamName}`),
+            '0-0',
+        ]);
     }
 
     const startedAt = Date.now();
@@ -112,12 +133,16 @@ try {
     const liveLease = liveLeases[0]?.key;
     assert(liveLease, 'no original live application projector lease was retained');
     await redis.send('DEL', [liveLease]);
-    await until(async () => {
-        const response = await fetch(`${base}/internal/health/ready`);
-        if (response.status !== 503) return false;
-        const status = await response.text();
-        return status.includes('edge-projector') && status.includes('worker lease lost');
-    }, 'projector lease loss was not reflected in aggregate readiness', 20000);
+    await until(
+        async () => {
+            const response = await fetch(`${base}/internal/health/ready`);
+            if (response.status !== 503) return false;
+            const status = await response.text();
+            return status.includes('edge-projector') && status.includes('worker lease lost');
+        },
+        'projector lease loss was not reflected in aggregate readiness',
+        20000
+    );
     console.log('PASS projector lease loss makes application readiness fail');
 } finally {
     try {

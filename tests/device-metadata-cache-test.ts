@@ -98,7 +98,9 @@ test('device metadata deltas survive cached and subsequent realtime events on on
     const metadataCache = () =>
         client.getQueryData<Page<Device.Overview>>(metadataKey) as Page<Device.Overview>;
     const realtimeCache = () =>
-        client.getQueryData<Page<Device.RealtimeSnapshot>>(realtimeKey) as Page<Device.RealtimeSnapshot>;
+        client.getQueryData<Page<Device.RealtimeSnapshot>>(
+            realtimeKey
+        ) as Page<Device.RealtimeSnapshot>;
     const card = () =>
         getDeviceCardElements(
             mergeDeviceRealtimeSnapshot(metadataCache().list[0], realtimeCache().list[0])
@@ -112,7 +114,8 @@ test('device metadata deltas survive cached and subsequent realtime events on on
         const untouchedCached = metadataCache().list[1];
         const cachedRealtime = realtimeCache();
 
-        const { promise: metadataChanged, resolve: receiveMetadata } = Promise.withResolvers<void>();
+        const { promise: metadataChanged, resolve: receiveMetadata } =
+            Promise.withResolvers<void>();
         metadataReceived = receiveMetadata;
         send('devices', { code: 0, delta: { upsert: [configured], remove: [] } });
         await metadataChanged;
@@ -124,7 +127,8 @@ test('device metadata deltas survive cached and subsequent realtime events on on
         ]);
 
         const cachedMetadata = metadataCache();
-        const { promise: realtimeChanged, resolve: receiveRealtime } = Promise.withResolvers<void>();
+        const { promise: realtimeChanged, resolve: receiveRealtime } =
+            Promise.withResolvers<void>();
         realtimeReceived = receiveRealtime;
         send('realtime', {
             code: 0,

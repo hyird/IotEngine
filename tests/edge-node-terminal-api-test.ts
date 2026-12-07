@@ -28,9 +28,13 @@ test('terminal binary input survives JSON transport and shares the native event 
     await acknowledgeTerminalOutput(node, sessionId, 3);
     await keepTerminalAlive(node, sessionId);
     await closeTerminal(node, sessionId);
-    expect(calls.map(call => call.event)).toEqual([
-        'edge.terminal.open', 'edge.terminal.write', 'edge.terminal.resize',
-        'edge.terminal.output.ack', 'edge.terminal.keepalive', 'edge.terminal.close',
+    expect(calls.map((call) => call.event)).toEqual([
+        'edge.terminal.open',
+        'edge.terminal.write',
+        'edge.terminal.resize',
+        'edge.terminal.output.ack',
+        'edge.terminal.keepalive',
+        'edge.terminal.close',
     ]);
     const input = calls[1].data as { id: string; sessionId: string; content: string };
     expect(input.id).toBe(node);

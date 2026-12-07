@@ -39,15 +39,44 @@ const releaseLua = script('kReleaseOwnerLeaseScript');
 const claimDueLua = script('kClaimDueOwnersScript');
 const completeLua = script('kCompleteOwnerExpiryScript');
 
-const claim = async (token: string, previous: string, lease = '15000', owner = key, deadlineMember = member) =>
-    Number(await redis.send('EVAL', [claimLua, '4', owner, deadlines, wake, wakeChannel, token, previous, lease, deadlineMember, 'gb28181-projector', '1000']));
+const claim = async (
+    token: string,
+    previous: string,
+    lease = '15000',
+    owner = key,
+    deadlineMember = member
+) =>
+    Number(
+        await redis.send('EVAL', [
+            claimLua,
+            '4',
+            owner,
+            deadlines,
+            wake,
+            wakeChannel,
+            token,
+            previous,
+            lease,
+            deadlineMember,
+            'gb28181-projector',
+            '1000',
+        ])
+    );
 const renew = async (token: string, lease = '15000', deadlineMember = member) =>
     Number(await redis.send('EVAL', [renewLua, '2', key, deadlines, token, lease, deadlineMember]));
 const release = async (token: string, deadlineMember = '') =>
     Number(await redis.send('EVAL', [releaseLua, '2', key, deadlines, token, deadlineMember]));
 const claimDue = async () =>
-    await redis.send('EVAL', [claimDueLua, '1', deadlines, ownerPrefix, '64', '30000']) as string[];
-const score = async (deadlineMember: string) => Number(await redis.send('ZSCORE', [deadlines, deadlineMember]));
+    (await redis.send('EVAL', [
+        claimDueLua,
+        '1',
+        deadlines,
+        ownerPrefix,
+        '64',
+        '30000',
+    ])) as string[];
+const score = async (deadlineMember: string) =>
+    Number(await redis.send('ZSCORE', [deadlines, deadlineMember]));
 const wakes = async () => Number(await redis.send('XLEN', [wake]));
 
 try {
@@ -69,19 +98,34 @@ try {
     // The first tracked deadline wakes the Service Workers; later deadlines,
     // replacements and renewals only move a deadline later and stay silent.
     assert.equal(await wakes(), 1);
-    const [entry] = await redis.send('XRANGE', [wake, '-', '+']) as unknown as [string, string[]][];
+    const [entry] = (await redis.send('XRANGE', [wake, '-', '+'])) as unknown as [
+        string,
+        string[],
+    ][];
     assert.deepEqual(entry[1], ['task', 'gb28181-projector']);
-    assert.deepEqual(await drainNotices(), [entry[0]], 'only the appended wake entry emits an input notification');
+    assert.deepEqual(
+        await drainNotices(),
+        [entry[0]],
+        'only the appended wake entry emits an input notification'
+    );
     const renewed = await score(member);
     assert(renewed > Date.now() + 10000);
     assert.equal(await claim('other', '', '60000', otherKey, otherMember), 1);
     assert.equal(await wakes(), 1, 'a later deadline must not wake Service Workers');
     assert.equal(await claim('session', '', '15000', `${ownerPrefix}session`, ''), 1);
-    assert.equal(Number(await redis.send('ZCARD', [deadlines])), 2, 'session owners carry no deadline');
-    assert.deepEqual(await drainNotices(), [], 'later deadlines and session claims must not emit input notifications');
+    assert.equal(
+        Number(await redis.send('ZCARD', [deadlines])),
+        2,
+        'session owners carry no deadline'
+    );
+    assert.deepEqual(
+        await drainNotices(),
+        [],
+        'later deadlines and session claims must not emit input notifications'
+    );
     assert.equal(await claim('short', '', '100', `${ownerPrefix}camera-3`, 'device:camera-3'), 1);
     assert.equal(await wakes(), 2, 'an earlier deadline must wake Service Workers');
-    const wakeEntries = await redis.send('XRANGE', [wake, '-', '+']) as [string, string[]][];
+    const wakeEntries = (await redis.send('XRANGE', [wake, '-', '+'])) as [string, string[]][];
     assert.deepEqual(await drainNotices(), [wakeEntries[1][0]]);
     console.log('PASS GB28181 owner deadline tracking and wake on earlier deadline');
 
@@ -89,7 +133,7 @@ try {
     // after it removes the deadline.
     assert.equal(await release('next'), 1);
     assert.equal(Number(await redis.send('EXISTS', [key])), 0);
-    assert(await score(member) > 0, 'release without offline projection dropped the deadline');
+    assert((await score(member)) > 0, 'release without offline projection dropped the deadline');
     assert.equal(await claim('again', ''), 1);
     assert.equal(await release('again', member), 1);
     assert.equal(await redis.send('ZSCORE', [deadlines, member]), null);
@@ -110,15 +154,34 @@ try {
     assert.equal(Number(claimed.get(member)), now + 30000);
     assert.equal(await redis.send('ZSCORE', [deadlines, 'malformed']), null);
     const rescheduled = await score(otherMember);
-    assert(rescheduled > now + 50000 && rescheduled <= now + 60000, 'live owner was not rescheduled to its expiry');
+    assert(
+        rescheduled > now + 50000 && rescheduled <= now + 60000,
+        'live owner was not rescheduled to its expiry'
+    );
     assert.equal(due[1], String(now + 30000), 'next deadline is the earliest remaining score');
     assert.deepEqual((await claimDue()).slice(2), [], 'claimed members were claimed twice');
-    assert.equal(Number(await redis.send('EVAL', [completeLua, '1', deadlines, member, '1'])), 0, 'stale claim completed a re-tracked owner');
-    assert.equal(Number(await redis.send('EVAL', [completeLua, '1', deadlines, member, claimed.get(member)!])), 1);
+    assert.equal(
+        Number(await redis.send('EVAL', [completeLua, '1', deadlines, member, '1'])),
+        0,
+        'stale claim completed a re-tracked owner'
+    );
+    assert.equal(
+        Number(
+            await redis.send('EVAL', [completeLua, '1', deadlines, member, claimed.get(member)!])
+        ),
+        1
+    );
     assert.equal(await redis.send('ZSCORE', [deadlines, member]), null);
     console.log('PASS GB28181 due owner claim, reschedule and fenced completion');
 } finally {
-    await redis.send('DEL', [key, otherKey, `${ownerPrefix}session`, `${ownerPrefix}camera-3`, deadlines, wake]);
+    await redis.send('DEL', [
+        key,
+        otherKey,
+        `${ownerPrefix}session`,
+        `${ownerPrefix}camera-3`,
+        deadlines,
+        wake,
+    ]);
     await subscriber.unsubscribe().catch(() => {});
     redis.close();
     subscriber.close();

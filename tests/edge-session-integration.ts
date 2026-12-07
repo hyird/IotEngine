@@ -21,23 +21,30 @@ const entries = async () => {
     const marker = `barrier:${crypto.randomUUID()}`;
     const received = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Pub/Sub barrier timed out')), 5000);
-        barriers.set(marker, () => { clearTimeout(timer); resolve(); });
+        barriers.set(marker, () => {
+            clearTimeout(timer);
+            resolve();
+        });
     });
     await redis.send('PUBLISH', [keys[2], marker]);
     await received;
     return [...messages];
 };
 try {
-    assert.equal(await subscriber.subscribe(keys[2], (payload, channel) => {
-        assert.equal(channel, keys[2]);
-        const barrier = barriers.get(payload);
-        if (barrier) {
-            barriers.delete(payload);
-            barrier();
-        } else {
-            messages.push(payload);
-        }
-    }), 1, 'subscription must be confirmed before mutating sessions');
+    assert.equal(
+        await subscriber.subscribe(keys[2], (payload, channel) => {
+            assert.equal(channel, keys[2]);
+            const barrier = barriers.get(payload);
+            if (barrier) {
+                barriers.delete(payload);
+                barrier();
+            } else {
+                messages.push(payload);
+            }
+        }),
+        1,
+        'subscription must be confirmed before mutating sessions'
+    );
     assert.equal(await run('kClaimScript'), 1);
     assert.deepEqual(await entries(), [node], 'claim publishes the node id');
     assert.equal(await run('kRefreshScript'), 1);
@@ -74,7 +81,10 @@ try {
     await run('kClaimScript');
     await redis.send('ZADD', [keys[1], '0', keys[0]]);
     assert.equal(await run('kExpireScript', [sessionPrefix], [keys[1], keys[2]]), 0);
-    assert(Number(await redis.send('ZSCORE', [keys[1], keys[0]])) > Date.now(), 'live lease re-armed at its expiry');
+    assert(
+        Number(await redis.send('ZSCORE', [keys[1], keys[0]])) > Date.now(),
+        'live lease re-armed at its expiry'
+    );
     await redis.send('DEL', [otherKey]);
     console.log('PASS session ownership, renewal, disconnect and entity-level expiry changes');
 } finally {

@@ -15,9 +15,11 @@ await link(engine, executable).catch(() => copyFile(engine, executable));
 const url = new URL(databaseUrl);
 const db = new Bun.SQL(databaseUrl);
 // Rows of one text column `value`, joined for whole-state comparison.
-const scalar = async (query: Promise<Array<{ value: unknown }>>) => (await query).map(row => String(row.value)).join(',');
+const scalar = async (query: Promise<Array<{ value: unknown }>>) =>
+    (await query).map((row) => String(row.value)).join(',');
 // The installed compression job and chunk interval; a skipped policy keeps both.
-const policyState = () => scalar(db`SELECT concat_ws(':',
+const policyState = () =>
+    scalar(db`SELECT concat_ws(':',
     (SELECT string_agg(job_id::text, ',') FROM timescaledb_information.jobs
         WHERE hypertable_name='device_data' AND proc_name='policy_compression'),
     (SELECT time_interval::text FROM timescaledb_information.dimensions
@@ -41,25 +43,45 @@ async function migrate(enabled: boolean, chunkHours: number, expectSuccess = tru
         DEVICE_DATA_COMPRESSION_AFTER_HOURS: '168',
         DEVICE_DATA_MUTABLE_WINDOW_HOURS: '48',
     };
-    await Bun.write(join(fixtureDirectory, '.env'),
-        Object.entries(settings).map(([name, value]) => `${name}=${value}\n`).join(''));
-    const child = Bun.spawn([executable, '--migrate-only'], { cwd: fixtureDirectory, stdout: 'pipe', stderr: 'pipe' });
+    await Bun.write(
+        join(fixtureDirectory, '.env'),
+        Object.entries(settings)
+            .map(([name, value]) => `${name}=${value}\n`)
+            .join('')
+    );
+    const child = Bun.spawn([executable, '--migrate-only'], {
+        cwd: fixtureDirectory,
+        stdout: 'pipe',
+        stderr: 'pipe',
+    });
     const timer = setTimeout(() => child.kill(), 60000);
     const [status, stdout, stderr] = await Promise.all([
-        child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+    ]);
     clearTimeout(timer);
-    assert.equal(status === 0, expectSuccess, `unexpected migration exit ${status}\n${stdout}${stderr}`);
+    assert.equal(
+        status === 0,
+        expectSuccess,
+        `unexpected migration exit ${status}\n${stdout}${stderr}`
+    );
     return stdout + stderr;
 }
 
 async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
-    assert.deepEqual(history.map(row => row.migration_id), ['0001_initial', '0002_device_latest_sequence'], 'migration history must hold only schema migrations');
+    assert.deepEqual(
+        history.map((row) => row.migration_id),
+        ['0001_initial', '0002_device_latest_sequence'],
+        'migration history must hold only schema migrations'
+    );
     const jobs = await db`SELECT (config->>'compress_after')::interval = interval '168 hours' AS age
         FROM timescaledb_information.jobs WHERE hypertable_name='device_data' AND proc_name='policy_compression'`;
     assert.equal(jobs.length, enabled ? 1 : 0, 'unexpected compression policy jobs');
     if (enabled) assert.equal(jobs[0].age, true, 'unexpected compression age');
-    const [dimension] = await db`SELECT time_interval = make_interval(hours => ${chunkHours}) AS matches
+    const [dimension] =
+        await db`SELECT time_interval = make_interval(hours => ${chunkHours}) AS matches
         FROM timescaledb_information.dimensions WHERE hypertable_name='device_data' AND column_name='report_time'`;
     assert.equal(dimension?.matches, true, 'unexpected chunk interval');
 }
@@ -76,23 +98,38 @@ try {
     // and omits the retired tables.
     const [sortOrderColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'edge_node' AND column_name = 'sort_order'`;
-    assert.deepEqual(sortOrderColumn && [sortOrderColumn.data_type, sortOrderColumn.is_nullable], ['integer', 'NO']);
+    assert.deepEqual(sortOrderColumn && [sortOrderColumn.data_type, sortOrderColumn.is_nullable], [
+        'integer',
+        'NO',
+    ]);
     const [dhcpColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'edge_node_network' AND column_name = 'dhcp_server'`;
-    assert.deepEqual(dhcpColumn && [dhcpColumn.data_type, dhcpColumn.is_nullable], ['boolean', 'YES']);
+    assert.deepEqual(dhcpColumn && [dhcpColumn.data_type, dhcpColumn.is_nullable], [
+        'boolean',
+        'YES',
+    ]);
     const removedTables = await db`SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_name IN ('gb28181_record', 'outbox_replay_counter', 'vpn_access_rule', 'vpn_enrollment')`;
     assert.equal(removedTables.length, 0, 'retired tables must not exist in the baseline');
-    assert.equal(await policyState(), before, 'schema verification altered the installed storage policy');
+    assert.equal(
+        await policyState(),
+        before,
+        'schema verification altered the installed storage policy'
+    );
     console.log('PASS baseline schema columns and table hygiene');
 
     const checksums = await scalar(db.unsafe(schemaChecksumQuery));
-    const [initial] = await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`;
+    const [initial] =
+        await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`;
     assert(initial, 'migration 0001_initial is missing');
     await db`UPDATE sys_schema_migrations SET checksum=repeat('f',64) WHERE migration_id='0001_initial'`;
     assert.match(await migrate(true, 168, false), /checksum/);
     await db`UPDATE sys_schema_migrations SET checksum=${initial.checksum} WHERE migration_id='0001_initial'`;
-    assert.equal(await scalar(db.unsafe(schemaChecksumQuery)), checksums, 'failed migration check altered baseline checksums');
+    assert.equal(
+        await scalar(db.unsafe(schemaChecksumQuery)),
+        checksums,
+        'failed migration check altered baseline checksums'
+    );
     await migrate(true, 168);
     console.log('PASS checksum drift is rejected and retry succeeds');
 
@@ -111,7 +148,8 @@ try {
         await blocker`LOCK TABLE _timescaledb_catalog.dimension IN EXCLUSIVE MODE`;
         const failed = migrate(false, 24, false);
         for (let attempt = 0; ; ++attempt) {
-            const [waiting] = await db`SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+            const [waiting] =
+                await db`SELECT pid FROM pg_stat_activity WHERE datname = current_database()
                 AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`;
             if (waiting) {
                 await db`SELECT pg_terminate_backend(${waiting.pid})`;

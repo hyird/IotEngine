@@ -17,32 +17,112 @@ let expireBothConcurrentWrites = false;
 let expiredWriteHits = 0;
 let forcedWriteStatus = 0;
 let stallWriteReceipt = false;
-const capturedWrites: { device: string; elements: { elementId: string; value: string }[]; key: string; token: string }[] = [];
+const capturedWrites: {
+    device: string;
+    elements: { elementId: string; value: string }[];
+    key: string;
+    token: string;
+}[] = [];
 const expiredKeysByDevice = new Map<string, string>();
-const commandStreams = new Map<string, (stream: ReadableStreamDefaultController<Uint8Array>) => void>();
+const commandStreams = new Map<
+    string,
+    (stream: ReadableStreamDefaultController<Uint8Array>) => void
+>();
 
-function sendReceipt(stream: ReadableStreamDefaultController<Uint8Array>, deviceId: string, ids: string[], complete = true, status = 'SUCCEEDED') {
+function sendReceipt(
+    stream: ReadableStreamDefaultController<Uint8Array>,
+    deviceId: string,
+    ids: string[],
+    complete = true,
+    status = 'SUCCEEDED'
+) {
     stream.enqueue(
         streamPayload('commands', {
             code: 0,
-            data: { complete, statuses: ids.map((id) => ({ command_id: id, device_id: deviceId, status })) },
-        }),
+            data: {
+                complete,
+                statuses: ids.map((id) => ({ command_id: id, device_id: deviceId, status })),
+            },
+        })
     );
 }
 
 // Build 2048 points on slave 1 (dev1) and 2048 points on slave 2 (dev2) = 4096 max total points!
 // Slave 1 addresses 0..25 hold all 9 data types (readable + writable) to verify full type fidelity end-to-end.
 const typedPoints = [
-    { deviceId: dev1, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: true },
-    { deviceId: dev1, elementId: 'i16', area: 'holding', address: 1, type: 'INT16', writable: true },
-    { deviceId: dev1, elementId: 'i32', area: 'holding', address: 2, type: 'INT32', writable: true },
-    { deviceId: dev1, elementId: 'u32', area: 'holding', address: 4, type: 'UINT32', writable: true },
-    { deviceId: dev1, elementId: 'f32', area: 'holding', address: 6, type: 'FLOAT32', writable: true },
-    { deviceId: dev1, elementId: 'i64', area: 'holding', address: 8, type: 'INT64', writable: true },
-    { deviceId: dev1, elementId: 'u64', area: 'holding', address: 12, type: 'UINT64', writable: true },
-    { deviceId: dev1, elementId: 'f64', area: 'holding', address: 16, type: 'FLOAT64', writable: true },
+    {
+        deviceId: dev1,
+        elementId: 'setpoint',
+        area: 'holding',
+        address: 0,
+        type: 'UINT16',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'i16',
+        area: 'holding',
+        address: 1,
+        type: 'INT16',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'i32',
+        area: 'holding',
+        address: 2,
+        type: 'INT32',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'u32',
+        area: 'holding',
+        address: 4,
+        type: 'UINT32',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'f32',
+        area: 'holding',
+        address: 6,
+        type: 'FLOAT32',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'i64',
+        area: 'holding',
+        address: 8,
+        type: 'INT64',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'u64',
+        area: 'holding',
+        address: 12,
+        type: 'UINT64',
+        writable: true,
+    },
+    {
+        deviceId: dev1,
+        elementId: 'f64',
+        area: 'holding',
+        address: 16,
+        type: 'FLOAT64',
+        writable: true,
+    },
     { deviceId: dev1, elementId: 'coil0', area: 'coil', address: 0, type: 'BOOL', writable: true },
-    { deviceId: dev1, elementId: 'di0', area: 'discreteInput', address: 0, type: 'BOOL', writable: false },
+    {
+        deviceId: dev1,
+        elementId: 'di0',
+        area: 'discreteInput',
+        address: 0,
+        type: 'BOOL',
+        writable: false,
+    },
 ];
 const slave1Points = [...typedPoints];
 // Fill remaining up to 2048 points on input registers 0..2037
@@ -57,7 +137,14 @@ for (let i = 0; i < 2048 - typedPoints.length; i++) {
     });
 }
 const slave2Points: any[] = [
-    { deviceId: dev2, elementId: 'setpoint', area: 'holding', address: 0, type: 'UINT16', writable: true },
+    {
+        deviceId: dev2,
+        elementId: 'setpoint',
+        area: 'holding',
+        address: 0,
+        type: 'UINT16',
+        writable: true,
+    },
 ];
 for (let i = 0; i < 2047; i++) {
     slave2Points.push({
@@ -86,21 +173,45 @@ function buildLargeRealtimeSnapshot() {
         { id: 'di0', value: 'true', visible: true, quality: 'good' },
     ];
     for (let i = 0; i < 2048 - typedPoints.length; i++) {
-        dev1Elements.push({ id: `bulk1-${i}`, value: String((i * 7) % 65535), visible: true, quality: 'good' });
+        dev1Elements.push({
+            id: `bulk1-${i}`,
+            value: String((i * 7) % 65535),
+            visible: true,
+            quality: 'good',
+        });
     }
     const dev2Elements: { id: string; value: string; visible: boolean; quality: string }[] = [
         { id: 'setpoint', value: '321', visible: true, quality: 'good' },
     ];
     for (let i = 0; i < 2047; i++) {
-        dev2Elements.push({ id: `bulk2-${i}`, value: String((i * 11) % 65535), visible: true, quality: 'good' });
+        dev2Elements.push({
+            id: `bulk2-${i}`,
+            value: String((i * 11) % 65535),
+            visible: true,
+            quality: 'good',
+        });
     }
     // Add padding metadata to push snapshot comfortably over 1.5 MiB (verifying MaxHttpMessageBytes SSE path!).
     return {
         code: 0,
         data: {
             list: [
-                { id: dev1, connected: true, runtimeState: 'online', can_command: true, padding: 'P'.repeat(600_000), elements: dev1Elements },
-                { id: dev2, connected: true, runtimeState: 'online', can_command: true, padding: 'Q'.repeat(600_000), elements: dev2Elements },
+                {
+                    id: dev1,
+                    connected: true,
+                    runtimeState: 'online',
+                    can_command: true,
+                    padding: 'P'.repeat(600_000),
+                    elements: dev1Elements,
+                },
+                {
+                    id: dev2,
+                    connected: true,
+                    runtimeState: 'online',
+                    can_command: true,
+                    padding: 'Q'.repeat(600_000),
+                    elements: dev2Elements,
+                },
             ],
         },
     };
@@ -116,25 +227,47 @@ const platform = Bun.serve({
     async fetch(request) {
         const url = new URL(request.url);
         if (url.pathname === '/v1/auth/login') {
-            return Response.json({ code: 0, data: { token: validToken, refresh_token: validRefresh } });
+            return Response.json({
+                code: 0,
+                data: { token: validToken, refresh_token: validRefresh },
+            });
         }
         if (url.pathname === '/v1/auth/refresh') {
             refreshCalls++;
             await Bun.sleep(150); // Hold refresh slightly so two concurrent 401 writes overlap and test single-flight!
             const body = (await request.json()) as { refresh_token: string };
-            assert.equal(body.refresh_token, validRefresh, 'single-flight refresh must receive current refresh token');
+            assert.equal(
+                body.refresh_token,
+                validRefresh,
+                'single-flight refresh must receive current refresh token'
+            );
             validToken = `stress-tok-${refreshCalls + 1}`;
             validRefresh = `stress-ref-${refreshCalls + 1}`;
-            return Response.json({ code: 0, data: { token: validToken, refresh_token: validRefresh } });
+            return Response.json({
+                code: 0,
+                data: { token: validToken, refresh_token: validRefresh },
+            });
         }
         const token = request.headers.get('authorization') ?? '';
         if (url.pathname === '/v1/modbus-server/devices') {
-            return Response.json({ code: 0, data: [{ id: dev1, name: 'Dev 1', device_code: 'D1' }] });
+            return Response.json({
+                code: 0,
+                data: [{ id: dev1, name: 'Dev 1', device_code: 'D1' }],
+            });
         }
         if (url.pathname === `/v1/modbus-server/devices/${dev1}/points`) {
             return Response.json({
                 code: 0,
-                data: [{ id: 'setpoint', name: 'Setpoint', unit: '', dataType: 'UINT16', readable: true, operations: [{ id: '', name: 'Write' }] }],
+                data: [
+                    {
+                        id: 'setpoint',
+                        name: 'Setpoint',
+                        unit: '',
+                        dataType: 'UINT16',
+                        readable: true,
+                        operations: [{ id: '', name: 'Write' }],
+                    },
+                ],
             });
         }
         if (url.pathname.endsWith('/points')) {
@@ -142,7 +275,10 @@ const platform = Bun.serve({
         }
         if (request.method === 'POST' && url.pathname.endsWith('/commands')) {
             const devId = url.pathname.split('/')[4];
-            const body = (await request.json()) as { idempotency_key: string; elements: { elementId: string; value: string }[] };
+            const body = (await request.json()) as {
+                idempotency_key: string;
+                elements: { elementId: string; value: string }[];
+            };
             if (expireBothConcurrentWrites && token === 'Bearer stress-tok-1') {
                 expiredWriteHits++;
                 expiredKeysByDevice.set(devId, body.idempotency_key);
@@ -153,7 +289,12 @@ const platform = Bun.serve({
                 forcedWriteStatus = 0;
                 return Response.json({ code: 24001, message: `forced-${status}` }, { status });
             }
-            capturedWrites.push({ device: devId, elements: body.elements, key: body.idempotency_key, token });
+            capturedWrites.push({
+                device: devId,
+                elements: body.elements,
+                key: body.idempotency_key,
+                token,
+            });
             const id = crypto.randomUUID();
             commandStreams.set(id, (stream) => {
                 if (!stallWriteReceipt) {
@@ -172,7 +313,7 @@ const platform = Bun.serve({
                         controller.enqueue(streamPayload('realtime', buildLargeRealtimeSnapshot()));
                     },
                 }),
-                { headers: { 'content-type': 'text/event-stream' } },
+                { headers: { 'content-type': 'text/event-stream' } }
             );
         }
         if (url.pathname === '/v1/modbus-server/commands/events') {
@@ -185,7 +326,7 @@ const platform = Bun.serve({
                         handler(controller);
                     },
                 }),
-                { headers: { 'content-type': 'text/event-stream' } },
+                { headers: { 'content-type': 'text/event-stream' } }
             );
         }
         return Response.json({ code: 404 }, { status: 404 });
@@ -199,7 +340,9 @@ async function reservePort() {
     const addr = srv.address();
     assert.ok(addr && typeof addr !== 'string');
     const port = addr.port;
-    await new Promise<void>((resolve, reject) => srv.close((err) => (err ? reject(err) : resolve())));
+    await new Promise<void>((resolve, reject) =>
+        srv.close((err) => (err ? reject(err) : resolve()))
+    );
     return port;
 }
 
@@ -267,7 +410,7 @@ proc.stdin.write(
                 { name: 'MaxSlave2', address: '127.0.0.1', port, unit: 2, points: slave2Points },
             ],
         },
-    })}\n`,
+    })}\n`
 );
 proc.stdin.flush();
 
@@ -306,7 +449,11 @@ try {
     assert.equal(view.getBigUint64(24, false), 1000000000000n, 'UINT64');
     assert.equal(view.getFloat64(32, false), -12.375, 'FLOAT64');
     assert.deepEqual(await exchangeTcp(mainSock, [1, 0, 0, 0, 1], 1), [1, 1, 1], 'BOOL coil');
-    assert.deepEqual(await exchangeTcp(mainSock, [2, 0, 0, 0, 1], 1), [2, 1, 1], 'BOOL discreteInput');
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [2, 0, 0, 0, 1], 1),
+        [2, 1, 1],
+        'BOOL discreteInput'
+    );
 
     // Verify high-address bulk points on BOTH 2048-point slaves (4096 total)
     const lastInputIdx1 = 2048 - typedPoints.length - 1;
@@ -314,44 +461,88 @@ try {
     assert.deepEqual(
         await exchangeTcp(mainSock, [4, lastInputIdx1 >> 8, lastInputIdx1 & 255, 0, 1], 1),
         [4, 2, expected1 >> 8, expected1 & 255],
-        'Slave 1 2048th point read',
+        'Slave 1 2048th point read'
     );
     const lastInputIdx2 = 2046;
     const expected2 = (lastInputIdx2 * 11) % 65535;
     assert.deepEqual(
         await exchangeTcp(mainSock, [4, lastInputIdx2 >> 8, lastInputIdx2 & 255, 0, 1], 2),
         [4, 2, expected2 >> 8, expected2 & 255],
-        'Slave 2 2048th point read (4096th total)',
+        'Slave 2 2048th point read (4096th total)'
     );
 
     // 2. Verify write formatting for FLOAT32 (-0.0 -> "0", 0.000125 -> fixed decimal), INT16 negative, INT64 negative, UINT64, FLOAT64
     const f32NegZero = Buffer.alloc(4);
     f32NegZero.writeFloatBE(-0.0, 0);
-    assert.deepEqual(await exchangeTcp(mainSock, [0x10, 0, 6, 0, 2, 4, ...f32NegZero], 1), [0x10, 0, 6, 0, 2]);
-    assert.equal(capturedWrites.at(-1)!.elements[0].value, '0', '-0.0 FLOAT32 must normalize to "0"');
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [0x10, 0, 6, 0, 2, 4, ...f32NegZero], 1),
+        [0x10, 0, 6, 0, 2]
+    );
+    assert.equal(
+        capturedWrites.at(-1)!.elements[0].value,
+        '0',
+        '-0.0 FLOAT32 must normalize to "0"'
+    );
 
     const f32Small = Buffer.alloc(4);
     f32Small.writeFloatBE(0.000125, 0);
-    assert.deepEqual(await exchangeTcp(mainSock, [0x10, 0, 6, 0, 2, 4, ...f32Small], 1), [0x10, 0, 6, 0, 2]);
-    assert.equal(capturedWrites.at(-1)!.elements[0].value, '0.000125', 'small FLOAT32 must avoid scientific notation');
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [0x10, 0, 6, 0, 2, 4, ...f32Small], 1),
+        [0x10, 0, 6, 0, 2]
+    );
+    assert.equal(
+        capturedWrites.at(-1)!.elements[0].value,
+        '0.000125',
+        'small FLOAT32 must avoid scientific notation'
+    );
 
     const i64Buf = Buffer.alloc(8);
     i64Buf.writeBigInt64BE(-123456789012345n, 0);
-    assert.deepEqual(await exchangeTcp(mainSock, [0x10, 0, 8, 0, 4, 8, ...i64Buf], 1), [0x10, 0, 8, 0, 4]);
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [0x10, 0, 8, 0, 4, 8, ...i64Buf], 1),
+        [0x10, 0, 8, 0, 4]
+    );
     assert.equal(capturedWrites.at(-1)!.elements[0].value, '-123456789012345', 'INT64 write');
 
     const u64Buf = Buffer.alloc(8);
     u64Buf.writeBigUInt64BE(987654321098765n, 0);
-    assert.deepEqual(await exchangeTcp(mainSock, [0x10, 0, 12, 0, 4, 8, ...u64Buf], 1), [0x10, 0, 12, 0, 4]);
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [0x10, 0, 12, 0, 4, 8, ...u64Buf], 1),
+        [0x10, 0, 12, 0, 4]
+    );
     assert.equal(capturedWrites.at(-1)!.elements[0].value, '987654321098765', 'UINT64 write');
 
     // 3. Adversarial & malformed Modbus TCP frames: bad protocol id, oversized MBAP length, unknown FC, illegal qty, address overflow, half-frame disconnect
-    assert.deepEqual(await exchangeTcp(mainSock, [42, 0, 0, 0, 1], 1), [42 | 0x80, 0x01], 'unknown FC -> 0x01');
-    assert.deepEqual(await exchangeTcp(mainSock, [3, 0, 0, 0, 0], 1), [0x83, 0x03], 'zero quantity -> 0x03');
-    assert.deepEqual(await exchangeTcp(mainSock, [3, 0, 0, 0, 126], 1), [0x83, 0x03], '>125 registers -> 0x03');
-    assert.deepEqual(await exchangeTcp(mainSock, [1, 0, 0, 0x07, 0xd1], 1), [0x81, 0x03], '>2000 coils -> 0x03');
-    assert.deepEqual(await exchangeTcp(mainSock, [3, 0xff, 0xff, 0, 2], 1), [0x83, 0x02], 'address 65535 overflow -> 0x02');
-    assert.deepEqual(await exchangeTcp(mainSock, [5, 0, 0, 0x00, 0x01], 1), [0x85, 0x03], 'invalid FC05 payload -> 0x03');
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [42, 0, 0, 0, 1], 1),
+        [42 | 0x80, 0x01],
+        'unknown FC -> 0x01'
+    );
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [3, 0, 0, 0, 0], 1),
+        [0x83, 0x03],
+        'zero quantity -> 0x03'
+    );
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [3, 0, 0, 0, 126], 1),
+        [0x83, 0x03],
+        '>125 registers -> 0x03'
+    );
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [1, 0, 0, 0x07, 0xd1], 1),
+        [0x81, 0x03],
+        '>2000 coils -> 0x03'
+    );
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [3, 0xff, 0xff, 0, 2], 1),
+        [0x83, 0x02],
+        'address 65535 overflow -> 0x02'
+    );
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [5, 0, 0, 0x00, 0x01], 1),
+        [0x85, 0x03],
+        'invalid FC05 payload -> 0x03'
+    );
 
     for (const badFrame of [
         Buffer.from([0, 1, 0, 1, 0, 6, 1, 3, 0, 0, 0, 1]), // non-zero protocol ID
@@ -373,7 +564,11 @@ try {
         ]);
     }
     // Healthy client must remain completely unaffected!
-    assert.deepEqual(await exchangeTcp(mainSock, [3, 0, 0, 0, 1], 1), [3, 2, 0xff, 0xff], 'healthy client intact after malformed frames');
+    assert.deepEqual(
+        await exchangeTcp(mainSock, [3, 0, 0, 0, 1], 1),
+        [3, 2, 0xff, 0xff],
+        'healthy client intact after malformed frames'
+    );
 
     // 4. Full 32 concurrent TCP clients + 33rd client rejection + slot release recovery!
     const pool: Socket[] = [mainSock];
@@ -400,7 +595,11 @@ try {
             throw new Error('33rd concurrent client was not rejected at 32-client cap');
         }),
     ]);
-    assert.deepEqual(await exchangeTcp(pool[31], [3, 0, 0, 0, 1], 1), [3, 2, 0xff, 0xff], 'existing 32nd client unaffected');
+    assert.deepEqual(
+        await exchangeTcp(pool[31], [3, 0, 0, 0, 1], 1),
+        [3, 2, 0xff, 0xff],
+        'existing 32nd client unaffected'
+    );
 
     // Close 2 clients -> 2 new clients must immediately connect & read!
     for (const victim of [pool.pop()!, pool.pop()!]) {
@@ -414,7 +613,11 @@ try {
         replacement.on('error', () => {});
         await once(replacement, 'connect');
         sockets.push(replacement);
-        assert.deepEqual(await exchangeTcp(replacement, [3, 0, 0, 0, 1], 1), [3, 2, 0xff, 0xff], 'slot release recovery failed');
+        assert.deepEqual(
+            await exchangeTcp(replacement, [3, 0, 0, 0, 1], 1),
+            [3, 2, 0xff, 0xff],
+            'slot release recovery failed'
+        );
     }
 
     // 5. Concurrent 401 writes on 2 different devices -> single-flight refresh (EXACTLY 1 refresh call!) + both succeed reusing idempotency_key!
@@ -425,14 +628,30 @@ try {
         exchangeTcp(sock2, [6, 0, 0, 0, 66], 2),
     ]);
     expireBothConcurrentWrites = false;
-    assert.deepEqual(w1, [6, 0, 0, 0, 55], 'concurrent 401 write 1 must succeed after single-flight refresh');
-    assert.deepEqual(w2, [6, 0, 0, 0, 66], 'concurrent 401 write 2 must succeed after single-flight refresh');
+    assert.deepEqual(
+        w1,
+        [6, 0, 0, 0, 55],
+        'concurrent 401 write 1 must succeed after single-flight refresh'
+    );
+    assert.deepEqual(
+        w2,
+        [6, 0, 0, 0, 66],
+        'concurrent 401 write 2 must succeed after single-flight refresh'
+    );
     assert.equal(expiredWriteHits, 2, 'both concurrent writes must have hit 401');
-    assert.equal(refreshCalls, 1, 'single-flight refreshAccessToken must call /v1/auth/refresh ONLY ONCE');
+    assert.equal(
+        refreshCalls,
+        1,
+        'single-flight refreshAccessToken must call /v1/auth/refresh ONLY ONCE'
+    );
     const lastTwo = capturedWrites.slice(-2);
     for (const entry of lastTwo) {
         assert.equal(entry.token, 'Bearer stress-tok-2');
-        assert.equal(entry.key, expiredKeysByDevice.get(entry.device), 'retried write must reuse idempotency_key');
+        assert.equal(
+            entry.key,
+            expiredKeysByDevice.get(entry.device),
+            'retried write must reuse idempotency_key'
+        );
     }
 
     // 6. Non-auth HTTP error codes (400 / 404 / 409 / 429 / 500) must NOT expire session!
@@ -451,10 +670,14 @@ try {
     assert.deepEqual(timedOut, [0x86, 0x0b], 'stalled write must time out with 0x0B');
     stallWriteReceipt = false;
     const recoveredWrite = await exchangeTcp(mainSock, [6, 0, 0, 0, 99], 1, 5000);
-    assert.deepEqual(recoveredWrite, [6, 0, 0, 0, 99], 'write lock must be released after writeTimeout');
+    assert.deepEqual(
+        recoveredWrite,
+        [6, 0, 0, 0, 99],
+        'write lock must be released after writeTimeout'
+    );
 
     console.log(
-        'PASS Modbus stress integration: 4096 max points + >1.5 MiB SSE, all 9 data types R/W, malformed MBAP/PDU resilience, 32-client cap + 33rd reject + slot recovery, concurrent 401 single-flight refresh, HTTP 4xx/5xx error isolation, writeTimeout lock release',
+        'PASS Modbus stress integration: 4096 max points + >1.5 MiB SSE, all 9 data types R/W, malformed MBAP/PDU resilience, 32-client cap + 33rd reject + slot recovery, concurrent 401 single-flight refresh, HTTP 4xx/5xx error isolation, writeTimeout lock release'
     );
 } finally {
     // Intentionally leave several sockets open until probe stop to verify clean shutdown under active connections.

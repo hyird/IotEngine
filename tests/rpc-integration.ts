@@ -60,7 +60,6 @@ function productionScript(source: string, name: string) {
     return body;
 }
 
-
 async function waitFor<T>(promise: Promise<T>, message: string, timeout = 10000): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -204,7 +203,10 @@ async function restoreReadinessBackups() {
         const ttl = Math.max(1000, Math.min(15000, backup.pttl));
         await redis.send('EVAL', [
             "redis.call('HSET',KEYS[1],unpack(ARGV,2)); return redis.call('PEXPIRE',KEYS[1],ARGV[1])",
-            '1', backup.key, String(ttl), ...backup.value,
+            '1',
+            backup.key,
+            String(ttl),
+            ...backup.value,
         ]);
     }
 }
@@ -354,19 +356,32 @@ async function callSubmitRpc(stream: string) {
     const subscriber = new Bun.RedisClient(redisUrl);
     const idempotencyKey = id();
     idempotencyKeys.push(idempotencyKey);
-    const payload = JSON.stringify({ actor: admin, idempotencyKey, deviceId: device, elements: [[point, '1']] });
+    const payload = JSON.stringify({
+        actor: admin,
+        idempotencyKey,
+        deviceId: device,
+        elements: [[point, '1']],
+    });
     const deadline = String(Date.now() + 30000);
     let notify!: (message: string) => void;
-    const notified = new Promise<string>(resolve => { notify = resolve; });
+    const notified = new Promise<string>((resolve) => {
+        notify = resolve;
+    });
     try {
-        assert.equal(await subscriber.subscribe(replyChannel, (message, channel) => {
-            assert.equal(channel, replyChannel);
-            notify(message);
-        }), 1, 'RPC reply subscription must be confirmed before sending the request');
+        assert.equal(
+            await subscriber.subscribe(replyChannel, (message, channel) => {
+                assert.equal(channel, replyChannel);
+                notify(message);
+            }),
+            1,
+            'RPC reply subscription must be confirmed before sending the request'
+        );
         const enqueueSource = await Bun.file('service/utils/rpc_client.h').text();
         const entry = await redis.send('EVAL', [
             productionScript(enqueueSource, 'kEnqueueRpcScript'),
-            '2', stream, sharedChannel(redisUrl, `consumer:input:${stream}`),
+            '2',
+            stream,
+            sharedChannel(redisUrl, `consumer:input:${stream}`),
             'version',
             '1',
             'id',
@@ -388,7 +403,8 @@ async function callSubmitRpc(stream: string) {
         const submitted = JSON.parse(response.slice(3));
         assert(Array.isArray(submitted.commandIds) && submitted.commandIds.length === 1);
         operationIds.push(...submitted.commandIds);
-        const [operation] = await db`SELECT device_id::text AS device_id FROM command_operation WHERE id=${submitted.commandIds[0]}`;
+        const [operation] =
+            await db`SELECT device_id::text AS device_id FROM command_operation WHERE id=${submitted.commandIds[0]}`;
         assert.equal(operation?.device_id, device, 'RPC submit did not persist its operation');
         return submitted;
     } finally {
@@ -686,15 +702,22 @@ try {
                 redis.send('HGETALL', [key]),
                 redis.send('PTTL', [key]),
             ]);
-            assert(value !== null && typeof value === 'object' && !Array.isArray(value),
-                `missing readiness entity ${key}`);
+            assert(
+                value !== null && typeof value === 'object' && !Array.isArray(value),
+                `missing readiness entity ${key}`
+            );
             const record = value as Record<string, string>;
             const fields = Object.entries(record).flat();
             assert.equal(record.id, key.slice(entityPrefix.length));
-            assert(record.metrics && record.health && record.ready !== undefined,
-                `worker snapshot ${key} is missing atomic entity fields`);
+            assert(
+                record.metrics && record.health && record.ready !== undefined,
+                `worker snapshot ${key} is missing atomic entity fields`
+            );
             const remaining = Number(pttl);
-            assert(remaining > 0 && remaining <= 15000, `readiness snapshot ${key} has no bounded expiry`);
+            assert(
+                remaining > 0 && remaining <= 15000,
+                `readiness snapshot ${key} has no bounded expiry`
+            );
             return { key, value: fields, pttl: remaining };
         })
     );
@@ -729,17 +752,39 @@ try {
         "if redis.call('HGET',KEYS[1],ARGV[1])==ARGV[2] then redis.call('HSET',KEYS[1],ARGV[1],ARGV[3]) end return 1";
     await until(async () => {
         const injected = String(Date.now() - 120000);
-        const previous = await redis.send('EVAL', [swapOldest, '1', ageKey, 'outbox_oldest_at_ms', injected]);
-        assert(typeof previous === 'string', 'worker snapshot has no persisted oldest-outbox timestamp');
+        const previous = await redis.send('EVAL', [
+            swapOldest,
+            '1',
+            ageKey,
+            'outbox_oldest_at_ms',
+            injected,
+        ]);
+        assert(
+            typeof previous === 'string',
+            'worker snapshot has no persisted oldest-outbox timestamp'
+        );
         try {
             const sampled = await internalResponse('/internal/metrics');
             assert.equal(sampled.status, 200, sampled.text);
-            if ((await redis.send('HGET', [ageKey, 'outbox_oldest_at_ms'])) !== injected) return false;
-            const age = sampled.text.match(/^iot_engine_outbox_oldest_age_ms\{worker="0"\}\s+(\d+)$/m);
-            assert(age && Number(age[1]) >= 120000, 'metrics age did not advance from its persisted timestamp on demand');
+            if ((await redis.send('HGET', [ageKey, 'outbox_oldest_at_ms'])) !== injected)
+                return false;
+            const age = sampled.text.match(
+                /^iot_engine_outbox_oldest_age_ms\{worker="0"\}\s+(\d+)$/m
+            );
+            assert(
+                age && Number(age[1]) >= 120000,
+                'metrics age did not advance from its persisted timestamp on demand'
+            );
             return true;
         } finally {
-            await redis.send('EVAL', [restoreOldest, '1', ageKey, 'outbox_oldest_at_ms', injected, previous]);
+            await redis.send('EVAL', [
+                restoreOldest,
+                '1',
+                ageKey,
+                'outbox_oldest_at_ms',
+                injected,
+                previous,
+            ]);
         }
     }, 'worker 0 rewrote its snapshot during every on-demand age sample');
     const metricTypes = [...metricsFirst.text.matchAll(/^# TYPE (.+)$/gm)].map((match) => match[1]);
@@ -844,15 +889,24 @@ try {
     try {
         const channel = sharedChannel(redisUrl, 'live:topic:device');
         let changed!: (payload: string) => void;
-        const change = new Promise<string>(resolve => { changed = resolve; });
-        assert.equal(await liveSubscriber.subscribe(channel, payload => {
-            if (payload.split(',').includes(device)) changed(payload);
-        }), 1, 'business subscription must be confirmed before committing the change');
+        const change = new Promise<string>((resolve) => {
+            changed = resolve;
+        });
+        assert.equal(
+            await liveSubscriber.subscribe(channel, (payload) => {
+                if (payload.split(',').includes(device)) changed(payload);
+            }),
+            1,
+            'business subscription must be confirmed before committing the change'
+        );
         const liveMarker = `rpc-live-worker-${id()}`;
         await db`UPDATE device SET protocol_params=jsonb_set(
             protocol_params, '{device_code}', to_jsonb(${liveMarker}::text)) WHERE id=${device}`;
-        assert.equal(await waitFor(change, 'committed outbox change did not publish its business topic'),
-            device, 'outbox live payload must identify only the affected device');
+        assert.equal(
+            await waitFor(change, 'committed outbox change did not publish its business topic'),
+            device,
+            'outbox live payload must identify only the affected device'
+        );
         const liveSnapshots = await Promise.all(
             liveStreams.map((stream) =>
                 stream.next((value) => JSON.stringify(value).includes(liveMarker))
@@ -862,7 +916,9 @@ try {
             liveSnapshots.every((snapshot) => JSON.stringify(snapshot).includes(liveMarker)),
             'one committed device change did not reach every live subscription'
         );
-        console.log('PASS committed outbox change publishes its entity id and reaches both SSE subscriptions');
+        console.log(
+            'PASS committed outbox change publishes its entity id and reaches both SSE subscriptions'
+        );
     } finally {
         await liveSubscriber.unsubscribe().catch(() => {});
         liveSubscriber.close();
@@ -876,7 +932,10 @@ try {
         const info = (await redis.send('XINFO', ['STREAM', stream])) as unknown;
         const fields = Array.isArray(info)
             ? Object.fromEntries(
-                  Array.from({ length: info.length / 2 }, (_, index) => [info[index * 2], info[index * 2 + 1]])
+                  Array.from({ length: info.length / 2 }, (_, index) => [
+                      info[index * 2],
+                      info[index * 2 + 1],
+                  ])
               )
             : (info as Record<string, unknown>);
         return Number(fields['entries-added']);
@@ -885,8 +944,13 @@ try {
     const liveSource = await Bun.file('service/features/live/live.service.h').text();
     await redis.send('EVAL', [
         productionScript(liveSource, 'kPublishChangeScript'),
-        '3', sharedChannel(redisUrl, 'live:topic:runtime-config'), 'iot:live:changes', sharedChannel(redisUrl, 'consumer:input:iot:live:changes'),
-        'runtime-config', '', '20000',
+        '3',
+        sharedChannel(redisUrl, 'live:topic:runtime-config'),
+        'iot:live:changes',
+        sharedChannel(redisUrl, 'consumer:input:iot:live:changes'),
+        'runtime-config',
+        '',
+        '20000',
     ]);
     await until(async () => {
         const lengths = await Promise.all(configStreams.map(entriesAdded));
@@ -956,7 +1020,10 @@ try {
     const submittedWhileLocked = await callSubmitRpc(rpcStream);
     const rpcElapsed = Date.now() - rpcStarted;
     assert.equal(submittedWhileLocked.commandIds.length, 1);
-    assert(rpcElapsed < 5000, `command submission took ${rpcElapsed}ms behind a concurrent device share lock`);
+    assert(
+        rpcElapsed < 5000,
+        `command submission took ${rpcElapsed}ms behind a concurrent device share lock`
+    );
     assert.equal(updateDone, false, 'device UPDATE was not still queued during command submission');
     releaseShared();
     await moduleTransaction;

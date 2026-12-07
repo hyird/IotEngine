@@ -16,7 +16,10 @@ async function listen(server: Server) {
 
 async function responsePair(contentType: string) {
     const proxy = new EventEmitter();
-    configureSseProxy(proxy as Parameters<typeof configureSseProxy>[0], {} as Parameters<typeof configureSseProxy>[1]);
+    configureSseProxy(
+        proxy as Parameters<typeof configureSseProxy>[0],
+        {} as Parameters<typeof configureSseProxy>[1]
+    );
     const source = createServer((_request, response) => {
         response.writeHead(200, { 'Content-Type': contentType });
         response.write('ready\n');
@@ -30,21 +33,24 @@ async function responsePair(contentType: string) {
     // The proxy's general upstream error handler is independent of SSE teardown.
     upstream.on('error', () => {});
     let responseReady: (() => void) | undefined;
-    const ready = new Promise<void>(resolve => { responseReady = resolve; });
+    const ready = new Promise<void>((resolve) => {
+        responseReady = resolve;
+    });
     let pair: { request: IncomingMessage; response: ServerResponse } | undefined;
     const destination = createServer((request, response) => {
         pair = { request, response };
         responseReady?.();
     });
     const destinationUrl = await listen(destination);
-    const destinationRequest = get(destinationUrl, response => response.resume());
+    const destinationRequest = get(destinationUrl, (response) => response.resume());
     destinationRequest.on('error', () => {});
     await ready;
     if (!pair) throw new Error('HTTP fixture did not receive the downstream request');
     const downstream = pair.response;
     proxy.emit('proxyRes', upstream, pair.request, downstream);
     return {
-        upstream, downstream,
+        upstream,
+        downstream,
         async close() {
             sourceRequest?.destroy();
             destinationRequest.destroy();
@@ -52,7 +58,11 @@ async function responsePair(contentType: string) {
             downstream.destroy();
             source.closeAllConnections();
             destination.closeAllConnections();
-            await Promise.all([source, destination].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+            await Promise.all(
+                [source, destination].map(
+                    (server) => new Promise<void>((resolve) => server.close(() => resolve()))
+                )
+            );
         },
     };
 }
@@ -66,7 +76,9 @@ for (const event of ['close', 'error'] as const) {
             expect(pair.downstream.writableEnded).toBe(true);
             pair.upstream.emit('close');
             expect(pair.downstream.writableEnded).toBe(true);
-        } finally { await pair.close(); }
+        } finally {
+            await pair.close();
+        }
     });
 }
 
@@ -80,7 +92,9 @@ test('proxy leaves non-SSE response completion to normal HTTP piping', async () 
         expect(pair.downstream.writableEnded).toBe(false);
         pair.downstream.end('[]}');
         expect(pair.downstream.writableEnded).toBe(true);
-    } finally { await pair.close(); }
+    } finally {
+        await pair.close();
+    }
 });
 
 test('closing the browser response releases SSE teardown listeners', async () => {
@@ -91,5 +105,7 @@ test('closing the browser response releases SSE teardown listeners', async () =>
         pair.downstream.emit('close');
         expect(pair.upstream.listenerCount('close')).toBe(closeListeners - 1);
         expect(pair.upstream.listenerCount('error')).toBe(errorListeners - 1);
-    } finally { await pair.close(); }
+    } finally {
+        await pair.close();
+    }
 });

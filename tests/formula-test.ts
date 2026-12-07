@@ -15,7 +15,8 @@ import {
     formulaVariables,
 } from '../web/utils/formula';
 
-const issue = (text: string, variables: readonly string[] = ['x']) => findFormulaIssue(text, variables);
+const issue = (text: string, variables: readonly string[] = ['x']) =>
+    findFormulaIssue(text, variables);
 
 test('接受后端求值器支持的全部语法', () => {
     for (const text of [
@@ -56,14 +57,20 @@ test('在出错位置标注语法错误', () => {
 test('变量只能引用可用变量，未知变量标在其位置', () => {
     expect(issue('x + y')).toEqual({ from: 4, to: 5, message: '未知变量 y，可用变量：x' });
     expect(issue('a + b', ['a', 'b'])).toBeNull();
-    expect(issue('a + c', ['a', 'b'])).toEqual({ from: 4, to: 5, message: '未知变量 c，可用变量：a、b' });
+    expect(issue('a + c', ['a', 'b'])).toEqual({
+        from: 4,
+        to: 5,
+        message: '未知变量 c，可用变量：a、b',
+    });
 });
 
 test('复杂度上限与后端一致', () => {
     expect(issue(`${'x+'.repeat(63)}x`)).toBeNull();
     expect(issue(`${'x+'.repeat(64)}x`)?.message).toBe('公式过于复杂（最多 128 个节点）');
     expect(issue(`${'('.repeat(24)}x${')'.repeat(24)}`)).toBeNull();
-    expect(issue(`${'('.repeat(25)}x${')'.repeat(25)}`)?.message).toBe('公式嵌套过深（最多 24 层）');
+    expect(issue(`${'('.repeat(25)}x${')'.repeat(25)}`)?.message).toBe(
+        '公式嵌套过深（最多 24 层）'
+    );
     expect(issue('x'.repeat(513))?.message).toBe('公式不能超过 512 个字符');
 });
 
@@ -87,13 +94,40 @@ test('函数目录的示例与参数个数与求值器一致', () => {
         // 必填参数形式的级别即目录级别。
         expect(formulaLevel(`${fn.name}(${required.join(', ')})`)?.level).toBe(fn.level);
     }
-    expect(FORMULA_FUNCTIONS.map((fn) => fn.name).sort()).toEqual(
-        [
-            'abs', 'acos', 'asin', 'atan', 'atan2', 'bcd2dec', 'between', 'bit', 'bitand', 'bitor',
-            'bitxor', 'ceil', 'clamp', 'cos', 'dec2bcd', 'exp', 'floor', 'if', 'ln', 'log10', 'max',
-            'min', 'pow', 'round', 'scale', 'shl', 'shr', 'sign', 'sin', 'sqrt', 'tan', 'trunc',
-        ]
-    );
+    expect(FORMULA_FUNCTIONS.map((fn) => fn.name).sort()).toEqual([
+        'abs',
+        'acos',
+        'asin',
+        'atan',
+        'atan2',
+        'bcd2dec',
+        'between',
+        'bit',
+        'bitand',
+        'bitor',
+        'bitxor',
+        'ceil',
+        'clamp',
+        'cos',
+        'dec2bcd',
+        'exp',
+        'floor',
+        'if',
+        'ln',
+        'log10',
+        'max',
+        'min',
+        'pow',
+        'round',
+        'scale',
+        'shl',
+        'shr',
+        'sign',
+        'sin',
+        'sqrt',
+        'tan',
+        'trunc',
+    ]);
     for (const constant of FORMULA_CONSTANTS) {
         expect(issue(constant.name)).toBeNull();
         expect(formulaLevel(constant.name)?.level).toBe(constant.level);

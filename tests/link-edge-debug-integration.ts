@@ -7,15 +7,19 @@ const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const platform = '00000000-0000-7000-8000-000000000001';
-const node = crypto.randomUUID(), link = crypto.randomUUID(), device = crypto.randomUUID();
+const node = crypto.randomUUID(),
+    link = crypto.randomUUID(),
+    device = crypto.randomUUID();
 const deniedLink = crypto.randomUUID();
-const other = crypto.randomUUID(), role = crypto.randomUUID();
+const other = crypto.randomUUID(),
+    role = crypto.randomUUID();
 const identity = `99${String(Date.now()).slice(-12).padStart(12, '0')}0`;
 const tag = `edge_link_${crypto.randomUUID()}`;
 const hiddenName = `${tag}_stored`;
-const collectorLinks = [crypto.randomUUID(), crypto.randomUUID()].map(
-    (id) => `ffffffff-ffff-4fff-8fff-${id.slice(-12)}`,
-).sort().reverse();
+const collectorLinks = [crypto.randomUUID(), crypto.randomUUID()]
+    .map((id) => `ffffffff-ffff-4fff-8fff-${id.slice(-12)}`)
+    .sort()
+    .reverse();
 let actor = admin;
 let model = '';
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
@@ -24,8 +28,10 @@ const token = (userId) => signAccessToken(userId);
 
 async function request(method: string, path: string, body?: unknown, code = 0) {
     const response = await fetch(apiBase + path, {
-        method, headers: { Authorization: `Bearer ${token(actor)}`, 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
+        method,
+        headers: { Authorization: `Bearer ${token(actor)}`, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
     });
     const result = await response.json();
     assert.equal(result.code, code, `${method} ${path}: ${JSON.stringify(result)}`);
@@ -34,12 +40,19 @@ async function request(method: string, path: string, body?: unknown, code = 0) {
 }
 
 async function subscribe(userId = admin, debugLinkId = link) {
-    const stream = await openSnapshotSubscription(`/v1/link/events?keyword=${tag}&debugLinkId=${debugLinkId}`, token(userId));
+    const stream = await openSnapshotSubscription(
+        `/v1/link/events?keyword=${tag}&debugLinkId=${debugLinkId}`,
+        token(userId)
+    );
     streams.push(stream);
     return stream;
 }
 
-async function snapshot(stream: Awaited<ReturnType<typeof subscribe>>, eventName: string, code = 0) {
+async function snapshot(
+    stream: Awaited<ReturnType<typeof subscribe>>,
+    eventName: string,
+    code = 0
+) {
     for (;;) {
         const event = await stream.next();
         if (event.event !== eventName) continue;
@@ -57,7 +70,9 @@ async function nextLinkRow(stream: Awaited<ReturnType<typeof subscribe>>, id: st
         if (event.event !== 'links') continue;
         const result = JSON.parse(event.data);
         assert.equal(result.code, 0, event.data);
-        const row = (result.delta ? result.delta.upsert : result.data.list).find((entry: { id: string }) => entry.id === id);
+        const row = (result.delta ? result.delta.upsert : result.data.list).find(
+            (entry: { id: string }) => entry.id === id
+        );
         assert(row, event.data);
         return row;
     }
@@ -67,7 +82,8 @@ function decode(buffer: Buffer) {
     const fields = new Map<number, bigint | Buffer>();
     let position = 0;
     const read = () => {
-        let value = 0n, shift = 0n;
+        let value = 0n,
+            shift = 0n;
         for (;;) {
             const byte = buffer[position++];
             assert(byte !== undefined, 'truncated edge configuration');
@@ -91,10 +107,11 @@ function decode(buffer: Buffer) {
 
 async function queuedEndpointDebug() {
     // Redis 返回十六进制，避免把二进制 Protobuf 当 UTF-8 字符串解码。
-    const wires = await redis.send('EVAL', [
+    const wires = (await redis.send('EVAL', [
         "local r={};for _,v in ipairs(redis.call('LRANGE',KEYS[1],0,-1)) do local t={};for i=1,#v do t[i]=string.format('%02x',string.byte(v,i)) end;r[#r+1]=table.concat(t) end;return r",
-        '1', `iot:edge:config:${node}`,
-    ]) as string[];
+        '1',
+        `iot:edge:config:${node}`,
+    ])) as string[];
     for (const wire of wires) {
         const envelope = decode(Buffer.from(wire, 'hex'));
         if (!envelope.has(31)) continue;
@@ -108,14 +125,24 @@ async function queuedEndpointDebug() {
 }
 
 async function revisionCount() {
-    return Number((await db`SELECT count(*)::int AS n FROM edge_config_revision WHERE node_id=${node}`)[0].n);
+    return Number(
+        (await db`SELECT count(*)::int AS n FROM edge_config_revision WHERE node_id=${node}`)[0].n
+    );
 }
 
 try {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,hostname,enrollment_status,capability)
         VALUES(${node},${platform},${identity},${tag},'fixture-host','approved','{"deviceConfig":true}'::jsonb)`;
-    await request('POST', '/v1/protocol/configs', { protocol: 'Modbus', name: tag,
-        config: { storagePolicy: 'report', readInterval: 10, byteOrder: 'BIG_ENDIAN', registers: [] } });
+    await request('POST', '/v1/protocol/configs', {
+        protocol: 'Modbus',
+        name: tag,
+        config: {
+            storagePolicy: 'report',
+            readInterval: 10,
+            byteOrder: 'BIG_ENDIAN',
+            registers: [],
+        },
+    });
     model = (await db`SELECT id FROM protocol_config WHERE name=${tag}`)[0].id;
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by)
         VALUES(${link},${hiddenName},'Modbus','{"transport":"tcp","interface":"lo","mode":"TCP Client","ip":"127.0.0.1","port":502}'::jsonb,'enabled','edge',${node},${admin})`;
@@ -136,48 +163,101 @@ try {
     }
     const expectedOrder = [link, ...collectorLinks];
     const ordered = await request('GET', `/v1/link?keyword=${tag}`);
-    assert.deepEqual(ordered.list.map((entry: { id: string }) => entry.id), expectedOrder);
+    assert.deepEqual(
+        ordered.list.map((entry: { id: string }) => entry.id),
+        expectedOrder
+    );
     for (let page = 1; page <= expectedOrder.length; page++) {
         const path = `/v1/link?keyword=${tag}&page=${page}&pageSize=1`;
         const result = await request('GET', path);
         assert.equal(result.total, expectedOrder.length);
-        assert.deepEqual(result.list.map((entry: { id: string }) => entry.id), [expectedOrder[page - 1]]);
-        const stream = await openSnapshotSubscription(path.replace('/v1/link?', '/v1/link/events?'), token(admin));
+        assert.deepEqual(
+            result.list.map((entry: { id: string }) => entry.id),
+            [expectedOrder[page - 1]]
+        );
+        const stream = await openSnapshotSubscription(
+            path.replace('/v1/link?', '/v1/link/events?'),
+            token(admin)
+        );
         streams.push(stream);
-        assert.deepEqual((await snapshot(stream, 'links')).list.map((entry: { id: string }) => entry.id), [expectedOrder[page - 1]]);
+        assert.deepEqual(
+            (await snapshot(stream, 'links')).list.map((entry: { id: string }) => entry.id),
+            [expectedOrder[page - 1]]
+        );
         await stream.close();
     }
     await db`DELETE FROM link WHERE id IN (${collectorLinks[0]},${collectorLinks[1]})`;
     console.log('PASS edge links precede manual links in HTTP and SSE across pagination');
 
-    await request('PUT', `/v1/link/${link}`, { name: 'forbidden', protocol: 'Modbus', endpoint: { mode: 'TCP Client', targets: [] } }, 15001);
+    await request(
+        'PUT',
+        `/v1/link/${link}`,
+        { name: 'forbidden', protocol: 'Modbus', endpoint: { mode: 'TCP Client', targets: [] } },
+        15001
+    );
     await request('DELETE', `/v1/link/${link}`, undefined, 15002);
 
     await request('PUT', `/v1/link/${link}/debug`, { enabled: true });
     assert.equal(await queuedEndpointDebug(), true);
     const revision = await revisionCount();
-    const configEvents = Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`)[0].n);
+    const configEvents = Number(
+        (
+            await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`
+        )[0].n
+    );
     await request('PUT', `/v1/link/${link}/debug`, { enabled: true });
     assert.equal(await revisionCount(), revision, 'same debug value created another edge revision');
-    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`)[0].n), configEvents);
+    assert.equal(
+        Number(
+            (
+                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`
+            )[0].n
+        ),
+        configEvents
+    );
 
     const subscription = await subscribe();
     assert.equal((await snapshot(subscription, 'links')).list[0].debug_enabled, true);
     assert.deepEqual(await snapshot(subscription, 'packets'), []);
     await redis.send('DEL', [`iot:debug:lease:link:${link}`]);
     await subscription.expectQuiet(16000);
-    assert.equal(Number(await redis.send('EXISTS', [`iot:debug:lease:link:${link}`])), 0,
-        'SSE comment heartbeat recreated an expired debug lease');
-    const renameCount = Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`)[0].n);
+    assert.equal(
+        Number(await redis.send('EXISTS', [`iot:debug:lease:link:${link}`])),
+        0,
+        'SSE comment heartbeat recreated an expired debug lease'
+    );
+    const renameCount = Number(
+        (
+            await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`
+        )[0].n
+    );
     const renamed = nextLinkRow(subscription, link);
     await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).name, `${tag}_renamed · Modbus`);
-    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`)[0].n), renameCount + 1);
+    assert.equal(
+        Number(
+            (
+                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`
+            )[0].n
+        ),
+        renameCount + 1
+    );
     await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
-    assert.equal(Number((await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`)[0].n), renameCount + 1);
+    assert.equal(
+        Number(
+            (
+                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`
+            )[0].n
+        ),
+        renameCount + 1
+    );
     await subscription.expectQuiet(750);
     await subscription.close();
-    assert.equal((await db`SELECT name FROM link WHERE id=${link}`)[0].name, hiddenName, 'display rename changed persisted link identity');
+    assert.equal(
+        (await db`SELECT name FROM link WHERE id=${link}`)[0].name,
+        hiddenName,
+        'display rename changed persisted link identity'
+    );
 
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${other},${other},'unused-test-password')`;
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:link:query","iot:link:edit"]'::jsonb)`;
@@ -193,11 +273,18 @@ try {
     assert.equal((await snapshot(denied, 'links')).total, 1);
     await snapshot(denied, 'packets', 15007);
     await denied.expectQuiet(16000);
-    const remainingDeniedTtl = Number(await redis.send('PTTL', [`iot:debug:lease:link:${deniedLink}`]));
-    assert(remainingDeniedTtl > 0 && remainingDeniedTtl < deniedTtl - 10000,
-        `unauthorized debug SSE renewed another owner's debug lease: before=${deniedTtl}, after=${remainingDeniedTtl}`);
+    const remainingDeniedTtl = Number(
+        await redis.send('PTTL', [`iot:debug:lease:link:${deniedLink}`])
+    );
+    assert(
+        remainingDeniedTtl > 0 && remainingDeniedTtl < deniedTtl - 10000,
+        `unauthorized debug SSE renewed another owner's debug lease: before=${deniedTtl}, after=${remainingDeniedTtl}`
+    );
     await denied.close();
-    assert.equal((await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled, true);
+    assert.equal(
+        (await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled,
+        true
+    );
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
     await request('PUT', `/v1/link/${link}/debug`, { enabled: false }, 11007);
     actor = admin;
@@ -209,20 +296,43 @@ try {
     await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15009);
     await db`UPDATE link SET debug_enabled=true WHERE id=${link}`;
     await request('PUT', `/v1/link/${link}/debug`, { enabled: false });
-    assert.equal((await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled, false);
-    assert.equal(await revisionCount(), revision + 1, 'unsupported node received an inapplicable debug configuration');
+    assert.equal(
+        (await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled,
+        false
+    );
+    assert.equal(
+        await revisionCount(),
+        revision + 1,
+        'unsupported node received an inapplicable debug configuration'
+    );
     await db`UPDATE edge_node SET capability='{"deviceConfig":true}'::jsonb,enrollment_status='pending' WHERE id=${node}`;
     await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15009);
     await db`UPDATE edge_node SET enrollment_status='approved',name='',hostname='fixture-host' WHERE id=${node}`;
-    assert.equal((await request('GET', '/v1/link?keyword=fixture-host')).list.find((entry: { id: string }) => entry.id === link).name, 'fixture-host · Modbus');
+    assert.equal(
+        (await request('GET', '/v1/link?keyword=fixture-host')).list.find(
+            (entry: { id: string }) => entry.id === link
+        ).name,
+        'fixture-host · Modbus'
+    );
     await db`UPDATE edge_node SET hostname='' WHERE id=${node}`;
-    assert.equal((await request('GET', `/v1/link?keyword=${identity}`)).list[0].name, `${identity} · Modbus`);
-    console.log('PASS edge link debug HTTP/SSE, owner authorization, snapshot wire, derived name/search and rename event idempotency');
+    assert.equal(
+        (await request('GET', `/v1/link?keyword=${identity}`)).list[0].name,
+        `${identity} · Modbus`
+    );
+    console.log(
+        'PASS edge link debug HTTP/SSE, owner authorization, snapshot wire, derived name/search and rename event idempotency'
+    );
 } finally {
     for (const stream of streams) await stream.close();
-    await redis.send('DEL', [`iot:debug:lease:link:${link}`, `iot:debug:watch:link:${link}`,
-        `iot:debug:lease:link:${deniedLink}`, `iot:debug:watch:link:${deniedLink}`,
-        `iot:edge:config:${node}`, `iot:edge:config-revision:${node}`, `iot:edge:metadata:${node}`]);
+    await redis.send('DEL', [
+        `iot:debug:lease:link:${link}`,
+        `iot:debug:watch:link:${link}`,
+        `iot:debug:lease:link:${deniedLink}`,
+        `iot:debug:watch:link:${deniedLink}`,
+        `iot:edge:config:${node}`,
+        `iot:edge:config-revision:${node}`,
+        `iot:edge:metadata:${node}`,
+    ]);
     await db`DELETE FROM device WHERE id=${device}`;
     await db`DELETE FROM outbox_event WHERE aggregate_id IN (${link},${device},${model})`;
     await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;

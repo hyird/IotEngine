@@ -7,25 +7,46 @@ import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
-    .split(',').map((value) => Number(value.trim())).filter((value) => Number.isInteger(value) && value > 0);
+    .split(',')
+    .map((value) => Number(value.trim()))
+    .filter((value) => Number.isInteger(value) && value > 0);
 assert.equal(ports.length, 2, 'LIVE_QUERY_API_PORTS must contain exactly two ports');
 const db = new Bun.SQL(dbUrl);
 const admin = ADMIN_USER_ID;
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const token = (user = admin) => signAccessToken(user, { username: 'live-multi-instance-test' });
 const wait = (milliseconds: number) => Bun.sleep(milliseconds);
-interface LinkItem { id: string; name: string; debug_enabled: boolean; endpoint?: { targets?: { name: string }[] } }
+interface LinkItem {
+    id: string;
+    name: string;
+    debug_enabled: boolean;
+    endpoint?: { targets?: { name: string }[] };
+}
 // A frame is either the full page or an entity delta of rows on that page.
-interface LinkSnapshot { code: number; data?: { list?: LinkItem[] }; delta?: { upsert: LinkItem[]; remove: string[] } }
-interface SnapshotStream { next(): Promise<LinkSnapshot>; close(): Promise<void> }
-interface PausedStream { readLatest(latest: (item: LinkItem) => boolean): Promise<{ snapshot: LinkSnapshot; bytes: number }>; close(): void }
+interface LinkSnapshot {
+    code: number;
+    data?: { list?: LinkItem[] };
+    delta?: { upsert: LinkItem[]; remove: string[] };
+}
+interface SnapshotStream {
+    next(): Promise<LinkSnapshot>;
+    close(): Promise<void>;
+}
+interface PausedStream {
+    readLatest(
+        latest: (item: LinkItem) => boolean
+    ): Promise<{ snapshot: LinkSnapshot; bytes: number }>;
+    close(): void;
+}
 const frame = (text: string): { value: LinkSnapshot | undefined; rest: string } | undefined => {
     const separator = text.includes('\r\n\r\n') ? '\r\n\r\n' : '\n\n';
     const index = text.indexOf(separator);
     if (index < 0) return undefined;
     const raw = text.slice(0, index);
     const data = raw.match(/^data:\s?(.*)$/m)?.[1];
-    return data ? { value: JSON.parse(data), rest: text.slice(index + separator.length) } : { value: undefined, rest: text.slice(index + separator.length) };
+    return data
+        ? { value: JSON.parse(data), rest: text.slice(index + separator.length) }
+        : { value: undefined, rest: text.slice(index + separator.length) };
 };
 
 async function open(port: number, path: string): Promise<SnapshotStream> {
@@ -43,31 +64,49 @@ async function open(port: number, path: string): Promise<SnapshotStream> {
             const deadline = Date.now() + 10000;
             for (;;) {
                 const parsed = frame(pending);
-                if (parsed) { pending = parsed.rest; if (parsed.value !== undefined) return parsed.value; }
-                if (Date.now() >= deadline) throw new Error(`timed out waiting for snapshot from ${port}`);
+                if (parsed) {
+                    pending = parsed.rest;
+                    if (parsed.value !== undefined) return parsed.value;
+                }
+                if (Date.now() >= deadline)
+                    throw new Error(`timed out waiting for snapshot from ${port}`);
                 const result = await Promise.race([
                     reader.read(),
-                    wait(Math.max(1, deadline - Date.now())).then(() => ({ timedOut: true as const })),
+                    wait(Math.max(1, deadline - Date.now())).then(() => ({
+                        timedOut: true as const,
+                    })),
                 ]);
-                if ('timedOut' in result) throw new Error(`timed out waiting for snapshot from ${port}`);
+                if ('timedOut' in result)
+                    throw new Error(`timed out waiting for snapshot from ${port}`);
                 if (result.done) throw new Error(`SSE ${port} ended before snapshot`);
                 pending += new TextDecoder().decode(result.value, { stream: true });
             }
         },
         async close() {
             controller.abort();
-            try { await reader.cancel(); }
-            catch (error) { if (!(error instanceof Error) || error.name !== 'AbortError') throw error; }
+            try {
+                await reader.cancel();
+            } catch (error) {
+                if (!(error instanceof Error) || error.name !== 'AbortError') throw error;
+            }
         },
     };
 }
 
 async function rawPaused(port: number, path: string): Promise<PausedStream> {
-    const req = request({ host: '127.0.0.1', port, path, agent: false,
-        headers: { Authorization: `Bearer ${token()}`, Accept: 'text/event-stream' } });
+    const req = request({
+        host: '127.0.0.1',
+        port,
+        path,
+        agent: false,
+        headers: { Authorization: `Bearer ${token()}`, Accept: 'text/event-stream' },
+    });
     const opened = new Promise<IncomingMessage>((resolve, reject) => {
         req.once('error', reject);
-        req.once('response', (incoming) => { incoming.pause(); resolve(incoming); });
+        req.once('response', (incoming) => {
+            incoming.pause();
+            resolve(incoming);
+        });
         req.setTimeout(20000, () => req.destroy(new Error('paused SSE timed out')));
     });
     req.end();
@@ -80,28 +119,42 @@ async function rawPaused(port: number, path: string): Promise<PausedStream> {
             let pending = '';
             let bytes = 0;
             const decoder = new TextDecoder();
-            const timeout = setTimeout(() => req.destroy(new Error('latest snapshot timed out')), 20000);
+            const timeout = setTimeout(
+                () => req.destroy(new Error('latest snapshot timed out')),
+                20000
+            );
             try {
                 for await (const chunk of response) {
                     bytes += chunk.length;
-                    assert(bytes <= 24 * 1024 * 1024, 'slow subscriber received an unbounded backlog');
+                    assert(
+                        bytes <= 24 * 1024 * 1024,
+                        'slow subscriber received an unbounded backlog'
+                    );
                     pending += decoder.decode(chunk, { stream: true });
                     for (;;) {
                         const parsed = frame(pending);
                         if (!parsed) break;
                         pending = parsed.rest;
-                        if ((parsed.value?.data?.list ?? parsed.value?.delta?.upsert)?.some(latest)) return { snapshot: parsed.value, bytes };
+                        if ((parsed.value?.data?.list ?? parsed.value?.delta?.upsert)?.some(latest))
+                            return { snapshot: parsed.value, bytes };
                     }
                 }
                 throw new Error('SSE ended before the latest complete snapshot');
-            } finally { clearTimeout(timeout); }
+            } finally {
+                clearTimeout(timeout);
+            }
         },
-        close() { response.destroy(); req.destroy(); },
+        close() {
+            response.destroy();
+            req.destroy();
+        },
     };
 }
 async function api(port: number, method: string, path: string, body: unknown) {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-        method, headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        method,
+        headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
     });
     const text = await response.text();
     assert.equal(response.status, 200, `${method} ${path} on ${port}: ${text}`);
@@ -116,9 +169,18 @@ const linkView = (snapshot: LinkSnapshot) => {
 const linkId = crypto.randomUUID();
 const marker = `multi-instance-${crypto.randomUUID()}`;
 const eventsPath = `/v1/link/events?page=1&pageSize=10&keyword=${encodeURIComponent(marker)}`;
-const target = (index: number) => ({ id: `target-${index}`, name: `${marker}-${String(index).padStart(5, '0')}`.padEnd(100, 'n'),
-    ip: `127.0.0.${index % 250 + 1}`.padEnd(200, '0'), port: 502, status: 'enabled' });
-const endpoint = (targets: number) => ({ transport: 'tcp', mode: 'TCP Client', targets: Array.from({ length: targets }, (_, index) => target(index)) });
+const target = (index: number) => ({
+    id: `target-${index}`,
+    name: `${marker}-${String(index).padStart(5, '0')}`.padEnd(100, 'n'),
+    ip: `127.0.0.${(index % 250) + 1}`.padEnd(200, '0'),
+    port: 502,
+    status: 'enabled',
+});
+const endpoint = (targets: number) => ({
+    transport: 'tcp',
+    mode: 'TCP Client',
+    targets: Array.from({ length: targets }, (_, index) => target(index)),
+});
 let streams: SnapshotStream[] = [];
 let raw: PausedStream | undefined;
 try {
@@ -126,17 +188,27 @@ try {
         VALUES(${linkId},${marker},'Modbus',${endpoint(1)}::jsonb,${admin},'collector','disabled')`;
     streams = await Promise.all(ports.map((port) => open(port, eventsPath)));
     const initial = await Promise.all(streams.map((stream) => stream.next()));
-    assert(initial.every((snapshot) => linkView(snapshot)?.debug_enabled === false), 'both instances must return the link snapshot');
+    assert(
+        initial.every((snapshot) => linkView(snapshot)?.debug_enabled === false),
+        'both instances must return the link snapshot'
+    );
 
     // A write handled by the second instance must reach the streams of both.
     await api(ports[1], 'PUT', `/v1/link/${linkId}/debug`, { enabled: true });
     const updates = await Promise.all(streams.map((stream) => stream.next()));
-    assert(updates.every((snapshot) => linkView(snapshot)?.debug_enabled === true), 'one committed write must reach both API streams');
+    assert(
+        updates.every((snapshot) => linkView(snapshot)?.debug_enabled === true),
+        'one committed write must reach both API streams'
+    );
     console.log('PASS one committed write reached the SSE streams of both API instances');
 
     await streams[0].close();
     streams[0] = await open(ports[1], eventsPath);
-    assert.equal(linkView(await streams[0].next())?.debug_enabled, true, 'reconnect must receive current committed state');
+    assert.equal(
+        linkView(await streams[0].next())?.debug_enabled,
+        true,
+        'reconnect must receive current committed state'
+    );
     console.log('PASS reconnect receives latest committed snapshot');
 
     await Promise.all(streams.map((stream) => stream.close()));
@@ -147,7 +219,11 @@ try {
     const complete = await open(ports[0], eventsPath);
     streams.push(complete);
     const completeView = linkView(await complete.next());
-    assert.equal(completeView?.endpoint?.targets?.length, targetCount, 'large SSE snapshot must be complete and parseable');
+    assert.equal(
+        completeView?.endpoint?.targets?.length,
+        targetCount,
+        'large SSE snapshot must be complete and parseable'
+    );
     assert.equal(completeView.endpoint.targets.at(-1).name, target(targetCount - 1).name);
 
     raw = await rawPaused(ports[0], eventsPath);
@@ -161,8 +237,14 @@ try {
     await wait(Number(Bun.env.LIVE_QUERY_SLOW_PAUSE_MS ?? 1500));
     // Each change re-queries committed state, so an earlier event may already
     // carry the rename; the latest state has both the rename and debug enabled.
-    const { snapshot: rawSnapshot, bytes } = await raw.readLatest((item) => item.name === latestName && item.debug_enabled);
-    assert.equal(linkView(rawSnapshot)?.endpoint?.targets?.length, targetCount, 'latest snapshot must be complete');
+    const { snapshot: rawSnapshot, bytes } = await raw.readLatest(
+        (item) => item.name === latestName && item.debug_enabled
+    );
+    assert.equal(
+        linkView(rawSnapshot)?.endpoint?.targets?.length,
+        targetCount,
+        'latest snapshot must be complete'
+    );
     assert(bytes > 4 * 1024 * 1024, `paused snapshot stream produced only ${bytes} bytes`);
     console.log('PASS paused raw TCP receiver recovered latest large snapshot');
 } finally {

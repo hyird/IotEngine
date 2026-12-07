@@ -3,23 +3,28 @@ import { SnapshotStream, type SnapshotObserver } from '../web/lib/snapshot_strea
 
 describe('SSE query resource ownership', () => {
     test('command completion keeps one subscription until a terminal snapshot', async () => {
-        let target!: SnapshotObserver<{complete:boolean}>;
-        let released=0;
-        const source=new SnapshotStream<{complete:boolean}>(observer=>{
-            target=observer;return ()=>{released++;};
+        let target!: SnapshotObserver<{ complete: boolean }>;
+        let released = 0;
+        const source = new SnapshotStream<{ complete: boolean }>((observer) => {
+            target = observer;
+            return () => {
+                released++;
+            };
         });
-        const result=source.filter(value=>value.complete).first();
-        target.next({complete:false});
+        const result = source.filter((value) => value.complete).first();
+        target.next({ complete: false });
         expect(released).toBe(0);
-        target.next({complete:true});
-        expect(await result).toEqual({complete:true});
+        target.next({ complete: true });
+        expect(await result).toEqual({ complete: true });
         expect(released).toBe(1);
     });
     test('one-shot snapshot unsubscribes even when delivered synchronously', async () => {
         let released = 0;
         const source = new SnapshotStream<number>((observer) => {
             observer.next(42);
-            return () => { released++; };
+            return () => {
+                released++;
+            };
         });
         expect(await source).toBe(42);
         expect(released).toBe(1);
@@ -30,12 +35,19 @@ describe('SSE query resource ownership', () => {
         let released = 0;
         const source = new SnapshotStream<number>((sink) => {
             observer = sink;
-            return () => { released++; };
+            return () => {
+                released++;
+            };
         });
         const snapshots: number[] = [];
-        const release = source.map((value) => value * 2).subscribe({
-            next: (value) => snapshots.push(value), error: (error) => { throw error; },
-        });
+        const release = source
+            .map((value) => value * 2)
+            .subscribe({
+                next: (value) => snapshots.push(value),
+                error: (error) => {
+                    throw error;
+                },
+            });
         observer.next(2);
         observer.next(3);
         expect(snapshots).toEqual([4, 6]);
@@ -50,11 +62,17 @@ describe('SSE query resource ownership', () => {
             return () => {};
         });
         const counts: number[] = [];
-        source.map((rows) => rows.length).subscribe({
-            next: (value) => counts.push(value),
-            delta: () => { throw new Error('mapped values cannot apply row deltas'); },
-            error: (error) => { throw error; },
-        });
+        source
+            .map((rows) => rows.length)
+            .subscribe({
+                next: (value) => counts.push(value),
+                delta: () => {
+                    throw new Error('mapped values cannot apply row deltas');
+                },
+                error: (error) => {
+                    throw error;
+                },
+            });
         expect(observer.delta).toBeUndefined();
         observer.next([{ id: 'a' }, { id: 'b' }]);
         expect(counts).toEqual([2]);
@@ -62,7 +80,9 @@ describe('SSE query resource ownership', () => {
 
     test('aborting a pending first snapshot releases its subscription', async () => {
         let released = 0;
-        const source = new SnapshotStream<number>(() => () => { released++; });
+        const source = new SnapshotStream<number>(() => () => {
+            released++;
+        });
         const abort = new AbortController();
         const result = source.first(abort.signal);
         abort.abort(new Error('cancelled'));
@@ -76,10 +96,16 @@ describe('SSE query resource ownership', () => {
             return () => {};
         });
         const errors: string[] = [];
-        source.map(() => { throw new Error('invalid point'); }).subscribe({
-            next: () => { throw new Error('unexpected value'); },
-            error: (error) => errors.push(error.message),
-        });
+        source
+            .map(() => {
+                throw new Error('invalid point');
+            })
+            .subscribe({
+                next: () => {
+                    throw new Error('unexpected value');
+                },
+                error: (error) => errors.push(error.message),
+            });
         expect(errors).toEqual(['invalid point']);
     });
 
@@ -88,13 +114,18 @@ describe('SSE query resource ownership', () => {
         let released = 0;
         const source = new SnapshotStream<{ complete: boolean }>((observer) => {
             targets.push(observer);
-            return () => { released++; };
-        }).map(value => value).filter(value => value.complete);
-        const states: Array<Error | null> = [], errors: Error[] = [];
+            return () => {
+                released++;
+            };
+        })
+            .map((value) => value)
+            .filter((value) => value.complete);
+        const states: Array<Error | null> = [],
+            errors: Error[] = [];
         const release = source.subscribe({
             next: () => {},
-            error: error => errors.push(error),
-            connectionError: error => states.push(error),
+            error: (error) => errors.push(error),
+            connectionError: (error) => states.push(error),
         });
         const pending = source.first();
         const interrupted = new Error('connection lost');
@@ -116,18 +147,23 @@ describe('SSE query resource ownership', () => {
 
     test('combine keeps the connection error until every interrupted source recovers', () => {
         const observers: SnapshotObserver<number>[] = [];
-        const source = () => new SnapshotStream<number>((observer) => {
-            observers.push(observer);
-            return () => {};
-        });
-        const states: Array<Error | null> = [], values: unknown[] = [], errors: Error[] = [];
+        const source = () =>
+            new SnapshotStream<number>((observer) => {
+                observers.push(observer);
+                return () => {};
+            });
+        const states: Array<Error | null> = [],
+            values: unknown[] = [],
+            errors: Error[] = [];
         const release = SnapshotStream.combine([source(), source()] as const).subscribe({
-            next: value => values.push(value),
-            error: error => errors.push(error),
-            connectionError: error => states.push(error),
+            next: (value) => values.push(value),
+            error: (error) => errors.push(error),
+            connectionError: (error) => states.push(error),
         });
-        const first = new Error('first lost'), second = new Error('second lost');
-        observers[0].next(1); observers[1].next(2);
+        const first = new Error('first lost'),
+            second = new Error('second lost');
+        observers[0].next(1);
+        observers[1].next(2);
         observers[0].connectionError?.(first);
         observers[1].connectionError?.(second);
         observers[1].connectionError?.(null);
@@ -147,18 +183,29 @@ describe('SSE query resource ownership', () => {
             parent = observer;
             return () => {};
         });
-        const states: Array<Error | null> = [], values: number[] = [];
-        const release = source.switchMap(() => new SnapshotStream<number>((observer) => {
-            children.push(observer);
-            return () => { released++; };
-        })).subscribe({
-            next: value => values.push(value),
-            error: error => { throw error; },
-            connectionError: error => states.push(error),
-        });
+        const states: Array<Error | null> = [],
+            values: number[] = [];
+        const release = source
+            .switchMap(
+                () =>
+                    new SnapshotStream<number>((observer) => {
+                        children.push(observer);
+                        return () => {
+                            released++;
+                        };
+                    })
+            )
+            .subscribe({
+                next: (value) => values.push(value),
+                error: (error) => {
+                    throw error;
+                },
+                connectionError: (error) => states.push(error),
+            });
         parent.next(1);
         children[0].next(10);
-        const upstream = new Error('parent lost'), child = new Error('child lost');
+        const upstream = new Error('parent lost'),
+            child = new Error('child lost');
         parent.connectionError?.(upstream);
         children[0].connectionError?.(child);
         parent.connectionError?.(null);

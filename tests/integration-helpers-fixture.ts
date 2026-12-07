@@ -10,7 +10,8 @@ export interface SignAccessTokenOptions {
     extra?: Record<string, unknown>;
 }
 
-const encodeBase64Url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const encodeBase64Url = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString('base64url');
 
 /**
  * Signs a short-lived HS256 access token compatible with the local architecture test server.

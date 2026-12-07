@@ -81,7 +81,7 @@ try {
         VALUES(${protocol},${protocol},'Modbus',${config}::jsonb,${admin})`;
     for (const item of [link, secondLink])
         await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution)
-            VALUES(${item},${item},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55199}'::jsonb,${admin},'collector')`;
+            VALUES(${item},${item},'Modbus','{"transport":"tcp","mode":"TCP Client","targets":[{"id":"00000000-0000-7000-8000-000000000099","ip":"127.0.0.1","port":1,"status":"disabled"}]}'::jsonb,${admin},'collector')`;
     for (const [item, owner] of [
         [device, link],
         [secondDevice, secondLink],
@@ -102,8 +102,13 @@ try {
     // Preserve the synthetic route across recovery projection, just as a fully
     // initialized collector connection does: the connection lease plus the link
     // owner that the command route lookup validates.
-    await redis.send('HSET', [`iot:v2:device:${device}:latest`, '_device_id', device,
-        '_element_ids', JSON.stringify({ [point]: true })]);
+    await redis.send('HSET', [
+        `iot:v2:device:${device}:latest`,
+        '_device_id',
+        device,
+        '_element_ids',
+        JSON.stringify({ [point]: true }),
+    ]);
     await redis.send('SET', [`iot:v2:owner:link:${link}`, instance, 'PX', '120000']);
     await redis.send('HSET', [
         `iot:v3:device:connection:${device}`,
@@ -146,7 +151,8 @@ try {
     console.log('PASS concurrent HTTP idempotency; payload conflict; missing key');
 
     const commandStatus = async () =>
-        (await db`SELECT status::text AS status FROM command_operation WHERE id=${commandId}`)[0]?.status;
+        (await db`SELECT status::text AS status FROM command_operation WHERE id=${commandId}`)[0]
+            ?.status;
     await until(
         async () => (await commandStatus()) === 'AWAITING_RESULT',
         'durable dispatcher did not publish'
@@ -160,7 +166,12 @@ try {
     // Arm a future deadline once, then perform only reads. Expiry must wake the
     // result worker without another database mutation or result notification.
     await db`UPDATE command_attempt SET deadline=clock_timestamp()+INTERVAL '2 seconds' WHERE operation_id=${commandId}`;
-    await publishFixtureEvent(redis, 'iot:v3:command-result', ['message_id', id()], 'command-result');
+    await publishFixtureEvent(
+        redis,
+        'iot:v3:command-result',
+        ['message_id', id()],
+        'command-result'
+    );
     await Bun.sleep(500);
     assert.equal(await commandStatus(), 'AWAITING_RESULT');
     await until(
@@ -209,45 +220,106 @@ try {
     const receivedInputs = async () => {
         const marker = `barrier:${id()}`;
         const ready = new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error('command input barrier timed out')), 5000);
-            barriers.set(marker, () => { clearTimeout(timer); resolve(); });
+            const timer = setTimeout(
+                () => reject(new Error('command input barrier timed out')),
+                5000
+            );
+            barriers.set(marker, () => {
+                clearTimeout(timer);
+                resolve();
+            });
         });
         await redis.send('PUBLISH', [inputChannel, marker]);
         await ready;
         return [...inputs];
     };
     try {
-        assert.equal(await capacitySubscriber.subscribe(inputChannel, (entry) => {
-            const barrier = barriers.get(entry);
-            if (barrier) {
-                barriers.delete(entry);
-                barrier();
-            } else {
-                inputs.push(entry);
-            }
-        }), 1);
         assert.equal(
-            await redis.send('EVAL', [script, '2', capacityQueue, inputChannel, 'list', '1', '1', '1', 'first']),
+            await capacitySubscriber.subscribe(inputChannel, (entry) => {
+                const barrier = barriers.get(entry);
+                if (barrier) {
+                    barriers.delete(entry);
+                    barrier();
+                } else {
+                    inputs.push(entry);
+                }
+            }),
             1
         );
         assert.equal(
-            await redis.send('EVAL', [script, '2', capacityQueue, inputChannel, 'list', '1', '1', '1', 'second']),
+            await redis.send('EVAL', [
+                script,
+                '2',
+                capacityQueue,
+                inputChannel,
+                'list',
+                '1',
+                '1',
+                '1',
+                'first',
+            ]),
+            1
+        );
+        assert.equal(
+            await redis.send('EVAL', [
+                script,
+                '2',
+                capacityQueue,
+                inputChannel,
+                'list',
+                '1',
+                '1',
+                '1',
+                'second',
+            ]),
             0
         );
         assert.deepEqual(await redis.send('LRANGE', [capacityQueue, '0', '-1']), ['first']);
         assert.deepEqual(await receivedInputs(), [], 'List appends do not publish consumer input');
         await redis.send('DEL', [capacityQueue]);
         assert.equal(
-            await redis.send('EVAL', [script, '2', capacityQueue, inputChannel, 'stream', '2', '2', '2', 'command', 'first', '2', 'command', 'second']),
+            await redis.send('EVAL', [
+                script,
+                '2',
+                capacityQueue,
+                inputChannel,
+                'stream',
+                '2',
+                '2',
+                '2',
+                'command',
+                'first',
+                '2',
+                'command',
+                'second',
+            ]),
             2
         );
         assert.equal(
-            await redis.send('EVAL', [script, '2', capacityQueue, inputChannel, 'stream', '2', '1', '2', 'command', 'third']),
+            await redis.send('EVAL', [
+                script,
+                '2',
+                capacityQueue,
+                inputChannel,
+                'stream',
+                '2',
+                '1',
+                '2',
+                'command',
+                'third',
+            ]),
             0
         );
-        const rows = await redis.send('XRANGE', [capacityQueue, '0', '+']) as [string, string[]][];
+        const rows = (await redis.send('XRANGE', [capacityQueue, '0', '+'])) as [
+            string,
+            string[],
+        ][];
         assert.equal(rows.length, 2, 'capacity rejection preserves both accepted commands');
-        assert.deepEqual(await receivedInputs(), rows.map(([entry]) => entry), 'each accepted Stream command publishes its entry ID; rejection publishes nothing');
+        assert.deepEqual(
+            await receivedInputs(),
+            rows.map(([entry]) => entry),
+            'each accepted Stream command publishes its entry ID; rejection publishes nothing'
+        );
     } finally {
         await capacitySubscriber.unsubscribe().catch(() => {});
         capacitySubscriber.close();
@@ -267,6 +339,29 @@ try {
     await redis.send('DEL', [lease]);
     console.log('PASS actual Redis target lease exclusion, renewal and expired takeover');
 } finally {
+    await db`DELETE FROM outbox_event WHERE payload->'data'->>'deviceId' IN (${device}, ${secondDevice})`.catch(
+        () => {}
+    );
+    await db`DELETE FROM command_attempt WHERE operation_id IN (SELECT id FROM command_operation WHERE device_id IN (${device}, ${secondDevice}))`.catch(
+        () => {}
+    );
+    await db`DELETE FROM command_operation WHERE device_id IN (${device}, ${secondDevice})`.catch(
+        () => {}
+    );
+    await db`DELETE FROM command_request WHERE device_id IN (${device}, ${secondDevice})`.catch(
+        () => {}
+    );
+    await db`DELETE FROM device WHERE id IN (${device}, ${secondDevice})`.catch(() => {});
+    await db`DELETE FROM link WHERE id IN (${link}, ${secondLink})`.catch(() => {});
+    await db`DELETE FROM protocol_config WHERE id=${protocol}`.catch(() => {});
+    await redis
+        .send('DEL', [
+            `iot:v2:device:${device}:latest`,
+            `iot:v2:owner:link:${link}`,
+            `iot:v3:device:connection:${device}`,
+            `iot:channel:command:worker:${instance}:0:high`,
+        ])
+        .catch(() => {});
     await db.close();
     redis.close();
 }

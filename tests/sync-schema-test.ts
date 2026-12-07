@@ -19,7 +19,9 @@ function issuePaths(value: unknown) {
 }
 
 test('省略公式、死区和状态时使用后端默认值并裁剪文本', () => {
-    expect(syncRuleSchema.parse({ ...input, name: '  温度同步  ', source_point_id: ' temperature ' })).toEqual({
+    expect(
+        syncRuleSchema.parse({ ...input, name: '  温度同步  ', source_point_id: ' temperature ' })
+    ).toEqual({
         ...input,
         expression: 'x',
         deadband: 0,
@@ -27,7 +29,9 @@ test('省略公式、死区和状态时使用后端默认值并裁剪文本', ()
         upper_limit: null,
         status: 'enabled',
     });
-    expect(syncRuleSchema.parse({ ...input, expression: '   ', deadband: null }).expression).toBe('x');
+    expect(syncRuleSchema.parse({ ...input, expression: '   ', deadband: null }).expression).toBe(
+        'x'
+    );
     expect(syncRuleSchema.parse({ ...input, expression: '  x * 2  ' }).expression).toBe('x * 2');
 });
 
@@ -65,16 +69,24 @@ test('拒绝负数或非有限死区', () => {
 test('拒绝同一设备的同一点位同时作为源和目标', () => {
     const sameDevice = { ...input, target_device_id: SOURCE_DEVICE };
     expect(syncRuleSchema.safeParse(sameDevice).success).toBe(true);
-    expect(issuePaths({ ...sameDevice, source_point_id: TARGET_POINT })).toEqual(['target_point_id']);
-    expect(syncRuleSchema.safeParse({ ...input, source_point_id: TARGET_POINT }).success).toBe(true);
+    expect(issuePaths({ ...sameDevice, source_point_id: TARGET_POINT })).toEqual([
+        'target_point_id',
+    ]);
+    expect(syncRuleSchema.safeParse({ ...input, source_point_id: TARGET_POINT }).success).toBe(
+        true
+    );
 });
 
 test('公式只能引用变量 x 且不超过 512 个字符', () => {
     expect(issuePaths({ ...input, expression: 'x + y' })).toEqual(['expression']);
     expect(issuePaths({ ...input, expression: 'value * 2' })).toEqual(['expression']);
     expect(issuePaths({ ...input, expression: 'constructor(x)' })).toEqual(['expression']);
-    expect(issuePaths({ ...input, expression: `x + 0.${'0'.repeat(507)}` })).toEqual(['expression']);
-    expect(syncRuleSchema.safeParse({ ...input, expression: `x + 0.${'0'.repeat(506)}` }).success).toBe(true);
+    expect(issuePaths({ ...input, expression: `x + 0.${'0'.repeat(507)}` })).toEqual([
+        'expression',
+    ]);
+    expect(
+        syncRuleSchema.safeParse({ ...input, expression: `x + 0.${'0'.repeat(506)}` }).success
+    ).toBe(true);
     // 后端求值器最多 128 个节点。
     expect(issuePaths({ ...input, expression: `${'x+'.repeat(64)}x` })).toEqual(['expression']);
     expect(issuePaths({ ...input, expression: 'x +' })).toEqual(['expression']);
@@ -83,11 +95,20 @@ test('公式只能引用变量 x 且不超过 512 个字符', () => {
 });
 
 test('写入上下限可空，填写时必须为有限数且下限不大于上限', () => {
-    expect(syncRuleSchema.parse({ ...input, lower_limit: 5 })).toMatchObject({ lower_limit: 5, upper_limit: null });
-    expect(syncRuleSchema.parse({ ...input, upper_limit: 5, lower_limit: undefined })).toMatchObject({ lower_limit: null, upper_limit: 5 });
-    expect(syncRuleSchema.safeParse({ ...input, lower_limit: 3, upper_limit: 3 }).success).toBe(true);
+    expect(syncRuleSchema.parse({ ...input, lower_limit: 5 })).toMatchObject({
+        lower_limit: 5,
+        upper_limit: null,
+    });
+    expect(
+        syncRuleSchema.parse({ ...input, upper_limit: 5, lower_limit: undefined })
+    ).toMatchObject({ lower_limit: null, upper_limit: 5 });
+    expect(syncRuleSchema.safeParse({ ...input, lower_limit: 3, upper_limit: 3 }).success).toBe(
+        true
+    );
     expect(issuePaths({ ...input, lower_limit: 4, upper_limit: 3 })).toEqual(['upper_limit']);
     expect(issuePaths({ ...input, lower_limit: Number.NaN })).toEqual(['lower_limit']);
-    expect(issuePaths({ ...input, upper_limit: Number.NEGATIVE_INFINITY })).toEqual(['upper_limit']);
+    expect(issuePaths({ ...input, upper_limit: Number.NEGATIVE_INFINITY })).toEqual([
+        'upper_limit',
+    ]);
     expect(issuePaths({ ...input, upper_limit: '1' })).toEqual(['upper_limit']);
 });
