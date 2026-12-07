@@ -39,6 +39,7 @@
     "protobuf",
     "pugixml",
     "spdlog",
+    "tl-expected",
     "usrsctp",
     "x264",
     "zlib",

@@ -26,7 +26,7 @@ inline bool uuidBytes(std::string_view value, std::span<std::uint8_t, ruvia::uui
 }
 
 inline std::string uuidText(std::string_view wire) {
-    const auto id = ruvia::uuid::try_from_bytes(ruvia::as_bytes(wire));
+    const auto id = ruvia::uuid::try_from_value(ruvia::as_bytes(wire));
     return id ? id->to_string() : std::string{};
 }
 
