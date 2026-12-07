@@ -1,0 +1,91 @@
+# IotEngine
+
+工业物联网管控平台，提供多协议设备采集、EdgeNode 边缘接入、GB28181 视频、数据同步、告警、开放接入与 WireGuard VPN Hub 能力。
+
+## 核心组成
+
+- `service/`：C++20 + Ruvia 服务端（内嵌 ZLMediaKit `mk_api` 媒体面），承载管理 API、设备协议接入、后台调度与认证授权。
+- `web/`：React 19 + Ant Design + Tailwind CSS 4 管理端，构建产物输出至 `build/web/` 并由后端静态托管。
+- `clients/windows/`：Windows 原生 WireGuard VPN 服务与 WinUI 客户端，以及独立的 Windows Modbus TCP Server 网关。
+- EdgeNode 接入：边缘节点 WebSocket 协议接入、配置下发、原始采样与分块固件升级（兼容 `0.3.70+`）。
+
+## 环境与前置条件
+
+- **C++20 工具链**：Linux 使用 LLVM/Clang musl 工具链（`x64-linux-musl`），Windows 使用 Visual Studio 2026 MSVC（`x64-windows-static`）；Windows 原生客户端使用 Visual Studio 2022 C++ 工具链与 Windows SDK（见 [clients/windows/README.md](clients/windows/README.md)）。
+- **构建与前端工具**：CMake `>= 3.28`（运行 CTest 集成测试夹具需 `>= 3.29`）、Ninja（Linux）、Git、已 bootstrap 的 vcpkg（环境变量 `VCPKG_ROOT` 指向其根目录）、`mise` 与 Bun `1.4.4`。
+- **运行依赖**：PostgreSQL / TimescaleDB、Redis。
+
+## 快速开始
+
+所有构建产物统一放在仓库根 `build/` 目录。
+
+### 1. 准备配置与前端依赖
+
+Linux（POSIX shell）：
+
+```sh
+cp .env.example .env
+mise install
+mise exec -- bun install --frozen-lockfile
+```
+
+Windows（PowerShell）：
+
+```powershell
+Copy-Item .env.example .env
+mise install
+mise exec -- bun install --frozen-lockfile
+```
+
+启动前在 `.env` 中修改实际的数据库连接、Redis 连接以及不少于 32 个字符的随机 `JWT_SECRET`、`JWT_REFRESH_SECRET`。
+
+### 2. 构建与启动服务端
+
+Linux（POSIX shell）：
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+./build/iot-engine
+```
+
+Windows（PowerShell / Visual Studio 2026）：
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release --parallel
+cmake -E copy_directory build/web build/Release/web
+.\build\Release\iot-engine.exe
+```
+
+说明：
+
+- 根 [CMakeLists.txt](CMakeLists.txt) 默认从 `VCPKG_ROOT` 加载依赖清单（Linux 默认 `x64-linux-musl` 与 `ports/cmake/llvm.cmake`，Windows 默认 `x64-windows-static`），同时构建前端至 `build/web/`。
+- 后端默认从当前工作目录加载 `.env`，从可执行文件同级 `web/` 目录托管前端资源，监听 `0.0.0.0:1102`；传入 `--migrate-only` 时仅执行数据库迁移后退出。
+- 前端开发联调可运行 `bun run dev`（默认监听 `5173` 端口并代理至 `PORT` 指定的后端端口）。
+
+## 关键配置（.env.example）
+
+完整环境变量列表与说明见 [.env.example](.env.example)：
+
+| 分组 | 核心变量 | 说明 |
+| :--- | :--- | :--- |
+| 监听与 Worker | `HOST`、`PORT`、`SERVICE_WORKERS`、`COLLECTOR_WORKERS`、`HTTP_ACCESS_LOG` | 默认 `0.0.0.0:1102`；Worker 留空按 CPU 分配，显式配置范围 `1–64` |
+| 数据库与存储策略 | `DB_HOST`、`DB_PORT`、`DB_USERNAME`、`DB_PASSWORD`、`DB_DATABASE`、`DEVICE_DATA_*` | PostgreSQL / TimescaleDB 连接与 `device_data` 分块及压缩窗口 |
+| Redis 与 Outbox | `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`OUTBOX_*` | Redis 连接、Transactional Outbox 告警阈值与回执保留天数 |
+| 认证令牌 | `JWT_SECRET`、`JWT_REFRESH_SECRET`、`JWT_EXPIRES_IN`、`JWT_REFRESH_EXPIRES_IN` | 生产环境必须替换不少于 32 字符随机密钥，默认有效期 `1h` / `30d` |
+| 边缘与报文日志 | `EDGE_PLATFORM_ID`、`PACKET_LOG_DIRECTORY`、`PACKET_LOG_LEVEL` | 平台实例唯一 UUID（多实例禁复用）与异步报文日志级别 |
+| WireGuard VPN Hub | `VPN_HUB_ENABLED`、`VPN_HUB_INTERFACE`、`VPN_HUB_LISTEN_PORT` | Hub 后台对账开关（默认 `true`）、网卡名与兼容回退配置 |
+| GB28181 与媒体 | `GB28181_*`、`ZLM_*` | 默认关闭（`GB28181_ENABLED=false`），启用后在同进程启动 `mk_api` 与 SIP 接入 |
+
+## 文档导航
+
+- 构建工具链、集成测试夹具与 Ruvia 集成细节：[docs/build.md](docs/build.md)
+- 原生点位、派生值表达式与设备模型投影：[docs/native_points.md](docs/native_points.md)
+- MQTT 设备采集接入与控制回执：[docs/mqtt.md](docs/mqtt.md)
+- 开放接入 MQTT / Webhook 事件推送：[docs/open-access-mqtt.md](docs/open-access-mqtt.md)
+- 设备点位数据同步规则：[docs/data_sync.md](docs/data_sync.md)
+- WireGuard VPN Hub 内核隔离与调度：[docs/vpn.md](docs/vpn.md)
+- EdgeNode 外部 IO、Modbus TCP 网关、原始采集与流量边界：[docs/edge_external_io.md](docs/edge_external_io.md)、[docs/edge_modbus_gateway.md](docs/edge_modbus_gateway.md)、[docs/edge_raw_acquisition.md](docs/edge_raw_acquisition.md)、[docs/edge_command_deadline.md](docs/edge_command_deadline.md)、[docs/edge_traffic.md](docs/edge_traffic.md)
+- Windows 客户端与 Modbus Server 网关：[clients/windows/README.md](clients/windows/README.md)、[clients/windows/modbus_server/README.md](clients/windows/modbus_server/README.md)
+- 前端视觉系统与仓库工程规范：[DESIGN.md](DESIGN.md)、[AGENTS.md](AGENTS.md)

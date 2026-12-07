@@ -75,7 +75,7 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 
 |项目|原差异|统一语义与可复核依据|
 |---|---|---|
-|Modbus `modbus_mode`|Collector 缺省空串，Edge `TCP`|缺失取 `TCP`；`modbus/modbus.protocol.h` 的 TCP/RTU 分支，以及 `service/config/schema.h` 的边缘链路绑定触发器；串口仍由触发器写入 `RTU`，显式值不覆盖。|
+|Modbus `modbus_mode`|Collector 缺省空串，Edge `TCP`|缺失取 `TCP`；`modbus/modbus.protocol.h` 的 TCP/RTU 分支，以及 `service/config/schema.cpp` 的边缘链路绑定触发器；串口仍由触发器写入 `RTU`，显式值不覆盖。|
 |Modbus `packet.mergeGap`|100 / 0|100；`web/pages/protocol/protocol.service.ts` 的默认包配置和 Collector `DeviceDefinition` 一致。`maxQuantity` 保持 125。|
 |Modbus `quantity`|0 / 1|1；`modbus/modbus.protocol.h` 读组和解码原本均将 0 钳制为 1，而控制写入拒绝 0。管理 API 仍要求显式 1–4；显式历史 0 不会被冒充为缺失。|
 |Modbus 字节序|两者均有继承|保留点位 `byteOrder` → 模型 `byteOrder` → `BIG_ENDIAN`，不读取已退役倍率。|
@@ -94,7 +94,7 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 |SL651 位置与编码|相同值，排序后分发|保留 `GUIDE/0`、length/digits `0/0`、guide/encoding 和 response 标志；OFFSET 从包含流水号/时间的重组体零基偏移计算，不改 `edge.proto` 位置字段。|
 |元素与函数顺序|Collector 地址排序、Edge ID 排序；Redis Set 再按 ID 排序|按配置数组顺序保存；SL651 先按 funcs 顺序，再普通 elements、responseElements 各自顺序。工业轮询和 SL651 解码依次消费向量，完整函数元数据不能丢失；Modbus/S7 自己的采集分组仍按协议地址合并，不把展示顺序当作线协议读取地址。|
 |同 pointId 跨 SL651 函数|Edge 保留各函数项，Collector 同名 Hash 覆盖；命令首个 UP 项可能遮挡 DOWN|原生运行定义保留每个 occurrence，现有 element Hash 的字段按全局数组 ordinal 限定；读取只 HMGET 当前 ordinal 的字段，不扫描/复用其他函数。外部 pointId、`element:` / `response:` configKey 和 Redis key 字符串不变。|
-|边缘命令准备|另有第三份 JSON 展开：S7 BOOL、SL651 length=1、DLT645 digits=0，可写文本和快读范围另行解释|删除 `command.service.h` 的 `loadEdgeElements`；在既有授权/已应用配置检查之后，复用同一 configuration 投影及快读参数，不让命令验证与实际下发定义分叉。|
+|边缘命令准备|另有第三份 JSON 展开：S7 BOOL、SL651 length=1、DLT645 digits=0，可写文本和快读范围另行解释|在既有授权与已应用配置检查之后，直接复用同一 configuration 投影及快读参数，不让命令验证与实际下发定义分叉。|
 |读取/上报与快读|Collector 整数、Edge ceil；快读仅 Edge 钳制|API 本就要求整数读取间隔，缺省 300；共享投影不再 ceil 非法小数。快读统一保留原 Edge duration `[0,3600]`、interval `[1,3600]`，缺省 `60/1`；Collector 的 Modbus、S7、MC、FINS、DLT645 共用 `scheduling.protocol.h::FastReadWindow`（见下文“协议配置的基础设置”）。`io_interval_ms=0` 和已有兼容调度注释不变。|
 |在线超时与存储|重复解析；存储仅服务端使用|online_timeout 仍为整数、缺省 300，不做 ceil；storagePolicy 缺省 `report`，保持 `report/change`；storageIntervalSeconds 缺省 0（不限），只在平台入库生效，不向固件消息注入新字段。|
 |心跳/注册包|Edge 曾不做 Collector 的模式限制|依据 `modules/device/device.service.h` 校验，仅 TCP Server 且非 SL651 保留包；Edge 注册仍被数据库强制 OFF，Protobuf 已移除的字段 23 继续 reserved，不恢复它。|
@@ -118,7 +118,7 @@ SL651 的普通要素和应答要素使用同一个 `position` 配置字段：`p
 |存储策略|`storagePolicy`|`report` 每次上报 / `change` 数据变化时|`report`|全部|
 |存储间隔|`storageIntervalSeconds`|0–86400，0 不限|0|全部|
 
-- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（`service/config/schema.h`）同时校验 `storageIntervalSeconds`；缺省等同 0。
+- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（`service/config/schema.cpp`）同时校验 `storageIntervalSeconds`；缺省等同 0。
 - 独立 ExternalIO 设备的 `readInterval` 经 `DeviceConfig.report_interval_sec` 下发给固件作为采样上报周期；附加 ExternalIO 方案随宿主设备调度。
 - 快读：写命令回读完成时按 `commandFastReadDuration` 打开窗口，窗口内轮询周期取 `commandFastReadInterval`，窗口外取 `readInterval`。MC、FINS、DLT645 在命令后立即重新轮询；Modbus、S7 把已排定的下一次常规轮询改按快读间隔重新排定。Edge 设备沿用 `DeviceConfig` / `CommandRequest` 中已有的快读字段。
 
@@ -143,11 +143,11 @@ SL651 采集和响应先按收到帧的 function_code / direction / response 选
 
 ### 配置签名和升级影响
 
-本次对齐允许现有 Edge 配置 SHA 改变并在下次配置下发时重载一次；原因包括默认值统一、设备按 link/id 排列、函数/点位按数组排列，以及元素跟随设备输出。SHA 算法、Protobuf 字段号、确定性序列化和 revision 参与计算的规则不变。相同 revision 和相同投影的重放字节/SHA 必须一致；不同 revision 的 SHA 不能当作纯配置内容哈希比较。
+Edge 配置 SHA 由投影统一后的默认值、按 link/id 排列的设备、按配置数组排列的函数/点位及跟随设备输出的元素共同决定。SHA 算法、Protobuf 字段号、确定性序列化和 revision 参与计算的规则不变。相同 revision 和相同投影的重放字节/SHA 必须一致；不同 revision 的 SHA 不能当作纯配置内容哈希比较。
 
 Collector 内部版本化 Redis 快照的 `:devices`、`:elements` 从 Set 改为 List；同一现有 element Hash 的字段增加 occurrence ordinal 前缀（例如 `0:id`、`3:function_code`），Redis key 字符串不变。`ordered-device-model-occurrences-v1` 参与内容签名，确保旧 Set / 无 ordinal Hash 版本绝不被复用；这属于同一次已批准配置重载内的内部格式变更。相同内容后续继续去重。共享 Redis 的所有旧进程停止后统一切换，各新进程必须在启动 Collector 前完成初始化认领与新快照投影；不支持新旧二进制混跑或把 active 指针恢复到旧格式。投影全部写完才切换 active，失败前旧指针保持不动且新 Collector 不启动；已完成的旧版本只按原 grace 窗口清理，不是读取回退来源。旧二进制回退需要恢复同次数据库/Redis 备份或在旧进程接入前重新生成旧格式快照，不能只切换二进制。
 
-证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；本机 `/root/flexedge/node` 属于网站反代节点而非 IoT 固件，历史 IoT 固件构建主机当前不可达。因此这里不宣称完成了真实固件源码或实机验证；保留现有 `0.3.70` 线协议和兼容路径，不从缺失固件推断新能力。
+证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；边缘固件源码不在本仓库，本文不宣称已完成固件侧源码核对或实机刷机验收，保留现有 `0.3.70` 线协议和兼容路径，不从仓库外未核实实现推断新能力。
 
 
 ## 验证

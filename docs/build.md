@@ -1,17 +1,17 @@
 # 源码构建
 
 第三方依赖由根目录 `vcpkg.json` 声明，配置阶段通过 vcpkg 清单模式安装到构建目录的 `vcpkg_installed/`。
-vcpkg 跟踪最新端口，不固定 baseline；CI 的 `vcpkg_revision` 作业每次只解析一次最新 vcpkg 提交，
-Linux 与 Windows 服务端构建检出该提交。Linux 与 Windows 部署包均等待两个平台的服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。
+根 `vcpkg.json` 通过 `builtin-baseline` 固定端口基线提交；CI 的 `vcpkg_revision` 作业读取该固定基线，
+Linux 与 Windows 服务端构建统一检出该提交。Linux 与 Windows 部署包均等待两个平台的服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。
 Ruvia、ZLMediaKit、FAAC、nanopb 不在 vcpkg 中，仍由 CMake FetchContent 固定获取：
 Ruvia 与 nanopb 使用正式发布归档，并校验 SHA-256。FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
-`ports/vcpkg/` 只保留需要调整的 overlay 端口：`usrsctp` 在上游端口基础上将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
+`ports/vcpkg/` 仅保留需要固定或调整的 overlay 端口：`asio` 固定官方稳定版 `1.38.2` 及归档 SHA-512（Linux 与 Windows 共用），`usrsctp` 在上游端口基础上修复导出并将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
 
 ## 工具链
 
 - 项目使用 C++20；两个平台的 triplet 将 Protobuf 与 Abseil 同样配置为 C++20，保持运行库和使用方的语言模式一致。
 - CMake 3.28 或更新版本（集成测试夹具需要 3.29 或更新版本）、Git、Bun 1.4.4，以及已 bootstrap 的 vcpkg，`VCPKG_ROOT` 指向其根目录。
-- Linux：Ubuntu 24.04、由 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x86_64-unknown-linux-musl-clang` / `clang++`、`lld`、`x64-linux-musl` triplet）、`ccache`、Ninja、NASM、pkg-config、Bison、Flex、Make、curl、zip、unzip、tar、xz-utils；与 FlexEdge 的 Linux CI 工具链一致。
+- Linux：Ubuntu 24.04、由 `mise` 管理的 `cross-tools/clang-cross` LLVM musl 工具链（`x86_64-unknown-linux-musl-clang` / `clang++`、`lld`、`x64-linux-musl` triplet）、`ccache`、Ninja、NASM、pkg-config、Bison、Flex、Make、curl、zip、unzip、tar、xz-utils。
 - Windows：Visual Studio 2026（MSVC 14.5x，CI 使用 `windows-2025-vs2026`）和 Windows SDK；vcpkg 自行获取 NASM、MSYS2 等端口构建工具。CI 在 Windows 上运行除集成测试外的全部 CTest，依赖 `redis-server` 的单元测试在无该程序时跳过。
 
 具体工具安装步骤与 CI 保持一致，见 `.github/workflows/build.yml`。
@@ -100,7 +100,7 @@ CI 每次运行（无论成败）都把 fixture 日志、PostgreSQL 与 Redis �
 Windows 本地构建：
 
 ```powershell
-cmake -S . -B build -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 cmake --build build --config Release --parallel
 ctest --test-dir build --build-config Release --output-on-failure
 ```
@@ -110,13 +110,13 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
 当前固定 Ruvia [`v1.3.0`](https://github.com/hyird/Ruvia/releases/tag/v1.3.0)，校验正式发布归档的 SHA-256，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
-数据库迁移只有全新安装基线 `0001_initial`，不支持从旧版本数据库升级，需在新库上部署。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；device_data 存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
+数据库迁移以全新安装基线 `0001_initial` 起步，后续变更按顺序追加增量迁移（如 `0002_device_latest_sequence`），不支持从基线前的旧版本数据库升级。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；device_data 存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
 响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。
 需要 SSE 的接口按 HTTP `Accept` 协商：仅提供事件流的接口可接受 `*/*` 或缺失的 `Accept`；同时提供 JSON 和 SSE 的开放查询按权重选择，同权或缺失时优先 JSON。若所有可用表示均被排除（例如 `q=0`），返回 406，不建立订阅或 VPN 租约。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
-Ruvia 使用 Asio 的公开运行时配置与 disposition API；根清单通过 `ports/vcpkg/asio` 固定官方稳定版 `1.38.2` 及归档 SHA-512，Linux 和 Windows 共用。
+Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
 每条实时连接和在途 RPC 独占订阅连接，不占普通命令池；订阅确认后才读取快照或发出请求，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
@@ -169,7 +169,7 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 `utils::nextUuid(state)` 显式借用该状态，时间前进或序列溢出时获取随机熵，无全局生成器或锁。
 
 所有 Service Worker 都参与配置投影和 latest 恢复认领，不指定 Worker 0。
-`startup` 数据库别名专门持有事务 advisory lock，完成标记按进程 incarnation 写入 Redis，
+`coordination` 数据库别名持有启动认领的事务 advisory lock，完成标记按进程 incarnation 写入 Redis，
 等待者只在成功完成后进入就绪；失败不写完成标记。配置新版本完整生成、latest 恢复完成后，
 才启动 Collector、GB28181 和业务消费任务。latest 分页恢复合并为一次最终实时通知。
 

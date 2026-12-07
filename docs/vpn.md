@@ -10,9 +10,9 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 ## 如何串行
 
-- 每次修改内核状态（完整对账、移除 Peer、桌面会话到期后的需求同步）之前，都要在独立连接 `vpn-coordination` 的事务中取得 `lock::kVpnReconciliation`（`pg_advisory_xact_lock`）。这把锁在所有实例之间全局互斥。
+- 每次修改内核状态（完整对账、移除 Peer、桌面会话到期后的需求同步）之前，都要在命名连接池 `coordination` 的事务中取得 `lock::kVpnReconciliation`（`pg_advisory_xact_lock`）。这把锁在所有实例之间全局互斥。
 - 完整对账在 `kVpnReconciliation` 之后还会持有 `lock::kVpnAddressAllocation`，直到内核状态写完为止。这样可以保证地址被回收后，旧密钥不会被重新装回接口。
-- 锁顺序固定为 `kVpnReconciliation → kVpnAddressAllocation`，二者都在 `vpn-coordination` 连接上获取。每个 Peer 的配置锁（`hashtextextended(peerId, kVpnEdgeConfigSeed)`，在 `vpn-edge-config` 连接上）和 `kVpnDefaultNetwork`（在默认连接上）都不会反向等待前两把锁。
+- 锁顺序固定为 `kVpnReconciliation → kVpnAddressAllocation`，二者都在同一 `coordination` 事务上获取；完整对账先提交释放这两把锁，再按需从 `coordination` 连接池逐条排队 Edge 配置，避免与本 Worker 等待对账锁的请求耗尽池容量。每个 Peer 的配置锁（`hashtextextended(peerId, kVpnEdgeConfigSeed)`，在 `coordination` 连接上）和 `kVpnDefaultNetwork`（在默认连接上）都不会反向等待前两把锁。
 - 模块侧的地址分配和路由映射同样取 `kVpnAddressAllocation`，但必须先提交自己的事务，再等待 `sync-edge-routes` 的 RPC 回执。RPC 在调用方所在的同一个 Worker 上执行，如果持锁等待会自锁。
 - 创建 Edge Peer 时先以 `revoked` 状态提交新行（占用地址），映射路由后再在新事务中重新激活；复用已撤销的行时同样先映射再激活。对账和 `edge-capability` 都不会装入 `revoked` Peer 的密钥，所以映射失败时 Hub 上不会出现半创建的 Peer；新行随后被删除（仅当仍为 `revoked`）。
 
