@@ -290,13 +290,15 @@ export interface AreaModalProps {
     onSubmit: (value: S7.Area, visible: boolean) => Promise<void> | void;
 }
 
+const EMPTY_GROUP_OPTIONS: string[] = [];
+
 export function AreaModal({
     open,
     mode,
     initialValue,
     visible = true,
     plcModel,
-    groupOptions = [],
+    groupOptions = EMPTY_GROUP_OPTIONS,
     saving = false,
     onCancel,
     afterClose,
@@ -611,18 +613,18 @@ export function AreaModal({
                     )}
                 </Flex>
                 <Form.Item label="地址示例">
-                    <div className="text-xs text-gray-500">
+                    <div className="text-xs text-slate-500">
                         参考示例：
                         {addressExample ||
                             (parsedAreaType ? '按区域规则自动拼接' : '请先选择数据区类型')}
                     </div>
-                    <div className="text-xs text-gray-500">
+                    <div className="text-xs text-slate-500">
                         {areaType ? `示例：${areaAddressHintMap[areaType]}` : '请先选择数据区类型'}
                     </div>
-                    <div className="text-xs text-gray-500">
+                    <div className="text-xs text-slate-500">
                         当前起始地址：{addressSample || '暂无'}
                     </div>
-                    <div className="text-xs text-gray-500">
+                    <div className="text-xs text-slate-500">
                         当前结束地址：{endAddressSample || '暂无'}
                     </div>
                 </Form.Item>

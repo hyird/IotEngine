@@ -14,29 +14,41 @@ export function SessionDetailsCard({
 }: SessionDetailsCardProps) {
     return (
         <Card size="small" title="当前会话">
-            <Descriptions size="small" column={{ xs: 1, lg: 2 }}>
-                <Descriptions.Item label="设备">
-                    {displayText(selectedDevice?.id)}
-                </Descriptions.Item>
-                <Descriptions.Item label="通道">
-                    {displayText(selectedChannel?.id)}
-                </Descriptions.Item>
-                <Descriptions.Item label="云台">
-                    {ptzCapabilityTag(selectedChannel)}
-                </Descriptions.Item>
-                <Descriptions.Item label="设备 IP">
-                    {remoteEndpoint(selectedDevice)}
-                </Descriptions.Item>
-                <Descriptions.Item label="状态">
-                    {selectedDevice ? onlineTag(selectedDevice.online) : '--'}
-                </Descriptions.Item>
-                <Descriptions.Item label="会话">
-                    {displayText(activeSession?.session_id)}
-                </Descriptions.Item>
-                <Descriptions.Item label="RTP">
-                    {displayText(activeSession?.rtp_port)}
-                </Descriptions.Item>
-            </Descriptions>
+            <Descriptions
+                size="small"
+                column={{ xs: 1, lg: 2 }}
+                items={[
+                    { key: 'device', label: '设备', children: displayText(selectedDevice?.id) },
+                    { key: 'channel', label: '通道', children: displayText(selectedChannel?.id) },
+                    { key: 'ptz', label: '云台', children: ptzCapabilityTag(selectedChannel) },
+                    {
+                        key: 'ip',
+                        label: '设备 IP',
+                        children: (
+                            <span className="tabular-nums">{remoteEndpoint(selectedDevice)}</span>
+                        ),
+                    },
+                    {
+                        key: 'status',
+                        label: '状态',
+                        children: selectedDevice ? onlineTag(selectedDevice.online) : '--',
+                    },
+                    {
+                        key: 'session',
+                        label: '会话',
+                        children: displayText(activeSession?.session_id),
+                    },
+                    {
+                        key: 'rtp',
+                        label: 'RTP',
+                        children: (
+                            <span className="tabular-nums">
+                                {displayText(activeSession?.rtp_port)}
+                            </span>
+                        ),
+                    },
+                ]}
+            />
         </Card>
     );
 }

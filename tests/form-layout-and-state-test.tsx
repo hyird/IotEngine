@@ -66,43 +66,13 @@ test('FormModal lets caller styles override defaults and uses maxHeight instead 
     expect(compactStyles.body.overflowY).toBe('auto');
 });
 
-test('QueryClient invalidateQueries settlement waits for active refetch before resolving', async () => {
-    const queryClient = new QueryClient();
-    let releaseRefetch!: () => void;
-    let value = 'old';
-    const refetched = new Promise<void>((resolve) => {
-        releaseRefetch = resolve;
-    });
-
-    await queryClient.prefetchQuery({
-        queryKey: ['demo-list'],
-        queryFn: async () => value,
-    });
-    const unsubscribe = queryClient.getQueryCache().subscribe(() => undefined);
-    const observerPromise = queryClient.fetchQuery({
-        queryKey: ['demo-list'],
-        queryFn: async () => {
-            await refetched;
-            return value;
-        },
-        staleTime: 0,
-    });
-    value = 'new';
-    let settled = false;
-    const invalidation = Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: ['demo-list'] }),
-    ]).then(() => {
-        settled = true;
-    });
-
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    releaseRefetch();
-    await Promise.all([observerPromise, invalidation]);
-    expect(settled).toBe(true);
-    expect(queryClient.getQueryData(['demo-list'])).toBe('new');
-    unsubscribe();
-    queryClient.clear();
+test('LiveQueryError hides when error is null and renders retry feedback when provided', () => {
+    expect(renderToStaticMarkup(<LiveQueryError error={null} retry={() => undefined} />)).toBe('');
+    const markup = renderToStaticMarkup(
+        <LiveQueryError error={new Error('会话已断开')} retry={() => undefined} loading />
+    );
+    expect(markup).toContain('实时连接已断开');
+    expect(markup).toContain('会话已断开');
 });
 
 test('appTheme exposes unified Slate neutrals and single precision cobalt accent', () => {

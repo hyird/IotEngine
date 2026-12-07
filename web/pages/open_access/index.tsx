@@ -60,6 +60,7 @@ function AccessContent() {
     const [editingAccessKey, setEditingAccessKey] = useState<Access.KeyItem | null>(null);
     const [editingWebhook, setEditingWebhook] = useState<Access.WebhookItem | null>(null);
     const [selectedLog, setSelectedLog] = useState<Access.LogItem | null>(null);
+    const [logDetailOpen, setLogDetailOpen] = useState(false);
     const {
         data: accessKeys = EMPTY_KEYS,
         isLoading: loadingAccessKeys,
@@ -384,7 +385,10 @@ function AccessContent() {
                                                 pageSize: Number(logQuery.pageSize ?? 20),
                                             });
                                         }}
-                                        onSelectLog={setSelectedLog}
+                                        onSelectLog={(item) => {
+                                            setSelectedLog(item);
+                                            setLogDetailOpen(true);
+                                        }}
                                     />
                                 ),
                             },
@@ -455,9 +459,11 @@ function AccessContent() {
 
             <AccessUsageModal open={usageModalOpen} onCancel={() => setUsageModalOpen(false)} />
             <AccessLogDetailDrawer
+                open={logDetailOpen}
                 selectedLog={selectedLog}
                 deviceMap={deviceMap}
-                onClose={() => setSelectedLog(null)}
+                onClose={() => setLogDetailOpen(false)}
+                afterClose={() => setSelectedLog(null)}
             />
         </PageContainer>
     );

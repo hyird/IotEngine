@@ -295,10 +295,8 @@ export function DerivedPointsEditor({
             title={points.some((point) => point.id === currentId) ? '编辑派生值' : '新增派生值'}
             confirmLoading={saving}
             open={editing}
-            onCancel={() => {
-                invalidateTest();
-                setEditing(false);
-            }}
+            onCancel={() => setEditing(false)}
+            afterClose={invalidateTest}
             onOk={submit}
         >
             <Form

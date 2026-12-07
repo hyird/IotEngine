@@ -220,18 +220,22 @@ export function AlertTemplateFormModal({
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     <Form.Item label="严重级别" name="severity">
-                        <Select>
-                            <Select.Option value="critical">严重</Select.Option>
-                            <Select.Option value="warning">警告</Select.Option>
-                            <Select.Option value="info">信息</Select.Option>
-                        </Select>
+                        <Select
+                            options={[
+                                { value: 'critical', label: '严重' },
+                                { value: 'warning', label: '警告' },
+                                { value: 'info', label: '信息' },
+                            ]}
+                        />
                     </Form.Item>
 
                     <Form.Item label="条件逻辑" name="logic">
-                        <Select>
-                            <Select.Option value="and">全部满足 (AND)</Select.Option>
-                            <Select.Option value="or">任一满足 (OR)</Select.Option>
-                        </Select>
+                        <Select
+                            options={[
+                                { value: 'and', label: '全部满足 (AND)' },
+                                { value: 'or', label: '任一满足 (OR)' },
+                            ]}
+                        />
                     </Form.Item>
                 </div>
 
@@ -253,7 +257,7 @@ export function AlertTemplateFormModal({
                         </Button>
                     </div>
                     {conditions.length === 0 && (
-                        <div className="text-gray-400 text-center py-4 border border-dashed rounded">
+                        <div className="text-slate-400 text-center py-4 border border-dashed rounded">
                             {selectedConfigId
                                 ? '暂无条件，请点击"添加条件"'
                                 : '请先选择设备类型，再添加条件'}
@@ -276,13 +280,15 @@ export function AlertTemplateFormModal({
                     </Form.Item>
 
                     <Form.Item label="恢复策略" name="recovery_condition">
-                        <Select>
-                            <Select.Option value="reverse">条件反向恢复</Select.Option>
-                            <Select.Option value="auto_60">自动恢复 (60秒)</Select.Option>
-                            <Select.Option value="auto_300">自动恢复 (5分钟)</Select.Option>
-                            <Select.Option value="auto_900">自动恢复 (15分钟)</Select.Option>
-                            <Select.Option value="auto_3600">自动恢复 (1小时)</Select.Option>
-                        </Select>
+                        <Select
+                            options={[
+                                { value: 'reverse', label: '条件反向恢复' },
+                                { value: 'auto_60', label: '自动恢复 (60秒)' },
+                                { value: 'auto_300', label: '自动恢复 (5分钟)' },
+                                { value: 'auto_900', label: '自动恢复 (15分钟)' },
+                                { value: 'auto_3600', label: '自动恢复 (1小时)' },
+                            ]}
+                        />
                     </Form.Item>
                 </div>
 

@@ -73,7 +73,7 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
         render: (name, point) => (
             <div>
                 <div>{name || point.elementId}</div>
-                <div className="break-all text-xs text-gray-500">{point.elementId}</div>
+                <div className="break-all text-xs text-slate-500">{point.elementId}</div>
             </div>
         ),
     },

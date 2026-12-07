@@ -309,10 +309,12 @@ const SystemUserPage = () => {
                         </Form.Item>
 
                         <Form.Item label="状态" name="status" required>
-                            <Select>
-                                <Select.Option value="enabled">启用</Select.Option>
-                                <Select.Option value="disabled">禁用</Select.Option>
-                            </Select>
+                            <Select
+                                options={[
+                                    { value: 'enabled', label: '启用' },
+                                    { value: 'disabled', label: '禁用' },
+                                ]}
+                            />
                         </Form.Item>
 
                         <Form.Item label="手机号" name="phone">

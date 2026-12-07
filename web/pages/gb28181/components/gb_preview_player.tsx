@@ -468,13 +468,13 @@ export function Gb28181LivePlayer({ session }: { session: GB28181.PreviewStartRe
                 autoPlay
                 muted={muted}
                 playsInline
-                className={`h-full w-full bg-black ${surface === 'video' ? 'block' : 'hidden'}`}
+                className={`h-full w-full bg-slate-950 ${surface === 'video' ? 'block' : 'hidden'}`}
             />
             <canvas
                 ref={canvasRef}
-                className={`h-full w-full bg-black ${surface === 'canvas' ? 'block' : 'hidden'}`}
+                className={`h-full w-full bg-slate-950 ${surface === 'canvas' ? 'block' : 'hidden'}`}
             />
-            <div className="absolute left-3 top-3 flex items-center gap-2 rounded bg-black/60 px-2 py-1 text-xs text-white">
+            <div className="absolute left-3 top-3 flex items-center gap-2 rounded bg-slate-950/70 px-2 py-1 text-xs text-white">
                 {activeProtocol && <span>{activeProtocol}</span>}
                 <span>{status}</span>
             </div>
@@ -482,7 +482,7 @@ export function Gb28181LivePlayer({ session }: { session: GB28181.PreviewStartRe
                 <button
                     type="button"
                     onClick={toggleMuted}
-                    className="absolute right-3 top-3 z-20 rounded bg-black/60 px-2 py-1 text-xs text-white transition hover:bg-black/80"
+                    className="absolute right-3 top-3 z-20 rounded bg-slate-950/70 px-2 py-1 text-xs text-white transition-colors hover:bg-slate-950/85"
                 >
                     {muted ? '开启声音' : '关闭声音'}
                 </button>

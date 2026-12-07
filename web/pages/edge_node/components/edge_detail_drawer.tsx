@@ -460,60 +460,119 @@ export function EdgeDetailDrawer({
                                         overflowWrap: 'anywhere',
                                     },
                                 }}
-                            >
-                                <Descriptions.Item label="IMEI">{detail.imei}</Descriptions.Item>
-                                <Descriptions.Item label="ICCID">
-                                    <span className="break-all font-mono">
-                                        {detail.mobile.iccid || '-'}
-                                    </span>
-                                </Descriptions.Item>
-                                <Descriptions.Item label="状态">
-                                    {statusTag(detail.enrollmentStatus)}{' '}
-                                    {detail.status.online ? (
-                                        <Tag color="success">在线</Tag>
-                                    ) : (
-                                        <Tag>离线</Tag>
-                                    )}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="型号">
-                                    {detail.model || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="软件版本">
-                                    {detail.softwareVersion || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="架构">
-                                    {detail.architecture || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="OpenWrt">
-                                    {detail.openwrtRelease || '-'}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="待上报队列">
-                                    {detail.status.outbox.records} 条 /{' '}
-                                    {formatBytes(detail.status.outbox.bytes)}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="今日流量">
-                                    {trafficPair(detail.status.tcpTraffic, 'daily')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="本月流量">
-                                    {trafficPair(detail.status.tcpTraffic, 'monthly')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="今日 VPN">
-                                    {trafficPair(detail.status.vpnTraffic, 'daily')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="本月 VPN">
-                                    {trafficPair(detail.status.vpnTraffic, 'monthly')}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="ttyd">
-                                    {detail.capability.terminal ? (
-                                        <Tag color="success">已检测</Tag>
-                                    ) : (
-                                        <Tag>未安装</Tag>
-                                    )}
-                                </Descriptions.Item>
-                                <Descriptions.Item label="最近上报">
-                                    {formatDateTime(detail.status.lastSeenAt)}
-                                </Descriptions.Item>
-                            </Descriptions>
+                                items={[
+                                    {
+                                        key: 'imei',
+                                        label: 'IMEI',
+                                        children: (
+                                            <span className="tabular-nums">{detail.imei}</span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'iccid',
+                                        label: 'ICCID',
+                                        children: (
+                                            <span className="break-all font-mono">
+                                                {detail.mobile.iccid || '-'}
+                                            </span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'status',
+                                        label: '状态',
+                                        children: (
+                                            <>
+                                                {statusTag(detail.enrollmentStatus)}{' '}
+                                                {detail.status.online ? (
+                                                    <Tag color="success">在线</Tag>
+                                                ) : (
+                                                    <Tag>离线</Tag>
+                                                )}
+                                            </>
+                                        ),
+                                    },
+                                    { key: 'model', label: '型号', children: detail.model || '-' },
+                                    {
+                                        key: 'softwareVersion',
+                                        label: '软件版本',
+                                        children: detail.softwareVersion || '-',
+                                    },
+                                    {
+                                        key: 'architecture',
+                                        label: '架构',
+                                        children: detail.architecture || '-',
+                                    },
+                                    {
+                                        key: 'openwrt',
+                                        label: 'OpenWrt',
+                                        children: detail.openwrtRelease || '-',
+                                    },
+                                    {
+                                        key: 'outbox',
+                                        label: '待上报队列',
+                                        children: (
+                                            <span className="tabular-nums">
+                                                {detail.status.outbox.records} 条 /{' '}
+                                                {formatBytes(detail.status.outbox.bytes)}
+                                            </span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'dailyTraffic',
+                                        label: '今日流量',
+                                        children: (
+                                            <span className="tabular-nums">
+                                                {trafficPair(detail.status.tcpTraffic, 'daily')}
+                                            </span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'monthlyTraffic',
+                                        label: '本月流量',
+                                        children: (
+                                            <span className="tabular-nums">
+                                                {trafficPair(detail.status.tcpTraffic, 'monthly')}
+                                            </span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'dailyVpn',
+                                        label: '今日 VPN',
+                                        children: (
+                                            <span className="tabular-nums">
+                                                {trafficPair(detail.status.vpnTraffic, 'daily')}
+                                            </span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'monthlyVpn',
+                                        label: '本月 VPN',
+                                        children: (
+                                            <span className="tabular-nums">
+                                                {trafficPair(detail.status.vpnTraffic, 'monthly')}
+                                            </span>
+                                        ),
+                                    },
+                                    {
+                                        key: 'ttyd',
+                                        label: 'ttyd',
+                                        children: detail.capability.terminal ? (
+                                            <Tag color="success">已检测</Tag>
+                                        ) : (
+                                            <Tag>未安装</Tag>
+                                        ),
+                                    },
+                                    {
+                                        key: 'lastSeen',
+                                        label: '最近上报',
+                                        children: (
+                                            <span className="tabular-nums">
+                                                {formatDateTime(detail.status.lastSeenAt)}
+                                            </span>
+                                        ),
+                                    },
+                                ]}
+                            />
                         </div>
                         <Tabs
                             className="mt-3 min-h-0 min-w-0 flex-1 [&>.ant-tabs-body-holder]:flex [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-col [&_.ant-table-sticky-scroll]:hidden"
@@ -690,34 +749,67 @@ export function EdgeDetailDrawer({
                                                 bordered
                                                 size="small"
                                                 column={{ xs: 1, sm: 2 }}
-                                            >
-                                                <Descriptions.Item label="状态">
-                                                    {statusTag(detail.status.config.state)}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="配置版本">
-                                                    {formatConfigVersions(
-                                                        detail.status.config.activeVersion,
-                                                        detail.status.config.desiredVersion
-                                                    )}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="节点已应用版本">
-                                                    {validConfigTimestamp(
-                                                        detail.status.config.activeVersion
-                                                    )
-                                                        ? detail.status.config.activeVersion
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="平台目标版本">
-                                                    {validConfigTimestamp(
-                                                        detail.status.config.desiredVersion
-                                                    )
-                                                        ? detail.status.config.desiredVersion
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="结果" span={2}>
-                                                    {detail.status.config.message || '-'}
-                                                </Descriptions.Item>
-                                            </Descriptions>
+                                                items={[
+                                                    {
+                                                        key: 'state',
+                                                        label: '状态',
+                                                        children: statusTag(
+                                                            detail.status.config.state
+                                                        ),
+                                                    },
+                                                    {
+                                                        key: 'versions',
+                                                        label: '配置版本',
+                                                        children: (
+                                                            <span className="tabular-nums">
+                                                                {formatConfigVersions(
+                                                                    detail.status.config
+                                                                        .activeVersion,
+                                                                    detail.status.config
+                                                                        .desiredVersion
+                                                                )}
+                                                            </span>
+                                                        ),
+                                                    },
+                                                    {
+                                                        key: 'activeVersion',
+                                                        label: '节点已应用版本',
+                                                        children: (
+                                                            <span className="tabular-nums">
+                                                                {validConfigTimestamp(
+                                                                    detail.status.config
+                                                                        .activeVersion
+                                                                )
+                                                                    ? detail.status.config
+                                                                          .activeVersion
+                                                                    : '-'}
+                                                            </span>
+                                                        ),
+                                                    },
+                                                    {
+                                                        key: 'desiredVersion',
+                                                        label: '平台目标版本',
+                                                        children: (
+                                                            <span className="tabular-nums">
+                                                                {validConfigTimestamp(
+                                                                    detail.status.config
+                                                                        .desiredVersion
+                                                                )
+                                                                    ? detail.status.config
+                                                                          .desiredVersion
+                                                                    : '-'}
+                                                            </span>
+                                                        ),
+                                                    },
+                                                    {
+                                                        key: 'message',
+                                                        label: '结果',
+                                                        span: 2,
+                                                        children:
+                                                            detail.status.config.message || '-',
+                                                    },
+                                                ]}
+                                            />
                                         </>
                                     ),
                                 },
@@ -729,40 +821,72 @@ export function EdgeDetailDrawer({
                                             bordered
                                             size="small"
                                             column={{ xs: 1, sm: 2 }}
-                                        >
-                                            <Descriptions.Item label="4G 状态">
-                                                {mobileState(detail)}
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="SIM 状态">
-                                                {simStateText(detail.mobile.simState)}
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="ICCID" span={2}>
-                                                <span className="break-all font-mono">
-                                                    {detail.mobile.iccid || '-'}
-                                                </span>
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="运营商">
-                                                {operatorName(detail.mobile.operator) || '-'}
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="信号">
-                                                {detail.mobile.available
-                                                    ? `${detail.mobile.signal.percent}%${
-                                                          detail.mobile.signal.rssiDbm !== -1
-                                                              ? ` · ${detail.mobile.signal.rssiDbm} dBm`
-                                                              : ''
-                                                      }`
-                                                    : '-'}
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="APN">
-                                                {detail.mobile.apn || '-'}
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="网络注册">
-                                                {detail.mobile.registered ? '已注册' : '未注册'}
-                                            </Descriptions.Item>
-                                            <Descriptions.Item label="IPv4">
-                                                {detail.mobile.ipv4 || '-'}
-                                            </Descriptions.Item>
-                                        </Descriptions>
+                                            items={[
+                                                {
+                                                    key: 'state',
+                                                    label: '4G 状态',
+                                                    children: mobileState(detail),
+                                                },
+                                                {
+                                                    key: 'sim',
+                                                    label: 'SIM 状态',
+                                                    children: simStateText(detail.mobile.simState),
+                                                },
+                                                {
+                                                    key: 'iccid',
+                                                    label: 'ICCID',
+                                                    span: 2,
+                                                    children: (
+                                                        <span className="break-all font-mono">
+                                                            {detail.mobile.iccid || '-'}
+                                                        </span>
+                                                    ),
+                                                },
+                                                {
+                                                    key: 'operator',
+                                                    label: '运营商',
+                                                    children:
+                                                        operatorName(detail.mobile.operator) || '-',
+                                                },
+                                                {
+                                                    key: 'signal',
+                                                    label: '信号',
+                                                    children: (
+                                                        <span className="tabular-nums">
+                                                            {detail.mobile.available
+                                                                ? `${detail.mobile.signal.percent}%${
+                                                                      detail.mobile.signal
+                                                                          .rssiDbm !== -1
+                                                                          ? ` · ${detail.mobile.signal.rssiDbm} dBm`
+                                                                          : ''
+                                                                  }`
+                                                                : '-'}
+                                                        </span>
+                                                    ),
+                                                },
+                                                {
+                                                    key: 'apn',
+                                                    label: 'APN',
+                                                    children: detail.mobile.apn || '-',
+                                                },
+                                                {
+                                                    key: 'registered',
+                                                    label: '网络注册',
+                                                    children: detail.mobile.registered
+                                                        ? '已注册'
+                                                        : '未注册',
+                                                },
+                                                {
+                                                    key: 'ipv4',
+                                                    label: 'IPv4',
+                                                    children: (
+                                                        <span className="tabular-nums">
+                                                            {detail.mobile.ipv4 || '-'}
+                                                        </span>
+                                                    ),
+                                                },
+                                            ]}
+                                        />
                                     ),
                                 },
                                 {
@@ -819,33 +943,43 @@ export function EdgeDetailDrawer({
                                                 size="small"
                                                 column={{ xs: 1, sm: 2 }}
                                                 className="mb-3"
-                                            >
-                                                <Descriptions.Item label="当前版本">
-                                                    {detail.softwareVersion || '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="升级状态">
-                                                    {detail.firmware.state
-                                                        ? statusTag(detail.firmware.state)
-                                                        : '-'}
-                                                </Descriptions.Item>
-                                                <Descriptions.Item label="当前进度" span={2}>
-                                                    {detail.firmware.state === 'accepted' ||
-                                                    detail.firmware.state === 'running' ? (
-                                                        <Progress
-                                                            percent={
-                                                                detail.firmware.progressPercent
-                                                            }
-                                                            size="small"
-                                                            status="active"
-                                                            format={(percent) =>
-                                                                `${percent ?? 0}% · ${formatBytes(detail.firmware.downloadedBytes)} / ${formatBytes(detail.firmware.totalBytes)}`
-                                                            }
-                                                        />
-                                                    ) : (
-                                                        detail.firmware.message || '-'
-                                                    )}
-                                                </Descriptions.Item>
-                                            </Descriptions>
+                                                items={[
+                                                    {
+                                                        key: 'currentVersion',
+                                                        label: '当前版本',
+                                                        children: detail.softwareVersion || '-',
+                                                    },
+                                                    {
+                                                        key: 'upgradeState',
+                                                        label: '升级状态',
+                                                        children: detail.firmware.state
+                                                            ? statusTag(detail.firmware.state)
+                                                            : '-',
+                                                    },
+                                                    {
+                                                        key: 'progress',
+                                                        label: '当前进度',
+                                                        span: 2,
+                                                        children:
+                                                            detail.firmware.state === 'accepted' ||
+                                                            detail.firmware.state === 'running' ? (
+                                                                <Progress
+                                                                    percent={
+                                                                        detail.firmware
+                                                                            .progressPercent
+                                                                    }
+                                                                    size="small"
+                                                                    status="active"
+                                                                    format={(percent) =>
+                                                                        `${percent ?? 0}% · ${formatBytes(detail.firmware.downloadedBytes)} / ${formatBytes(detail.firmware.totalBytes)}`
+                                                                    }
+                                                                />
+                                                            ) : (
+                                                                detail.firmware.message || '-'
+                                                            ),
+                                                    },
+                                                ]}
+                                            />
                                             <Table
                                                 rowKey="id"
                                                 size="small"

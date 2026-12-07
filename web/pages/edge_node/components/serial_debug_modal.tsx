@@ -9,17 +9,21 @@ import type { Edge } from '../edge_node.types';
 import { EDGE_ACTION_MODAL_Z_INDEX } from './edge_detail_context';
 
 export function SerialDebugModal({
+    open,
     nodeId,
     path,
     title,
     onClose,
+    afterClose,
 }: {
+    open: boolean;
     nodeId: string;
     path: string;
     title: string;
     onClose: () => void;
+    afterClose?: () => void;
 }) {
-    const debug = useSerialDebug(nodeId, path);
+    const debug = useSerialDebug(nodeId, path, open);
     const { message } = App.useApp();
     const [form] = Form.useForm<Edge.SerialSettings>();
     const values = Form.useWatch([], form) as Edge.SerialSettings | undefined;
@@ -53,10 +57,11 @@ export function SerialDebugModal({
     };
     return (
         <FormModal
-            open
+            open={open}
             title={`串口调试 · ${title} · ${path}`}
             zIndex={EDGE_ACTION_MODAL_Z_INDEX}
             onCancel={onClose}
+            afterClose={afterClose}
             styles={{
                 container: { height: 'min(720px, 90dvh)' },
                 body: { display: 'flex', flexDirection: 'column', gap: 12, overflow: 'hidden' },

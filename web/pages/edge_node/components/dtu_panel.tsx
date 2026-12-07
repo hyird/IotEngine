@@ -104,6 +104,7 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
     const remove = useDtuDelete(node.id);
     const [editing, setEditing] = useState(false);
     const [traceChannel, setTraceChannel] = useState<string>();
+    const [traceOpen, setTraceOpen] = useState(false);
     const [pendingDebug, setPendingDebug] = useState<{
         channelId: string;
         value: boolean;
@@ -231,7 +232,13 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                     <Button type="link" disabled={!canWrite} onClick={() => edit(row)}>
                         配置
                     </Button>
-                    <Button type="link" onClick={() => setTraceChannel(row.channelId)}>
+                    <Button
+                        type="link"
+                        onClick={() => {
+                            setTraceChannel(row.channelId);
+                            setTraceOpen(true);
+                        }}
+                    >
                         调试
                     </Button>
                     <Popconfirm
@@ -439,22 +446,14 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
             </FormModal>
             <FormModal
                 title={`透传调试 · ${selected?.name ?? ''}`}
-                open={Boolean(traceChannel)}
+                open={traceOpen}
                 zIndex={EDGE_ACTION_MODAL_Z_INDEX}
-                onCancel={() => {
+                onCancel={() => setTraceOpen(false)}
+                afterClose={() => {
                     setTraceChannel(undefined);
                     setPendingDebug(null);
                 }}
-                footer={
-                    <Button
-                        onClick={() => {
-                            setTraceChannel(undefined);
-                            setPendingDebug(null);
-                        }}
-                    >
-                        关闭窗口
-                    </Button>
-                }
+                footer={<Button onClick={() => setTraceOpen(false)}>关闭窗口</Button>}
             >
                 {selected && (
                     <Space orientation="vertical" className="w-full" size="middle">

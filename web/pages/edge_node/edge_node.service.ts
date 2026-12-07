@@ -155,7 +155,7 @@ const serialNotices: Record<string, string> = {
     'serial read failed': '串口读取失败',
 };
 
-export function useSerialDebug(nodeId: string, path: string) {
+export function useSerialDebug(nodeId: string, path: string, enabled = true) {
     const [connection, setConnection] = useState<'connecting' | 'ready' | 'closed'>('connecting');
     const [manual, setManual] = useState(false);
     const [settings, setSettings] = useState<Edge.SerialSettings>(defaultSerialSettings);
@@ -174,6 +174,7 @@ export function useSerialDebug(nodeId: string, path: string) {
     const readyRef = useRef(false);
 
     useEffect(() => {
+        if (!enabled || !nodeId || !path) return;
         void attempt;
         let disposed = false;
         let lastSequence = 0;
@@ -363,7 +364,7 @@ export function useSerialDebug(nodeId: string, path: string) {
             sessionRef.current?.close();
             sessionRef.current = null;
         };
-    }, [nodeId, path, attempt]);
+    }, [enabled, nodeId, path, attempt]);
 
     const send = (
         action: 'manual' | 'monitor' | 'write',
@@ -1146,9 +1147,9 @@ export function useConfigureModbusGateway(id: string) {
     return useMutationWithMessage({
         mutationFn: (data: Edge.ModbusGateway) => configureModbusGateway(id, data),
         successMessage: '节点已保存并应用 Modbus 网关配置',
-        onSuccess: (data) => {
+        onSuccess: async (data) => {
             client.setQueryData(modbusGatewayKey(id), data);
-            void client.invalidateQueries({ queryKey: [...modbusGatewayKey(id), 'points'] });
+            await client.invalidateQueries({ queryKey: [...modbusGatewayKey(id), 'points'] });
         },
     });
 }

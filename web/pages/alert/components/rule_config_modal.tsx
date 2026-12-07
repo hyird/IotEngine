@@ -69,6 +69,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
     const [tplEditing, setTplEditing] = useState<Alert.TemplateItem | null>(null);
     const [tplEditingDetail, setTplEditingDetail] = useState<Alert.TemplateDetail | null>(null);
     const [applyingTemplate, setApplyingTemplate] = useState<Alert.TemplateItem | null>(null);
+    const [applyModalOpen, setApplyModalOpen] = useState(false);
     const [selectedDeviceIds, setSelectedDeviceIds] = useState<string[]>([]);
     const { modal } = App.useApp();
     const canAdd = usePermission('iot:alert:add');
@@ -163,6 +164,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
     const openApplyModal = (record: Alert.TemplateItem) => {
         setApplyingTemplate(record);
         setSelectedDeviceIds([]);
+        setApplyModalOpen(true);
     };
     const onApply = () => {
         if (!applyingTemplate || selectedDeviceIds.length === 0) return;
@@ -170,7 +172,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             { template_id: applyingTemplate.id, device_ids: selectedDeviceIds },
             {
                 onSuccess: () => {
-                    setApplyingTemplate(null);
+                    setApplyModalOpen(false);
                 },
             }
         );
@@ -405,12 +407,16 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
                 }}
             />
             <ApplyTemplateModal
-                open={!!applyingTemplate}
+                open={applyModalOpen}
                 templateName={applyingTemplate?.name ?? ''}
                 selectedDeviceIds={selectedDeviceIds}
                 onDeviceIdsChange={setSelectedDeviceIds}
                 onOk={onApply}
-                onCancel={() => setApplyingTemplate(null)}
+                onCancel={() => setApplyModalOpen(false)}
+                afterClose={() => {
+                    setApplyingTemplate(null);
+                    setSelectedDeviceIds([]);
+                }}
                 loading={applyMutation.isPending}
             />
         </FormModal>
@@ -424,6 +430,7 @@ function ApplyTemplateModal({
     onDeviceIdsChange,
     onOk,
     onCancel,
+    afterClose,
     loading,
 }: {
     open: boolean;
@@ -432,6 +439,7 @@ function ApplyTemplateModal({
     onDeviceIdsChange: (ids: string[]) => void;
     onOk: () => void;
     onCancel: () => void;
+    afterClose?: () => void;
     loading: boolean;
 }) {
     const { data: deviceOptionsData } = useDeviceOptions({ enabled: open });
@@ -444,6 +452,7 @@ function ApplyTemplateModal({
             open={open}
             title={`应用模板「${templateName}」`}
             onCancel={onCancel}
+            afterClose={afterClose}
             onOk={onOk}
             confirmLoading={loading}
             okButtonProps={{ disabled: selectedDeviceIds.length === 0 }}

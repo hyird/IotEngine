@@ -120,7 +120,7 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
         };
     }
     const panel = (
-        <div className="w-[280px] select-none space-y-3 rounded-lg bg-black/70 p-3 text-white shadow-xl backdrop-blur-md">
+        <div className="w-[280px] select-none space-y-3 rounded-lg bg-slate-950/75 p-3 text-white shadow-xl backdrop-blur-md">
             <div className="flex items-center justify-between">
                 <Text strong className="!text-white">
                     云台控制
@@ -252,7 +252,7 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                 type="primary"
                 icon={<ControlOutlined />}
                 disabled={disabled}
-                className="!bg-black/65 !shadow-lg backdrop-blur hover:!bg-black/75"
+                className="!bg-slate-950/70 !shadow-lg backdrop-blur hover:!bg-slate-950/85"
             >
                 云台
             </Button>

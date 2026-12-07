@@ -777,8 +777,8 @@ const DevicePage = () => {
                         {
                             label: '已启用',
                             value: stats.enabled,
-                            className: 'text-purple-700',
-                            tag: 'purple',
+                            className: 'text-slate-700',
+                            tag: 'default',
                             field: 'enabled',
                         },
                     ].map((item) => (
@@ -791,7 +791,7 @@ const DevicePage = () => {
                             <Flex justify="space-between" align="center" className="mb-1">
                                 <span className="text-xs text-slate-500">{item.label}</span>
                                 <span
-                                    className={`text-base font-semibold leading-5 ${item.className}`}
+                                    className={`text-base font-semibold leading-5 tabular-nums ${item.className}`}
                                 >
                                     {item.value}
                                     {item.field !== 'total' && (

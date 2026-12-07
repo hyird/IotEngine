@@ -1138,7 +1138,7 @@ export function ResponseElementsModal({
         >
             <div className="mb-4">
                 <Tag color="blue">下行功能码</Tag>
-                <span className="text-gray-500 ml-2">
+                <span className="text-slate-500 ml-2">
                     配置设备应答报文的解析要素。设备收到下行指令后会返回应答报文，这里定义如何解析应答报文中的数据。
                 </span>
             </div>

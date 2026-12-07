@@ -584,6 +584,7 @@ export function WebhookFormModal({
                 <Form.Item label="订阅事件" name="eventTypes" required>
                     <Select
                         mode="multiple"
+                        maxTagCount="responsive"
                         options={EVENT_TYPE_OPTIONS.map((item) => ({
                             label: item.label,
                             value: item.value,
@@ -781,6 +782,7 @@ export function MqttFormModal({
                 <Form.Item label="推送事件" name="eventTypes" required>
                     <Select
                         mode="multiple"
+                        maxTagCount="responsive"
                         options={availableEvents}
                         placeholder="选择调用配置授权的事件"
                     />
@@ -986,13 +988,17 @@ export function AccessUsageModal({ open, onCancel }: { open: boolean; onCancel: 
 }
 
 export function AccessLogDetailDrawer({
+    open,
     selectedLog,
     deviceMap,
     onClose,
+    afterClose,
 }: {
+    open: boolean;
     selectedLog: Access.LogItem | null;
     deviceMap: ReadonlyMap<string, Access.DeviceOption>;
     onClose: () => void;
+    afterClose?: () => void;
 }) {
     const selectedRequest = formatPayload(selectedLog?.requestPayload);
     const selectedResponse = formatPayload(selectedLog?.responsePayload);
@@ -1000,11 +1006,14 @@ export function AccessLogDetailDrawer({
     return (
         <Drawer
             title="调用记录详情"
-            open={selectedLog !== null}
+            open={open}
             size={880}
             styles={{ wrapper: { maxWidth: '100vw' } }}
             destroyOnHidden
             onClose={onClose}
+            afterOpenChange={(visible) => {
+                if (!visible) afterClose?.();
+            }}
         >
             {selectedLog && (
                 <div className="space-y-4">

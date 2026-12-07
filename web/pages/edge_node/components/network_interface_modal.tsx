@@ -472,6 +472,7 @@ export function NetworkInterfaceModal({
                         <Form.Item label="网桥成员" name="bridgePorts" required>
                             <Select
                                 mode="multiple"
+                                maxTagCount="responsive"
                                 options={networkDeviceOptions}
                                 placeholder="选择一个或多个物理网卡"
                                 optionFilterProp="label"

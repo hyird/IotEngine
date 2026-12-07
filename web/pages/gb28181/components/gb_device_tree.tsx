@@ -69,7 +69,7 @@ export function DeviceListCard({
             dataIndex: 'name',
             ellipsis: true,
             render: (name: string, record) => (
-                <Space direction="vertical" size={2} className="min-w-0">
+                <Space orientation="vertical" size={2} className="min-w-0">
                     <Space size={4}>
                         <Text strong>{displayText(name)}</Text>
                         {registrationSourceTag(record.registration_source)}

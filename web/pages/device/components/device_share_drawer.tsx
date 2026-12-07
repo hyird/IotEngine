@@ -216,7 +216,7 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
                     : '分享'
             }
             placement="right"
-            width={760}
+            size={760}
             onClose={onClose}
             destroyOnHidden
             afterOpenChange={(nextOpen) => {

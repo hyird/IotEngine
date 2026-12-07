@@ -77,6 +77,7 @@ export function EdgeNodePage() {
         path: string;
         title: string;
     }>();
+    const [serialDebugOpen, setSerialDebugOpen] = useState(false);
 
     const { message } = App.useApp();
     const {
@@ -422,7 +423,10 @@ export function EdgeNodePage() {
                 onNetworkManager={showNetworkManager}
                 onFirmware={showFirmware}
                 onTerminal={showTerminal}
-                onSerialDebug={setSerialDebug}
+                onSerialDebug={(target) => {
+                    setSerialDebug(target);
+                    setSerialDebugOpen(true);
+                }}
             />
             <NetworkInterfaceModal
                 open={networkManagerOpen}
@@ -449,9 +453,14 @@ export function EdgeNodePage() {
                 onClose={() => setFirmwareOpen(false)}
                 afterClose={() => setFirmwareNode(undefined)}
             />
-            {serialDebug && (
-                <SerialDebugModal {...serialDebug} onClose={() => setSerialDebug(undefined)} />
-            )}
+            <SerialDebugModal
+                open={serialDebugOpen}
+                nodeId={serialDebug?.nodeId ?? ''}
+                path={serialDebug?.path ?? ''}
+                title={serialDebug?.title ?? ''}
+                onClose={() => setSerialDebugOpen(false)}
+                afterClose={() => setSerialDebug(undefined)}
+            />
             <TerminalModal
                 nodeId={terminalNode?.id}
                 open={terminalOpen}

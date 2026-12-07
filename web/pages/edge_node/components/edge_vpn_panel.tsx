@@ -196,33 +196,70 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                 <Empty description="默认 iot-server VPN 网络尚未就绪" />
             ) : (
                 <>
-                    <Descriptions bordered size="small" column={{ xs: 1, sm: 2, lg: 4 }}>
-                        <Descriptions.Item label="VPN 网络">
-                            {network?.name ?? '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="Overlay">
-                            {network?.overlayCidr ?? '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="节点地址">
-                            {peer?.assignedIpv4 ?? '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="VPN 能力">
-                            {peer ? <Tag color="green">已开启</Tag> : <Tag>未开启</Tag>}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="Peer 配置状态">
-                            {peer ? vpnStatusTag(peer.status) : '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="Agent / WireGuard" span={2}>
-                            {node.capability.vpn?.agentVersion || '-'} /{' '}
-                            {node.capability.vpn?.wireguardVersion || '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="配置版本">
-                            {peer?.configRevision ?? '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="公钥">
-                            {node.capability.vpn?.publicKey || peer?.publicKey || '-'}
-                        </Descriptions.Item>
-                    </Descriptions>
+                    <Descriptions
+                        bordered
+                        size="small"
+                        column={{ xs: 1, sm: 2, lg: 4 }}
+                        items={[
+                            { key: 'network', label: 'VPN 网络', children: network?.name ?? '-' },
+                            {
+                                key: 'overlay',
+                                label: 'Overlay',
+                                children: (
+                                    <span className="tabular-nums">
+                                        {network?.overlayCidr ?? '-'}
+                                    </span>
+                                ),
+                            },
+                            {
+                                key: 'ipv4',
+                                label: '节点地址',
+                                children: (
+                                    <span className="tabular-nums">
+                                        {peer?.assignedIpv4 ?? '-'}
+                                    </span>
+                                ),
+                            },
+                            {
+                                key: 'capability',
+                                label: 'VPN 能力',
+                                children: peer ? (
+                                    <Tag color="green">已开启</Tag>
+                                ) : (
+                                    <Tag>未开启</Tag>
+                                ),
+                            },
+                            {
+                                key: 'status',
+                                label: 'Peer 配置状态',
+                                children: peer ? vpnStatusTag(peer.status) : '-',
+                            },
+                            {
+                                key: 'versions',
+                                label: 'Agent / WireGuard',
+                                span: 2,
+                                children: `${node.capability.vpn?.agentVersion || '-'} / ${node.capability.vpn?.wireguardVersion || '-'}`,
+                            },
+                            {
+                                key: 'revision',
+                                label: '配置版本',
+                                children: (
+                                    <span className="tabular-nums">
+                                        {peer?.configRevision ?? '-'}
+                                    </span>
+                                ),
+                            },
+                            {
+                                key: 'publicKey',
+                                label: '公钥',
+                                children: (
+                                    <span className="break-all font-mono text-xs">
+                                        {node.capability.vpn?.publicKey || peer?.publicKey || '-'}
+                                    </span>
+                                ),
+                            },
+                        ]}
+                    />
 
                     {peer && (
                         <Flex justify="end" gap={8} wrap>
@@ -289,15 +326,29 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                         );
                     }}
                 >
-                    <Descriptions bordered size="small" column={1} className="mb-4">
-                        <Descriptions.Item label="桥接接口">
-                            {editingRoute?.lanInterface ?? '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="真实 LAN">
-                            {editingRoute?.targetCidr ?? '-'}
-                        </Descriptions.Item>
-                        <Descriptions.Item label="模式">NAT（自动）</Descriptions.Item>
-                    </Descriptions>
+                    <Descriptions
+                        bordered
+                        size="small"
+                        column={1}
+                        className="mb-4"
+                        items={[
+                            {
+                                key: 'lanInterface',
+                                label: '桥接接口',
+                                children: editingRoute?.lanInterface ?? '-',
+                            },
+                            {
+                                key: 'targetCidr',
+                                label: '真实 LAN',
+                                children: (
+                                    <span className="tabular-nums">
+                                        {editingRoute?.targetCidr ?? '-'}
+                                    </span>
+                                ),
+                            },
+                            { key: 'mode', label: '模式', children: 'NAT（自动）' },
+                        ]}
+                    />
                     <Form.Item
                         name="virtualCidr"
                         label="虚拟 LAN 网段"

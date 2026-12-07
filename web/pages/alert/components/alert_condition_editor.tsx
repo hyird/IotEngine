@@ -80,7 +80,7 @@ export function ConditionEditor({
         </div>
     );
     return (
-        <div className="border border-gray-200 rounded-md p-3 mb-2 relative">
+        <div className="border border-slate-200 rounded-md p-3 mb-2 relative">
             <Button
                 type="text"
                 size="small"

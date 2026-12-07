@@ -441,7 +441,7 @@ export function Gb28181Page() {
                                 </Button>
                             </Space>
                         </div>
-                        <div className="relative aspect-video overflow-hidden rounded bg-black">
+                        <div className="relative aspect-video overflow-hidden rounded bg-slate-950">
                             {activeSession ? (
                                 <Gb28181LivePlayer
                                     key={activeSession.session_id}

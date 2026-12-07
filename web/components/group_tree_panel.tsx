@@ -215,7 +215,7 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
                     size="small"
                     block
                     icon={<PlusOutlined />}
-                    className="mt-1 !text-gray-500"
+                    className="mt-1 !text-slate-500"
                     onClick={() => openCreate(null)}
                 >
                     新建分组
@@ -235,7 +235,7 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
                 <Button icon={<ApartmentOutlined />}>
                     <Space size={4}>
                         {selectedLabel}
-                        <DownOutlined className="!text-[10px] text-gray-400" />
+                        <DownOutlined className="!text-[10px] text-slate-400" />
                     </Space>
                 </Button>
             </Popover>

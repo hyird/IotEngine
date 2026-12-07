@@ -154,7 +154,7 @@ export function NodeIoTab({
     ];
     return (
         <Flex vertical gap={12}>
-            <LiveQueryError error={error} retry={refetch} loading={isLoading} />
+            <LiveQueryError error={error ?? connectionError} retry={refetch} loading={isFetching} />
             {!data?.controlSupported && data && (
                 <Alert
                     type="info"
