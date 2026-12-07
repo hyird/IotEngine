@@ -663,6 +663,12 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
         callbacks_->streamOwners.erase(streamId);
     };
 
+    // ZLMediaKit reports every listener bind failure of the requested port as
+    // a plain exception naming that port. Another process (or a second engine
+    // on the host) may hold any port of the managed range, so such a failure
+    // moves on to the next port; only the last error is reported once the
+    // whole range was tried.
+    std::string lastError;
     for (unsigned int attempt = 0; attempt < attempts; ++attempt) {
         const auto requestedPort = allocateRtpPort();
         try {
@@ -714,20 +720,20 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
                 .playUrls = buildPlayUrls(streamId),
             };
         } catch (const std::system_error& error) {
-            LOG_WARN << "[GB28181][ZLM SDK] RTP port bind failed, stream=" << streamId
-                     << ", port=" << requestedPort << ", error=" << error.what();
             if (error.code() != std::errc::address_in_use) {
+                LOG_WARN << "[GB28181][ZLM SDK] RTP port bind failed, stream=" << streamId
+                         << ", port=" << requestedPort << ", error=" << error.what();
                 break;
             }
+            lastError = error.what();
         } catch (const std::exception& error) {
-            LOG_WARN << "[GB28181][ZLM SDK] RTP port bind failed, stream=" << streamId
-                     << ", port=" << requestedPort << ", error=" << error.what();
-            break;
+            lastError = error.what();
         }
     }
 
     releaseStreamOwner();
-    LOG_ERROR << "[GB28181][ZLM SDK] RTP port range exhausted, stream=" << streamId;
+    LOG_ERROR << "[GB28181][ZLM SDK] RTP port range exhausted, stream=" << streamId << ", attempts=" << attempts
+              << ", last_error=" << lastError;
     return std::nullopt;
 }
 

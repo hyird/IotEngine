@@ -1,4 +1,5 @@
 #include <array>
+#include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 #include <atomic>
@@ -230,12 +231,28 @@ int main() {
                 "embedded ZLM media deregistration queried an unsafe reader count");
         require(unexpectedOwner.load() == 0, "a stream no Collector opened reported an owner");
 
+        // Another process holding the first managed port must not abort the
+        // allocation: the SDK reports it as a plain bind exception.
+        asio::io_context occupiedContext;
+        asio::ip::tcp::acceptor occupied(occupiedContext);
+        asio::error_code occupiedError;
+        occupied.open(asio::ip::tcp::v6(), occupiedError);
+        if (!occupiedError) {
+            occupied.bind({ asio::ip::address_v6::any(), 30000 }, occupiedError);
+        }
+        if (!occupiedError) {
+            occupied.listen(asio::socket_base::max_listen_connections, occupiedError);
+        }
+        const bool holdsFirstPort = !occupiedError;
+
         const auto sessionId = service::utils::nextUuid(uuidState);
         const auto opened = sdk.openRtpServer("34020000002000000001", "34020000001320000001", "2000000001", sessionId);
         require(opened.has_value(), "embedded ZLM RTP server did not open");
         require(opened->streamId == "gb_34020000002000000001_34020000001320000001_2000000001_" + sessionId, "RTP stream did not preserve the caller session identity");
         require(opened->port != 0, "embedded ZLM RTP server returned port zero");
         require(opened->port >= 30000 && opened->port <= 35000 && opened->port % 2 == 0, "automatic RTP allocation did not return a managed even port");
+        require(!holdsFirstPort || opened->port != 30000, "automatic RTP allocation reused a port another listener holds");
+        occupied.close();
         require(opened->playUrls.httpFlv.find(std::to_string(ports.http)) != std::string::npos, "HTTP-FLV URL does not use the embedded HTTP server");
         require(opened->playUrls.rtsp.find(std::to_string(ports.rtsp)) != std::string::npos, "RTSP URL does not use the embedded RTSP server");
         require(opened->playUrls.rtmp.find(std::to_string(ports.rtmp)) != std::string::npos, "RTMP URL does not use the embedded RTMP server");
