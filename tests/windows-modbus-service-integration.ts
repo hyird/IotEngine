@@ -277,6 +277,46 @@ try {
     const noAuthDevices = await rpc({ action: 'execute', request: { command: 'devices' } });
     assert.equal(noAuthDevices.ok, false);
 
+    // Persist a selected device before mapping points, then delete the last slave.
+    const boundDevice = '10000000-0000-4000-8000-00000000000a';
+    const draftSlave = { ...validSettings.slaves[0], points: [] };
+    const withBinding = (deviceId: string) => ({
+        ...validSettings,
+        slaves: [{ ...draftSlave, deviceId }],
+    });
+    const emptySettings = { ...validSettings, slaves: [] };
+    assert.deepEqual(s0.response.settings.slaves, []);
+    for (const { submitted, expected, startError } of [
+        {
+            submitted: withBinding(boundDevice.toUpperCase()),
+            expected: withBinding(boundDevice),
+            startError: /点位映射/,
+        },
+        { submitted: emptySettings, expected: emptySettings, startError: /Modbus 从站/ },
+    ]) {
+        assert.equal(
+            (await rpc({ action: 'execute', request: { command: 'save', settings: submitted } }))
+                .ok,
+            true
+        );
+        const { storage } = await rpc({ action: 'inspect' });
+        assert.ok(storage && typeof storage === 'object' && 'config' in storage);
+        assert.deepEqual(storage.config, { enabled: false, settings: expected });
+
+        assert.equal((await rpc({ action: 'restart' })).ok, true);
+        const start = await rpc({ action: 'execute', request: { command: 'start' } });
+        assert.equal(start.ok, false);
+        assert.match(String(start.error), startError);
+        const { response } = await rpc({ action: 'execute', request: { command: 'status' } });
+        assert.ok(response && typeof response === 'object' && 'settings' in response);
+        assert.deepEqual(response.settings, expected);
+    }
+    const unboundSave = await rpc({
+        action: 'execute',
+        request: { command: 'save', settings: { ...validSettings, slaves: [draftSlave] } },
+    });
+    assert.equal(unboundSave.ok, false);
+
     // 2. Bad credentials login fails cleanly without saving refresh token
     const badLogin = await rpc({
         action: 'execute',

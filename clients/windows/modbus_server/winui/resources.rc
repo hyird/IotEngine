@@ -1,2 +1,3 @@
+1 ICON "assets/product.ico"
 101 RCDATA "views/main_window.xaml"
 102 RCDATA "styles/app_styles.xaml"

@@ -27,12 +27,14 @@ void expectThrows(Fn&& fn, const char* message) {
 }
 
 const std::string kDev1 = "10000000-0000-4000-8000-000000000001";
-const std::string kDev1Upper = "10000000-0000-4000-8000-000000000001";
 const std::string kDev1Mixed = "10000000-0000-4000-8000-00000000000A";
 const std::string kDev1Lower = "10000000-0000-4000-8000-00000000000a";
 const std::string kDev2 = "20000000-0000-4000-8000-000000000002";
 const std::string kOp1 = "30000000-0000-4000-8000-000000000001";
-const std::string kOp2 = "30000000-0000-4000-8000-000000000002";
+
+Json catalogPoint(std::string_view id, std::string_view type) {
+    return { { "id", id }, { "dataType", type }, { "operations", Json::array() } };
+}
 
 void testHelpers() {
     require(typeWidth("BOOL") == 1 && typeWidth("INT16") == 1 && typeWidth("UINT16") == 1, "1-word widths");
@@ -47,9 +49,143 @@ void testHelpers() {
     require(matchRegisterForSourceType("bool", true) == std::pair{ 0, 0 }, "bool writable");
     require(matchRegisterForSourceType("bool", false) == std::pair{ 1, 0 }, "bool readonly");
     require(matchRegisterForSourceType("  float32 ", true) == std::pair{ 2, 5 }, "float32 writable");
-    require(matchRegisterForSourceType("BCD_SIGNED", false) == std::pair{ 3, 8 }, "bcd_signed readonly");
+    require(matchRegisterForSourceType(" USInt ", false) == std::pair{ 3, 2 }, "unsigned byte alias suggested as UINT16");
     require(!matchRegisterForSourceType("", false).has_value(), "empty type");
     require(!matchRegisterForSourceType("UNKNOWN_XYZ", true).has_value(), "unknown type");
+}
+
+void testLosslessDomains() {
+    struct Case {
+        std::string_view type;
+        unsigned readable;
+        unsigned writable;
+    };
+
+    const Case cases[]{
+        { "BIT", 1U << 0, 1U << 0 },
+        { "SINT", (1U << 1) | (1U << 3) | (1U << 5) | (1U << 6) | (1U << 8), 0 },
+        { "BYTE", 0x1FE, 0 },
+        { "INT16", (1U << 1) | (1U << 3) | (1U << 5) | (1U << 6) | (1U << 8), 1U << 1 },
+        { "UINT16", 0x1FC, 1U << 2 },
+        { "dint", (1U << 3) | (1U << 6) | (1U << 8), 1U << 3 },
+        { "dword", (1U << 4) | (1U << 6) | (1U << 7) | (1U << 8), 1U << 4 },
+        { " REAL ", (1U << 5) | (1U << 8), 1U << 5 },
+        { "LINT", 1U << 6, 1U << 6 },
+        { "LWORD", 1U << 7, 1U << 7 },
+        { "LREAL", 1U << 8, 1U << 8 },
+        { "DOUBLE", 1U << 8, 1U << 8 },
+        { "NUMBER", 0, 0 },
+        { "DECIMAL", 0, 0 },
+        { "BCD", 0, 0 },
+        { "BCD_SIGNED", 0, 0 },
+        { "BCD16", 0, 0 },
+        { "BCD32", 0, 0 },
+        { "STRING", 0, 0 },
+        { "", 0, 0 },
+    };
+    for (const auto& [type, readable, writable] : cases) {
+        const auto source = catalogPoint("value", type);
+        for (int i = 0; i < static_cast<int>(kTypes.size()); ++i) {
+            require(isLosslessRegisterType(source, i) == ((readable & (1U << i)) != 0), "read domain mismatch");
+            require(isLosslessWritableRegisterType(source, i) == ((writable & (1U << i)) != 0), "write domain mismatch");
+        }
+        const auto suggestion = matchRegisterForSourceType(type, false);
+        require(suggestion ? isLosslessRegisterType(source, suggestion->second) : readable == 0, "suggestion must match validation");
+    }
+    require(!isLosslessRegisterType(Json::object(), 8), "missing type rejected");
+    require(!isLosslessRegisterType({ { "dataType", 64 } }, 8), "non-string type rejected");
+
+    ModbusViewModel vm;
+    vm.saveSlave(false, { "station", "127.0.0.1", 502, 1, kDev1 });
+    vm.setDevicePoints(kDev1, Json::array({
+                                  catalogPoint("double", "DOUBLE"),
+                                  { { "id", "missing" }, { "operations", Json::array() } },
+                                  { { "id", "float" }, { "dataType", "FLOAT32" }, { "operations", Json::array({ { { "id", "" } } }) } },
+                              }));
+    vm.markSaved();
+    expectThrows([&] {
+        vm.savePoint(-1, 0, 2, 5, true, false, -1);
+    },
+                 "reject FLOAT64 narrowing on add");
+    expectThrows([&] {
+        vm.savePoint(-1, 1, 2, 8, true, false, -1);
+    },
+                 "reject missing type on add");
+    require(!vm.dirty() && vm.activePoints().empty(), "failed adds do not change configuration");
+    vm.savePoint(-1, 2, 2, 8, true, false, -1);
+    vm.markSaved();
+    expectThrows([&] {
+        vm.savePoint(0, 2, 2, 8, true, true, 0);
+    },
+                 "reject widening for writable point");
+    require(!vm.dirty() && vm.activePoints()[0].at("writable") == false, "failed edit does not enable writes");
+    vm.savePoint(0, 2, 2, 5, true, true, 0);
+    require(vm.dirty() && vm.activePoints()[0].at("writable") == true, "equal domain enables writes");
+}
+
+void testBindingAndDirtyBaseline() {
+    ModbusViewModel vm;
+    vm.loadSettings({ { "writeTimeout", 46 }, { "slaves", Json::array() } });
+    require(vm.activeSlaveIndex() == -1 && !vm.dirty(), "empty saved config has no selection or changes");
+    expectThrows([&] {
+        vm.saveSlave(false, vm.suggestNewSlave());
+    },
+                 "bind a device before adding a slave");
+    auto draft = vm.suggestNewSlave();
+    draft.deviceId = kDev1Mixed;
+    vm.saveSlave(false, draft);
+    require(vm.activeDeviceBinding().allows(kDev1Lower), "new slave binds device before maps");
+    vm.removeActiveSlave();
+    require(vm.activeSlaveIndex() == -1 && !vm.dirty(), "removing added slave restores empty baseline");
+
+    auto legacy = makeDefaultSlave(1);
+    legacy["points"] = Json::array({
+        { { "deviceId", kDev1Mixed }, { "elementId", "first" }, { "area", "holding" }, { "type", "UINT16" }, { "address", 6 }, { "writable", false } },
+        { { "deviceId", kDev1Lower }, { "elementId", "second" }, { "area", "holding" }, { "type", "UINT16" }, { "address", 7 }, { "writable", false } },
+    });
+    vm.loadSettings({ { "slaves", Json::array({ legacy }) } });
+    require(vm.activeDeviceBinding().allows(kDev1Lower), "legacy UUIDs differing only in case bind one device");
+    draft.deviceId = kDev1Lower;
+    vm.saveSlave(true, draft);
+    require(!vm.dirty() && !vm.activeSlave().contains("deviceId"), "unchanged legacy settings don't write an explicit binding");
+    vm.setDevicePoints(kDev1Lower, Json::array({ catalogPoint("first", "UINT16") }));
+    vm.savePoint(0, 0, 2, 2, true, false, -1);
+    require(!vm.dirty() && vm.activePoints()[0].at("address") == 6, "unchanged legacy point preserves gaps and casing");
+
+    legacy["points"][1]["deviceId"] = kDev2;
+    vm.loadSettings({ { "slaves", Json::array({ legacy }) } });
+    require(vm.activeDeviceBinding().mixed, "legacy points from different devices are mixed");
+    expectThrows([&] {
+        vm.savePoint(-1, 0, 2, 2, true, false, -1);
+    },
+                 "mixed slave rejects additional maps");
+    vm.removePoint(1);
+    require(vm.activeDeviceBinding().allows(kDev1Lower), "removing conflicting map restores inferred binding");
+    draft.deviceId = kDev2;
+    expectThrows([&] {
+        vm.saveSlave(true, draft);
+    },
+                 "remaining map prevents rebinding");
+    vm.removePoint(0);
+    vm.saveSlave(true, draft);
+    require(vm.activeDeviceBinding().allows(kDev2), "empty legacy slave can be rebound");
+    vm.markSaved();
+    vm.saveSlave(true, draft);
+    vm.setDevicePoints(kDev2, Json::array({ catalogPoint("new", "UINT16") }));
+    require(!vm.dirty(), "reapplying endpoint and refreshing catalog leave saved baseline clean");
+    vm.savePoint(-1, 0, 2, 2, true, false, -1);
+    require(vm.dirty(), "adding a map changes the saved config");
+    vm.markSaved();
+    vm.savePoint(0, 0, 2, 4, true, false, -1);
+    require(vm.dirty(), "widening saved register type changes config");
+    vm.savePoint(0, 0, 2, 2, true, false, -1);
+    require(!vm.dirty(), "reverting register type restores saved config");
+    draft.unit++;
+    vm.saveSlave(true, draft);
+    require(vm.dirty(), "editing endpoint changes config");
+    draft.unit--;
+    vm.saveSlave(true, draft);
+    require(!vm.dirty(), "reverting endpoint restores saved config");
 }
 
 void testCatalogAndMixedCaseLookup() {
@@ -81,6 +217,7 @@ void testCatalogAndMixedCaseLookup() {
 
 void testSlaveValidationAndSuggestWrap() {
     ModbusViewModel vm;
+    vm.saveSlave(false, { "initial", "127.0.0.1", 502, 1, kDev1 });
     // UTF-8 byte length > 64 rejected (22 Chinese chars = 66 bytes)
     std::string tooLongChinese;
     for (int i = 0; i < 22; ++i) {
@@ -97,35 +234,48 @@ void testSlaveValidationAndSuggestWrap() {
     expectThrows([&] { vm.saveSlave(true, { "ok", "127.0.0.1", 502, 248 }); }, "reject unit 248");
 
     // Valid edit to unit 247, then suggestNewSlave wraps cleanly to unit 1.
-    vm.saveSlave(true, { "边缘站", "127.0.0.1", 1502, 247 });
+    vm.saveSlave(true, { "边缘站", "127.0.0.1", 1502, 247, kDev1 });
     const auto wrapped = vm.suggestNewSlave();
     require(wrapped.port == 1502 && wrapped.unit == 1 && wrapped.address == "127.0.0.1", "suggestNewSlave wrap 247 -> 1");
 
     // Duplicate (address, port, unit) rejected
-    expectThrows([&] { vm.saveSlave(false, { "dup", "127.0.0.1", 1502, 247 }); }, "reject duplicate slave");
+    expectThrows([&] {
+        vm.saveSlave(false, { "dup", "127.0.0.1", 1502, 247, kDev1 });
+    },
+                 "reject duplicate slave");
     // Mixing wildcard 0.0.0.0 with specific IP on same port rejected
-    expectThrows([&] { vm.saveSlave(false, { "wild", "0.0.0.0", 1502, 2 }); }, "reject wildcard/specific IP mix");
+    expectThrows([&] {
+        vm.saveSlave(false, { "wild", "0.0.0.0", 1502, 2, kDev1 });
+    },
+                 "reject wildcard/specific IP mix");
 
     // Valid wildcard on different port
-    vm.saveSlave(false, { "wildcard", "0.0.0.0", 1503, 1 });
+    vm.saveSlave(false, { "wildcard", "0.0.0.0", 1503, 1, kDev1 });
     require(vm.slaves().size() == 2 && vm.activeSlaveIndex() == 1, "added second slave");
-    expectThrows([&] { vm.saveSlave(false, { "mix2", "10.0.0.1", 1503, 2 }); }, "reject specific IP on wildcard port");
+    expectThrows([&] {
+        vm.saveSlave(false, { "mix2", "10.0.0.1", 1503, 2, kDev1 });
+    },
+                 "reject specific IP on wildcard port");
 
-    // Cannot delete last remaining slave
     vm.removeActiveSlave();
     require(vm.slaves().size() == 1 && vm.activeSlaveIndex() == 0, "removed slave");
-    expectThrows([&] { vm.removeActiveSlave(); }, "cannot remove last slave");
+    vm.removeActiveSlave();
+    require(vm.slaves().empty() && vm.activeSlaveIndex() == -1, "removed last slave");
 
     // 64 slave cap
-    for (int i = 2; i <= 64; ++i) {
-        vm.saveSlave(false, { "s" + std::to_string(i), "127.0.0.1", 1502, i });
+    for (int i = 1; i <= 64; ++i) {
+        vm.saveSlave(false, { "s" + std::to_string(i), "127.0.0.1", 1502, i, kDev1 });
     }
     require(vm.slaves().size() == 64, "64 slaves allowed");
-    expectThrows([&] { vm.saveSlave(false, { "s65", "127.0.0.1", 1502, 65 }); }, "reject 65th slave");
+    expectThrows([&] {
+        vm.saveSlave(false, { "s65", "127.0.0.1", 1502, 65, kDev1 });
+    },
+                 "reject 65th slave");
 }
 
 void testPointsCommandsMoveAndReorder() {
     ModbusViewModel vm;
+    vm.saveSlave(false, { "station", "127.0.0.1", 502, 1, kDev1 });
     vm.setDevices(Json::array({
         { { "id", kDev1 }, { "name", "设备1" }, { "device_code", "D1" } },
         { { "id", kDev2 }, { "name", "设备2" }, { "device_code", "D2" } },
@@ -188,6 +338,17 @@ void testPointsCommandsMoveAndReorder() {
     require(vm.dirty(), "real reorderPoints marks dirty");
     require(vm.activePoints()[3].at("elementId") == "cmd2" && vm.activePoints()[3].at("address") == 3, "cmd2 now at 3..4");
     require(vm.activePoints()[4].at("elementId") == "cmd1" && vm.activePoints()[4].at("address") == 5, "cmd1 now at 5");
+    vm.reorderPoints({ 0, 1, 2, 4, 3 });
+    require(!vm.dirty(), "reversing reorder restores saved config");
+
+    auto sparse = vm.settings();
+    sparse["slaves"][0]["points"][1]["address"] = 10; // Coil area still has a legacy gap.
+    sparse["slaves"][0]["points"][2]["address"] = 11;
+    vm.loadSettings(sparse);
+    require(vm.movePoint(1, 1) == 2 && vm.activePoints()[2].at("address") == 0 && vm.activePoints()[1].at("address") == 2 && vm.dirty(), "button movement across areas repacks addresses");
+    vm.loadSettings(sparse);
+    vm.reorderPoints({ 0, 3, 1, 2, 4 });
+    require(vm.activePoints()[1].at("elementId") == "cmd1" && vm.activePoints()[1].at("address") == 3 && vm.activePoints()[2].at("address") == 0 && vm.activePoints()[3].at("address") == 2 && vm.dirty(), "dragging across access groups still repacks the areas and keeps readable addresses before commands");
 }
 
 void testPointLimitsAndOverflow() {
@@ -213,6 +374,7 @@ void testPointLimitsAndOverflow() {
         });
     }
     Json slave3 = makeDefaultSlave(3, "127.0.0.1", 502, 3);
+    slave3["deviceId"] = kDev1;
     vm.loadSettings({ { "writeTimeout", 30 }, { "slaves", Json::array({ slave1, slave2, slave3 }) } });
 
     // Slave 1 at 2048 cap -> adding point throws
@@ -227,11 +389,13 @@ void testPointLimitsAndOverflow() {
 int main() {
     try {
         testHelpers();
+        testLosslessDomains();
+        testBindingAndDirtyBaseline();
         testCatalogAndMixedCaseLookup();
         testSlaveValidationAndSuggestWrap();
         testPointsCommandsMoveAndReorder();
         testPointLimitsAndOverflow();
-        std::cout << "PASS ModbusViewModel unit tests (helpers, catalog, slave limits, points, commands, move/reorder, 2048/4096 caps)\n";
+        std::cout << "PASS ModbusViewModel unit tests\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

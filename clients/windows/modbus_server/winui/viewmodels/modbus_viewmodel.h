@@ -26,13 +26,16 @@ std::string areaLabel(std::string_view area);
 std::string formatAddressRange(int address, std::string_view type);
 std::string toLowerAscii(std::string_view text);
 std::optional<std::pair<int, int>> matchRegisterForSourceType(std::string_view rawType, bool hasOperations);
+bool isLosslessRegisterType(const Json& source, int typeIndex);
+bool isLosslessWritableRegisterType(const Json& source, int typeIndex);
 Json makeDefaultSlave(int index, std::string address = "127.0.0.1", int port = 502, int unit = 1);
 
 struct SlaveDraft {
     std::string name;
-    std::string address;
+    std::string address = "127.0.0.1";
     int port = 502;
     int unit = 1;
+    std::string deviceId;
 };
 
 struct SlaveDeviceBinding {
@@ -44,8 +47,6 @@ struct SlaveDeviceBinding {
 
 class ModbusViewModel {
   public:
-    ModbusViewModel();
-
     int writeTimeout() const { return writeTimeout_; }
 
     const Json& slaves() const { return slaves_; }
@@ -74,7 +75,7 @@ class ModbusViewModel {
 
     void setSessionState(bool loaded, bool loggedIn, bool running);
 
-    void markSaved() { dirty_ = false; }
+    void markSaved();
 
     Json settings() const;
     void loadSettings(const Json& payload);
@@ -100,9 +101,12 @@ class ModbusViewModel {
     void reorderPoints(const std::vector<int>& order);
 
   private:
+    void updateDirty();
+
     int writeTimeout_ = 30;
-    Json slaves_;
-    int activeSlave_ = 0;
+    Json slaves_ = Json::array();
+    Json savedSlaves_ = Json::array();
+    int activeSlave_ = -1;
     Json devices_ = Json::array();
     Json devicePoints_ = Json::array();
     std::map<std::string, std::string> deviceNames_;

@@ -30,7 +30,10 @@ struct Settings {
     std::vector<SlaveSettings> slaves;
 };
 
-Settings parseSettings(const Json& source);
+enum class SettingsMode { Start,
+                          Save };
+
+Settings parseSettings(const Json& source, SettingsMode mode = SettingsMode::Start);
 PlatformAddress platformAddress();
 bool isPlatformOrigin(std::string_view origin);
 Json defaultSettings();

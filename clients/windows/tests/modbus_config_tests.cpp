@@ -52,7 +52,7 @@ Json makeSlave(std::string name, std::string address, int port, int unit, Json p
 int main() {
     try {
         const auto defaults = defaultSettings();
-        require(defaults.size() == 2 && defaults.at("writeTimeout") == 30 && defaults.at("slaves").size() == 1, "default settings shape");
+        require(parseSettings(defaults, SettingsMode::Save).slaves.empty(), "fresh settings are saveable with no slaves");
 
         const auto dev1 = "10000000-0000-4000-8000-000000000001";
         const auto dev2 = "10000000-0000-4000-8000-000000000002";
@@ -80,6 +80,15 @@ int main() {
         const auto singleDevice = parseSettings(oneDevice);
         require(singleDevice.slaves[0].deviceId == canonicalDevice && singleDevice.slaves[0].mappings.size() == 2,
                 "same device UUID in either case can map across register areas");
+        auto& explicitSlave = oneDevice["slaves"][0];
+        explicitSlave["deviceId"] = "10000000-0000-4000-8000-00000000000A";
+        require(parseSettings(oneDevice).slaves[0].deviceId == canonicalDevice, "explicit binding is canonical and matches points case-insensitively");
+        explicitSlave["deviceId"] = dev2;
+        requireInvalid([&] {
+            (void)parseSettings(oneDevice, SettingsMode::Save);
+        },
+                       "points may not disagree with explicit binding");
+        explicitSlave.erase("deviceId");
         points[1]["deviceId"] = dev2;
         requireInvalid([&] {
             (void)parseSettings(oneDevice);
@@ -156,15 +165,32 @@ int main() {
                            "invalid listen IPv4 must fail");
         }
 
-        // Empty slaves or empty points must fail.
-        requireInvalid([] {
-            (void)parseSettings(Json{ { "writeTimeout", 30 }, { "slaves", Json::array() } });
-        },
-                       "empty slaves must fail");
         requireInvalid([&] {
             (void)parseSettings(defaults);
         },
-                       "empty points must fail");
+                       "empty slaves cannot start");
+
+        auto draft = defaults;
+        draft["slaves"].push_back(makeSlave("未映射从站", "127.0.0.1", 502, 1, Json::array()));
+        requireInvalid([&] {
+            (void)parseSettings(draft, SettingsMode::Save);
+        },
+                       "unbound drafts cannot be saved");
+        auto& draftSlave = draft["slaves"][0];
+        draftSlave["deviceId"] = "10000000-0000-4000-8000-00000000000A";
+        const auto parsedDraft = parseSettings(draft, SettingsMode::Save);
+        require(parsedDraft.slaves[0].deviceId == canonicalDevice && parsedDraft.slaves[0].mappings.empty(), "explicit binding survives without point mappings");
+        requireInvalid([&] {
+            (void)parseSettings(draft);
+        },
+                       "a bound slave without points cannot start");
+        for (const auto& invalidDevice : { Json("not-a-uuid"), Json(nullptr), Json("") }) {
+            draftSlave["deviceId"] = invalidDevice;
+            requireInvalid([&] {
+                (void)parseSettings(draft, SettingsMode::Save);
+            },
+                           "an explicit binding must be a UUID even without point mappings");
+        }
 
         // Invalid unit or port must fail.
         Json badUnit = wildcard;

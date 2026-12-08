@@ -63,6 +63,7 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     void renderDeviceList();
     void renderPoints(int selected = -1);
 
+    void renderListenAddresses(const std::string& selected);
     void openSlaveDialog(bool editing);
     void closeSlaveDialog();
     void confirmSlaveDialog();
@@ -77,7 +78,7 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     void selectMappedPoint();
     void fillDevices(Json catalog);
     void fillPoints(std::string deviceId, Json catalog);
-    void deviceSelected();
+    void loadBoundPoints();
     void accessChanged();
     void areaChanged();
     void typeChanged();
@@ -91,8 +92,11 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     winrt::Microsoft::UI::Xaml::Window window_{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid root_{ nullptr };
     std::vector<int> filteredDeviceIndices_;
+    std::vector<std::string> listenAddresses_;
+    std::string slaveDialogDeviceId_;
     bool fillingSelectors_ = false;
     bool slaveDialogEditing_ = false;
+    bool slaveDialogDeviceLocked_ = false;
     int pointDialogEditIndex_ = -1;
     bool closed_ = false;
     bool busy_ = false;

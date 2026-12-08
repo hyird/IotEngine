@@ -57,6 +57,7 @@ add_custom_target(windows-modbus-tests
   DEPENDS modbus_protocol_tests modbus_mapping_tests modbus_config_tests modbus_viewmodel_tests modbus_runtime_probe modbus_service_probe
   VERBATIM)
 set(modbus_gui "${modbus_build_root}/windows-modbus-winui/Release")
+set(modbus_icon "${CMAKE_CURRENT_SOURCE_DIR}/winui/assets/product.ico")
 set(modbus_gui_stamp "${CMAKE_BINARY_DIR}/gui-built.stamp")
 add_custom_command(
   OUTPUT "${modbus_gui_stamp}"
@@ -74,7 +75,10 @@ add_custom_command(
   DEPENDS
     winui/IotEngine.Modbus.vcxproj
     winui/main.cpp
+    winui/modbus_log.cpp
+    winui/modbus_log.h
     winui/resources.rc
+    "${modbus_icon}"
     winui/styles/app_styles.xaml
     winui/views/main_window.xaml
     winui/views/main_window.h
@@ -94,9 +98,10 @@ add_custom_command(
   COMMAND "${MODBUS_WIX}" build -acceptEula wix7 -arch x64
     -d "Version=${PROJECT_VERSION}" -d "Service=$<TARGET_FILE:modbus_service>"
     -d "Gui=${modbus_gui}" -d "Readme=${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+    -d "Icon=${modbus_icon}"
     -d "JsonLicense=${modbus_windows_root}/vendor/LICENSE-json.txt"
     -out "${modbus_msi}" "${CMAKE_CURRENT_SOURCE_DIR}/modbus.installer.wxs"
-  DEPENDS windows-modbus-gui "${modbus_gui_stamp}" modbus_service modbus.installer.wxs README.md
+  DEPENDS windows-modbus-gui "${modbus_gui_stamp}" modbus_service modbus.installer.wxs README.md "${modbus_icon}"
   VERBATIM)
 add_custom_target(windows-modbus-installer DEPENDS "${modbus_msi}" windows-modbus-tests)
 add_custom_target(windows-modbus-installer-test

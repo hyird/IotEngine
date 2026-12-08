@@ -93,7 +93,13 @@ class GatewayService {
         if (command == "save") {
             requireStopped();
             auto settings = request.at("settings");
-            (void)parseSettings(settings);
+            auto parsed = parseSettings(settings, SettingsMode::Save);
+            auto& slaves = settings.at("slaves");
+            for (std::size_t i = 0; i < slaves.size(); ++i) {
+                if (auto device = slaves[i].find("deviceId"); device != slaves[i].end()) {
+                    *device = std::move(parsed.slaves[i].deviceId);
+                }
+            }
             storage_.saveConfiguration({ { "settings", settings }, { "enabled", false } });
             configuration_ = std::move(settings);
             startupError_.clear();

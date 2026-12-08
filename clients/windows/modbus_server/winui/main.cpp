@@ -8,6 +8,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 
+#include "modbus_log.h"
 #include "views/main_window.h"
 
 namespace {
@@ -31,6 +32,7 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
 
     void OnLaunched(const LaunchActivatedEventArgs&) {
         try {
+            modbus_server::gui::writeClientLog({ { "event", "client-start" }, { "layoutTest", gLayoutTest } });
             Resources().MergedDictionaries().Append(XamlControlsResources());
             Resources().MergedDictionaries().Append(
                 Markup::XamlReader::Load(modbus_server::gui::loadXamlResource(modbus_server::gui::kAppStylesXamlResourceId))
@@ -45,8 +47,10 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             }
             mainWindow->requestInitialStatus();
         } catch (const hresult_error& error) {
+            modbus_server::gui::writeClientLog({ { "event", "startup-error" }, { "hresult", error.code().value } });
             startupFailed(error.message().c_str());
         } catch (const std::exception& error) {
+            modbus_server::gui::writeClientLog({ { "event", "startup-error" } });
             startupFailed(to_hstring(error.what()).c_str());
         }
     }

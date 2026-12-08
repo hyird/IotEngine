@@ -3,6 +3,8 @@
            Scope="perMachine" UpgradeCode="5D0DA35B-F352-45EC-8A5D-10F164ECB379">
     <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of IotEngine Modbus Server is installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="ARPPRODUCTICON" Value="ModbusIcon.exe" />
+    <Icon Id="ModbusIcon.exe" SourceFile="$(var.Icon)" />
     <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="both" Condition="NOT REMOVE" />
     <Launch Condition="VersionNT64 AND Privileged" Message="IotEngine Modbus Server requires an administrator on Windows x64." />
     <Property Id="MODBUSOWNER" Secure="yes">
@@ -16,6 +18,7 @@
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
     <Feature Id="Gateway" Title="IotEngine Modbus Server" Level="1">
       <Component Directory="INSTALLFOLDER" Guid="CF137C6C-5A42-4355-9AC2-B29ADA76721E" Bitness="always64">
         <File Id="ModbusServiceExe" Source="$(var.Service)" KeyPath="yes" />
@@ -32,7 +35,13 @@
         </RegistryValue>
         <RemoveRegistryKey Action="removeOnUninstall" Root="HKLM" Key="Software\IotEngine\Modbus" />
         <Shortcut Id="ModbusStartMenu" Directory="ProgramMenuFolder" Name="IotEngine Modbus Server"
-                  Target="[#ModbusGuiExe]" WorkingDirectory="GUIFOLDER" />
+                  Target="[#ModbusGuiExe]" WorkingDirectory="GUIFOLDER" Icon="ModbusIcon.exe" />
+      </Component>
+      <Component Id="ModbusDesktopShortcut" Directory="INSTALLFOLDER"
+                 Guid="85731277-D57A-4B50-84F4-64729FA9F818" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="Software\IotEngine\Modbus" Name="DesktopShortcut" Value="1" Type="integer" KeyPath="yes" />
+        <Shortcut Id="ModbusDesktop" Directory="DesktopFolder" Name="IotEngine Modbus Server"
+                  Target="[#ModbusGuiExe]" WorkingDirectory="GUIFOLDER" Icon="ModbusIcon.exe" />
       </Component>
       <Component Directory="GUIFOLDER" Guid="DB86F57B-2A00-40C5-B0AB-4B00894A7C0E" Bitness="always64">
         <File Id="ModbusGuiExe" Source="$(var.Gui)\IotEngine.Modbus.exe" KeyPath="yes" />

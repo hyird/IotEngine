@@ -3,22 +3,105 @@
 #include <algorithm>
 #include <bitset>
 #include <cctype>
+#include <numeric>
 
 namespace modbus_server::gui {
 namespace {
 
-std::string toUpperAscii(std::string_view text) {
+bool equalAsciiIgnoringCase(std::string_view left, std::string_view right) {
+    return std::ranges::equal(left, right, [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+    });
+}
+
+std::string_view trimAscii(std::string_view text) {
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
         text.remove_prefix(1);
     }
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
         text.remove_suffix(1);
     }
-    std::string result(text);
-    for (char& ch : result) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return text;
+}
+
+enum class TypeKind { unknown,
+                      boolean,
+                      signedInteger,
+                      unsignedInteger,
+                      floating };
+
+struct NumericType {
+    TypeKind kind;
+    int bits;
+    int preferredIndex;
+};
+
+// Integer sizes are storage widths; floating sizes count significant binary digits.
+constexpr std::array<NumericType, kTypes.size()> registerTypes{ {
+    { TypeKind::boolean, 1, 0 },
+    { TypeKind::signedInteger, 16, 1 },
+    { TypeKind::unsignedInteger, 16, 2 },
+    { TypeKind::signedInteger, 32, 3 },
+    { TypeKind::unsignedInteger, 32, 4 },
+    { TypeKind::floating, 24, 5 },
+    { TypeKind::signedInteger, 64, 6 },
+    { TypeKind::unsignedInteger, 64, 7 },
+    { TypeKind::floating, 53, 8 },
+} };
+
+NumericType classifySourceType(std::string_view rawType) {
+    const auto type = trimAscii(rawType);
+    const auto is = [type](std::string_view name) {
+        return equalAsciiIgnoringCase(type, name);
+    };
+    for (std::size_t i = 0; i < kTypes.size(); ++i) {
+        if (is(kTypes[i])) {
+            return registerTypes[i];
+        }
     }
-    return result;
+    if (is("BOOLEAN") || is("BIT") || is("COIL") || is("DISCRETE")) {
+        return registerTypes[0];
+    }
+    if (is("INT8") || is("SBYTE") || is("SINT")) {
+        return { TypeKind::signedInteger, 8, 1 };
+    }
+    if (is("UINT8") || is("BYTE") || is("USINT")) {
+        return { TypeKind::unsignedInteger, 8, 2 };
+    }
+    if (is("SHORT") || is("INT")) {
+        return registerTypes[1];
+    }
+    if (is("USHORT") || is("WORD") || is("UINT")) {
+        return registerTypes[2];
+    }
+    if (is("DINT") || is("LONG")) {
+        return registerTypes[3];
+    }
+    if (is("UDINT") || is("DWORD") || is("ULONG")) {
+        return registerTypes[4];
+    }
+    if (is("FLOAT") || is("REAL") || is("SINGLE")) {
+        return registerTypes[5];
+    }
+    if (is("LINT")) {
+        return registerTypes[6];
+    }
+    if (is("ULINT") || is("LWORD")) {
+        return registerTypes[7];
+    }
+    if (is("DOUBLE") || is("LREAL")) {
+        return registerTypes[8];
+    }
+    // Native DL/T645 yields exact decimal text, not binary floating point.
+    // Generic numeric tags likewise do not specify a representable value domain.
+    return { TypeKind::unknown, 0, -1 };
+}
+
+NumericType classifyPointType(const Json& source) {
+    const auto type = source.find("dataType");
+    return type != source.end() && type->is_string()
+        ? classifySourceType(type->get_ref<const std::string&>())
+        : NumericType{ TypeKind::unknown, 0, -1 };
 }
 
 } // namespace
@@ -68,41 +151,39 @@ std::string toLowerAscii(std::string_view text) {
 }
 
 std::optional<std::pair<int, int>> matchRegisterForSourceType(std::string_view rawType, bool hasOperations) {
-    const auto normalized = toUpperAscii(rawType);
-    if (normalized.empty()) {
+    const auto source = classifySourceType(rawType);
+    if (source.kind == TypeKind::unknown) {
         return std::nullopt;
     }
-    const int bitArea = hasOperations ? 0 : 1;
-    const int wordArea = hasOperations ? 2 : 3;
-    if (normalized == "BOOL" || normalized == "BOOLEAN" || normalized == "BIT" || normalized == "COIL" || normalized == "DISCRETE") {
-        return std::pair{ bitArea, 0 };
+    const int area = source.kind == TypeKind::boolean ? 0 : 2;
+    return std::pair{ area + !hasOperations, source.preferredIndex };
+}
+
+bool isLosslessRegisterType(const Json& source, int typeIndex) {
+    const auto from = classifyPointType(source);
+    const auto to = registerTypes[static_cast<std::size_t>(typeIndex)];
+    switch (from.kind) {
+        case TypeKind::boolean:
+            return to.kind == TypeKind::boolean;
+        case TypeKind::floating:
+            return to.kind == TypeKind::floating && to.bits >= from.bits;
+        case TypeKind::signedInteger:
+            // The negative endpoint is a power of two; the positive one needs bits - 1 significant digits.
+            return (to.kind == TypeKind::signedInteger && to.bits >= from.bits) ||
+                (to.kind == TypeKind::floating && to.bits >= from.bits - 1);
+        case TypeKind::unsignedInteger:
+            return (to.kind == TypeKind::signedInteger && to.bits > from.bits) ||
+                ((to.kind == TypeKind::unsignedInteger || to.kind == TypeKind::floating) && to.bits >= from.bits);
+        case TypeKind::unknown:
+            return false;
     }
-    if (normalized == "INT8" || normalized == "SBYTE" || normalized == "SINT" || normalized == "INT16" || normalized == "SHORT" || normalized == "INT") {
-        return std::pair{ wordArea, 1 };
-    }
-    if (normalized == "UINT8" || normalized == "BYTE" || normalized == "USINT" || normalized == "UINT16" || normalized == "USHORT" || normalized == "WORD" || normalized == "UINT") {
-        return std::pair{ wordArea, 2 };
-    }
-    if (normalized == "INT32" || normalized == "DINT" || normalized == "LONG") {
-        return std::pair{ wordArea, 3 };
-    }
-    if (normalized == "UINT32" || normalized == "UDINT" || normalized == "DWORD" || normalized == "ULONG") {
-        return std::pair{ wordArea, 4 };
-    }
-    if (normalized == "FLOAT" || normalized == "FLOAT32" || normalized == "REAL" || normalized == "SINGLE") {
-        return std::pair{ wordArea, 5 };
-    }
-    if (normalized == "INT64" || normalized == "LINT") {
-        return std::pair{ wordArea, 6 };
-    }
-    if (normalized == "UINT64" || normalized == "ULINT" || normalized == "LWORD") {
-        return std::pair{ wordArea, 7 };
-    }
-    if (normalized == "DOUBLE" || normalized == "FLOAT64" || normalized == "LREAL" || normalized == "NUMBER" || normalized == "DECIMAL" ||
-        normalized == "BCD" || normalized == "BCD16" || normalized == "BCD32" || normalized == "BCD_SIGNED") {
-        return std::pair{ wordArea, 8 };
-    }
-    return std::nullopt;
+    return false;
+}
+
+bool isLosslessWritableRegisterType(const Json& source, int typeIndex) {
+    const auto from = classifyPointType(source);
+    const auto to = registerTypes[static_cast<std::size_t>(typeIndex)];
+    return from.kind == to.kind && from.bits == to.bits;
 }
 
 namespace {
@@ -188,8 +269,6 @@ Json makeDefaultSlave(int index, std::string address, int port, int unit) {
     };
 }
 
-ModbusViewModel::ModbusViewModel() : slaves_(Json::array({ makeDefaultSlave(1) })) {}
-
 void ModbusViewModel::setSessionState(bool loaded, bool loggedIn, bool running) {
     loaded_ = loaded;
     loggedIn_ = loggedIn;
@@ -203,29 +282,41 @@ Json ModbusViewModel::settings() const {
     };
 }
 
+void ModbusViewModel::markSaved() {
+    if (dirty_) {
+        savedSlaves_ = slaves_;
+        dirty_ = false;
+    }
+}
+
+void ModbusViewModel::updateDirty() {
+    // Only slaves are editable; writeTimeout is replaced on load.
+    dirty_ = slaves_ != savedSlaves_;
+}
+
 void ModbusViewModel::loadSettings(const Json& payload) {
     writeTimeout_ = payload.value("writeTimeout", 30);
     slaves_ = payload.at("slaves");
-    if (slaves_.empty()) {
-        slaves_.push_back(makeDefaultSlave(1));
-    }
-    activeSlave_ = 0;
+    activeSlave_ = slaves_.empty() ? -1 : 0;
+    savedSlaves_ = slaves_;
     dirty_ = false;
 }
 
 bool SlaveDeviceBinding::allows(std::string_view id) const {
-    return !mixed && (!deviceId || std::ranges::equal(*deviceId, id, [](unsigned char left, unsigned char right) {
-        return std::tolower(left) == std::tolower(right);
-    }));
+    return !mixed && deviceId && equalAsciiIgnoringCase(*deviceId, id);
 }
 
 SlaveDeviceBinding ModbusViewModel::activeDeviceBinding() const {
-    const auto& points = activePoints();
-    if (points.empty()) {
+    if (activeSlave_ < 0) {
         return {};
     }
-    const auto& id = points.front().at("deviceId").get_ref<const std::string&>();
-    const SlaveDeviceBinding binding{ &id };
+    const auto& slave = activeSlave();
+    const auto& points = activePoints();
+    const auto explicitId = slave.find("deviceId");
+    const auto* id = explicitId != slave.end() ? &explicitId->get_ref<const std::string&>()
+        : points.empty()                       ? nullptr
+                                               : &points.front().at("deviceId").get_ref<const std::string&>();
+    const SlaveDeviceBinding binding{ id };
     const bool mixed = std::ranges::any_of(points, [&binding](const Json& point) {
         return !binding.allows(point.at("deviceId").get_ref<const std::string&>());
     });
@@ -284,20 +375,12 @@ std::string ModbusViewModel::displayPointName(const std::string& deviceId, const
 }
 
 std::vector<int> ModbusViewModel::filterDevices(std::string_view keyword) const {
-    const auto binding = activeDeviceBinding();
-    if (binding.mixed) {
-        return {};
-    }
     const auto lower = toLowerAscii(keyword);
     std::vector<int> indices;
     for (std::size_t i = 0; i < devices_.size(); ++i) {
         const auto& device = devices_[i];
-        const auto& id = device.at("id").get_ref<const std::string&>();
-        if (!binding.allows(id)) {
-            continue;
-        }
         if (!lower.empty()) {
-            const auto haystack = toLowerAscii(device.value("name", "") + " " + device.value("device_code", "") + " " + id);
+            const auto haystack = toLowerAscii(device.value("name", "") + " " + device.value("device_code", "") + " " + device.at("id").get_ref<const std::string&>());
             if (haystack.find(lower) == std::string::npos) {
                 continue;
             }
@@ -315,6 +398,9 @@ int ModbusViewModel::indexOf(const Json& entries, std::string_view id) {
 }
 
 SlaveDraft ModbusViewModel::suggestNewSlave() const {
+    if (activeSlave_ < 0) {
+        return { .name = "从站 1", .deviceId = {} };
+    }
     constexpr int maxUnit = 247;
     const auto& active = activeSlave();
     auto address = active.at("address").get<std::string>();
@@ -333,7 +419,7 @@ SlaveDraft ModbusViewModel::suggestNewSlave() const {
     for (int step = 0; step < maxUnit; ++step) {
         unit = unit % maxUnit + 1;
         if (!used[static_cast<std::size_t>(unit)]) {
-            return { "从站 " + std::to_string(slaves_.size() + 1), std::move(address), port, unit };
+            return { "从站 " + std::to_string(slaves_.size() + 1), std::move(address), port, unit, {} };
         }
     }
     throw std::invalid_argument("当前监听地址与端口的 1~247 站号已全部占用");
@@ -347,7 +433,7 @@ void ModbusViewModel::saveSlave(bool editing, SlaveDraft draft) {
         throw std::invalid_argument("从站名称长度不能超过 64 字节");
     }
     if (draft.address.empty()) {
-        throw std::invalid_argument("请输入监听 IPv4 地址");
+        throw std::invalid_argument("请选择监听 IPv4 地址");
     }
     validateListenIpv4(draft.address);
     if (draft.port < 1 || draft.port > 65535) {
@@ -355,6 +441,13 @@ void ModbusViewModel::saveSlave(bool editing, SlaveDraft draft) {
     }
     if (draft.unit < 1 || draft.unit > 247) {
         throw std::invalid_argument("Modbus 站号必须在 1~247 之间");
+    }
+    if (editing && !activePoints().empty()) {
+        if (!draft.deviceId.empty() && !activeDeviceBinding().allows(draft.deviceId)) {
+            throw std::invalid_argument("请先删除现有映射，再更换平台设备");
+        }
+    } else if (draft.deviceId.empty()) {
+        throw std::invalid_argument("请选择平台设备");
     }
     const int ignoreIndex = editing ? activeSlave_ : -1;
     for (std::size_t i = 0; i < slaves_.size(); ++i) {
@@ -378,25 +471,26 @@ void ModbusViewModel::saveSlave(bool editing, SlaveDraft draft) {
         slave["address"] = std::move(draft.address);
         slave["port"] = draft.port;
         slave["unit"] = draft.unit;
+        if (!draft.deviceId.empty() && !activeDeviceBinding().allows(draft.deviceId)) {
+            slave["deviceId"] = std::move(draft.deviceId);
+        }
     } else {
         if (slaves_.size() >= 64) {
             throw std::invalid_argument("最多配置 64 个 Modbus 从站");
         }
         auto created = makeDefaultSlave(static_cast<int>(slaves_.size()) + 1, std::move(draft.address), draft.port, draft.unit);
         created["name"] = std::move(draft.name);
+        created["deviceId"] = std::move(draft.deviceId);
         slaves_.push_back(std::move(created));
         activeSlave_ = static_cast<int>(slaves_.size()) - 1;
     }
-    dirty_ = true;
+    updateDirty();
 }
 
 void ModbusViewModel::removeActiveSlave() {
-    if (slaves_.size() <= 1) {
-        throw std::invalid_argument("至少需要保留 1 个 Modbus 从站");
-    }
     slaves_.erase(slaves_.begin() + activeSlave_);
-    activeSlave_ = std::max(0, activeSlave_ - 1);
-    dirty_ = true;
+    activeSlave_ = slaves_.empty() ? -1 : std::min(activeSlave_, static_cast<int>(slaves_.size()) - 1);
+    updateDirty();
 }
 
 bool ModbusViewModel::switchSlave(int index) {
@@ -435,8 +529,11 @@ int ModbusViewModel::savePoint(int editIndex, int pointIndex, int areaIndex, int
     if (binding.mixed) {
         throw std::invalid_argument("此从站映射了多台平台设备，请先移除其他设备的映射，并为它们另建从站");
     }
+    if (!binding.deviceId) {
+        throw std::invalid_argument("请先编辑从站并选择平台设备");
+    }
     if (pointsDevice_.empty() || pointIndex < 0 || static_cast<std::size_t>(pointIndex) >= devicePoints_.size()) {
-        throw std::invalid_argument("请先选择设备和点位");
+        throw std::invalid_argument("请选择设备点位");
     }
     if (!binding.allows(pointsDevice_)) {
         throw std::invalid_argument("此从站已绑定其他平台设备，请为该设备另建从站");
@@ -460,20 +557,34 @@ int ModbusViewModel::savePoint(int editIndex, int pointIndex, int areaIndex, int
     if (bits != (typeIndex == 0)) {
         throw std::invalid_argument(bits ? "线圈和离散输入只能使用 BOOL" : "保持寄存器和输入寄存器不能使用 BOOL");
     }
+    if (!(writable ? isLosslessWritableRegisterType(item, typeIndex) : isLosslessRegisterType(item, typeIndex))) {
+        throw std::invalid_argument("寄存器数据类型无法无损表示平台点位的原始数据类型");
+    }
     if (writable && !isWritableArea(areaIndex)) {
         throw std::invalid_argument("仅线圈和保持寄存器允许配置写入");
     }
     auto operation = writable ? operations.at(static_cast<std::size_t>(operationIndex)).at("id").get<std::string>() : std::string{};
+    auto& pts = slaves_.at(static_cast<std::size_t>(activeSlave_)).at("points");
+    const auto area = kAreas[static_cast<std::size_t>(areaIndex)];
+    const auto type = kTypes[static_cast<std::size_t>(typeIndex)];
+    if (editIndex >= 0) {
+        const auto& previous = pts.at(static_cast<std::size_t>(editIndex));
+        if (equalAsciiIgnoringCase(previous.at("deviceId").get_ref<const std::string&>(), pointsDevice_) &&
+            previous.at("elementId") == item.at("id") && previous.value("mqttMessageId", "") == operation &&
+            previous.at("area").get_ref<const std::string&>() == area && previous.at("type").get_ref<const std::string&>() == type &&
+            previous.value("readable", true) == readable && previous.value("writable", false) == writable) {
+            return editIndex;
+        }
+    }
     Json candidate{
-        { "deviceId", pointsDevice_ },
+        { "deviceId", editIndex < 0 ? pointsDevice_ : pts.at(static_cast<std::size_t>(editIndex)).at("deviceId").get_ref<const std::string&>() },
         { "elementId", item.at("id") },
         { "mqttMessageId", std::move(operation) },
-        { "area", kAreas.at(static_cast<std::size_t>(areaIndex)) },
-        { "type", kTypes.at(static_cast<std::size_t>(typeIndex)) },
+        { "area", area },
+        { "type", type },
         { "address", 0 },
         { "writable", writable },
     };
-    auto& pts = slaves_.at(static_cast<std::size_t>(activeSlave_)).at("points");
     if (editIndex < 0) {
         if (pts.size() >= 2048) {
             throw std::invalid_argument("单个从站最多配置 2048 个点位映射");
@@ -496,7 +607,7 @@ int ModbusViewModel::savePoint(int editIndex, int pointIndex, int areaIndex, int
             candidate["address"] = address;
             const int selected = static_cast<int>(pts.size());
             pts.push_back(std::move(candidate));
-            dirty_ = true;
+            updateDirty();
             return selected;
         }
     }
@@ -515,7 +626,7 @@ int ModbusViewModel::savePoint(int editIndex, int pointIndex, int areaIndex, int
     }
     recalculateAddresses(next, affectedMask);
     pts = std::move(next);
-    dirty_ = true;
+    updateDirty();
     return selected;
 }
 
@@ -530,27 +641,19 @@ void ModbusViewModel::removePoint(int index) {
     next.erase(next.begin() + index);
     recalculateAddresses(next, mask);
     pts = std::move(next);
-    dirty_ = true;
+    updateDirty();
 }
 
 int ModbusViewModel::movePoint(int selectedIndex, int delta) {
-    auto& pts = slaves_.at(static_cast<std::size_t>(activeSlave_)).at("points");
+    const auto& pts = activePoints();
     const int target = selectedIndex + delta;
-    if (selectedIndex < 0 || target < 0 || static_cast<std::size_t>(target) >= pts.size()) {
+    if (selectedIndex < 0 || target == selectedIndex || target < 0 || static_cast<std::size_t>(target) >= pts.size()) {
         return selectedIndex;
     }
-    const auto& first = pts.at(static_cast<std::size_t>(selectedIndex));
-    const auto& second = pts.at(static_cast<std::size_t>(target));
-    const int areaA = areaIndexOf(first.at("area").get_ref<const std::string&>());
-    const int areaB = areaIndexOf(second.at("area").get_ref<const std::string&>());
-    const bool sameSection = areaA >= 0 && areaA == areaB && first.value("readable", true) == second.value("readable", true);
-    Json next = pts;
-    std::swap(next.at(static_cast<std::size_t>(selectedIndex)), next.at(static_cast<std::size_t>(target)));
-    if (sameSection) {
-        recalculateAddresses(next, static_cast<std::uint8_t>(1U << static_cast<unsigned>(areaA)));
-    }
-    pts = std::move(next);
-    dirty_ = true;
+    std::vector<int> order(pts.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::swap(order[static_cast<std::size_t>(selectedIndex)], order[static_cast<std::size_t>(target)]);
+    reorderPoints(order);
     return target;
 }
 
@@ -571,37 +674,16 @@ void ModbusViewModel::reorderPoints(const std::vector<int>& order) {
     }
     Json reordered = Json::array();
     std::vector<bool> seen(pts.size(), false);
-    std::array<std::vector<int>, 4> beforeOrder;
-    std::array<std::vector<int>, 4> afterOrder;
-    for (std::size_t i = 0; i < pts.size(); ++i) {
-        const int areaIdx = areaIndexOf(pts[i].at("area").get_ref<const std::string&>());
-        if (areaIdx >= 0) {
-            beforeOrder[static_cast<std::size_t>(areaIdx)].push_back(static_cast<int>(i));
-        }
-    }
     for (const int oldIndex : order) {
         if (oldIndex < 0 || static_cast<std::size_t>(oldIndex) >= pts.size() || seen[static_cast<std::size_t>(oldIndex)]) {
             return;
         }
         seen[static_cast<std::size_t>(oldIndex)] = true;
-        const auto& point = pts.at(static_cast<std::size_t>(oldIndex));
-        const int areaIdx = areaIndexOf(point.at("area").get_ref<const std::string&>());
-        if (areaIdx >= 0) {
-            afterOrder[static_cast<std::size_t>(areaIdx)].push_back(oldIndex);
-        }
-        reordered.push_back(point);
+        reordered.push_back(pts[static_cast<std::size_t>(oldIndex)]);
     }
-    std::uint8_t changedMask = 0;
-    for (std::size_t area = 0; area < 4; ++area) {
-        if (beforeOrder[area] != afterOrder[area]) {
-            changedMask |= static_cast<std::uint8_t>(1U << area);
-        }
-    }
-    if (changedMask != 0) {
-        recalculateAddresses(reordered, changedMask);
-    }
+    recalculateAddresses(reordered);
     pts = std::move(reordered);
-    dirty_ = true;
+    updateDirty();
 }
 
 } // namespace modbus_server::gui

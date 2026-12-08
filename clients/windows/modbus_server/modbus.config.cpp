@@ -54,9 +54,21 @@ void validateListenIpv4(const std::string& text) {
     }
 }
 
-void parsePoints(const Json& points, SlaveSettings& slave, std::size_t& totalPoints) {
-    if (!points.is_array() || points.empty() || points.size() > 2048) {
+void lowercaseUuid(std::string& id) {
+    std::ranges::transform(id, id.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+}
+
+void parsePoints(const Json& points, SlaveSettings& slave, std::size_t& totalPoints, SettingsMode mode) {
+    if (!points.is_array() || (points.empty() && mode == SettingsMode::Start) || points.size() > 2048) {
         throw std::invalid_argument("每个从站需配置 1 至 2048 个点位映射");
+    }
+    if (points.empty()) {
+        if (slave.deviceId.empty()) {
+            throw std::invalid_argument("从站「" + slave.name + "」必须绑定一台设备");
+        }
+        return;
     }
     totalPoints += points.size();
     if (totalPoints > 4096) {
@@ -72,9 +84,7 @@ void parsePoints(const Json& points, SlaveSettings& slave, std::size_t& totalPoi
         }
         if (slave.deviceId.empty()) {
             slave.deviceId = device;
-            std::ranges::transform(slave.deviceId, slave.deviceId.begin(), [](unsigned char ch) {
-                return static_cast<char>(std::tolower(ch));
-            });
+            lowercaseUuid(slave.deviceId);
         } else if (!std::ranges::equal(device, slave.deviceId, [](unsigned char ch, char canonical) {
                        return std::tolower(ch) == canonical;
                    })) {
@@ -89,9 +99,7 @@ void parsePoints(const Json& points, SlaveSettings& slave, std::size_t& totalPoi
             if (!writable || !uuid(operation)) {
                 throw std::invalid_argument("MQTT 控制消息 ID 无效");
             }
-            std::ranges::transform(operation, operation.begin(), [](unsigned char ch) {
-                return static_cast<char>(std::tolower(ch));
-            });
+            lowercaseUuid(operation);
         }
         mappings.push_back({ std::move(element), option<RegisterArea>(point, "area", areas),
                              static_cast<std::uint16_t>(integer(point, "address", 0, 65535)),
@@ -101,8 +109,9 @@ void parsePoints(const Json& points, SlaveSettings& slave, std::size_t& totalPoi
     validateMappings(mappings);
 }
 
-SlaveSettings parseSlave(const Json& source, std::size_t index, std::size_t& totalPoints) {
-    if (!source.is_object() || source.size() != 5) {
+SlaveSettings parseSlave(const Json& source, std::size_t index, std::size_t& totalPoints, SettingsMode mode) {
+    const bool hasDevice = source.contains("deviceId");
+    if (!source.is_object() || source.size() != (hasDevice ? 6 : 5)) {
         throw std::invalid_argument("从站配置格式无效");
     }
     auto name = source.at("name").get<std::string>();
@@ -117,7 +126,14 @@ SlaveSettings parseSlave(const Json& source, std::size_t index, std::size_t& tot
     const auto port = static_cast<unsigned short>(integer(source, "port", 1, 65535));
     const auto unit = static_cast<unsigned char>(integer(source, "unit", 1, 247));
     SlaveSettings slave{ std::move(name), TcpSettings{ std::move(address), port }, unit, {}, {} };
-    parsePoints(source.at("points"), slave, totalPoints);
+    if (hasDevice) {
+        slave.deviceId = source.at("deviceId").get<std::string>();
+        if (!uuid(slave.deviceId)) {
+            throw std::invalid_argument("从站设备 UUID 无效");
+        }
+        lowercaseUuid(slave.deviceId);
+    }
+    parsePoints(source.at("points"), slave, totalPoints, mode);
     return slave;
 }
 
@@ -167,17 +183,11 @@ bool isPlatformOrigin(std::string_view origin) {
 Json defaultSettings() {
     return {
         { "writeTimeout", 30 },
-        { "slaves", Json::array({ {
-                        { "name", "从站 1" },
-                        { "address", "127.0.0.1" },
-                        { "port", 502 },
-                        { "unit", 1 },
-                        { "points", Json::array() },
-                    } }) },
+        { "slaves", Json::array() },
     };
 }
 
-Settings parseSettings(const Json& source) {
+Settings parseSettings(const Json& source, SettingsMode mode) {
     if (!source.is_object() || source.size() != 2) {
         throw std::invalid_argument("网关配置格式无效");
     }
@@ -186,13 +196,13 @@ Settings parseSettings(const Json& source) {
     settings.writeTimeout = static_cast<unsigned int>(integer(source, "writeTimeout", 1, 120));
 
     const auto& slaves = source.at("slaves");
-    if (!slaves.is_array() || slaves.empty() || slaves.size() > 64) {
+    if (!slaves.is_array() || (slaves.empty() && mode == SettingsMode::Start) || slaves.size() > 64) {
         throw std::invalid_argument("请配置 1 至 64 个 Modbus 从站");
     }
     std::size_t totalPoints = 0;
     settings.slaves.reserve(slaves.size());
     for (std::size_t i = 0; i < slaves.size(); ++i) {
-        settings.slaves.push_back(parseSlave(slaves[i], i, totalPoints));
+        settings.slaves.push_back(parseSlave(slaves[i], i, totalPoints, mode));
     }
     validateSlaves(settings.slaves);
     return settings;

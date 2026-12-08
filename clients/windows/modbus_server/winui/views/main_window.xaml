@@ -13,6 +13,7 @@
     <ColumnDefinition Width="Auto"/>
     <ColumnDefinition Width="*"/>
     <ColumnDefinition Width="Auto"/>
+    <ColumnDefinition Width="Auto"/>
    </Grid.ColumnDefinitions>
    <Border Width="40" Height="40" CornerRadius="8"
            Background="{ThemeResource AccentFillColorDefaultBrush}">
@@ -21,7 +22,7 @@
    </Border>
    <StackPanel Grid.Column="1" VerticalAlignment="Center">
     <TextBlock Text="IotEngine Modbus Server" Style="{ThemeResource SubtitleTextBlockStyle}"/>
-    <TextBlock x:Name="PlatformAddress" Style="{ThemeResource CaptionTextBlockStyle}"
+    <TextBlock x:Name="GatewayState" Text="网关已停止" Style="{ThemeResource CaptionTextBlockStyle}" Visibility="Collapsed"
                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
    </StackPanel>
    <StackPanel x:Name="HeaderActions" Grid.Column="2" Orientation="Horizontal" Spacing="8"
@@ -32,6 +33,7 @@
     <Button x:Name="Refresh" Content="刷新状态"/>
     <Button x:Name="Logout" Content="退出登录"/>
    </StackPanel>
+   <Button x:Name="OpenLogs" Grid.Column="3" Content="日志" VerticalAlignment="Center"/>
   </Grid>
 
   <ScrollViewer x:Name="LoginPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto"
@@ -46,12 +48,11 @@
       <FontIcon Glyph="&#xE950;" FontSize="48" HorizontalAlignment="Left"
                 Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
       <TextBlock Text="Modbus TCP 从站网关" Style="{ThemeResource TitleTextBlockStyle}" TextWrapping="Wrap"/>
-      <TextBlock Text="1. 登录平台账号，加载有权限访问的设备&#xA;2. 新建一个或多个 Modbus 从站并设置监听 IP、端口与站号&#xA;3. 在弹窗中选择设备点位加入寄存器表，拖动排序自动排址"
+      <TextBlock Text="1. 登录平台账号，加载有权限访问的设备&#xA;2. 新建 Modbus 从站，选择平台设备、监听 IP、端口与站号&#xA;3. 选择已绑定设备的点位加入寄存器表，拖动排序自动排址"
                  Style="{StaticResource SecondaryTextStyle}"/>
      </StackPanel>
      <StackPanel Grid.Column="1" Spacing="14">
       <TextBlock Text="登录平台" Style="{ThemeResource TitleTextBlockStyle}"/>
-      <TextBlock x:Name="LoginOriginHint" Style="{StaticResource SecondaryTextStyle}"/>
       <TextBox x:Name="Username" Header="账号" PlaceholderText="请输入平台账号" MaxLength="255"/>
       <PasswordBox x:Name="Password" Header="密码" PlaceholderText="请输入密码"
                    MaxLength="511" PasswordRevealMode="Peek"/>
@@ -71,13 +72,11 @@
 
   <Grid x:Name="WorkspacePanel" Grid.Row="1" Visibility="Collapsed" RowSpacing="12">
    <Grid.RowDefinitions>
-    <RowDefinition Height="Auto"/>
     <RowDefinition Height="*"/>
+    <RowDefinition Height="Auto"/>
    </Grid.RowDefinitions>
 
-   <InfoBar x:Name="WorkspaceStatus" IsOpen="True" IsClosable="False" Message="网关已停止"/>
-
-   <Grid Grid.Row="1" ColumnSpacing="12">
+   <Grid ColumnSpacing="12">
     <Grid.ColumnDefinitions>
      <ColumnDefinition Width="260"/>
      <ColumnDefinition Width="*"/>
@@ -166,9 +165,9 @@
 
       <Grid Grid.Row="2">
        <ListView x:Name="Points" SelectionMode="Single"
-                 CanReorderItems="True" AllowDrop="True"/>
+                 CanDragItems="False" CanReorderItems="False" AllowDrop="False"/>
        <TextBlock x:Name="MappingEmpty"
-                  Text="当前从站尚未添加寄存器映射&#xA;点击「添加映射」，第一条映射将绑定本从站的平台设备"
+                  Text="当前从站尚未添加寄存器映射"
                   HorizontalAlignment="Center" VerticalAlignment="Center"
                   TextAlignment="Center" TextWrapping="Wrap" Margin="20"
                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -176,30 +175,72 @@
      </Grid>
     </Border>
    </Grid>
+   <InfoBar x:Name="WorkspaceStatus" Grid.Row="1" IsOpen="False" IsClosable="True"/>
   </Grid>
  </Grid>
 
  <Grid x:Name="SlaveDialogOverlay" Visibility="Collapsed" Background="#66000000">
-  <Border Width="440" Style="{StaticResource DialogCardBorderStyle}">
-   <StackPanel Spacing="14">
+  <Border Width="460" MaxHeight="540" Style="{StaticResource DialogCardBorderStyle}">
+   <Grid RowSpacing="14">
+    <Grid.RowDefinitions>
+     <RowDefinition Height="Auto"/>
+     <RowDefinition Height="*"/>
+     <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
     <TextBlock x:Name="SlaveDialogTitle" Text="新建 Modbus 从站"
                Style="{ThemeResource SubtitleTextBlockStyle}"/>
-    <TextBox x:Name="SlaveName" Header="从站名称" PlaceholderText="例如：东区泵站" MaxLength="64"/>
-    <TextBox x:Name="TcpAddress" Header="监听 IP" PlaceholderText="127.0.0.1 或 0.0.0.0"/>
-    <Grid ColumnSpacing="10">
-     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="*"/>
-      <ColumnDefinition Width="*"/>
-     </Grid.ColumnDefinitions>
-     <NumberBox x:Name="TcpPort" Header="端口" Minimum="1" Maximum="65535" Value="502"
-                SpinButtonPlacementMode="Compact"/>
-     <NumberBox x:Name="Unit" Grid.Column="1" Header="站号" Minimum="1" Maximum="247" Value="1"
-                SpinButtonPlacementMode="Compact"/>
-    </Grid>
-    <InfoBar x:Name="SlaveDialogError" IsOpen="False" IsClosable="False" Severity="Error"/>
-    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+     <StackPanel Spacing="12" Padding="0,0,8,0">
+      <TextBox x:Name="SlaveName" Header="从站名称" PlaceholderText="例如：东区泵站" MaxLength="64"/>
+      <ComboBox x:Name="TcpAddress" Header="监听 IP" HorizontalAlignment="Stretch"/>
+      <Grid ColumnSpacing="10">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="*"/>
+       </Grid.ColumnDefinitions>
+       <NumberBox x:Name="TcpPort" Header="端口" Minimum="1" Maximum="65535" Value="502"
+                  SpinButtonPlacementMode="Compact"/>
+       <NumberBox x:Name="Unit" Grid.Column="1" Header="站号" Minimum="1" Maximum="247" Value="1"
+                  SpinButtonPlacementMode="Compact"/>
+      </Grid>
+      <StackPanel x:Name="DevicePicker" Spacing="6">
+       <Grid ColumnSpacing="8">
+        <Grid.ColumnDefinitions>
+         <ColumnDefinition Width="*"/>
+         <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBox x:Name="DeviceSearch" Header="选择平台设备" PlaceholderText="搜索设备名称或编号"/>
+        <Button x:Name="RefreshDevices" Grid.Column="1" Content="刷新设备" VerticalAlignment="Bottom"/>
+       </Grid>
+       <Border Height="112" Style="{StaticResource CardBorderStyle}" CornerRadius="6">
+        <Grid>
+         <ListView x:Name="DeviceList" SelectionMode="Single"/>
+         <TextBlock x:Name="DeviceEmpty" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    TextAlignment="Center" TextWrapping="Wrap" Margin="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        </Grid>
+       </Border>
+      </StackPanel>
+      <TextBlock x:Name="SlaveDeviceSelection" Style="{StaticResource SecondaryTextStyle}"/>
+      <InfoBar x:Name="SlaveDialogError" IsOpen="False" IsClosable="False" Severity="Error"/>
+     </StackPanel>
+    </ScrollViewer>
+    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
      <Button x:Name="SlaveDialogCancel" Content="取消"/>
      <Button x:Name="SlaveDialogConfirm" Content="确定" Style="{ThemeResource AccentButtonStyle}"/>
+    </StackPanel>
+   </Grid>
+  </Border>
+ </Grid>
+
+ <Grid x:Name="RemoveSlaveOverlay" Visibility="Collapsed" Background="#66000000">
+  <Border Width="400" Style="{StaticResource DialogCardBorderStyle}">
+   <StackPanel Spacing="14">
+    <TextBlock Text="删除从站" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+    <TextBlock x:Name="RemoveSlaveMessage" TextWrapping="Wrap"/>
+    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+     <Button x:Name="RemoveSlaveCancel" Content="取消"/>
+     <Button x:Name="RemoveSlaveConfirm" Content="删除从站"/>
     </StackPanel>
    </StackPanel>
   </Border>
@@ -217,27 +258,11 @@
                Style="{ThemeResource SubtitleTextBlockStyle}"/>
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
      <StackPanel Spacing="12" Padding="0,0,8,0">
-      <Grid ColumnSpacing="8">
-       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*"/>
-        <ColumnDefinition Width="Auto"/>
-       </Grid.ColumnDefinitions>
-       <TextBox x:Name="DeviceSearch" Header="选择平台设备" PlaceholderText="搜索设备名称或编号"/>
-       <Button x:Name="RefreshDevices" Grid.Column="1" Content="刷新设备"
-               VerticalAlignment="Bottom"/>
-      </Grid>
-      <Border Height="148" Style="{StaticResource CardBorderStyle}" CornerRadius="6">
-       <Grid>
-        <ListView x:Name="DeviceList" SelectionMode="Single"/>
-        <TextBlock x:Name="DeviceEmpty" Text="正在加载设备列表…"
-                   HorizontalAlignment="Center" VerticalAlignment="Center"
-                   TextAlignment="Center" TextWrapping="Wrap" Margin="12"
-                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-       </Grid>
-      </Border>
-
-      <ComboBox x:Name="DevicePoints" Header="设备点位" PlaceholderText="请先在上方选择设备"
-                HorizontalAlignment="Stretch"/>
+      <StackPanel Orientation="Horizontal" Spacing="8">
+       <TextBlock x:Name="PointDevice" Style="{StaticResource SecondaryTextStyle}" VerticalAlignment="Center"/>
+       <Button x:Name="RetryPoints" Content="重试加载点位" Visibility="Collapsed"/>
+      </StackPanel>
+      <ComboBox x:Name="DevicePoints" Header="设备点位" HorizontalAlignment="Stretch"/>
 
       <Grid ColumnSpacing="10">
        <Grid.ColumnDefinitions>
@@ -252,17 +277,20 @@
        </ComboBox>
        <ComboBox x:Name="Type" Grid.Column="1" Header="数据类型" SelectedIndex="2"
                  HorizontalAlignment="Stretch">
-        <x:String>BOOL</x:String>
-        <x:String>INT16</x:String>
-        <x:String>UINT16</x:String>
-        <x:String>INT32</x:String>
-        <x:String>UINT32</x:String>
-        <x:String>FLOAT32</x:String>
-        <x:String>INT64</x:String>
-        <x:String>UINT64</x:String>
-        <x:String>FLOAT64</x:String>
+        <ComboBoxItem Content="BOOL"/>
+        <ComboBoxItem Content="INT16"/>
+        <ComboBoxItem Content="UINT16"/>
+        <ComboBoxItem Content="INT32"/>
+        <ComboBoxItem Content="UINT32"/>
+        <ComboBoxItem Content="FLOAT32"/>
+        <ComboBoxItem Content="INT64"/>
+        <ComboBoxItem Content="UINT64"/>
+        <ComboBoxItem Content="FLOAT64"/>
        </ComboBox>
       </Grid>
+      <TextBlock x:Name="TypeWarning" Visibility="Collapsed"
+                 Text="所选寄存器类型无法无损表达源数据，或源类型不受支持。"
+                 Foreground="{ThemeResource SystemFillColorCriticalBrush}" TextWrapping="Wrap"/>
 
       <TextBlock x:Name="RegisterPreview" Style="{ThemeResource CaptionTextBlockStyle}" TextWrapping="Wrap"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>

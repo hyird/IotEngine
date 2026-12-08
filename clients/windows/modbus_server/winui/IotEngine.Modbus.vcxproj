@@ -35,15 +35,17 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard>stdcpp20</LanguageStandard><AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions><WarningLevel>Level4</WarningLevel><PrecompiledHeader>NotUsing</PrecompiledHeader><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary><PreprocessorDefinitions>UNICODE;_UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;ws2_32.lib;normaliz.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;ws2_32.lib;iphlpapi.lib;normaliz.lib;windowsapp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp"/>
+    <ClCompile Include="modbus_log.cpp"/>
     <ClCompile Include="views\main_window.cpp"/>
     <ClCompile Include="viewmodels\modbus_viewmodel.cpp"/>
     <ClCompile Include="..\..\common\json.cpp"/>
     <ClCompile Include="..\..\common\ipc.cpp"/>
     <ClInclude Include="views\main_window.h"/>
+    <ClInclude Include="modbus_log.h"/>
     <ClInclude Include="viewmodels\modbus_viewmodel.h"/>
     <ResourceCompile Include="resources.rc"/>
     <None Include="styles\app_styles.xaml"/>
