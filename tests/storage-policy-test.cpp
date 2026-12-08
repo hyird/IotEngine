@@ -1,12 +1,13 @@
 #include <algorithm>
 #include <asio.hpp>
-#include <ruvia/db_migration.h>
 #include <iostream>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <ruvia/db_migration.h>
 
 #include "service/config/schema.h"
 #include "service/config/storage.h"
@@ -91,6 +92,7 @@ int main() {
         require(enabled.starts_with("DO "), "storage policy operations must compile into one transaction");
         require(enabled.find("remove_compression_policy") != std::string::npos, "policy replacement must remove the previous job");
         require(enabled.find("set_chunk_time_interval") != std::string::npos, "configured chunk interval was not rendered");
+        require(enabled.find("device_data_acquisition") != std::string::npos, "storage policy must also cover device_data_acquisition");
         require(enabled.find("make_interval") != std::string::npos && enabled.find("168") != std::string::npos, "configured policy intervals were not rendered");
         require(enabled.find("add_compression_policy") != std::string::npos, "enabled policy must add the compression job");
         require(enabled.find(storage::kSchemaMigrationTable) == std::string::npos, "storage policy must not touch schema migration history");

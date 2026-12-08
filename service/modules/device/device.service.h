@@ -1181,78 +1181,102 @@ class DeviceService {
 
     static double toDouble(std::string_view value, double fallback = 0);
 
+  public:
     struct HistoryPage {
         std::int64_t page;
         std::int64_t pageSize;
     };
+
+    [[nodiscard]] static ruvia::db_expr columnarPointJson(std::string_view alias = "point") {
+        using Data = service::device::entities::DeviceDataEntity;
+        const auto col = [alias]<ruvia::fixed_string Name>() {
+            return ruvia::db_expr::column(Data::column_name<Name>(), alias);
+        };
+        const auto valueType = col.template operator()<"value_type">();
+        const auto boolValue = ruvia::db_expr::case_when(
+            { { ruvia::db_expr::binary(col.template operator()<"value_bool">(), ruvia::db_binary_operator::equal, sql::boolean(true)), ruvia::db_expr::call("to_jsonb", { sql::integer(1) }) },
+              { ruvia::db_expr::binary(col.template operator()<"value_bool">(), ruvia::db_binary_operator::equal, sql::boolean(false)), ruvia::db_expr::call("to_jsonb", { sql::integer(0) }) } },
+            (ruvia::db_expr::value("null")).cast(ruvia::db_data_type::jsonb)
+        );
+        const auto numberValue = ruvia::db_expr::case_when(
+            { { col.template operator()<"value_int">().is_not_null(), ruvia::db_expr::call("to_jsonb", { col.template operator()<"value_int">() }) },
+              { col.template operator()<"value_text">().is_not_null(), (col.template operator()<"value_text">()).cast(ruvia::db_data_type::jsonb) } },
+            ruvia::db_expr::call("to_jsonb", { col.template operator()<"value_double">() })
+        );
+        const auto jsonValue = ruvia::db_expr::coalesce(
+            { (col.template operator()<"value_text">()).cast(ruvia::db_data_type::jsonb),
+              (ruvia::db_expr::value("null")).cast(ruvia::db_data_type::jsonb) }
+        );
+        return ruvia::db_expr::case_when(
+            { { ruvia::db_expr::binary(valueType, ruvia::db_binary_operator::equal, sql::text("boolean")), boolValue },
+              { ruvia::db_expr::binary(valueType, ruvia::db_binary_operator::equal, sql::text("number")), numberValue },
+              { ruvia::db_expr::binary(valueType, ruvia::db_binary_operator::equal, sql::text("null")), (ruvia::db_expr::value("null")).cast(ruvia::db_data_type::jsonb) },
+              { ruvia::db_expr::binary(valueType, ruvia::db_binary_operator::equal, sql::text("json")), jsonValue } },
+            ruvia::db_expr::call("to_jsonb", { col.template operator()<"value_text">() })
+        );
+    }
 
     // 分页：按上报时间倒序取一页，total 为范围内全部记录数。
     // 不分页：按上报时间升序取范围内全部记录；total 至多数到 kHistoryRangeRecordLimit + 1，
     // 超过上限时不聚合任何记录，由调用方按 total 拒绝。计数与记录在同一语句快照内取得。
     template <typename Database>
     static auto historyQuery(Database&& database, std::string_view deviceId, std::string_view start, std::string_view end, std::optional<HistoryPage> page) {
-        using DeviceData = service::device::entities::DeviceDataEntity;
+        using Acquisition = service::device::entities::DeviceDataAcquisitionEntity;
+        using Data = service::device::entities::DeviceDataEntity;
         const auto inRange = [&] {
-            const auto reportTime = ruvia::db_expr::column(DeviceData::column_name<"report_time">(), "record");
+            const auto reportTime = ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "record");
             const auto timestamp = [&](std::string_view value) {
                 return ruvia::db_expr::value(value).cast(ruvia::db_data_type::timestamp_tz);
             };
-            return (ruvia::db_expr::column(DeviceData::column_name<"device_id">(), "record") == sql::uuid(deviceId)) && (reportTime >= timestamp(start)) && (reportTime <= timestamp(end)) && (ruvia::db_expr::call("jsonb_typeof", { ruvia::pg_expr::json_get(ruvia::db_expr::column(DeviceData::column_name<"data">(), "record"), "values") }) == ruvia::db_expr::value("object"));
+            return (ruvia::db_expr::column(Acquisition::column_name<"device_id">(), "record") == sql::uuid(deviceId)) && (reportTime >= timestamp(start)) && (reportTime <= timestamp(end));
         };
         const auto direction = page ? ruvia::order_direction::desc : ruvia::order_direction::asc;
 
         ruvia::db_query counted;
         if (page) {
-            counted.select(ruvia::db_expr::count()).from(DeviceData::table_name(), "record").where(inRange());
+            counted.select(ruvia::db_expr::count()).from(Acquisition::table_name(), "record").where(inRange());
         } else {
             ruvia::db_query bounded;
-            bounded.select(sql::integer(1)).from(DeviceData::table_name(), "record").where(inRange()).limit(static_cast<std::uint64_t>(kHistoryRangeRecordLimit + 1));
+            bounded.select(sql::integer(1)).from(Acquisition::table_name(), "record").where(inRange()).limit(static_cast<std::uint64_t>(kHistoryRangeRecordLimit + 1));
             counted.select(ruvia::db_expr::count()).from(bounded, "bounded");
         }
 
         ruvia::db_query filtered;
         filtered
-            .select({ ruvia::db_expr::column(DeviceData::column_name<"id">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"protocol">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"report_time">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"source">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"raw_payload_hex">(), "record"), ruvia::db_expr::column(DeviceData::column_name<"data">(), "record") })
-            .from(DeviceData::table_name(), "record")
+            .select({ ruvia::db_expr::column(Acquisition::column_name<"id">(), "record"), ruvia::db_expr::column(Acquisition::column_name<"device_id">(), "record"), ruvia::db_expr::column(Acquisition::column_name<"protocol">(), "record"), ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "record"), ruvia::db_expr::column(Acquisition::column_name<"source">(), "record"), ruvia::db_expr::column(Acquisition::column_name<"function_code">(), "record"), ruvia::db_expr::column(Acquisition::column_name<"raw_payload_hex">(), "record") })
+            .from(Acquisition::table_name(), "record")
             .where(inRange())
-            .order_by(ruvia::db_expr::column(DeviceData::column_name<"report_time">(), "record"), direction)
-            .add_order_by(ruvia::db_expr::column(DeviceData::column_name<"id">(), "record"), direction);
+            .order_by(ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "record"), direction)
+            .add_order_by(ruvia::db_expr::column(Acquisition::column_name<"id">(), "record"), direction);
         if (page) {
             filtered.limit(static_cast<std::uint64_t>(page->pageSize)).offset(static_cast<std::uint64_t>((page->page - 1) * page->pageSize));
         } else {
             filtered.and_where(ruvia::db_expr::subquery(counted) <= sql::integer(kHistoryRangeRecordLimit));
         }
 
-        ruvia::db_query normalized;
-        ruvia::pg_query normalizedValues;
-        const auto point = ruvia::db_expr::column(kJsonEachValueColumn, "point");
-        const auto pointValue = ruvia::pg_expr::json_get(point, "value");
-        const auto pointObject = sql::andAll(
-            ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { point }), ruvia::db_binary_operator::equal, ruvia::db_expr::value("object")),
-            ruvia::db_expr::binary(ruvia::db_expr::call("jsonb_typeof", { pointValue }), ruvia::db_binary_operator::equal, ruvia::db_expr::value("boolean"))
+        const auto pointIdCol = ruvia::db_expr::column(Data::column_name<"point_id">(), "point");
+        const auto pointEntry = ruvia::pg_expr::jsonb_build_object({ sql::text("name"), ruvia::db_expr::column(Data::column_name<"point_name">(), "point"), sql::text("value"), columnarPointJson("point"), sql::text("unit"), ruvia::db_expr::column(Data::column_name<"unit">(), "point"), sql::text("value_type"), ruvia::db_expr::column(Data::column_name<"value_type">(), "point"), sql::text("quality"), ruvia::db_expr::column(Data::column_name<"quality">(), "point") });
+        const auto normalizedValues = ruvia::db_expr::coalesce(
+            { ruvia::pg_expr::filter(ruvia::db_expr::aggregate("jsonb_object_agg", { pointIdCol, pointEntry }), pointIdCol.is_not_null()),
+              ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }
         );
-        const auto pointBoolean = ruvia::pg_expr::json_get_text(point, "value").cast(ruvia::db_data_type::boolean);
-        const auto pointNumber = ruvia::db_expr::case_when({ { pointBoolean, sql::integer(1) } }, sql::integer(0));
-        const auto normalizedPoint = ruvia::db_expr::case_when({ { pointObject, ruvia::pg_expr::jsonb_set(point, { "value" }, ruvia::db_expr::call("to_jsonb", { pointNumber }), false) } }, point);
-        const std::array<ruvia::db_source_column, 2> sourceColumns6{ { { .name_ = "key" }, { .name_ = "value" } } };
-        normalizedValues
-            .select(ruvia::db_expr::aggregate("jsonb_object_agg", { ruvia::db_expr::column(kJsonEachKeyColumn, "point"), normalizedPoint }))
-            .from_function(
-                ruvia::db_expr::call("jsonb_each", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"data">(), "filtered"), "values"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }) }),
-                "point",
-                { .lateral_ = true,
-                  .columns_ = sourceColumns6 }
-            );
-        normalized
-            .select({ ruvia::db_expr::star("filtered"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(normalizedValues.query()), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }).as("normalized_values") })
-            .from(filtered, "filtered");
+        const auto pointJoinCond = (ruvia::db_expr::column(Data::column_name<"device_id">(), "point") == ruvia::db_expr::column(Acquisition::column_name<"device_id">(), "filtered")) &&
+            (ruvia::db_expr::column(Data::column_name<"report_time">(), "point") == ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "filtered")) &&
+            (ruvia::db_expr::column(Data::column_name<"acquisition_id">(), "point") == ruvia::db_expr::column(Acquisition::column_name<"id">(), "filtered"));
 
-        auto queryBuilder = database.template repository<service::device::entities::DeviceDataEntity>().query_builder("normalized");
+        ruvia::db_query normalized;
+        normalized
+            .select({ ruvia::db_expr::column(Acquisition::column_name<"id">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"protocol">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"source">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"function_code">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"raw_payload_hex">(), "filtered"), normalizedValues.as(kNormalizedValuesColumn) })
+            .from("filtered")
+            .join(ruvia::db_join_type::left, Data::table_name(), pointJoinCond, "point")
+            .group_by({ ruvia::db_expr::column(Acquisition::column_name<"id">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"protocol">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"source">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"function_code">(), "filtered"), ruvia::db_expr::column(Acquisition::column_name<"raw_payload_hex">(), "filtered") });
+
+        auto queryBuilder = database.template repository<Acquisition>().query_builder("normalized");
         queryBuilder.with("counted", counted).with("filtered", filtered).with("normalized", normalized);
         const auto total = ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(counted), sql::integer(0) });
-        const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"id">(), "normalized"), sql::text("protocol"), ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"protocol">(), "normalized"), sql::text("reportTime"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"report_time">(), "normalized") }), sql::text("source"), ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"source">(), "normalized"), sql::text("functionCode"), ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"data">(), "normalized"), "function_code"), sql::text("values"), ruvia::db_expr::column(kNormalizedValuesColumn, "normalized"), sql::text("rawPayloadHex"), ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::device::entities::DeviceDataEntity::column_name<"raw_payload_hex">(), "normalized"), ruvia::db_expr::value("[]").cast(ruvia::db_data_type::jsonb) }) });
-        const std::array<ruvia::db_order_term, 2> historyOrder{ { ruvia::db_order_term{ ruvia::db_expr::column(DeviceData::column_name<"report_time">(), "normalized"), direction, ruvia::db_nulls_order::default_ },
-                                                                  ruvia::db_order_term{ ruvia::db_expr::column(DeviceData::column_name<"id">(), "normalized"), direction, ruvia::db_nulls_order::default_ } } };
+        const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), ruvia::db_expr::column(Acquisition::column_name<"id">(), "normalized"), sql::text("protocol"), ruvia::db_expr::column(Acquisition::column_name<"protocol">(), "normalized"), sql::text("reportTime"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "normalized") }), sql::text("source"), ruvia::db_expr::column(Acquisition::column_name<"source">(), "normalized"), sql::text("functionCode"), ruvia::db_expr::column(Acquisition::column_name<"function_code">(), "normalized"), sql::text("values"), ruvia::db_expr::column(kNormalizedValuesColumn, "normalized"), sql::text("rawPayloadHex"), ruvia::db_expr::coalesce({ ruvia::db_expr::column(Acquisition::column_name<"raw_payload_hex">(), "normalized"), ruvia::db_expr::value("[]").cast(ruvia::db_data_type::jsonb) }) });
+        const std::array<ruvia::db_order_term, 2> historyOrder{ { ruvia::db_order_term{ ruvia::db_expr::column(Acquisition::column_name<"report_time">(), "normalized"), direction, ruvia::db_nulls_order::default_ },
+                                                                  ruvia::db_order_term{ ruvia::db_expr::column(Acquisition::column_name<"id">(), "normalized"), direction, ruvia::db_nulls_order::default_ } } };
         const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, historyOrder), ruvia::db_expr::value("[]").cast(ruvia::db_data_type::jsonb) });
         // 不分页时整个范围即唯一一页：page 为 1，pageSize 等于返回条数，totalPages 为 0（无记录）或 1。
         const auto bigint = [&](std::int64_t value) {
@@ -1266,6 +1290,7 @@ class DeviceService {
         return queryBuilder;
     }
 
+  private:
     // 列顺序必须与 fillItem 的 row 下标严格对应。
     static ruvia::db_expr sortOrderExpression(const ruvia::db_expr& protocolParams);
 

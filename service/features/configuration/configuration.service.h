@@ -7,28 +7,30 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
-#include <ruvia/model_json.h>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
 
 #include "service/common/advisory_lock.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
+#include "service/common/secret_key.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/collector/collector.service.h"
@@ -38,6 +40,7 @@
 #include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.service.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
 #include "service/utils/startup.h"
@@ -420,9 +423,51 @@ ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinit
     co_return devices;
 }
 
+[[nodiscard]] inline std::string decryptTargetMqttConfig(
+    std::string_view rawMqttJson,
+    std::string_view masterKey,
+    std::string_view linkId,
+    std::string_view targetId
+) {
+    if (rawMqttJson.empty() || rawMqttJson == "{}") {
+        return std::string(rawMqttJson);
+    }
+    const auto parsed = ruvia::json_value::parse(rawMqttJson);
+    if (!parsed.has_value() || !parsed.value().is_object()) {
+        return std::string(rawMqttJson);
+    }
+    const auto password = parsed.value().get<ruvia::string>("password").take_value();
+    if (!password || password->view().empty()) {
+        return std::string(rawMqttJson);
+    }
+    const auto decrypted = service::common::decryptPersistedSecret(
+        masterKey,
+        "link:mqtt_password:" + std::string(linkId) + ":" + std::string(targetId),
+        password->view()
+    );
+    std::string out{ "{" };
+    bool first = true;
+    (void)parsed.value().for_each_field([&](std::string_view key, const ruvia::json_value& field) {
+        if (!first) {
+            out.push_back(',');
+        }
+        first = false;
+        out += service::utils::jsonQuoted(key);
+        out.push_back(':');
+        if (key == "password") {
+            out += service::utils::jsonQuoted(decrypted);
+        } else {
+            out.append(field.view());
+        }
+        return true;
+    });
+    out.push_back('}');
+    return out;
+}
+
 // Collector 运行快照：collector 链路与目标、启用的 collector 设备，以及全部未删除设备的实时点位读模型。
 template <typename Database>
-ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& db) {
+ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& db, std::string_view masterKey = {}) {
     using detail::cell;
     using detail::cellBool;
     using detail::cellInt;
@@ -471,7 +516,7 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
         target.ip = cell(row, 3);
         target.port = detail::cellPort(row, 4);
         target.status = cell(row, 5);
-        target.mqttConfig = cell(row, 6);
+        target.mqttConfig = decryptTargetMqttConfig(cell(row, 6), masterKey, linkId, target.id);
         snapshot.links[link->second].targets.push_back(std::move(target));
     }
 
@@ -522,7 +567,7 @@ class ConfigurationService final {
         // state.
         co_await transaction.advisory_lock(service::message::lock::kConfigurationProjection);
         auto snapshot =
-            co_await service::configuration::loadRuntimeSnapshot(transaction);
+            co_await service::configuration::loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
         auto version =
             co_await service::collector::config::project(redis(context), snapshot, context.template worker_state<service::common::UuidV7State>());
         co_await transaction.commit();

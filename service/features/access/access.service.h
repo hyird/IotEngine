@@ -30,6 +30,7 @@
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
+#include "service/common/secret_key.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
@@ -196,6 +197,7 @@ ruvia::task<void> loadTargets(ruvia::web_worker_context& context, Catalog& resul
         catalogBuilder.and_where(ruvia::db_expr::call("jsonb_exists", { service::access::persistence::OpenAccessKeyEntity::column<"scopes">("key").to_expr(), scope }).is_true());
     }
     const auto rows = co_await catalogBuilder.get_raw_many();
+    const auto masterKey = rows.empty() ? std::string_view{} : service::common::masterSecretKey(context);
     for (const auto& row : rows) {
         const std::string deviceId(row[0].value().value_or(std::string_view{}));
         auto& device = result[deviceId];
@@ -207,13 +209,23 @@ ruvia::task<void> loadTargets(ruvia::web_worker_context& context, Catalog& resul
         const auto expiresAtMs =
             service::utils::parseInt64(std::optional<std::string_view>{ row[10].value().value_or(std::string_view{}) })
                 .value_or(0);
-        device.targets[std::string(row[11].value().value_or(std::string_view{}))].push_back(
-            { std::string(row[3].value().value_or(std::string_view{})), std::string(row[4].value().value_or(std::string_view{})), std::string(row[5].value().value_or(std::string_view{})), std::string(row[6].value().value_or(std::string_view{})), std::string(row[7].value().value_or(std::string_view{})), timeout > 0 ? timeout : std::int64_t{ 5 }, row[9].value().value_or(std::string_view{}) == "1", expiresAtMs, std::nullopt }
+        const std::string targetId(row[3].value().value_or(std::string_view{}));
+        const auto rawSecret = row[6].value().value_or(std::string_view{});
+        const auto decryptedSecret = (!mqtt && !rawSecret.empty())
+            ? service::common::decryptPersistedSecret(masterKey, "open_webhook:secret:" + targetId, rawSecret)
+            : std::string{};
+        const auto eventTypeKey = std::string(row[11].value().value_or(std::string_view{}));
+        device.targets[eventTypeKey].push_back(
+            { targetId, std::string(row[4].value().value_or(std::string_view{})), std::string(row[5].value().value_or(std::string_view{})), decryptedSecret, std::string(row[7].value().value_or(std::string_view{})), timeout > 0 ? timeout : std::int64_t{ 5 }, row[9].value().value_or(std::string_view{}) == "1", expiresAtMs, std::nullopt }
         );
         if constexpr (mqtt) {
-            auto& target = device.targets[std::string(row[11].value().value_or(std::string_view{}))].back();
+            auto& target = device.targets[eventTypeKey].back();
+            const auto rawPassword = row[13].value().value_or(std::string_view{});
+            const auto decryptedPassword = !rawPassword.empty()
+                ? service::common::decryptPersistedSecret(masterKey, "open_mqtt:password:" + targetId, rawPassword)
+                : std::string{};
             target.mqtt = MqttDestination{ std::string(row[12].value().value_or(std::string_view{})),
-                                           std::string(row[13].value().value_or(std::string_view{})) };
+                                           decryptedPassword };
         }
     }
     co_return;

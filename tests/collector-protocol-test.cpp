@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <ruvia/event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -16,7 +15,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -27,13 +25,16 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include <ruvia/event_loop.h>
+#include <ruvia/redis_executor.h>
+
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
+#include "service/common/uuid.h"
+#include "service/common/worker.h"
 #include "service/features/access/access.entity.h"
 #include "service/features/access/access.service.h"
 #include "service/features/alert/alert.service.h"
@@ -963,9 +964,10 @@ void testSl651() {
     require(parsed.valuesJson.find("12.34") != std::string::npos, "SL651 BCD element was not parsed");
     require(parsed.observedAtMs == 1704135845000, "SL651 device-local report time was not converted from UTC+8 to UTC");
     const auto acknowledgements = engine.parsedPublished(
-        "sl-connection", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
-    require(first(acknowledgements, collector::ProtocolActionKind::Send).bytes[7] == 0,
-            "SL651 acknowledgement changed the zero center address");
+        "sl-connection",
+        first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken
+    );
+    require(first(acknowledgements, collector::ProtocolActionKind::Send).bytes[7] == 0, "SL651 acknowledgement changed the zero center address");
 
     packet.payload = slFrame(0x4C);
     const auto responseActions = engine.consume(packet);
@@ -2509,7 +2511,9 @@ void testEventPublicationNotifiesConsumers() {
         const auto& event = batches->front().entries().front();
         const auto fieldValue = [&event](std::string_view name) -> std::string_view {
             const auto fields = event.fields();
-            const auto match = std::ranges::find_if(fields, [name](const auto& field) { return field.key() == name; });
+            const auto match = std::ranges::find_if(fields, [name](const auto& field) {
+                return field.key() == name;
+            });
             return match == fields.end() ? std::string_view{} : match->value();
         };
         require(event.id() == id && fieldValue("event_id") == "event-atomic" && fieldValue("device_id") == "device-atomic" && fieldValue("data_json") == data, "persisted event identity or JSON changed before delivery");
@@ -2635,14 +2639,14 @@ void testPacketLog() {
 
     collector::RuntimeSnapshot snapshot;
     snapshot.links.push_back({ .id = "diagnostic-link", .protocol = "Modbus" });
-    const std::map<std::string, std::size_t, std::less<>> linkIndexes{ { "diagnostic-link", 0 } };
+    const auto indexedSnapshot = collector::makeRuntimeSnapshot(std::move(snapshot));
     std::map<std::string, collector::ProtocolConnectionInfo, std::less<>> connections{
         { "diagnostic-connection", { .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 } }
     };
     std::map<std::string, std::set<std::string>, std::less<>> routes{
         { "diagnostic-connection", { "device-a", "device-b" } }
     };
-    collector::CollectorPacketService packets(5, snapshot, linkIndexes, connections, routes);
+    collector::CollectorPacketService packets(5, indexedSnapshot, connections, routes);
     require(packets.captureBytes(), "collector packet service did not honor the active debug level");
     collector::IngressPacket ingress{ .messageId = "diagnostic-packet", .linkId = "diagnostic-link", .connectionId = "diagnostic-connection", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19, .payload = { 0xAB, 0xCD } };
     packets.ingressReceived(ingress);

@@ -33,6 +33,7 @@
 #include "service/common/database.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
+#include "service/common/secret_key.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
 #include "service/modules/device/device.entity.h"
@@ -306,8 +307,8 @@ class LinkService {
         const auto& targets = requiredTargets(endpoint);
         validateConfiguration(mode, protocol, ip, port, targets);
         co_await ensureAvailable(c, name, mode, ip, port, std::nullopt);
-        const auto endpointJson = serializeEndpoint(mode, ip, port, targets);
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
+        const auto endpointJson = serializeEndpoint(mode, ip, port, targets, service::common::masterSecretKey(c), id);
         auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         entities::LinkEntity link;
@@ -564,12 +565,13 @@ return result
             service::common::fail(15002, "边缘连接参数请在设备表单中配置", 400);
         }
         auto lookupBuilder = db(c).template repository<entities::LinkEntity>().query_builder();
-        lookupBuilder.select({ { "endpoint", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, { "protocol", entities::LinkEntity::column<"protocol">().to_expr() }, { "created_by", entities::LinkEntity::column<"created_by">().to_expr() } }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector").limit(1);
+        lookupBuilder.select({ { "endpoint", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, { "protocol", entities::LinkEntity::column<"protocol">().to_expr() }, { "created_by", entities::LinkEntity::column<"created_by">().to_expr() }, { "endpoint_json", entities::LinkEntity::column<"endpoint">().to_expr().cast(ruvia::db_data_type::text) } }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector").limit(1);
         const auto rows = co_await lookupBuilder.get_raw_many();
         if (rows.empty()) {
             service::common::fail(15001, "链路不存在", 404);
         }
         co_await requireLinkAccess(c, id, rows.front()[2].value().value_or(std::string_view{}), "write");
+        const auto existingPasswords = extractStoredMqttPasswords(rows.front()[3].value().value_or(std::string_view{}));
 
         const auto name = std::string(body.get<"name">().view());
         const auto protocol = std::string(body.get<"protocol">().view());
@@ -583,9 +585,9 @@ return result
         const auto status = body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";
         validateStatus(status);
         const auto& targets = requiredTargets(endpoint);
-        validateConfiguration(mode, protocol, ip, port, targets);
+        validateConfiguration(mode, protocol, ip, port, targets, &existingPasswords);
         co_await ensureAvailable(c, name, mode, ip, port, std::string(id));
-        const auto endpointJson = serializeEndpoint(mode, ip, port, targets);
+        const auto endpointJson = serializeEndpoint(mode, ip, port, targets, service::common::masterSecretKey(c), id, &existingPasswords);
         auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto queryBuilder = transaction.template repository<entities::LinkEntity>().update_builder();
@@ -798,7 +800,14 @@ return result
     static void validateEdgeEndpoint(const LinkEndpointBody& endpoint, std::string_view protocol, std::string_view transport, std::string_view interfaceName);
 
     template <typename Targets>
-    static void validateConfiguration(std::string_view mode, std::string_view protocol, std::string_view ip, std::int64_t port, const Targets& targets) {
+    static void validateConfiguration(
+        std::string_view mode,
+        std::string_view protocol,
+        std::string_view ip,
+        std::int64_t port,
+        const Targets& targets,
+        const std::map<std::string, std::string, std::less<>>* existingPasswords = nullptr
+    ) {
         if (mode != "TCP Server" && mode != "TCP Client") {
             service::common::fail(15003, "链路模式无效", 400);
         }
@@ -836,7 +845,13 @@ return result
             if (protocol == "MQTT" && (!mqtt || mqtt->template get<"clientId">().view().empty())) {
                 service::common::fail(15003, "MQTT 目标必须配置 Client ID", 400);
             }
-            if (mqtt && mqtt->template get<"password">() && !mqtt->template get<"password">()->view().empty() &&
+            const auto idView = target.template get<"id">().view();
+            const bool hasSubmittedPassword = mqtt && mqtt->template get<"password">() && !mqtt->template get<"password">()->view().empty();
+            const bool preservesStoredPassword = mqtt && !mqtt->template is_present<"password">() && existingPasswords != nullptr && [&] {
+                const auto found = existingPasswords->find(idView);
+                return found != existingPasswords->end() && !found->second.empty();
+            }();
+            if ((hasSubmittedPassword || preservesStoredPassword) &&
                 (!mqtt->template get<"username">() || mqtt->template get<"username">()->view().empty())) {
                 service::common::fail(15003, "MQTT 密码需要同时配置用户名", 400);
             }
@@ -949,8 +964,6 @@ return result
     static std::string jsonFieldText(const ruvia::json_value& object, std::string_view key, std::string_view fallback = {});
 
     static void fillEndpointFromJson(LinkEndpointDto& endpoint, const ruvia::json_value& parsed);
-
-    static ruvia::boxed_array<LinkTargetDto> loadTargetsFromJson(const ruvia::json_value& parsed, const entities::LinkRuntimeRecord& runtime);
 
     template <typename Context, typename Rows>
     ruvia::task<void> fillMany(Context& c, ruvia::boxed_array<LinkItemDto>& out, const Rows& rows) {
@@ -1167,8 +1180,22 @@ return res
         co_return statuses;
     }
 
+  public:
+    static std::string mqttPasswordAad(std::string_view linkId, std::string_view targetId) {
+        return "link:mqtt_password:" + std::string(linkId) + ":" + std::string(targetId);
+    }
+
+    static std::map<std::string, std::string, std::less<>> extractStoredMqttPasswords(std::string_view endpointJson);
+
+    static ruvia::boxed_array<LinkTargetDto> loadTargetsFromJson(const ruvia::json_value& parsed, const entities::LinkRuntimeRecord& runtime);
+
     template <typename Targets>
-    static std::string serializeTargets(const Targets& targets) {
+    static std::string serializeTargets(
+        const Targets& targets,
+        std::string_view masterKey,
+        std::string_view linkId,
+        const std::map<std::string, std::string, std::less<>>* existingPasswords = nullptr
+    ) {
         std::string result = "[";
         for (const auto& target : targets) {
             if (result.size() > 1) {
@@ -1187,8 +1214,30 @@ return res
             service::utils::appendJsonEscaped(result, status ? status->view() : "enabled");
             result.push_back('"');
             if (const auto& mqtt = target.template get<"mqtt">()) {
+                const auto targetId = target.template get<"id">().view();
+                std::string storedPassword;
+                if (mqtt->template is_present<"password">()) {
+                    if (const auto& raw = mqtt->template get<"password">(); raw && !raw->view().empty()) {
+                        storedPassword = service::common::encryptPersistedSecret(masterKey, mqttPasswordAad(linkId, targetId), raw->view());
+                    }
+                } else if (existingPasswords != nullptr) {
+                    if (const auto existing = existingPasswords->find(targetId);
+                        existing != existingPasswords->end() && !existing->second.empty()) {
+                        (void)service::common::decryptPersistedSecret(masterKey, mqttPasswordAad(linkId, targetId), existing->second);
+                        storedPassword = existing->second;
+                    }
+                }
+                MqttConnectionBody stored{};
+                stored.set<"clientId">(mqtt->template get<"clientId">().view());
+                if (const auto& username = mqtt->template get<"username">()) {
+                    stored.set<"username">(username->view());
+                }
+                if (!storedPassword.empty()) {
+                    stored.set<"password">(storedPassword);
+                }
+                stored.set<"keepAliveSeconds">(mqtt->template get<"keepAliveSeconds">());
                 result += ",\"mqtt\":";
-                const auto json = ruvia::to_json(*mqtt);
+                const auto json = ruvia::to_json(stored);
                 result.append(json.data(), json.size());
             }
             result.push_back('}');
@@ -1198,18 +1247,27 @@ return res
     }
 
     template <typename Targets>
-    static std::string serializeEndpoint(std::string_view mode, std::string_view ip, std::int64_t port, const Targets& targets) {
+    static std::string serializeEndpoint(
+        std::string_view mode,
+        std::string_view ip,
+        std::int64_t port,
+        const Targets& targets,
+        std::string_view masterKey,
+        std::string_view linkId,
+        const std::map<std::string, std::string, std::less<>>* existingPasswords = nullptr
+    ) {
         std::string result = "{\"transport\":\"tcp\",\"mode\":\"";
         service::utils::appendJsonEscaped(result, mode);
         result += "\",\"ip\":\"";
         service::utils::appendJsonEscaped(result, mode == "TCP Server" ? ip : "");
         result += "\",\"port\":" + std::to_string(mode == "TCP Server" ? port : 0);
         result += ",\"targets\":";
-        result += mode == "TCP Client" ? serializeTargets(targets) : "[]";
+        result += mode == "TCP Client" ? serializeTargets(targets, masterKey, linkId, existingPasswords) : "[]";
         result.push_back('}');
         return result;
     }
 
+  private:
     template <typename Context>
     ruvia::task<void> ensureAvailable(Context& c, const std::string& name, const std::string& mode, const std::string& ip, std::int64_t port, std::optional<std::string> excludedId) {
         const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();

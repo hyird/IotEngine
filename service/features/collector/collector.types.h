@@ -1,7 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -164,7 +167,113 @@ struct RuntimeSnapshot {
     std::vector<LinkDefinition> links;
     std::vector<DeviceDefinition> devices;
     std::vector<RealtimeDeviceDefinition> realtimeDevices;
+    std::map<std::string, std::size_t, std::less<>> linkIndexes;
+    std::map<std::string, std::size_t, std::less<>> deviceIndexes;
+    std::map<std::string, std::size_t, std::less<>> realtimeDeviceIndexes;
+    std::set<std::string, std::less<>> debugLinks;
+    std::size_t indexedLinkCount{ 0 };
+    std::size_t indexedDeviceCount{ 0 };
+    std::size_t indexedRealtimeCount{ 0 };
+
+    void buildIndexes() {
+        linkIndexes.clear();
+        deviceIndexes.clear();
+        realtimeDeviceIndexes.clear();
+        debugLinks.clear();
+        for (std::size_t index = 0; index < links.size(); ++index) {
+            const auto& link = links[index];
+            linkIndexes.insert_or_assign(link.id, index);
+            if (link.debugEnabled) {
+                debugLinks.insert(link.id);
+            }
+        }
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            const auto& device = devices[index];
+            deviceIndexes.insert_or_assign(device.id, index);
+            if (device.debugEnabled) {
+                debugLinks.insert(device.linkId);
+            }
+        }
+        for (std::size_t index = 0; index < realtimeDevices.size(); ++index) {
+            realtimeDeviceIndexes.insert_or_assign(realtimeDevices[index].id, index);
+        }
+        indexedLinkCount = links.size();
+        indexedDeviceCount = devices.size();
+        indexedRealtimeCount = realtimeDevices.size();
+    }
+
+    [[nodiscard]] const LinkDefinition* findLink(std::string_view linkId) const noexcept {
+        if (indexedLinkCount == links.size() && (!links.empty() || linkIndexes.empty())) {
+            const auto current = linkIndexes.find(linkId);
+            if (current != linkIndexes.end() && current->second < links.size() && links[current->second].id == linkId) {
+                return &links[current->second];
+            }
+            return nullptr;
+        }
+        for (const auto& link : links) {
+            if (link.id == linkId) {
+                return &link;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const DeviceDefinition* findDevice(std::string_view deviceId) const noexcept {
+        if (indexedDeviceCount == devices.size() && (!devices.empty() || deviceIndexes.empty())) {
+            const auto current = deviceIndexes.find(deviceId);
+            if (current != deviceIndexes.end() && current->second < devices.size() && devices[current->second].id == deviceId) {
+                return &devices[current->second];
+            }
+            return nullptr;
+        }
+        for (const auto& device : devices) {
+            if (device.id == deviceId) {
+                return &device;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const RealtimeDeviceDefinition* findRealtimeDevice(std::string_view deviceId) const noexcept {
+        if (indexedRealtimeCount == realtimeDevices.size() && (!realtimeDevices.empty() || realtimeDeviceIndexes.empty())) {
+            const auto current = realtimeDeviceIndexes.find(deviceId);
+            if (current != realtimeDeviceIndexes.end() && current->second < realtimeDevices.size() && realtimeDevices[current->second].id == deviceId) {
+                return &realtimeDevices[current->second];
+            }
+            return nullptr;
+        }
+        for (const auto& device : realtimeDevices) {
+            if (device.id == deviceId) {
+                return &device;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] bool isDebugLink(std::string_view linkId) const noexcept {
+        if (indexedLinkCount == links.size() && indexedDeviceCount == devices.size()) {
+            return debugLinks.contains(linkId);
+        }
+        for (const auto& link : links) {
+            if (link.id == linkId && link.debugEnabled) {
+                return true;
+            }
+        }
+        for (const auto& device : devices) {
+            if (device.linkId == linkId && device.debugEnabled) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
+
+using RuntimeConfigSnapshot = RuntimeSnapshot;
+
+[[nodiscard]] inline std::shared_ptr<const RuntimeSnapshot> makeRuntimeSnapshot(RuntimeSnapshot snapshot) {
+    snapshot.buildIndexes();
+    return std::make_shared<const RuntimeSnapshot>(std::move(snapshot));
+}
 
 namespace ownership {
 

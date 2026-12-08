@@ -139,6 +139,34 @@ void LinkService::fillEndpointFromJson(LinkEndpointDto& endpoint, const ruvia::j
     endpoint.set<"rs485">(jsonFieldText(parsed, "rs485", "false") == "true");
 }
 
+std::map<std::string, std::string, std::less<>> LinkService::extractStoredMqttPasswords(std::string_view endpointJson) {
+    std::map<std::string, std::string, std::less<>> result;
+    const auto parsed = ruvia::json_value::parse(endpointJson);
+    if (!parsed.has_value() || !parsed.value().is_object()) {
+        return result;
+    }
+    const auto targetsVal = parsed.value().get<ruvia::json_value>("targets").take_value();
+    if (!targetsVal || !targetsVal->is_array()) {
+        return result;
+    }
+    (void)targetsVal->for_each_element([&](const ruvia::json_value& entry) {
+        if (!entry.is_object()) {
+            return true;
+        }
+        const auto targetId = jsonFieldText(entry, "id");
+        if (targetId.empty()) {
+            return true;
+        }
+        if (const auto mqttVal = entry.get<ruvia::json_value>("mqtt").take_value(); mqttVal && mqttVal->is_object()) {
+            if (const auto p = mqttVal->get<ruvia::string>("password").take_value(); p && !p->view().empty()) {
+                result.insert_or_assign(targetId, std::string(p->view()));
+            }
+        }
+        return true;
+    });
+    return result;
+}
+
 ruvia::boxed_array<LinkTargetDto> LinkService::loadTargetsFromJson(const ruvia::json_value& parsed, const entities::LinkRuntimeRecord& runtime) {
     ruvia::boxed_array<LinkTargetDto> result{};
     const auto targetsVal = parsed.get<ruvia::json_value>("targets").take_value();
@@ -163,14 +191,13 @@ ruvia::boxed_array<LinkTargetDto> LinkService::loadTargetsFromJson(const ruvia::
         }
         auto& target = result.emplace_back();
         if (const auto mqttVal = entry.get<ruvia::json_value>("mqtt").take_value(); mqttVal && mqttVal->is_object()) {
-            MqttConnectionBody mqtt{};
+            MqttConnectionDto mqtt{};
             mqtt.set<"clientId">(jsonFieldText(*mqttVal, "clientId"));
             if (const auto u = mqttVal->get<ruvia::string>("username").take_value()) {
                 mqtt.set<"username">(u->view());
             }
-            if (const auto p = mqttVal->get<ruvia::string>("password").take_value()) {
-                mqtt.set<"password">(p->view());
-            }
+            const auto p = mqttVal->get<ruvia::string>("password").take_value();
+            mqtt.set<"hasPassword">(p && !p->view().empty());
             if (const auto k = mqttVal->get<std::int64_t>("keepAliveSeconds").take_value()) {
                 mqtt.set<"keepAliveSeconds">(*k);
             }

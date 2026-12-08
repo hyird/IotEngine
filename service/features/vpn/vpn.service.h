@@ -37,6 +37,7 @@
 #include "service/common/message_rpc.h"
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
+#include "service/common/secret_key.h"
 #include "service/common/uuid.h"
 #include "service/common/wireguard.h"
 #include "service/common/worker.h"
@@ -49,6 +50,7 @@
 #include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
+#include "service/utils/crypto.h"
 #include "service/utils/log.h"
 #include "service/utils/network.h"
 #include "service/utils/number.h"
@@ -492,6 +494,9 @@ class VpnHubKeyService final {
         config.listenPort = storedPort && *storedPort > 0 && *storedPort <= 65535 ? static_cast<std::uint16_t>(*storedPort)
                                                                                   : fallback.listenPort;
 
+        const auto masterKey = service::common::masterSecretKey(context);
+        const std::string keyAad = "vpn_network:hub_private_key:" + std::string(service::message::vpn::kDefaultNetworkId);
+
         bool persist = false;
         if (storedPrivateKey.empty()) {
             if (service::common::wireguard::validManagedKey(fallback.privateKey) &&
@@ -502,11 +507,12 @@ class VpnHubKeyService final {
             }
             persist = true;
         } else {
-            if (!service::common::wireguard::validManagedKey(storedPrivateKey) ||
-                !derivePublicKey(storedPrivateKey, config.publicKey)) {
+            const auto decrypted = service::utils::decryptSecret(masterKey, keyAad, storedPrivateKey);
+            if (!decrypted || !service::common::wireguard::validManagedKey(*decrypted) ||
+                !derivePublicKey(*decrypted, config.publicKey)) {
                 co_return std::nullopt;
             }
-            config.privateKey = storedPrivateKey;
+            config.privateKey = *decrypted;
             persist = storedPublicKey != config.publicKey;
         }
         if (storedEndpoint.empty() && !fallback.endpoint.empty()) {
@@ -517,8 +523,9 @@ class VpnHubKeyService final {
         }
 
         if (persist) {
+            const auto encryptedPrivateKey = service::common::encryptPersistedSecret(masterKey, keyAad, config.privateKey);
             auto updateBuilder = transaction.template repository<persistence::VpnNetworkEntity>().update_builder();
-            updateBuilder.set({ Network::column<"hub_private_key">().name(), ruvia::db_expr::value(config.privateKey) }).set({ Network::column<"hub_public_key">().name(), ruvia::db_expr::value(config.publicKey) }).set({ Network::column<"hub_endpoint">().name(), ruvia::db_expr::value(config.endpoint) }).set({ Network::column<"hub_listen_port">().name(), ruvia::db_expr::value(static_cast<int>(config.listenPort)) }).set({ Network::column<"updated_at">().name(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(Network::column<"id">().name()) == (ruvia::db_expr::value(service::message::vpn::kDefaultNetworkId)).cast(ruvia::db_data_type::uuid));
+            updateBuilder.set({ Network::column<"hub_private_key">().name(), ruvia::db_expr::value(encryptedPrivateKey) }).set({ Network::column<"hub_public_key">().name(), ruvia::db_expr::value(config.publicKey) }).set({ Network::column<"hub_endpoint">().name(), ruvia::db_expr::value(config.endpoint) }).set({ Network::column<"hub_listen_port">().name(), ruvia::db_expr::value(static_cast<int>(config.listenPort)) }).set({ Network::column<"updated_at">().name(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(Network::column<"id">().name()) == (ruvia::db_expr::value(service::message::vpn::kDefaultNetworkId)).cast(ruvia::db_data_type::uuid));
             (void)co_await updateBuilder.execute();
         }
         co_await transaction.commit();

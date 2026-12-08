@@ -66,10 +66,8 @@ class ProtocolEngine final {
         const RuntimeSnapshot& snapshot,
         const DebugPacketIdentity& packet
     ) const {
-        const auto link = std::find_if(snapshot.links.begin(), snapshot.links.end(), [&](const auto& candidate) {
-            return candidate.id == packet.linkId;
-        });
-        if (link == snapshot.links.end()) {
+        const auto* link = snapshot.findLink(packet.linkId);
+        if (!link) {
             return nullptr;
         }
         const auto& factory = registry_.require(link->protocol);
@@ -184,7 +182,7 @@ class ProtocolEngine final {
         return plan;
     }
 
-    void reload(RuntimeSnapshot snapshot) {
+    void reload(std::shared_ptr<const RuntimeSnapshot> snapshot) {
         replaceSnapshot(std::move(snapshot));
         // Configuration generations are immutable for an established connection. Close/recreate
         // is handled by the link factory; retaining a session across incompatible config would
@@ -192,11 +190,23 @@ class ProtocolEngine final {
         sessions_.clear();
     }
 
-    void reloadRetainingSessions(RuntimeSnapshot snapshot) {
+    void reload(RuntimeSnapshot snapshot) {
+        reload(makeRuntimeSnapshot(std::move(snapshot)));
+    }
+
+    void reloadRetainingSessions(std::shared_ptr<const RuntimeSnapshot> snapshot) {
         replaceSnapshot(std::move(snapshot));
         // TcpTransport owns transport reconciliation. Sessions are retained here until either the target
         // emits a real disconnected event or Worker selectively refreshes an eligible Modbus TCP
         // session after rotating its transport epoch.
+    }
+
+    void reloadRetainingSessions(RuntimeSnapshot snapshot) {
+        reloadRetainingSessions(makeRuntimeSnapshot(std::move(snapshot)));
+    }
+
+    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> snapshot() const noexcept {
+        return snapshot_;
     }
 
     [[nodiscard]] std::vector<ProtocolSessionRefresh>
@@ -208,26 +218,26 @@ class ProtocolEngine final {
                 continue;
             }
 
-            const auto link = links_.find(entry.info.linkId);
-            if (link == links_.end() || link->second->mode != "TCP Client" ||
-                link->second->status != "enabled") {
+            const auto* link = snapshot_->findLink(entry.info.linkId);
+            if (!link || link->mode != "TCP Client" ||
+                link->status != "enabled") {
                 continue;
             }
             const auto target = std::find_if(
-                link->second->targets.begin(),
-                link->second->targets.end(),
+                link->targets.begin(),
+                link->targets.end(),
                 [&entry](const auto& candidate) {
                     return candidate.id == entry.info.targetId && candidate.status == "enabled";
                 }
             );
             // A removed or disabled target is being closed by TcpTransport. Let its real disconnected
             // event retire the protocol session and connection epoch in the normal order.
-            if (target == link->second->targets.end()) {
+            if (target == link->targets.end()) {
                 continue;
             }
 
-            const auto& factory = registry_.require(link->second->protocol);
-            auto nextSession = factory.createSession(*link->second, connectionId, entry.info.targetId, snapshot_);
+            const auto& factory = registry_.require(link->protocol);
+            auto nextSession = factory.createSession(*link, connectionId, entry.info.targetId, snapshot_);
             nextSession->inheritTransportState(*entry.session);
             auto startedActions = nextSession->connected();
             auto retiredActions = entry.session->disconnected("configuration_reloaded");
@@ -238,15 +248,15 @@ class ProtocolEngine final {
     }
 
     [[nodiscard]] std::vector<ProtocolAction> connected(ProtocolConnectionInfo info) {
-        const auto link = links_.find(info.linkId);
-        if (link == links_.end()) {
+        const auto* link = snapshot_->findLink(info.linkId);
+        if (!link) {
             return { { .kind = ProtocolActionKind::Close,
                        .connectionId = info.connectionId,
                        .reason = "link_config_not_found" } };
         }
-        const auto& factory = registry_.require(link->second->protocol);
+        const auto& factory = registry_.require(link->protocol);
         auto session =
-            factory.createSession(*link->second, info.connectionId, info.targetId, snapshot_);
+            factory.createSession(*link, info.connectionId, info.targetId, snapshot_);
         auto actions = session->connected();
         auto connectionId = info.connectionId;
         sessions_.insert_or_assign(std::move(connectionId), SessionEntry{ std::move(info), std::move(session) });
@@ -287,14 +297,14 @@ class ProtocolEngine final {
                        .commandId = std::move(command.id),
                        .reason = "engine_device_offline" } };
         }
-        const auto link = links_.find(current->second.info.linkId);
-        if (link == links_.end() || (!command.protocol.empty() && link->second->protocol != command.protocol)) {
+        const auto* link = snapshot_->findLink(current->second.info.linkId);
+        if (!link || (!command.protocol.empty() && link->protocol != command.protocol)) {
             return { { .kind = ProtocolActionKind::FailCommand,
                        .connectionId = std::string(connectionId),
                        .commandId = std::move(command.id),
                        .reason = "protocol_route_mismatch" } };
         }
-        const auto& definition = registry_.require(link->second->protocol).definition();
+        const auto& definition = registry_.require(link->protocol).definition();
         const auto supported = command.kind == "discovery" ? ProtocolCapability::Discovery
                                                            : ProtocolCapability::Commands;
         if (!definition.capabilities.has(supported)) {
@@ -360,21 +370,19 @@ class ProtocolEngine final {
         }
     }
 
-    void replaceSnapshot(RuntimeSnapshot snapshot) {
-        for (const auto& link : snapshot.links) {
+    void replaceSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot) {
+        if (!snapshot) {
+            snapshot = makeRuntimeSnapshot({});
+        }
+        for (const auto& link : snapshot->links) {
             const auto& factory = registry_.require(link.protocol);
             factory.validateLink(link);
         }
-        snapshot_ = std::make_shared<RuntimeSnapshot>(std::move(snapshot));
-        links_.clear();
-        for (const auto& link : snapshot_->links) {
-            links_.emplace(link.id, &link);
-        }
+        snapshot_ = std::move(snapshot);
     }
 
     ProtocolSessionFactoryRegistry registry_;
-    std::shared_ptr<const RuntimeSnapshot> snapshot_ = std::make_shared<RuntimeSnapshot>();
-    std::map<std::string, const LinkDefinition*, std::less<>> links_;
+    std::shared_ptr<const RuntimeSnapshot> snapshot_ = makeRuntimeSnapshot({});
     std::map<std::string, SessionEntry, std::less<>> sessions_;
 };
 

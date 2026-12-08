@@ -201,22 +201,47 @@ CREATE TABLE public.device (
 );
 
 CREATE TABLE public.device_data (
-    id uuid NOT NULL,
-    device_id uuid NOT NULL,
-    link_id uuid NOT NULL,
-    protocol text NOT NULL,
-    data jsonb DEFAULT '{}'::jsonb NOT NULL,
     report_time timestamp with time zone NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    acquisition_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    point_id text NOT NULL,
+    link_id uuid NOT NULL,
     connection_id uuid NOT NULL,
+    protocol text NOT NULL,
     source text NOT NULL,
     occurred_at timestamp with time zone NOT NULL,
+    model_id uuid,
+    configuration_digest character varying(64),
+    function_code text,
+    point_name text DEFAULT ''::text NOT NULL,
+    unit text DEFAULT ''::text NOT NULL,
+    value_type text NOT NULL,
+    quality text DEFAULT 'good'::text NOT NULL,
+    value_int bigint,
+    value_double double precision,
+    value_bool boolean,
+    value_text text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT device_data_protocol_check CHECK ((protocol = ANY (ARRAY['SL651'::text, 'Modbus'::text, 'S7'::text, 'MC'::text, 'FINS'::text, 'DLT645'::text, 'MQTT'::text, 'ExternalIO'::text]))),
+    CONSTRAINT device_data_value_type_check CHECK ((value_type = ANY (ARRAY['number'::text, 'boolean'::text, 'string'::text, 'null'::text, 'json'::text, 'media'::text])))
+);
+
+CREATE TABLE public.device_data_acquisition (
+    id uuid NOT NULL,
+    report_time timestamp with time zone NOT NULL,
+    device_id uuid NOT NULL,
+    link_id uuid NOT NULL,
+    connection_id uuid NOT NULL,
+    protocol text NOT NULL,
+    source text NOT NULL,
+    occurred_at timestamp with time zone NOT NULL,
+    function_code text,
     raw_payload_hex jsonb DEFAULT '[]'::jsonb NOT NULL,
     model_id uuid,
     configuration_digest character varying(64),
-    CONSTRAINT device_data_data_check CHECK ((jsonb_typeof(data) = 'object'::text)),
-    CONSTRAINT device_data_protocol_check CHECK ((protocol = ANY (ARRAY['SL651'::text, 'Modbus'::text, 'S7'::text, 'MC'::text, 'FINS'::text, 'DLT645'::text, 'MQTT'::text, 'ExternalIO'::text]))),
-    CONSTRAINT device_data_raw_payload_hex_check CHECK ((jsonb_typeof(raw_payload_hex) = 'array'::text))
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT device_data_acquisition_protocol_check CHECK ((protocol = ANY (ARRAY['SL651'::text, 'Modbus'::text, 'S7'::text, 'MC'::text, 'FINS'::text, 'DLT645'::text, 'MQTT'::text, 'ExternalIO'::text]))),
+    CONSTRAINT device_data_acquisition_raw_payload_hex_check CHECK ((jsonb_typeof(raw_payload_hex) = 'array'::text))
 );
 
 CREATE TABLE public.device_data_ingest_state (
@@ -645,7 +670,7 @@ CREATE TABLE public.open_webhook (
     name character varying(64) NOT NULL,
     url text NOT NULL,
     status public.status_enum DEFAULT 'enabled'::public.status_enum NOT NULL,
-    secret character varying(255),
+    secret text,
     headers jsonb DEFAULT '{}'::jsonb NOT NULL,
     event_types jsonb DEFAULT '["device.data.reported"]'::jsonb NOT NULL,
     timeout_seconds integer DEFAULT 5 NOT NULL,
@@ -794,7 +819,7 @@ CREATE TABLE public.vpn_network (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     deleted_at timestamp with time zone,
-    hub_private_key character varying(44) DEFAULT ''::character varying NOT NULL,
+    hub_private_key text DEFAULT ''::text NOT NULL,
     CONSTRAINT vpn_network_hub_listen_port_check CHECK (((hub_listen_port >= 1) AND (hub_listen_port <= 65535)))
 );
 
@@ -814,7 +839,6 @@ CREATE TABLE public.vpn_peer (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     revoked_at timestamp with time zone,
-    client_private_key character varying(44) DEFAULT ''::character varying NOT NULL,
     client_managed boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_vpn_peer_subject CHECK (((((peer_type)::text = 'edge'::text) AND (edge_node_id IS NOT NULL) AND (user_id IS NULL)) OR (((peer_type)::text = 'windows'::text) AND (edge_node_id IS NULL) AND (user_id IS NOT NULL)))),
     CONSTRAINT vpn_peer_allowed_routes_check CHECK ((jsonb_typeof(allowed_routes) = 'array'::text)),
@@ -1243,8 +1267,11 @@ ALTER TABLE ONLY public.data_sync_state
 ALTER TABLE ONLY public.device_data_ingest_state
     ADD CONSTRAINT device_data_ingest_state_pkey PRIMARY KEY (device_id);
 
+ALTER TABLE ONLY public.device_data_acquisition
+    ADD CONSTRAINT device_data_acquisition_pkey PRIMARY KEY (id, report_time);
+
 ALTER TABLE ONLY public.device_data
-    ADD CONSTRAINT device_data_pkey PRIMARY KEY (id, report_time);
+    ADD CONSTRAINT device_data_pkey PRIMARY KEY (device_id, point_id, report_time, acquisition_id);
 
 ALTER TABLE ONLY public.device_data_storage_state
     ADD CONSTRAINT device_data_storage_state_pkey PRIMARY KEY (device_id, stream);
@@ -1449,6 +1476,12 @@ ALTER TABLE ONLY public.data_sync_state
 
 ALTER TABLE ONLY public.device
     ADD CONSTRAINT device_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.device_data_acquisition
+    ADD CONSTRAINT device_data_acquisition_device_id_fkey FOREIGN KEY (device_id) REFERENCES public.device(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.device_data_acquisition
+    ADD CONSTRAINT device_data_acquisition_link_id_fkey FOREIGN KEY (link_id) REFERENCES public.link(id) ON DELETE RESTRICT;
 
 ALTER TABLE ONLY public.device_data
     ADD CONSTRAINT device_data_device_id_fkey FOREIGN KEY (device_id) REFERENCES public.device(id) ON DELETE RESTRICT;
@@ -1657,6 +1690,8 @@ CREATE UNIQUE INDEX channel_edge_tcp_unique ON public.link USING btree (edge_nod
 
 CREATE UNIQUE INDEX device_channel_address_unique ON public.device USING btree (link_id, protocol_address) WHERE (deleted_at IS NULL);
 
+CREATE INDEX device_data_acquisition_report_time_idx ON public.device_data_acquisition USING btree (report_time DESC);
+
 CREATE INDEX device_data_report_time_idx ON public.device_data USING btree (report_time DESC);
 
 CREATE UNIQUE INDEX device_external_io_output_owner ON public.device_external_io_binding USING btree (node_id, channel) WHERE ((kind)::text = 'DO'::text);
@@ -1693,9 +1728,15 @@ CREATE UNIQUE INDEX idx_data_sync_rule_name_active ON public.data_sync_rule USIN
 
 CREATE INDEX idx_device_created_by_active ON public.device USING btree (created_by, id) WHERE (deleted_at IS NULL);
 
-CREATE INDEX idx_device_data_device_time ON public.device_data USING btree (device_id, report_time DESC);
+CREATE INDEX idx_device_data_acquisition ON public.device_data USING btree (acquisition_id, report_time DESC);
 
-CREATE INDEX idx_device_data_history ON public.device_data USING btree (device_id, ((data ->> 'function_code'::text)), report_time DESC);
+CREATE INDEX idx_device_data_acquisition_device_time ON public.device_data_acquisition USING btree (device_id, report_time DESC, id DESC);
+
+CREATE INDEX idx_device_data_acquisition_history ON public.device_data_acquisition USING btree (device_id, function_code, report_time DESC);
+
+CREATE INDEX idx_device_data_acquisition_link_time ON public.device_data_acquisition USING btree (link_id, report_time DESC);
+
+CREATE INDEX idx_device_data_device_time ON public.device_data USING btree (device_id, report_time DESC, acquisition_id DESC);
 
 CREATE INDEX idx_device_data_link_time ON public.device_data USING btree (link_id, report_time DESC);
 
@@ -1864,8 +1905,11 @@ CREATE INDEX idx_vpn_route_edge_peer ON public.vpn_route USING btree (edge_peer_
 CREATE INDEX idx_vpn_route_network ON public.vpn_route USING btree (network_id, enabled);
 
 
+PERFORM public.create_hypertable('public.device_data_acquisition', 'report_time', chunk_time_interval => INTERVAL '7 days', if_not_exists => TRUE);
+ALTER TABLE public.device_data_acquisition SET (timescaledb.compress = TRUE, timescaledb.compress_segmentby = 'device_id', timescaledb.compress_orderby = 'report_time DESC, id DESC');
+
 PERFORM public.create_hypertable('public.device_data', 'report_time', chunk_time_interval => INTERVAL '7 days', if_not_exists => TRUE);
-ALTER TABLE public.device_data SET (timescaledb.compress = TRUE, timescaledb.compress_segmentby = 'device_id', timescaledb.compress_orderby = 'report_time DESC, id DESC');
+ALTER TABLE public.device_data SET (timescaledb.compress = TRUE, timescaledb.compress_segmentby = 'device_id, point_id', timescaledb.compress_orderby = 'report_time DESC, acquisition_id DESC');
 
 INSERT INTO public.sys_role (id, name, code, description, status, sort_order, permissions)
 VALUES ('00000000-0000-7000-8000-000000000001', '超级管理员', 'superadmin', '系统内置角色', 'enabled', 0, '["*"]')

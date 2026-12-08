@@ -15,9 +15,9 @@ auto CollectorWorker::initialize() -> ruvia::task<void> {
     nextOwnershipRefresh_ = owned.nextLeaseWait
         ? std::optional{ std::chrono::steady_clock::now() + *owned.nextLeaseWait }
         : std::nullopt;
-    auto snapshot = std::move(owned.snapshot);
+    auto snapshot = makeRuntimeSnapshot(std::move(owned.snapshot));
     engine_.reload(snapshot);
-    tcp_.reload(snapshot);
+    tcp_.reload(*snapshot);
     replaceLoadedSnapshot(std::move(snapshot));
     co_await CollectorStateService::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     nextStateRefresh_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -96,27 +96,11 @@ auto CollectorWorker::protocols() -> ProtocolSessionFactoryRegistry {
     return result;
 }
 
-auto CollectorWorker::replaceLoadedSnapshot(RuntimeSnapshot snapshot) -> void {
-    loadedSignature_ = config::signature(snapshot);
-    loadedSnapshot_ = std::move(snapshot);
-    linkIndexes_.clear();
-    deviceIndexes_.clear();
-    debugLinks_.clear();
-    for (std::size_t index = 0; index < loadedSnapshot_.links.size(); ++index) {
-        const auto& link = loadedSnapshot_.links[index];
-        linkIndexes_.insert_or_assign(link.id, index);
-        if (link.debugEnabled) {
-            debugLinks_.insert(link.id);
-        }
-    }
-    for (std::size_t index = 0; index < loadedSnapshot_.devices.size(); ++index) {
-        const auto& device = loadedSnapshot_.devices[index];
-        deviceIndexes_.insert_or_assign(device.id, index);
-        if (device.debugEnabled) {
-            debugLinks_.insert(device.linkId);
-        }
-    }
-    derived_.reload(loadedSnapshot_);
+auto CollectorWorker::replaceLoadedSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot) -> void {
+    auto next = snapshot ? std::move(snapshot) : makeRuntimeSnapshot({});
+    loadedSignature_ = config::signature(*next);
+    loadedSnapshot_ = std::move(next);
+    derived_.reload(*loadedSnapshot_);
 }
 
 auto CollectorWorker::claimTarget(std::string linkId, std::string targetId, std::string connectionId, std::function<void(bool)> completed) -> ruvia::task<void> {
@@ -369,23 +353,18 @@ auto CollectorWorker::refreshConfigState(bool readSnapshot) -> ruvia::task<bool>
     if (!readSnapshot && !owned.ownershipChanged) {
         co_return false;
     }
-    auto snapshot = std::move(owned.snapshot);
+    auto snapshot = makeRuntimeSnapshot(std::move(owned.snapshot));
     bool changed = false;
-    if (version != loadedConfigVersion_ || config::signature(snapshot) != loadedSignature_) {
-        const auto plan = engine_.planReconcile(loadedSnapshot_, snapshot);
-        tcp_.reconcile(snapshot, plan);
+    if (version != loadedConfigVersion_ || config::signature(*snapshot) != loadedSignature_) {
+        const auto plan = engine_.planReconcile(*loadedSnapshot_, *snapshot);
+        tcp_.reconcile(*snapshot, plan);
         engine_.reloadRetainingSessions(snapshot);
-        std::set<std::string_view> nextLinks;
-        for (const auto& link : snapshot.links) {
-            nextLinks.insert(link.id);
-        }
         std::vector<std::string> removedLinks;
-        for (const auto& link : loadedSnapshot_.links) {
-            if (!nextLinks.contains(link.id)) {
+        for (const auto& link : loadedSnapshot_->links) {
+            if (!snapshot->findLink(link.id)) {
                 removedLinks.push_back(link.id);
             }
         }
-        nextLinks.clear();
         // 引擎已同步切换到新快照；在任何 await 之前同步替换 Worker 快照，
         // 让同时运行的入站排空任务与引擎看到同一代配置。
         replaceLoadedSnapshot(std::move(snapshot));
@@ -424,8 +403,8 @@ auto CollectorWorker::renewWorkerState() -> ruvia::task<void> {
     co_await renewConnectionState();
     co_await CollectorStateService::renewWorkerSnapshot(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     std::vector<message::StreamMessage> snapshots;
-    snapshots.reserve(loadedSnapshot_.links.size());
-    for (const auto& link : loadedSnapshot_.links) {
+    snapshots.reserve(loadedSnapshot_->links.size());
+    for (const auto& link : loadedSnapshot_->links) {
         const auto state = linkStates_.find(link.id);
         if (state == linkStates_.end()) {
             continue;
@@ -665,7 +644,7 @@ auto CollectorWorker::consumeIngress(IngressPacket packet) -> ruvia::task<void> 
         }
         // 完整解析帧在 PublishParsed 中记录；同一网络读取不能再记录一遍。
         // 非完整帧（包括分片、握手和解析失败）仍保留传输层原文。
-        if (debugLinks_.contains(packet.linkId)) {
+        if (loadedSnapshot_->isDebugLink(packet.linkId)) {
             const bool completeFrame = std::any_of(actions.begin(), actions.end(), [&](const auto& action) {
                 return (action.kind == ProtocolActionKind::PublishParsed ||
                         action.kind == ProtocolActionKind::ObserveParsed) &&
@@ -734,7 +713,7 @@ auto CollectorWorker::sendDirect(
         egressLog.remoteAddress = network->second.remoteAddress;
     }
     const bool logBytes = packets_.captureBytes();
-    if (logBytes || debugLinks_.contains(egressLog.linkId)) {
+    if (logBytes || loadedSnapshot_->isDebugLink(egressLog.linkId)) {
         egressLog.debugPayload = engine_.packetForLogging(egressLog.protocol, bytes);
     }
     if (logBytes) {
@@ -888,12 +867,7 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
                                           std::chrono::duration_cast<std::chrono::milliseconds>(
                                               deadline - std::chrono::steady_clock::now()
                                           ));
-            const auto batches = co_await redisBlocking_.with_options({ .stop_token_ = scope_.token() }).xread_group(
-                collectorGroup(),
-                consumer_,
-                reads,
-                { .count_ = 1, .block_ = ruvia::redis_block_wait::for_duration(until) }
-            );
+            const auto batches = co_await redisBlocking_.with_options({ .stop_token_ = scope_.token() }).xread_group(collectorGroup(), consumer_, reads, { .count_ = 1, .block_ = ruvia::redis_block_wait::for_duration(until) });
             if (stopping_) {
                 co_return;
             }

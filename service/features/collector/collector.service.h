@@ -11,14 +11,15 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <utility>
 #include <vector>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -707,10 +708,12 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
         linkCommands.push_back({ "SMEMBERS", linkKey(version, linkId) + ":targets" });
     }
     const auto linkReplies = linkCommands.empty() ? std::vector<ruvia::redis_value>{} : co_await detail::execute(redis, linkCommands);
+
     struct TargetLoad {
         std::size_t linkIndex;
         std::string key;
     };
+
     std::vector<TargetLoad> targetLoads;
     snapshot.links.reserve(resolvedLinkIds.size());
     for (std::size_t index = 0; index < resolvedLinkIds.size(); ++index) {
@@ -822,6 +825,7 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
             );
         }
     }
+    snapshot.buildIndexes();
     co_return snapshot;
 }
 
@@ -1008,6 +1012,7 @@ ruvia::task<OwnedSnapshot> retain(const Redis& redis, RuntimeSnapshot snapshot, 
         ? std::optional{ (std::max)(std::chrono::milliseconds(1),
                                     std::chrono::duration_cast<std::chrono::milliseconds>(*nextAttempt - std::chrono::steady_clock::now())) }
         : std::nullopt;
+    snapshot.buildIndexes();
     co_return OwnedSnapshot{ std::move(snapshot), wait, ownershipChanged };
 }
 
@@ -1543,12 +1548,14 @@ class CollectorStateService final {
         }
         const auto now = message::utcNowMilliseconds();
         const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
+
         struct Prepared {
             std::string key;
             std::string owner;
             CollectorLinkRecord record;
             std::vector<std::string_view> views;
         };
+
         std::vector<Prepared> prepared;
         prepared.reserve(events.size());
         for (const auto& event : events) {
@@ -1600,10 +1607,12 @@ class CollectorStateService final {
         }
         const auto worker = std::to_string(workerIndex);
         const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
+
         struct Prepared {
             std::string key;
             std::string epoch;
         };
+
         std::vector<Prepared> prepared;
         prepared.reserve(items.size());
         for (const auto& [connectionId, deviceId, epoch] : items) {
@@ -1703,13 +1712,12 @@ class CollectorStateService final {
 // 本 Worker 的报文诊断与调试业务；借用的快照、索引与连接状态始终由所属 Worker 更新。
 class CollectorPacketService final {
   public:
-    CollectorPacketService(std::size_t workerIndex, const RuntimeSnapshot& snapshot, const std::map<std::string, std::size_t, std::less<>>& linkIndexes, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes)
-        : workerIndex_(workerIndex), loadedSnapshot_(snapshot), linkIndexes_(linkIndexes),
+    CollectorPacketService(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes)
+        : workerIndex_(workerIndex), loadedSnapshot_(snapshot),
           networkConnections_(connections), routes_(routes) {}
 
     [[nodiscard]] const LinkDefinition* findLink(std::string_view linkId) const noexcept {
-        const auto current = linkIndexes_.find(linkId);
-        return current == linkIndexes_.end() ? nullptr : &loadedSnapshot_.links[current->second];
+        return loadedSnapshot_ ? loadedSnapshot_->findLink(linkId) : nullptr;
     }
 
     [[nodiscard]] std::string_view protocolForLink(std::string_view linkId) const noexcept {
@@ -2012,8 +2020,7 @@ class CollectorPacketService final {
     }
 
     std::size_t workerIndex_;
-    const RuntimeSnapshot& loadedSnapshot_;
-    const std::map<std::string, std::size_t, std::less<>>& linkIndexes_;
+    const std::shared_ptr<const RuntimeSnapshot>& loadedSnapshot_;
     const std::map<std::string, ProtocolConnectionInfo, std::less<>>& networkConnections_;
     const std::map<std::string, std::set<std::string>, std::less<>>& routes_;
 };

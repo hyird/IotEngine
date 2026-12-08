@@ -32,6 +32,7 @@
 #include "service/common/message_edge.h"
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
+#include "service/common/secret_key.h"
 #include "service/common/worker.h"
 #include "service/config/process.h"
 #include "service/config/schema.h"
@@ -478,6 +479,7 @@ struct ApplicationComponents {
     std::vector<std::string> trustedProxies;
     std::string publicIpEndpoint;
     std::string internalMetricsToken;
+    std::string secretKey;
     std::string instanceId;
     std::vector<std::shared_ptr<ServiceWorkerComponents>> workers;
     std::shared_ptr<CollectorWorkers> collectorWorkers;
@@ -507,6 +509,7 @@ ApplicationComponents createComponents(
     components.trustedProxies = std::move(process.trustedProxies);
     components.publicIpEndpoint = std::move(process.publicIpEndpoint);
     components.internalMetricsToken = std::move(process.internalMetricsToken);
+    components.secretKey = std::move(process.secretKey);
     service::common::UuidV7State processUuid;
     components.instanceId = service::utils::nextUuid(processUuid);
     components.collectorWorkers = std::make_shared<CollectorWorkers>();
@@ -876,6 +879,11 @@ void configureServer(
         .use_worker_state<std::optional<service::common::Gb28181ControlPort>>()
         .use_worker_state<ruvia::stop_token>()
         .use_worker_state<service::common::UuidV7State>()
+        .use_worker_state<service::common::MasterSecretKey>(
+            [secret = components.secretKey] {
+                return service::common::MasterSecretKey{ secret };
+            }
+        )
         .use_worker_state<service::edge::config::PlatformIdentity>(
             [platformId = components.edge.platformId] {
                 return service::edge::config::PlatformIdentity{ platformId };

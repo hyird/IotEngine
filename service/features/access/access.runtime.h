@@ -116,7 +116,7 @@ class DeliveryRuntime final {
         co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
             DeliveryClient http(context.worker());
             co_await session::ensure(context);
-            auto catalog = co_await delivery::loadCatalog(context);
+            auto catalog = std::make_shared<const Catalog>(co_await delivery::loadCatalog(context));
             ready.set_value();
             bool recovering = true;
             const auto consumer = identity.instanceId + ":service-" + std::to_string(index);
@@ -185,7 +185,9 @@ class DeliveryRuntime final {
                         catalogMessages.insert(catalogMessages.end(), batch.messages.begin(), batch.messages.end());
                     }
                     if (!catalogMessages.empty() || hasEvents) {
-                        catalog = co_await delivery::reloadCatalog(context, catalogReceiptConsumer, catalogMessages);
+                        catalog = std::make_shared<const Catalog>(
+                            co_await delivery::reloadCatalog(context, catalogReceiptConsumer, catalogMessages)
+                        );
                     }
                     for (const auto& batch : batches) {
                         const auto kind = streamKinds.at(batch.stream);
@@ -282,14 +284,14 @@ class DeliveryRuntime final {
     ruvia::task<void> deliverCaptured(
         ruvia::web_worker_context& context,
         const message::StreamMessage& message,
-        const Catalog& catalog,
+        std::shared_ptr<const Catalog> catalog,
         const std::unordered_map<std::string, std::string>& realtimeMap,
         DeliveryClient& http,
         DeliveryAttempt& attempt,
         ruvia::stop_token stop
     ) {
         try {
-            co_await deliver(context, message, catalog, realtimeMap, http, stop);
+            co_await deliver(context, message, *catalog, realtimeMap, http, stop);
             if (stop.stop_requested()) {
                 throw std::runtime_error("webhook delivery cancelled");
             }
@@ -305,7 +307,7 @@ class DeliveryRuntime final {
         ruvia::web_worker_context& context,
         std::string_view sourceStream,
         const std::vector<message::StreamMessage>& messages,
-        const Catalog& catalog,
+        const std::shared_ptr<const Catalog>& catalog,
         DeliveryClient& http,
         ruvia::stop_token stop
     ) {
@@ -323,7 +325,7 @@ class DeliveryRuntime final {
             }
         }
         const auto realtimeMap =
-            co_await delivery::DeliveryService::loadRealtimeDataBatch(context, realtimeDeviceIds, catalog);
+            co_await delivery::DeliveryService::loadRealtimeDataBatch(context, realtimeDeviceIds, *catalog);
 
         std::map<std::string, DeviceEventQueue, std::less<>> queues;
         for (std::size_t index = 0; index < messages.size(); ++index) {
@@ -547,7 +549,12 @@ class DeliveryRuntime final {
     // Runs claimed due retries concurrently. Returns when to claim next: now
     // after any work (settled entries may be due before reported leases),
     // otherwise the nearest due time or none when the queue is empty.
-    ruvia::task<std::optional<std::int64_t>> runDueRetries(ruvia::web_worker_context& context, const Catalog& catalog, DeliveryClient& http, ruvia::stop_token stop) {
+    ruvia::task<std::optional<std::int64_t>> runDueRetries(
+        ruvia::web_worker_context& context,
+        const std::shared_ptr<const Catalog>& catalog,
+        DeliveryClient& http,
+        ruvia::stop_token stop
+    ) {
         auto claim = co_await delivery::DeliveryService::claimRetries(context);
         if (claim.records.empty()) {
             co_return claim.nextDueMs;
@@ -578,8 +585,14 @@ class DeliveryRuntime final {
 
     // Retries against the current catalog: a target that was removed, expired
     // or lost its device authorization drops the entry instead of delivering.
-    ruvia::task<void> retryTarget(ruvia::web_worker_context& context, const Catalog& catalog, DeliveryClient& http, const delivery::DeliveryRetryRecord& record, ruvia::stop_token stop) {
-        const auto* target = currentTarget(catalog, record);
+    ruvia::task<void> retryTarget(
+        ruvia::web_worker_context& context,
+        std::shared_ptr<const Catalog> catalog,
+        DeliveryClient& http,
+        const delivery::DeliveryRetryRecord& record,
+        ruvia::stop_token stop
+    ) {
+        const auto* target = currentTarget(*catalog, record);
         bool done = target == nullptr;
         if (!done) {
             const auto completed = co_await delivery::DeliveryService::completedTargets(ruvia::redis(context), record.delivery);

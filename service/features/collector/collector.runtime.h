@@ -67,7 +67,7 @@ class CollectorWorker final {
           redis_(redisClient_->redis().with_options({ .timeout_ = std::chrono::seconds(30) })),
           commands_(redis_, uuidState_, identity_, collectorGroup(), consumer_, message::deadLetterStream(identity_.index, identity_.instanceId)),
           derived_(redis_, uuidState_, identity_),
-          packets_(identity_.index, loadedSnapshot_, linkIndexes_, networkConnections_, routes_),
+          packets_(identity_.index, loadedSnapshot_, networkConnections_, routes_),
           scheduler_(ruvia::asio_context(loop_)),
           engine_(protocols()),
           scope_(workerHandle_),
@@ -174,8 +174,7 @@ class CollectorWorker final {
     }
 
     [[nodiscard]] const DeviceDefinition* findDevice(std::string_view deviceId) const noexcept {
-        const auto current = deviceIndexes_.find(deviceId);
-        return current == deviceIndexes_.end() ? nullptr : &loadedSnapshot_.devices[current->second];
+        return loadedSnapshot_->findDevice(deviceId);
     }
 
     [[nodiscard]] std::string remoteAddress(std::string_view connectionId) const {
@@ -183,8 +182,8 @@ class CollectorWorker final {
         return network == networkConnections_.end() ? std::string{} : network->second.remoteAddress;
     }
 
-    // 快照替换时建立 id→下标索引与调试链路集合，并让派生服务按新快照更新已解析配置。
-    void replaceLoadedSnapshot(RuntimeSnapshot snapshot);
+    // 快照替换时以不可变自索引快照原子切换，并让派生服务按新快照更新已解析配置。
+    void replaceLoadedSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot);
 
     [[nodiscard]] const message::ProtocolTask* taskForCausation(std::string_view causationId) const noexcept {
         return commands_.taskForCausation(causationId);
@@ -224,7 +223,7 @@ class CollectorWorker final {
 
     ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {}) {
         // 只有链路或其设备开启调试时才做设备归属与存储；其余报文不进入调试路径。
-        if (!debugLinks_.contains(linkId)) {
+        if (!loadedSnapshot_->isDebugLink(linkId)) {
             co_return;
         }
         const auto* link = packets_.findLink(linkId);
@@ -235,7 +234,7 @@ class CollectorWorker final {
         const std::string peerAddress = !address.empty() ? std::string(address) : connection == networkConnections_.end() ? std::string{}
                                                                                                                           : connection->second.remoteAddress;
         const auto routes = routes_.find(connectionId);
-        const auto* selected = engine_.identifyDebugDevice(loadedSnapshot_, { .linkId = linkId, .targetId = connection == networkConnections_.end() ? std::string_view{} : connection->second.targetId, .direction = direction, .knownDevice = knownDevice, .deviceOnly = deviceOnly, .bytes = bytes, .boundDevices = routes == routes_.end() ? nullptr : &routes->second });
+        const auto* selected = engine_.identifyDebugDevice(*loadedSnapshot_, { .linkId = linkId, .targetId = connection == networkConnections_.end() ? std::string_view{} : connection->second.targetId, .direction = direction, .knownDevice = knownDevice, .deviceOnly = deviceOnly, .bytes = bytes, .boundDevices = routes == routes_.end() ? nullptr : &routes->second });
         co_await CollectorPacketService::recordDebugPacket(redis_, identity_.channels, uuidState_, *link, selected, direction, peerAddress, bytes, timestamp, deviceOnly, eventId, status, reason, parsedJson, replyToPacketId, acquisitionId);
     }
 
@@ -484,12 +483,8 @@ class CollectorWorker final {
     std::chrono::steady_clock::time_point nextConfigRecovery_{};
     std::map<std::string, ownership::LinkLease, std::less<>> linkLeases_;
     RuntimeSnapshot desiredSnapshot_;
-    RuntimeSnapshot loadedSnapshot_;
+    std::shared_ptr<const RuntimeSnapshot> loadedSnapshot_{ makeRuntimeSnapshot({}) };
     std::string loadedSignature_;
-    std::map<std::string, std::size_t, std::less<>> linkIndexes_;
-    std::map<std::string, std::size_t, std::less<>> deviceIndexes_;
-    // 链路本身或其任一设备开启调试的链路。
-    std::set<std::string, std::less<>> debugLinks_;
     bool configRecovering_ = true;
     bool needsConfigSnapshot_ = false;
     bool highRecovering_ = true;

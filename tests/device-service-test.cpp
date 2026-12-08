@@ -7,6 +7,8 @@
 
 #include "service/modules/device/device.service.h"
 
+#include "tests/database.fixture.h"
+
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -80,6 +82,35 @@ void verifyDebugKeys() {
     const auto keys = DeviceService::debugIdleKeys("d1");
     require(keys.lease == "iot:debug:lease:device:d1" && keys.watch == "iot:debug:watch:device:d1", "device debug idle keys mismatch");
 }
+
+void verifyHistoryQueryShapes() {
+    const auto paged = test::compileDatabaseStatement([](auto& database) {
+        return service::device::DeviceService::historyQuery(
+            database,
+            "00000000-0000-7000-8000-000000000001",
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            service::device::DeviceService::HistoryPage{ .page = 2, .pageSize = 25 }
+        );
+    });
+    for (const auto* fragment : { "device_data_acquisition", "device_data", "value_int", "value_double", "value_bool", "raw_payload_hex", "LIMIT ", "OFFSET " }) {
+        require(paged.sql.find(fragment) != std::string::npos, "paginated history SQL missing columnar structure");
+    }
+
+    const auto unpaged = test::compileDatabaseStatement([](auto& database) {
+        return service::device::DeviceService::historyQuery(
+            database,
+            "00000000-0000-7000-8000-000000000001",
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            std::nullopt
+        );
+    });
+    for (const auto* fragment : { "device_data_acquisition", "device_data", "value_int", "value_double", "value_bool", "raw_payload_hex" }) {
+        require(unpaged.sql.find(fragment) != std::string::npos, "range history SQL missing columnar structure");
+    }
+    require(unpaged.sql.find("LIMIT ") != std::string::npos && unpaged.sql.find("OFFSET ") == std::string::npos, "range history SQL must bound count without offset pagination");
+}
 } // namespace
 
 int main() {
@@ -87,6 +118,7 @@ int main() {
         verifyDeviceCapabilities();
         verifyPacketValidation();
         verifyDebugKeys();
+        verifyHistoryQueryShapes();
         std::cout << "device access behavior tests passed\n";
         return 0;
     } catch (const std::exception& error) {
