@@ -37,7 +37,6 @@
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/features/configuration/configuration.service.h"
@@ -662,7 +661,8 @@ class ConfigService final {
         co_await packet_log::DebugPacketService::recordPacket(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, links.front()[1].value().value_or(""));
     }
 
-    static ruvia::task<std::uint64_t> queueSnapshot(ruvia::web_worker_context& c, std::string_view nodeId, std::string_view actorId) {
+    template <typename Context>
+    static ruvia::task<std::uint64_t> queueSnapshot(Context& c, std::string_view nodeId, std::string_view actorId) {
         if (!ruvia::uuid::try_parse(actorId)) {
             service::common::fail(10002, "invalid edge snapshot actor", 400);
         }
@@ -1511,34 +1511,14 @@ class EdgeControlService final {
         co_return std::chrono::milliseconds(rows.front()[0].as<std::int64_t>().value());
     }
 
-    static ruvia::task<std::string> executeOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
+    template <typename Context>
+    static ruvia::task<std::string> executeOperation(Context& context, std::string_view operation, std::string_view nodeId, std::string_view requestPayload, ruvia::stop_token stop = {}) {
         if (stop.stop_requested()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "Edge operation cancelled", 503);
         }
-        if (operation == service::message::edge::kQueueSnapshotOperation) {
-            const auto request = service::message::rpc::decodeLinePair(payload);
-            if (!request) {
-                service::common::fail(10002, "Invalid edge snapshot payload", 400);
-            }
-            const auto nodeId = request->first;
-            const auto actorId = request->second;
-            if (!ruvia::uuid::try_parse(nodeId) || !ruvia::uuid::try_parse(actorId)) {
-                service::common::fail(10002, "Invalid edge snapshot identifiers", 400);
-            }
-            const auto revision = co_await ConfigService::queueSnapshot(
-                context,
-                nodeId,
-                actorId
-            );
-            co_return std::to_string(revision);
-        }
-
-        const auto request = service::message::rpc::decodeLinePair(payload);
-        if (!request || !ruvia::uuid::try_parse(request->first)) {
+        if (!ruvia::uuid::try_parse(nodeId)) {
             service::common::fail(10002, "Invalid edge control payload", 400);
         }
-        const auto nodeId = request->first;
-        const auto requestPayload = request->second;
         if (requestPayload.empty()) {
             service::common::fail(10002, "Empty edge control request", 400);
         }
@@ -1558,18 +1538,18 @@ class EdgeControlService final {
                 service::common::fail(10002, "Invalid node IO request", 400);
             }
             using Task = persistence::EdgeTaskEntity;
-            const auto task = co_await ruvia::db(context).repository<Task>().find_first({ .where_ = Task::column<"id">() == service::common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending") });
+            const auto task = co_await ruvia::db(context).template repository<Task>().find_first({ .where_ = Task::column<"id">() == service::common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending") });
             if (!task) {
                 service::common::fail(17006, "Node IO task is unavailable", 409);
             }
-            const auto parsedStored = ruvia::parse_json<service::message::edge::IoTaskRequest>(task->get<"request">());
+            const auto parsedStored = ruvia::parse_json<service::message::edge::IoTaskRequest>(task->template get<"request">());
             if (!parsedStored.has_value()) {
                 throw std::runtime_error("invalid stored IO task request");
             }
             const auto& stored = parsedStored.value();
             const auto lease = co_await ruvia::redis(context).get(service::message::edge::sessionKey(nodeId));
             const auto session = lease ? session_state::parse(*lease) : std::nullopt;
-            if (!session || *lease != stored.get<"session">().view() || stored.get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored.get<"startBeforeMs">() || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored.get<"value">() ? "1" : "0")) {
+            if (!session || *lease != stored.template get<"session">().view() || stored.template get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored.template get<"startBeforeMs">() || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored.template get<"value">() ? "1" : "0")) {
                 service::common::fail(17006, "Node IO task or session changed", 409);
             }
             envelope.set_session_epoch(session->epoch);

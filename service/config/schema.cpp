@@ -200,19 +200,6 @@ CREATE TABLE public.device (
     CONSTRAINT device_protocol_params_check CHECK ((jsonb_typeof(protocol_params) = 'object'::text))
 );
 
-CREATE TABLE public.device_access_grant (
-    id uuid NOT NULL,
-    device_id uuid NOT NULL,
-    user_id uuid,
-    department_id uuid,
-    access_level character varying(20) NOT NULL,
-    granted_by uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_device_access_level CHECK ((access_level IN ('view', 'operate'))),
-    CONSTRAINT ck_device_access_subject CHECK ((num_nonnulls(user_id, department_id) = 1))
-);
-
 CREATE TABLE public.device_data (
     id uuid NOT NULL,
     device_id uuid NOT NULL,
@@ -281,25 +268,13 @@ CREATE TABLE public.device_group (
     CONSTRAINT device_group_sort_order_check CHECK ((sort_order >= 0))
 );
 
-CREATE TABLE public.device_group_access_grant (
-    id uuid NOT NULL,
-    group_id uuid NOT NULL,
-    user_id uuid,
-    department_id uuid,
-    access_level character varying(20) NOT NULL,
-    granted_by uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_device_group_access_level CHECK ((access_level IN ('view', 'operate'))),
-    CONSTRAINT ck_device_group_access_subject CHECK ((num_nonnulls(user_id, department_id) = 1))
-);
-
 CREATE TABLE public.device_latest_value (
     device_id uuid NOT NULL,
     element_id text NOT NULL,
     value jsonb NOT NULL,
     observed_at timestamp with time zone NOT NULL,
     record_id uuid NOT NULL,
+    sequence text DEFAULT ''::text NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
@@ -724,11 +699,25 @@ CREATE TABLE public.security_audit_log (
     CONSTRAINT security_audit_log_outcome_check CHECK ((outcome IN ('success', 'denied', 'failed')))
 );
 
+CREATE TABLE public.sys_auth_session (
+    id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    refresh_token_hash character varying(64) NOT NULL,
+    token_version bigint DEFAULT 0 NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    client_ip text DEFAULT ''::text NOT NULL,
+    user_agent text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
 CREATE TABLE public.sys_department (
     id uuid NOT NULL,
     name character varying(100) NOT NULL,
     code character varying(50),
     parent_id uuid,
+    materialized_path text DEFAULT '/'::text NOT NULL,
     leader_id uuid,
     phone character varying(20),
     email character varying(100),
@@ -737,6 +726,21 @@ CREATE TABLE public.sys_department (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     deleted_at timestamp with time zone
+);
+
+CREATE TABLE public.sys_resource_grant (
+    id uuid NOT NULL,
+    subject_type character varying(16) NOT NULL,
+    subject_id uuid NOT NULL,
+    resource_type character varying(32) NOT NULL,
+    resource_id character varying(128) NOT NULL,
+    actions jsonb DEFAULT '["read"]'::jsonb NOT NULL,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT sys_resource_grant_actions_check CHECK ((jsonb_typeof(actions) = 'array'::text)),
+    CONSTRAINT sys_resource_grant_resource_type_check CHECK ((resource_type IN ('device', 'device_group', 'link', 'edge_node', 'open_access_key', 'open_webhook', 'sync_task', 'alert_rule', 'gb_device', 'vpn_network'))),
+    CONSTRAINT sys_resource_grant_subject_type_check CHECK ((subject_type IN ('user', 'dept')))
 );
 
 CREATE TABLE public.sys_role (
@@ -763,6 +767,7 @@ CREATE TABLE public.sys_user (
     avatar character varying(255),
     status public.status_enum DEFAULT 'enabled'::public.status_enum NOT NULL,
     department_id uuid,
+    token_version bigint DEFAULT 0 NOT NULL,
     profile jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -785,7 +790,7 @@ CREATE TABLE public.vpn_network (
     hub_endpoint character varying(255) DEFAULT ''::character varying NOT NULL,
     hub_listen_port integer DEFAULT 51820 NOT NULL,
     status public.status_enum DEFAULT 'enabled'::public.status_enum NOT NULL,
-    created_by uuid NOT NULL,
+    created_by uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     deleted_at timestamp with time zone,
@@ -835,7 +840,7 @@ CREATE TABLE public.vpn_route (
     status character varying(16) DEFAULT 'active'::character varying NOT NULL,
     enabled boolean DEFAULT true NOT NULL,
     last_error text DEFAULT ''::text NOT NULL,
-    created_by uuid NOT NULL,
+    created_by uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_vpn_route_mode_nat CHECK (((((mode)::text = 'nat'::text) AND ((nat_mode)::text = 'masquerade'::text)) OR (((mode)::text = 'routed'::text) AND ((nat_mode)::text = 'none'::text)))),
@@ -1022,14 +1027,6 @@ CREATE FUNCTION public.lock_acquisition_configuration() RETURNS trigger
 PERFORM "pg_advisory_xact_lock"(CAST()sql" + std::to_string(service::message::lock::kAcquisitionConfiguration) + R"sql( AS BIGINT));
 RETURN NULL;
 END$$;
-
-CREATE FUNCTION public.notify_outbox_pending() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-  PERFORM pg_notify('iot_outbox_pending', '');
-  RETURN NULL;
-END $$;
 
 CREATE FUNCTION public.protect_channel_binding() RETURNS trigger
     LANGUAGE plpgsql
@@ -1243,9 +1240,6 @@ ALTER TABLE ONLY public.data_sync_rule
 ALTER TABLE ONLY public.data_sync_state
     ADD CONSTRAINT data_sync_state_pkey PRIMARY KEY (rule_id);
 
-ALTER TABLE ONLY public.device_access_grant
-    ADD CONSTRAINT device_access_grant_pkey PRIMARY KEY (id);
-
 ALTER TABLE ONLY public.device_data_ingest_state
     ADD CONSTRAINT device_data_ingest_state_pkey PRIMARY KEY (device_id);
 
@@ -1266,9 +1260,6 @@ ALTER TABLE ONLY public.device_external_io
 
 ALTER TABLE ONLY public.device_external_io
     ADD CONSTRAINT device_external_io_pkey PRIMARY KEY (device_id);
-
-ALTER TABLE ONLY public.device_group_access_grant
-    ADD CONSTRAINT device_group_access_grant_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.device_group
     ADD CONSTRAINT device_group_pkey PRIMARY KEY (id);
@@ -1372,8 +1363,17 @@ ALTER TABLE ONLY public.protocol_config
 ALTER TABLE ONLY public.security_audit_log
     ADD CONSTRAINT security_audit_log_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY public.sys_auth_session
+    ADD CONSTRAINT sys_auth_session_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY public.sys_department
     ADD CONSTRAINT sys_department_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.sys_resource_grant
+    ADD CONSTRAINT sys_resource_grant_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.sys_resource_grant
+    ADD CONSTRAINT sys_resource_grant_subject_resource_unique UNIQUE (subject_type, subject_id, resource_type, resource_id);
 
 ALTER TABLE ONLY public.sys_role
     ADD CONSTRAINT sys_role_pkey PRIMARY KEY (id);
@@ -1447,18 +1447,6 @@ ALTER TABLE ONLY public.data_sync_rule
 ALTER TABLE ONLY public.data_sync_state
     ADD CONSTRAINT data_sync_state_rule_id_fkey FOREIGN KEY (rule_id) REFERENCES public.data_sync_rule(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.device_access_grant
-    ADD CONSTRAINT device_access_grant_department_id_fkey FOREIGN KEY (department_id) REFERENCES public.sys_department(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.device_access_grant
-    ADD CONSTRAINT device_access_grant_device_id_fkey FOREIGN KEY (device_id) REFERENCES public.device(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.device_access_grant
-    ADD CONSTRAINT device_access_grant_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.device_access_grant
-    ADD CONSTRAINT device_access_grant_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
-
 ALTER TABLE ONLY public.device
     ADD CONSTRAINT device_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
 
@@ -1488,18 +1476,6 @@ ALTER TABLE ONLY public.device_external_io
 
 ALTER TABLE ONLY public.device_external_io
     ADD CONSTRAINT device_external_io_protocol_fkey FOREIGN KEY (protocol_config_id) REFERENCES public.protocol_config(id) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.device_group_access_grant
-    ADD CONSTRAINT device_group_access_grant_department_id_fkey FOREIGN KEY (department_id) REFERENCES public.sys_department(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.device_group_access_grant
-    ADD CONSTRAINT device_group_access_grant_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.device_group_access_grant
-    ADD CONSTRAINT device_group_access_grant_group_id_fkey FOREIGN KEY (group_id) REFERENCES public.device_group(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.device_group_access_grant
-    ADD CONSTRAINT device_group_access_grant_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.device_group
     ADD CONSTRAINT device_group_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
@@ -1630,8 +1606,14 @@ ALTER TABLE ONLY public.protocol_config
 ALTER TABLE ONLY public.security_audit_log
     ADD CONSTRAINT security_audit_log_actor_user_id_fkey FOREIGN KEY (actor_user_id) REFERENCES public.sys_user(id) ON DELETE SET NULL;
 
+ALTER TABLE ONLY public.sys_auth_session
+    ADD CONSTRAINT sys_auth_session_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.sys_department
     ADD CONSTRAINT sys_department_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES public.sys_department(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.sys_resource_grant
+    ADD CONSTRAINT sys_resource_grant_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY public.sys_user
     ADD CONSTRAINT sys_user_department_id_fkey FOREIGN KEY (department_id) REFERENCES public.sys_department(id) ON DELETE SET NULL;
@@ -1643,7 +1625,7 @@ ALTER TABLE ONLY public.sys_user_role
     ADD CONSTRAINT sys_user_role_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.vpn_network
-    ADD CONSTRAINT vpn_network_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT vpn_network_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY public.vpn_peer
     ADD CONSTRAINT vpn_peer_edge_node_id_fkey FOREIGN KEY (edge_node_id) REFERENCES public.edge_node(id) ON DELETE CASCADE;
@@ -1661,7 +1643,7 @@ ALTER TABLE ONLY public.vpn_peer
     ADD CONSTRAINT vpn_peer_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.vpn_route
-    ADD CONSTRAINT vpn_route_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT vpn_route_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.sys_user(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY public.vpn_route
     ADD CONSTRAINT vpn_route_edge_peer_id_fkey FOREIGN KEY (edge_peer_id) REFERENCES public.vpn_peer(id) ON DELETE CASCADE;
@@ -1709,14 +1691,6 @@ CREATE INDEX idx_data_sync_rule_enabled_source ON public.data_sync_rule USING bt
 
 CREATE UNIQUE INDEX idx_data_sync_rule_name_active ON public.data_sync_rule USING btree (name) WHERE (deleted_at IS NULL);
 
-CREATE INDEX idx_device_access_department_scope ON public.device_access_grant USING btree (department_id, device_id) WHERE (department_id IS NOT NULL);
-
-CREATE UNIQUE INDEX idx_device_access_department_unique ON public.device_access_grant USING btree (device_id, department_id) WHERE (department_id IS NOT NULL);
-
-CREATE INDEX idx_device_access_user_scope ON public.device_access_grant USING btree (user_id, device_id) WHERE (user_id IS NOT NULL);
-
-CREATE UNIQUE INDEX idx_device_access_user_unique ON public.device_access_grant USING btree (device_id, user_id) WHERE (user_id IS NOT NULL);
-
 CREATE INDEX idx_device_created_by_active ON public.device USING btree (created_by, id) WHERE (deleted_at IS NULL);
 
 CREATE INDEX idx_device_data_device_time ON public.device_data USING btree (device_id, report_time DESC);
@@ -1728,14 +1702,6 @@ CREATE INDEX idx_device_data_link_time ON public.device_data USING btree (link_i
 CREATE INDEX idx_device_deleted ON public.device USING btree (deleted_at);
 
 CREATE INDEX idx_device_group ON public.device USING btree (group_id) WHERE (deleted_at IS NULL);
-
-CREATE INDEX idx_device_group_access_department_scope ON public.device_group_access_grant USING btree (department_id, group_id) WHERE (department_id IS NOT NULL);
-
-CREATE UNIQUE INDEX idx_device_group_access_department_unique ON public.device_group_access_grant USING btree (group_id, department_id) WHERE (department_id IS NOT NULL);
-
-CREATE INDEX idx_device_group_access_user_scope ON public.device_group_access_grant USING btree (user_id, group_id) WHERE (user_id IS NOT NULL);
-
-CREATE UNIQUE INDEX idx_device_group_access_user_unique ON public.device_group_access_grant USING btree (group_id, user_id) WHERE (user_id IS NOT NULL);
 
 CREATE INDEX idx_device_group_deleted ON public.device_group USING btree (deleted_at);
 
@@ -1845,11 +1811,21 @@ CREATE INDEX idx_security_audit_actor_time ON public.security_audit_log USING bt
 
 CREATE INDEX idx_security_audit_resource_time ON public.security_audit_log USING btree (resource_type, resource_id, occurred_at DESC);
 
+CREATE INDEX idx_sys_auth_session_expires ON public.sys_auth_session USING btree (expires_at) WHERE (revoked_at IS NULL);
+
+CREATE INDEX idx_sys_auth_session_user ON public.sys_auth_session USING btree (user_id);
+
 CREATE UNIQUE INDEX idx_sys_department_code ON public.sys_department USING btree (code) WHERE ((code IS NOT NULL) AND (deleted_at IS NULL));
 
 CREATE INDEX idx_sys_department_deleted ON public.sys_department USING btree (deleted_at);
 
 CREATE INDEX idx_sys_department_parent ON public.sys_department USING btree (parent_id);
+
+CREATE INDEX idx_sys_department_path ON public.sys_department USING btree (materialized_path text_pattern_ops) WHERE (deleted_at IS NULL);
+
+CREATE INDEX idx_sys_resource_grant_resource ON public.sys_resource_grant USING btree (resource_type, resource_id);
+
+CREATE INDEX idx_sys_resource_grant_subject ON public.sys_resource_grant USING btree (subject_type, subject_id, resource_type);
 
 CREATE UNIQUE INDEX idx_sys_role_code_active ON public.sys_role USING btree (code) WHERE (deleted_at IS NULL);
 
@@ -1895,25 +1871,6 @@ INSERT INTO public.sys_role (id, name, code, description, status, sort_order, pe
 VALUES ('00000000-0000-7000-8000-000000000001', '超级管理员', 'superadmin', '系统内置角色', 'enabled', 0, '["*"]')
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO public.sys_user (id, username, password_hash, nickname, status, profile)
-VALUES (
-    '00000000-0000-7000-8000-000000000002',
-    'admin',
-    'pbkdf2_sha256$210000$c92f36ef05a2afc548b868057a91af3a$9aa29710cf82ac0a23c8b0a112e76e2b860ecb303c949b9eada7045762df5974',
-    '系统管理员',
-    'enabled',
-    '{}'::jsonb
-)
-ON CONFLICT (id) DO NOTHING;
-
-INSERT INTO public.sys_user_role (id, user_id, role_id)
-VALUES (
-    '00000000-0000-7000-8000-000000000003',
-    '00000000-0000-7000-8000-000000000002',
-    '00000000-0000-7000-8000-000000000001'
-)
-ON CONFLICT (user_id, role_id) DO NOTHING;
-
 INSERT INTO public.vpn_network (id, name, overlay_cidr, hub_public_key, hub_private_key, hub_endpoint, hub_listen_port, status, created_by)
 VALUES (
     '00000000-0000-7000-8000-000000000004',
@@ -1924,7 +1881,7 @@ VALUES (
     '',
     51820,
     'enabled',
-    '00000000-0000-7000-8000-000000000002'
+    NULL
 )
 ON CONFLICT (id) DO NOTHING;
 
@@ -1942,8 +1899,6 @@ CREATE TRIGGER advance_acquisition_epoch_link AFTER INSERT OR DELETE OR UPDATE O
 CREATE TRIGGER advance_acquisition_epoch_protocol_config AFTER INSERT OR DELETE OR UPDATE OF protocol, name, config, enabled, deleted_at ON public.protocol_config FOR EACH ROW EXECUTE FUNCTION public.advance_acquisition_epoch_protocol_config();
 
 CREATE TRIGGER channel_binding_guard BEFORE UPDATE ON public.link FOR EACH ROW EXECUTE FUNCTION public.protect_channel_binding();
-
-CREATE TRIGGER command_pending_notification AFTER INSERT OR UPDATE OF deadline ON public.command_attempt FOR EACH ROW EXECUTE FUNCTION public.notify_outbox_pending();
 
 CREATE TRIGGER device_channel_binding BEFORE INSERT OR UPDATE ON public.device FOR EACH ROW EXECUTE FUNCTION public.bind_device_channel();
 
@@ -1993,19 +1948,7 @@ CREATE TRIGGER live_command_operation_update AFTER UPDATE ON public.command_oper
 
 CREATE TRIGGER live_dead_letters AFTER INSERT OR DELETE OR UPDATE ON public.outbox_event FOR EACH ROW EXECUTE FUNCTION public.publish_dead_letter_change();
 
-CREATE TRIGGER live_device_access_grant_delete AFTER DELETE ON public.device_access_grant REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
-
-CREATE TRIGGER live_device_access_grant_insert AFTER INSERT ON public.device_access_grant REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
-
-CREATE TRIGGER live_device_access_grant_update AFTER UPDATE ON public.device_access_grant REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
-
 CREATE TRIGGER live_device_delete AFTER DELETE ON public.device REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('device', 'id');
-
-CREATE TRIGGER live_device_group_access_grant_delete AFTER DELETE ON public.device_group_access_grant REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
-
-CREATE TRIGGER live_device_group_access_grant_insert AFTER INSERT ON public.device_group_access_grant REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
-
-CREATE TRIGGER live_device_group_access_grant_update AFTER UPDATE ON public.device_group_access_grant REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
 
 CREATE TRIGGER live_device_group_delete AFTER DELETE ON public.device_group REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('device-group', 'id');
 
@@ -2133,6 +2076,12 @@ CREATE TRIGGER live_sys_department_insert AFTER INSERT ON public.sys_department 
 
 CREATE TRIGGER live_sys_department_update AFTER UPDATE ON public.sys_department REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
 
+CREATE TRIGGER live_sys_resource_grant_delete AFTER DELETE ON public.sys_resource_grant REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
+
+CREATE TRIGGER live_sys_resource_grant_insert AFTER INSERT ON public.sys_resource_grant REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
+
+CREATE TRIGGER live_sys_resource_grant_update AFTER UPDATE ON public.sys_resource_grant REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
+
 CREATE TRIGGER live_sys_role_delete AFTER DELETE ON public.sys_role REFERENCING OLD TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
 
 CREATE TRIGGER live_sys_role_insert AFTER INSERT ON public.sys_role REFERENCING NEW TABLE AS query_changed_rows FOR EACH STATEMENT EXECUTE FUNCTION public.publish_query_change('auth');
@@ -2181,8 +2130,6 @@ CREATE TRIGGER lock_acquisition_configuration BEFORE INSERT OR DELETE OR UPDATE 
 
 CREATE TRIGGER lock_acquisition_configuration BEFORE INSERT OR DELETE OR UPDATE OF protocol, name, config, enabled, deleted_at ON public.protocol_config FOR EACH STATEMENT EXECUTE FUNCTION public.lock_acquisition_configuration();
 
-CREATE TRIGGER outbox_pending_notification AFTER INSERT OR UPDATE OF available_at, published_at, dead_lettered_at ON public.outbox_event FOR EACH ROW WHEN (((new.published_at IS NULL) AND (new.dead_lettered_at IS NULL))) EXECUTE FUNCTION public.notify_outbox_pending();
-
 CREATE TRIGGER refresh_device_external_io AFTER INSERT OR UPDATE OF protocol_config_id, node_id ON public.device_external_io FOR EACH ROW EXECUTE FUNCTION public.refresh_device_external_io();
 
 CREATE TRIGGER refresh_external_io_scheme AFTER UPDATE OF config ON public.protocol_config FOR EACH ROW EXECUTE FUNCTION public.refresh_external_io_scheme();
@@ -2192,11 +2139,6 @@ CREATE TRIGGER refresh_mqtt_device_identity AFTER UPDATE OF config ON public.pro
 CREATE TRIGGER vpn_peer_edge_selection_revision AFTER INSERT OR DELETE OR UPDATE ON public.vpn_peer_edge_selection FOR EACH ROW EXECUTE FUNCTION public.vpn_peer_edge_selection_revision();
 END;
 $initial$;)sql"),
-    }),
-    // 最新值在相同观测时间下按遥测发布顺序裁决（见 ParsedDeviceMessage::sequence）。
-    ruvia::db_migration({
-        .id_ = "0002_device_latest_sequence",
-        .sql_ = "ALTER TABLE public.device_latest_value ADD COLUMN sequence text DEFAULT ''::text NOT NULL;",
     }),
 };
 // clang-format on

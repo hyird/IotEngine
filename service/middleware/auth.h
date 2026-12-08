@@ -7,8 +7,8 @@
 #include <string_view>
 #include <utility>
 
-#include <ruvia/jwt.h>
 #include <ruvia/controller.h>
+#include <ruvia/jwt.h>
 
 #include "service/common/http.h"
 #include "service/middleware/request_context.h"
@@ -23,11 +23,17 @@ struct AccessTokenCheck {
     AccessTokenState state = AccessTokenState::invalid;
     std::string userId;
     std::optional<std::chrono::system_clock::time_point> expiresAt{};
+    std::string sessionId{};
+    std::int64_t tokenVersion{ 0 };
+    std::uint64_t authEpoch{ 0 };
 };
 
 struct AuthenticatedUser {
     std::string userId;
     std::optional<std::chrono::system_clock::time_point> expiresAt{};
+    std::string sessionId{};
+    std::int64_t tokenVersion{ 0 };
+    std::uint64_t authEpoch{ 0 };
 };
 
 // 认证与权限能力由应用入口按 Worker 注入，middleware 不依赖业务模块。
@@ -39,6 +45,10 @@ struct AuthPort final {
     ruvia::task<void> (*requirePermission)(RequestContext&, std::string_view userId, std::string_view permission) = nullptr;
     // X-SSE-User 订阅的当前用户快照（统一响应 JSON）。
     ruvia::task<std::string> (*currentUserSnapshot)(RequestContext&) = nullptr;
+    // 可选会话与 token_version 实时校验（未装配或测试桩时跳过）。
+    ruvia::task<void> (*verifySession)(ruvia::context&, AccessTokenCheck&) = nullptr;
+    // 同步检查当前 Worker 是否已收到该用户/会话撤销广播。
+    bool (*isRevoked)(ruvia::context&, const AuthenticatedUser&) = nullptr;
 };
 
 template <typename Context>
@@ -57,8 +67,19 @@ inline AuthenticatedUser verifyAuth(ruvia::context& c) {
     }
     auto check = authPort(c).verifyAccessToken(c, *token);
     switch (check.state) {
-        case AccessTokenState::valid:
-            return AuthenticatedUser{ std::move(check.userId), check.expiresAt };
+        case AccessTokenState::valid: {
+            AuthenticatedUser user{
+                std::move(check.userId),
+                check.expiresAt,
+                std::move(check.sessionId),
+                check.tokenVersion,
+            };
+            const auto& port = authPort(c);
+            if (port.isRevoked != nullptr && port.isRevoked(c, user)) {
+                service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
+            }
+            return user;
+        }
         case AccessTokenState::expired:
             service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
         case AccessTokenState::invalid:
@@ -70,9 +91,13 @@ inline AuthenticatedUser verifyAuth(ruvia::context& c) {
 inline AuthenticatedUser requireAuth(ruvia::context& c) {
     try {
         const auto& cached = c.request_state<AuthenticatedUser>();
-        if (cached.expiresAt) {
-            if (std::chrono::system_clock::now() >= *cached.expiresAt) {
+        if (cached.expiresAt || !cached.userId.empty()) {
+            if (cached.expiresAt && std::chrono::system_clock::now() >= *cached.expiresAt) {
                 service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
+            }
+            const auto& port = authPort(c);
+            if (port.isRevoked != nullptr && port.isRevoked(c, cached)) {
+                service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
             }
             return cached;
         }
@@ -84,10 +109,23 @@ inline AuthenticatedUser requireAuth(ruvia::context& c) {
 class AuthMiddleware final {
   public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
-        const auto user = verifyAuth(c);
+        auto user = verifyAuth(c);
+        const auto& port = authPort(c);
+        if (port.verifySession != nullptr) {
+            AccessTokenCheck check{
+                AccessTokenState::valid,
+                user.userId,
+                user.expiresAt,
+                user.sessionId,
+                user.tokenVersion,
+                0,
+            };
+            co_await port.verifySession(c, check);
+            user.authEpoch = check.authEpoch;
+        }
         const auto userBinding = c.bind_request_state(user);
         const AuthenticatedUserSnapshot snapshot{
-            c.request().header("X-SSE-User").value_or("") == "1" ? authPort(c).currentUserSnapshot : nullptr
+            c.request().header("X-SSE-User").value_or("") == "1" ? port.currentUserSnapshot : nullptr
         };
         const auto binding = c.bind_request_state(snapshot);
         co_await next();

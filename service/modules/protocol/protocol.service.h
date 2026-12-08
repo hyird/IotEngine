@@ -27,6 +27,7 @@
 #include "service/common/advisory_lock.h"
 #include "service/common/database.h"
 #include "service/common/derived_point.h"
+#include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
@@ -46,7 +47,6 @@
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/payload.h"
-#include "service/utils/rpc_client.h"
 #include "service/utils/uuid.h"
 
 namespace service::protocol {
@@ -413,6 +413,7 @@ class ProtocolService {
         (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().insert(configuration);
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -529,8 +530,10 @@ class ProtocolService {
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         try {
-            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kProjectProtocolOperation, std::string(id));
+            co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
+                .projectProtocol(service::common::connectionContext(c), id);
         } catch (const std::exception& error) {
             logPostUpdateFailure("telemetry-projection", id, error.what());
         }
@@ -639,8 +642,10 @@ class ProtocolService {
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         try {
-            (void)co_await service::utils::callRpc(c, service::message::telemetry::kRpcComponent, service::message::telemetry::kProjectProtocolOperation, std::string(id));
+            co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
+                .projectProtocol(service::common::connectionContext(c), id);
         } catch (const std::exception& error) {
             logPostUpdateFailure("telemetry-projection", id, error.what());
         }
@@ -678,6 +683,7 @@ class ProtocolService {
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
   private:

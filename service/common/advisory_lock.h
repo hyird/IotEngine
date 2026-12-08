@@ -32,5 +32,7 @@ inline constexpr std::int64_t kDataSyncRuleWrite{ 734625 };
 inline constexpr std::int64_t kDataSyncProjection{ 734626 };
 // 节点卡片部分排序的槽位置换，在所有 Service Worker / 实例间串行化。
 inline constexpr std::int64_t kEdgeNodeOrder{ 734627 };
+// 首次启动时串联初始化内置超级管理员账号与默认网络归属。
+inline constexpr std::int64_t kAdminBootstrap{ 5282804697543808079 };
 
 } // namespace service::message::lock

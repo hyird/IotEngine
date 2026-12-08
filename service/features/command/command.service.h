@@ -30,7 +30,6 @@
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/features/collector/collector.config.h"
@@ -44,6 +43,7 @@
 #include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.service.h"
+#include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.entity.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
@@ -484,6 +484,11 @@ class CommandResultService final {
             co_await appendUpdatedEvents(transaction, allUpdatedEvents);
         }
         co_await transaction.commit();
+        if (!allUpdatedEvents.empty()) {
+            if (const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>()) {
+                co_await service::live::publishOutboxNotify(ruvia::redis(context), identity->channels);
+            }
+        }
     }
 
   private:
@@ -531,18 +536,15 @@ class SubmissionService final {
     };
 
   public:
-    static ruvia::task<std::string> executeOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
+    template <typename Context>
+    static ruvia::task<service::message::command::SubmitResult> submitRequest(
+        Context& context,
+        const service::message::command::SubmitRequest& request,
+        ruvia::stop_token stop = {}
+    ) {
         if (stop.stop_requested()) {
             common::fail(service::common::kServiceUnavailableErrorCode, "Command submission cancelled", 503);
         }
-        if (operation != service::message::command::kSubmitOperation) {
-            common::fail(24001, "Unknown command operation", 400);
-        }
-        const auto parsedRequest = ruvia::parse_json<service::message::command::SubmitRequest>(payload);
-        if (!parsedRequest.has_value()) {
-            common::fail(24001, "Invalid command submission parameters", 400);
-        }
-        const auto& request = parsedRequest.value();
         CommandSubmission submission{
             .actor = std::string(request.get<"actor">().view()),
             .idempotencyKey = std::string(request.get<"idempotencyKey">().view()),
@@ -563,7 +565,7 @@ class SubmissionService final {
         }
         service::message::command::SubmitResult result;
         result.set<"commandIds">(std::move(ids));
-        co_return service::message::rpc::encode(result);
+        co_return result;
     }
 
     struct PrefetchedTarget final {
@@ -572,7 +574,8 @@ class SubmissionService final {
         bool edgeOnline{ false };
     };
 
-    static ruvia::task<PrefetchedTarget> prefetchTarget(ruvia::web_worker_context& context, std::string_view deviceId) {
+    template <typename Context>
+    static ruvia::task<PrefetchedTarget> prefetchTarget(Context& context, std::string_view deviceId) {
         using Device = service::configuration::persistence::DeviceEntity;
         using Link = service::configuration::persistence::LinkEntity;
         using Type = ruvia::db_data_type;
@@ -602,7 +605,8 @@ class SubmissionService final {
     }
 
     // 同一 actor 与幂等键重复提交时返回已接受的命令 ID；设备或负载不同则拒绝（18014）。
-    static ruvia::task<std::vector<std::string>> submit(ruvia::web_worker_context& context, const CommandSubmission& submission, ruvia::stop_token stop) {
+    template <typename Context>
+    static ruvia::task<std::vector<std::string>> submit(Context& context, const CommandSubmission& submission, ruvia::stop_token stop) {
         if (submission.actor.empty() || !ruvia::uuid::try_parse(submission.idempotencyKey)) {
             common::fail(24001, "idempotency_key 必须是 UUID", 400);
         }
@@ -616,11 +620,17 @@ class SubmissionService final {
         auto transaction = co_await ruvia::db(context, "background").begin_transaction();
         auto commandIds = co_await submitInTransaction(context, transaction, submission, prefetched, stop);
         co_await transaction.commit();
+        if (!commandIds.empty()) {
+            if (const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>()) {
+                co_await service::live::publishOutboxNotify(ruvia::redis(context), identity->channels);
+            }
+        }
         co_return commandIds;
     }
 
+    template <typename Context>
     static ruvia::task<std::vector<std::string>> submitInTransaction(
-        ruvia::web_worker_context& context,
+        Context& context,
         ruvia::db_transaction& transaction,
         const CommandSubmission& submission,
         const PrefetchedTarget& prefetched,
@@ -713,7 +723,8 @@ class SubmissionService final {
         return "{\"elements\":" + pairs + ",\"mqttMessageId\":" + service::utils::jsonQuoted(submission.mqttMessageId) + "}";
     }
 
-    static ruvia::task<std::vector<std::string>> appendPrepared(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
+    template <typename Context>
+    static ruvia::task<std::vector<std::string>> appendPrepared(Context& context, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
         using Type = ruvia::db_data_type;
         using Operation = persistence::CommandOperationEntity;
         using Attempt = persistence::CommandAttemptEntity;
@@ -864,7 +875,8 @@ class SubmissionService final {
         co_return commandIds;
     }
 
-    static ruvia::task<Prepared> compileDevice(ruvia::web_worker_context& context, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, ruvia::db_transaction& transaction, std::string_view mqttMessageId, const PrefetchedTarget& prefetched) {
+    template <typename Context>
+    static ruvia::task<Prepared> compileDevice(Context& context, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, ruvia::db_transaction& transaction, std::string_view mqttMessageId, const PrefetchedTarget& prefetched) {
         // 在提交事务内读取：调用方已持有设备共享锁。
 
         using Op = ruvia::db_binary_operator;
@@ -952,8 +964,9 @@ class SubmissionService final {
         };
     }
 
+    template <typename Context>
     static ruvia::task<Prepared>
-    enqueueEdgeDevice(ruvia::web_worker_context& context, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, std::string_view nodeId, bool remoteControl, ruvia::db_transaction& transaction, const PrefetchedTarget& prefetched) {
+    enqueueEdgeDevice(Context& context, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, std::string_view nodeId, bool remoteControl, ruvia::db_transaction& transaction, const PrefetchedTarget& prefetched) {
         if (!remoteControl) {
             service::common::fail(18005, "设备未开启远程控制", 403);
         }
@@ -1009,10 +1022,10 @@ class SubmissionService final {
                 throw std::runtime_error("invalid external IO capability");
             }
             const auto& root = parsedRoot.value();
-            const auto io = root.get<ruvia::json_value>("externalIo").take_value();
+            const auto io = root.template get<ruvia::json_value>("externalIo").take_value();
             bool allowed = false;
-            if (io && io->get<bool>("supported").take_value().value_or(false)) {
-                if (const auto channels = io->get<ruvia::json_value>("channels").take_value()) {
+            if (io && io->template get<bool>("supported").take_value().value_or(false)) {
+                if (const auto channels = io->template get<ruvia::json_value>("channels").take_value()) {
                     (void)channels->for_each_element([&](const ruvia::json_value& channel) {
                         const auto name = channel.get<ruvia::string>("channel").take_value();
                         const auto kind = channel.get<ruvia::string>("kind").take_value();

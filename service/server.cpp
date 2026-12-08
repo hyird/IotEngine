@@ -24,7 +24,10 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/worker_ref.h>
 
+#include "service/common/advisory_lock.h"
+#include "service/common/feature_ports.h"
 #include "service/common/http.h"
+#include "service/common/live_hub.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_vpn.h"
@@ -34,7 +37,9 @@
 #include "service/config/schema.h"
 #include "service/config/storage.h"
 #include "service/features/access/access.runtime.h"
+#include "service/features/access/access.service.h"
 #include "service/features/alert/alert.runtime.h"
+#include "service/features/alert/alert.service.h"
 #include "service/features/collector/collector.runtime.h"
 #include "service/features/command/command.runtime.h"
 #include "service/features/command/command.service.h"
@@ -42,21 +47,27 @@
 #include "service/features/configuration/configuration.service.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.runtime.h"
+#include "service/features/edge/edge.service.h"
 #include "service/features/edge/gateway/gateway.runtime.h"
+#include "service/features/edge/gateway/gateway.service.h"
 #include "service/features/edge/gateway/gateway.transport.h"
 #include "service/features/edge/projection/projection.runtime.h"
+#include "service/features/edge/serial_debug/serial_debug.service.h"
+#include "service/features/edge/terminal/terminal.service.h"
 #include "service/features/gb28181/gb28181.runtime.h"
+#include "service/features/gb28181/gb28181.service.h"
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
-#include "service/features/messaging/rpc/rpc.runtime.h"
 #include "service/features/observability/observability.runtime.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/sync/sync.runtime.h"
+#include "service/features/sync/sync.service.h"
 #include "service/features/telemetry/telemetry.runtime.h"
 #include "service/features/telemetry/telemetry.service.h"
 #include "service/features/vpn/vpn.config.h"
 #include "service/features/vpn/vpn.runtime.h"
+#include "service/features/vpn/vpn.service.h"
 #include "service/middleware/validation.h"
 #include "service/modules/alert/alert.controller.h"
 #include "service/modules/command/command.controller.h"
@@ -73,6 +84,8 @@
 #include "service/modules/system/role/role.controller.h"
 #include "service/modules/system/user/user.controller.h"
 #include "service/modules/vpn/vpn.controller.h"
+#include "service/utils/log.h"
+#include "service/utils/password.h"
 #include "service/utils/uuid.h"
 
 namespace {
@@ -153,6 +166,102 @@ ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
     return db;
 }
 
+std::string generateInitialAdminPassword() {
+    static constexpr std::string_view kAlphabet =
+        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    std::array<std::byte, 20> entropy{};
+    if (!ruvia::fill_random_bytes(entropy)) {
+        throw std::runtime_error("failed to generate initial admin password");
+    }
+    std::string password;
+    password.reserve(entropy.size());
+    for (const auto byte : entropy) {
+        password.push_back(kAlphabet[static_cast<std::size_t>(std::to_integer<unsigned char>(byte)) % kAlphabet.size()]);
+    }
+    return password;
+}
+
+ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::string password, bool generated) {
+    std::exception_ptr failure;
+    try {
+        co_await client.connect();
+        auto database = client.db();
+        auto transaction = co_await database.begin_transaction();
+        co_await transaction.advisory_lock(service::message::lock::kAdminBootstrap);
+
+        using User = service::user::entities::UserEntity;
+        using UserRole = service::user::entities::UserRoleEntity;
+        using Type = ruvia::db_data_type;
+        auto countBuilder = transaction.template repository<User>().query_builder();
+        countBuilder.select({ { "count", ruvia::db_expr::aggregate("count", { ruvia::db_expr::value(1) }).cast(Type::text) } })
+            .where(User::column<"deleted_at">().to_expr().is_null());
+        const auto rows = co_await countBuilder.get_raw_many();
+        const auto count = rows.empty() ? std::string_view{} : rows.front()[0].value().value_or(std::string_view{});
+        if (count == "0") {
+            service::common::UuidV7State uuidState;
+            const auto userId = service::utils::nextUuid(uuidState);
+            const auto passwordHash = service::utils::hashPassword(password);
+
+            const std::array<std::string_view, 5> userCols{
+                User::column_name<"id">(),
+                User::column_name<"username">(),
+                User::column_name<"password_hash">(),
+                User::column_name<"nickname">(),
+                User::column_name<"status">(),
+            };
+            ruvia::db_values_builder userVals(userCols);
+            userVals.row({
+                ruvia::db_expr::value(userId).cast(Type::uuid),
+                ruvia::db_expr::value("admin"),
+                ruvia::db_expr::value(passwordHash),
+                ruvia::db_expr::value("系统管理员"),
+                ruvia::db_expr::value("enabled").cast({ .custom_name_ = "status_enum" }),
+            });
+            auto userInsert = transaction.template repository<User>().insert_builder();
+            userInsert.insert_from(userCols, userVals.query());
+            (void)co_await userInsert.execute();
+
+            const std::array<std::string_view, 2> roleCols{
+                UserRole::column_name<"user_id">(),
+                UserRole::column_name<"role_id">(),
+            };
+            ruvia::db_values_builder roleVals(roleCols);
+            roleVals.row({
+                ruvia::db_expr::value(userId).cast(Type::uuid),
+                ruvia::db_expr::value("00000000-0000-7000-8000-000000000001").cast(Type::uuid),
+            });
+            auto roleInsert = transaction.template repository<UserRole>().insert_builder();
+            roleInsert.insert_from(roleCols, roleVals.query());
+            (void)co_await roleInsert.execute();
+
+            if (generated) {
+                LOG_WARN << "Initial superadmin account 'admin' bootstrapped with one-time password: " << password;
+            }
+        }
+        co_await transaction.commit();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await client.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+void bootstrapInitialAdmin(const ruvia::db_config& db, const ruvia::env& env) {
+    const auto configured = env.get("IOT_INITIAL_ADMIN_PASSWORD");
+    const bool generated = !configured.has_value();
+    const std::string password = configured ? std::string(*configured) : generateInitialAdminPassword();
+    ruvia::event_loop_pool loops({ .loop_count_ = 1 });
+    ruvia::db_client client(loops.loop(0), db);
+    auto task = bootstrapInitialAdminOnLoop(client, password, generated);
+    loops.start();
+    auto root = loops.loop(0).submit(std::move(task)).take_value();
+    root.wait();
+    loops.join();
+    (void)std::move(root).take_value();
+}
+
 struct ServiceWorkerComponents {
     ruvia::worker_shutdown_registration shutdownRegistration;
     ruvia::stop_source backgroundStop;
@@ -165,9 +274,9 @@ struct ServiceWorkerComponents {
     std::shared_ptr<service::observability::RuntimeDiagnostics> observability;
     std::shared_ptr<service::observability::ComponentLifecycle> componentLifecycle;
     std::shared_ptr<service::telemetry::PersistenceRuntime> telemetry;
+    std::shared_ptr<service::common::LiveHub> liveHub;
+    std::shared_ptr<service::auth::AuthSessionCache> authSessionCache;
     std::shared_ptr<service::live::LiveChangeRuntime> liveChanges;
-    std::shared_ptr<service::messaging::rpc::RpcConsumerRuntime> rpcConsumer;
-    std::shared_ptr<service::utils::RpcReplyMultiplexer> rpcReplyMultiplexer;
     std::shared_ptr<service::command::CommandProcessingRuntime> commandProcessing;
     std::shared_ptr<service::access::DeliveryRuntime> openDeliveries;
     std::shared_ptr<service::configuration::Reconciler> configReconciler;
@@ -376,21 +485,6 @@ struct ApplicationComponents {
     std::shared_ptr<service::observability::ComponentLifecycle> applicationLifecycle;
 };
 
-void registerRpcHandlers(
-    const std::shared_ptr<service::messaging::rpc::RpcConsumerRuntime>& rpcConsumer
-) {
-    rpcConsumer->add(std::string(service::message::telemetry::kRpcComponent), service::telemetry::TelemetryService::executeProjection);
-    rpcConsumer->add(std::string(service::message::alert::kRpcComponent), service::alert::metadata::executeRefreshOperation);
-    rpcConsumer->add(std::string(service::message::access::kRpcComponent), service::access::AccessOperationService::executeOperation);
-    rpcConsumer->add(std::string(service::message::command::kRpcComponent), service::command::SubmissionService::executeOperation);
-    rpcConsumer->add(std::string(service::message::gb28181::kRpcComponent), service::gb28181::GbControlService::executeOperation);
-    rpcConsumer->add(std::string(service::message::edge::kRpcComponent), service::edge::EdgeControlService::executeOperation);
-    rpcConsumer->add(std::string(service::message::serial_debug::kRpcComponent), service::edge::serial_debug::Service::executeBrowserOperation);
-    rpcConsumer->add(std::string(service::message::terminal::kRpcComponent), service::edge::terminal_state::TerminalService::executeBrowserOperation);
-    rpcConsumer->add(std::string(service::message::edge::firmware::kRpcComponent), service::edge::gateway::GatewayService::scheduleFirmwareCleanup);
-    rpcConsumer->add(std::string(service::message::sync::kRpcComponent), service::sync::projection::executeRefreshOperation);
-}
-
 ApplicationComponents createComponents(
     service::config::ProcessConfig process,
     service::edge::config::Config edge,
@@ -427,13 +521,20 @@ ApplicationComponents createComponents(
         workerComponents.componentLifecycle = std::make_shared<service::observability::ComponentLifecycle>(*workerComponents.observability);
         workerComponents.sessionDispatcherRuntime = std::make_shared<service::edge::DispatcherRuntime>();
         workerComponents.telemetry = std::make_shared<service::telemetry::PersistenceRuntime>();
-        workerComponents.liveChanges = std::make_shared<service::live::LiveChangeRuntime>(budget.collector);
-        workerComponents.rpcConsumer = std::make_shared<service::messaging::rpc::RpcConsumerRuntime>();
-        workerComponents.rpcReplyMultiplexer = std::make_shared<service::utils::RpcReplyMultiplexer>();
+        workerComponents.liveHub = std::make_shared<service::common::LiveHub>();
+        workerComponents.authSessionCache = std::make_shared<service::auth::AuthSessionCache>();
+        workerComponents.liveHub->setAuthRevoke(
+            [cache = workerComponents.authSessionCache](std::string_view kind, std::string_view targetId) {
+                cache->applyRevocation(kind, targetId);
+            }
+        );
+        workerComponents.liveChanges = std::make_shared<service::live::LiveChangeRuntime>(
+            budget.collector,
+            workerComponents.liveHub
+        );
         workerComponents.firmwareCleanup = std::make_shared<service::edge::gateway::FirmwareCleanupRuntime>(
             components.edge.firmwareDirectory
         );
-        registerRpcHandlers(workerComponents.rpcConsumer);
         workerComponents.commandProcessing = std::make_shared<service::command::CommandProcessingRuntime>();
         workerComponents.openDeliveries = std::make_shared<service::access::DeliveryRuntime>();
         workerComponents.configReconciler = std::make_shared<service::configuration::Reconciler>();
@@ -449,12 +550,6 @@ ApplicationComponents createComponents(
         workerComponents.vpnHubRuntime = std::make_shared<service::vpn::VpnHubRuntime>(
             *workerComponents.vpnHubService
         );
-        workerComponents.rpcConsumer->add(
-            std::string(service::message::vpn::kRpcComponent),
-            [vpnHub = workerComponents.vpnHubService](ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
-                return vpnHub->executeOperation(context, operation, payload, stop);
-            }
-        );
         workerComponents.gbProjection = gb28181.enabled
             ? std::make_shared<service::gb28181::GbProjectionRuntime>(
                   service::common::WorkerIdentity{ components.instanceId, index, budget.service, service::message::RedisChannelScope{ components.serviceRedis.database_ } }
@@ -466,8 +561,8 @@ ApplicationComponents createComponents(
             *workerComponents.observability,
             budget.collector,
             budget.service,
-            components.database,
-            policy
+            policy,
+            workerComponents.liveHub
         );
         components.workers.push_back(std::move(owner));
     }
@@ -539,8 +634,6 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
     lifecycle.addRuntime("data-sync", components.dataSync, worker);
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker);
     lifecycle.addRuntime("config-reconciler", components.configReconciler, worker);
-    lifecycle.addRuntime("control", components.rpcConsumer, worker);
-    lifecycle.addRuntime("rpc-replies", components.rpcReplyMultiplexer, worker);
     if (components.gbProjection) {
         lifecycle.addRuntime("gb28181-projector", components.gbProjection, worker);
     }
@@ -575,7 +668,96 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                             context.worker_state<ruvia::stop_token>() = owner->backgroundStop.token();
                                             context.worker_state<ruvia::web_worker_ref>() = worker;
                                             context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
-                                            context.worker_state<std::shared_ptr<service::utils::RpcReplyMultiplexer>>() = owner->rpcReplyMultiplexer;
+                                            context.worker_state<std::shared_ptr<service::common::LiveHub>>() = owner->liveHub;
+                                            context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
+                                            context.worker_state<std::optional<service::common::TelemetryPort>>().emplace(
+                                                service::common::TelemetryPort{
+                                                    .initializeDevice = [](ruvia::context& c, std::string_view id, std::string_view code) {
+                                                        return service::telemetry::TelemetryService::initializeDevice(c, id, code);
+                                                    },
+                                                    .projectDevice = [](ruvia::context& c, std::string_view id) {
+                                                        return service::telemetry::TelemetryService::projectDevice(c, id);
+                                                    },
+                                                    .projectProtocol = [](ruvia::context& c, std::string_view id) {
+                                                        return service::telemetry::TelemetryService::projectProtocol(c, id);
+                                                    },
+                                                    .eraseDevice = [](ruvia::context& c, std::string_view id) {
+                                                        return service::telemetry::TelemetryService::eraseDevice(c, id);
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::AlertControlPort>>().emplace(
+                                                service::common::AlertControlPort{
+                                                    .refresh = [](ruvia::context& c) {
+                                                        return service::alert::metadata::refresh(c);
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::SyncControlPort>>().emplace(
+                                                service::common::SyncControlPort{
+                                                    .refresh = [](ruvia::context& c) {
+                                                        return service::sync::projection::refresh(c);
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::AccessControlPort>>().emplace(
+                                                service::common::AccessControlPort{
+                                                    .refresh = [](ruvia::context& c) {
+                                                        return service::access::session::refresh(c);
+                                                    },
+                                                    .audit = [](ruvia::context& c, const service::message::access::AuditRequest& req) {
+                                                        return service::access::AccessOperationService::audit(c, req);
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::CommandDispatchPort>>().emplace(
+                                                service::common::CommandDispatchPort{
+                                                    .submit = [](ruvia::context& c, const service::message::command::SubmitRequest& req) {
+                                                        return service::command::SubmissionService::submitRequest(c, req, c.stop_token());
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::EdgeControlPort>>().emplace(
+                                                service::common::EdgeControlPort{
+                                                    .queueSnapshot = [](ruvia::context& c, std::string_view nodeId, std::string_view actorId) -> ruvia::task<std::int64_t> {
+                                                        const auto rev = co_await service::edge::ConfigService::queueSnapshot(c, nodeId, actorId);
+                                                        co_return static_cast<std::int64_t>(rev);
+                                                    },
+                                                    .queueSnapshotFromWorker = [](ruvia::web_worker_context& c, std::string_view nodeId, std::string_view actorId) -> ruvia::task<std::int64_t> {
+                                                        const auto rev = co_await service::edge::ConfigService::queueSnapshot(c, nodeId, actorId);
+                                                        co_return static_cast<std::int64_t>(rev);
+                                                    },
+                                                    .executeNodeOperation = [](ruvia::context& c, std::string_view op, std::string_view nodeId, std::string_view payload) {
+                                                        return service::edge::EdgeControlService::executeOperation(c, op, nodeId, payload, c.stop_token());
+                                                    },
+                                                    .executeSerialOperation = [](ruvia::context& c, std::string_view op, const service::message::serial_debug::Request& req) {
+                                                        return service::edge::serial_debug::Service::executeBrowserOperation(c, op, req, c.stop_token());
+                                                    },
+                                                    .executeTerminalOperation = [](ruvia::context& c, std::string_view op, const service::message::terminal::Request& req) {
+                                                        return service::edge::terminal_state::TerminalService::executeBrowserOperation(c, op, req, c.stop_token());
+                                                    },
+                                                    .scheduleFirmwareCleanup = [](ruvia::context& c) {
+                                                        return service::edge::gateway::GatewayService::requestFirmwareCleanup(c);
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::VpnControlPort>>().emplace(
+                                                service::common::VpnControlPort{
+                                                    .executeOperation = [vpnHub = owner->vpnHubService](ruvia::context& c, std::string_view op, std::string_view payload) {
+                                                        return vpnHub->executeOperation(c, op, payload, c.stop_token());
+                                                    },
+                                                    .notifyFromWorker = [vpnHub = owner->vpnHubService](ruvia::web_worker_context& c, std::string_view op, std::string_view payload) {
+                                                        return vpnHub->executeOperation(c, op, payload, c.stop_token());
+                                                    },
+                                                }
+                                            );
+                                            context.worker_state<std::optional<service::common::Gb28181ControlPort>>().emplace(
+                                                service::common::Gb28181ControlPort{
+                                                    .executeOperation = [](ruvia::context& c, std::string_view op, std::string_view payload) {
+                                                        return service::gb28181::GbControlService::executeOperation(c, op, payload, c.stop_token());
+                                                    },
+                                                }
+                                            );
                                             (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
                                             co_await service::configuration::ConfigurationService::initialize(context);
                                             co_await service::telemetry::latest::hydrate(context);
@@ -682,7 +864,16 @@ void configureServer(
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
-        .use_worker_state<std::shared_ptr<service::utils::RpcReplyMultiplexer>>()
+        .use_worker_state<std::shared_ptr<service::common::LiveHub>>()
+        .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
+        .use_worker_state<std::optional<service::common::TelemetryPort>>()
+        .use_worker_state<std::optional<service::common::AlertControlPort>>()
+        .use_worker_state<std::optional<service::common::SyncControlPort>>()
+        .use_worker_state<std::optional<service::common::AccessControlPort>>()
+        .use_worker_state<std::optional<service::common::CommandDispatchPort>>()
+        .use_worker_state<std::optional<service::common::EdgeControlPort>>()
+        .use_worker_state<std::optional<service::common::VpnControlPort>>()
+        .use_worker_state<std::optional<service::common::Gb28181ControlPort>>()
         .use_worker_state<ruvia::stop_token>()
         .use_worker_state<service::common::UuidV7State>()
         .use_worker_state<service::edge::config::PlatformIdentity>(
@@ -766,6 +957,7 @@ int main(int argc, char* argv[]) {
         if (commandLine.migrateOnly) {
             return 0;
         }
+        bootstrapInitialAdmin(process.database, app.env());
         service::packet_log::initialize(service::packet_log::fromEnv(app.env(), runtime));
 
         configureWeb(app, runtime);

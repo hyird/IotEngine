@@ -116,7 +116,9 @@ FirmwareUpload::DirectoryLock::DirectoryLock(const std::filesystem::path& direct
 #endif
 }
 
-FirmwareUpload::DirectoryLock::~DirectoryLock() { release(); }
+FirmwareUpload::DirectoryLock::~DirectoryLock() {
+    release();
+}
 
 void FirmwareUpload::DirectoryLock::release() noexcept {
 #ifdef _WIN32
@@ -234,10 +236,14 @@ std::string FirmwareUpload::finish() {
 ruvia::task<debug::EventResult> EdgeService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
     const auto revision = c.identity.revision;
     const auto token = body.get<"token">().view();
-    const auto principal = service::middleware::authPort(c).verifyAccessToken(c.connection, token);
+    const auto& auth = service::middleware::authPort(c);
+    auto principal = auth.verifyAccessToken(c.connection, token);
     if (principal.state != service::middleware::AccessTokenState::valid) {
         const bool expired = principal.state == service::middleware::AccessTokenState::expired;
         throw debug::EventError(expired ? 11005 : 11006, expired ? "登录已过期" : "登录令牌无效");
+    }
+    if (auth.verifySession != nullptr) {
+        co_await auth.verifySession(c.connection, principal);
     }
     c.userId = principal.userId;
     (void)co_await service::middleware::authPort(c).currentUserSnapshot(c);
@@ -253,6 +259,7 @@ ruvia::task<debug::EventResult> EdgeService::openSerial(debug::EventContext& c, 
     if (c.resources.size() >= 8) {
         throw debug::EventError(17021, "当前连接的调试会话过多");
     }
+    co_await requireNodeAccess(c, body.get<"id">().view(), "control");
     const auto session = std::make_shared<debug::SerialSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId);
     const auto key = "serial:" + session->id;
     c.resources.emplace(key, session);
@@ -352,6 +359,7 @@ ruvia::task<debug::EventResult> EdgeService::openTerminal(debug::EventContext& c
     if (c.resources.size() >= 8) {
         throw debug::EventError(17018, "当前连接的调试会话过多");
     }
+    co_await requireNodeAccess(c, body.get<"id">().view(), "control");
     const auto session = std::make_shared<debug::TerminalSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId, static_cast<unsigned>(body.get<"columns">()), static_cast<unsigned>(body.get<"rows">()));
     const auto key = "terminal:" + session->id;
     c.resources.emplace(key, session);
@@ -712,7 +720,7 @@ void EdgeService::validateStaticNetwork(std::string_view ipText, std::uint32_t p
 DebugConnection::DebugConnection(ruvia::context& context, const debug::EventRegistry<debug::EventContext>& registry)
     : context_(context), socket_(context.websocket()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
       registry_(registry),
-      identity_ { service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
+      identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
 
 ruvia::task<void> DebugConnection::run() {
     // Authorization loss fails closed; every connection owns its receiver.

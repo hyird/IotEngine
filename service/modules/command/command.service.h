@@ -22,6 +22,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/database.h"
+#include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -36,7 +37,6 @@
 #include "service/modules/protocol/protocol.types.h"
 #include "service/utils/json.h"
 #include "service/utils/payload.h"
-#include "service/utils/rpc_client.h"
 #include "service/utils/uuid.h"
 
 namespace service::command {
@@ -284,12 +284,8 @@ class CommandService final {
             pair.emplace_back(std::string_view(value));
         }
         request.template set<"elements">(std::move(pairs));
-        const auto reply = co_await service::utils::callRpc(context, service::message::command::kRpcComponent, service::message::command::kSubmitOperation, service::message::rpc::encode(request));
-        const auto parsedSubmission = ruvia::parse_json<service::message::command::SubmitResult>(reply);
-        if (!parsedSubmission.has_value()) {
-            common::fail(service::common::kBadGatewayErrorCode, "Invalid command submission result", 502);
-        }
-        const auto& submitted = parsedSubmission.value();
+        const auto submitted = co_await service::common::requirePort<service::common::CommandDispatchPort>(context, "Command dispatch port is not registered")
+                                   .submit(service::common::connectionContext(context), request);
         if (submitted.template get<"commandIds">().empty()) {
             common::fail(service::common::kBadGatewayErrorCode, "Invalid command submission result", 502);
         }

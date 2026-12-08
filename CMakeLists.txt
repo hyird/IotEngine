@@ -326,7 +326,6 @@ add_library(iot-engine-runtime STATIC
     service/features/edge/edge.protocol.cpp
     service/features/edge/gateway/gateway.runtime.cpp
     service/features/edge/projection/projection.runtime.cpp
-    service/features/messaging/postgres_notifier/postgres_notifier.transport.cpp
     service/features/packet_log/packet_log.transport.cpp
     service/features/gb28181/device/device.protocol.cpp
     service/features/gb28181/media/media.runtime.cpp

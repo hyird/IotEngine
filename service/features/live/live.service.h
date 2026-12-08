@@ -8,14 +8,42 @@
 #include <vector>
 
 #include <ruvia/redis_executor.h>
+
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
 #include "service/common/worker.h"
+#include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
 
 namespace service::live {
+
+template <typename Redis>
+ruvia::task<void> publishOutboxNotify(const Redis& redis, const service::message::RedisChannelScope& scope) {
+    try {
+        (void)co_await redis.command("PUBLISH", service::message::live::outboxNotifyChannel(scope), "1");
+    } catch (const std::exception& error) {
+        // Outbox rows are durable in PostgreSQL and recovered by the coordinator's
+        // bounded poll if a wakeup notification cannot be published.
+        LOG_WARN << "publish outbox notify failed: " << error.what();
+    }
+}
+
+template <typename Redis>
+ruvia::task<void> publishAuthRevoke(
+    const Redis& redis,
+    const service::message::RedisChannelScope& scope,
+    std::string_view kind,
+    std::string_view targetId = {}
+) {
+    try {
+        const auto payload = service::message::live::encodeAuthRevoke(kind, targetId);
+        (void)co_await redis.command("PUBLISH", service::message::live::authRevokeChannel(scope), payload);
+    } catch (const std::exception& error) {
+        LOG_WARN << "publish auth revocation failed: " << error.what();
+    }
+}
 
 // UI notifications are ephemeral. Runtime configuration additionally keeps its
 // durable relay entry so every instance can notify its Collector Workers.

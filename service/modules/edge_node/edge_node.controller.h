@@ -548,7 +548,7 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> sync(ruvia::context& c, const EdgeIdParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        (void)co_await EdgeService::queueSnapshot(request, body.get<"id">().view(), request.userId);
+        co_await EdgeService::instance().syncNode(request, body.get<"id">().view());
         co_return c.json(service::common::operation("ok"));
     }
 

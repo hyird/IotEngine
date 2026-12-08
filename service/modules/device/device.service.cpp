@@ -3,7 +3,18 @@
 namespace service::device {
 
 ruvia::db_expr DeviceAccessService::accessLevelRank(const ruvia::db_expr& level) {
-    return ruvia::db_expr::case_when({ { ruvia::db_expr::binary(level, ruvia::db_binary_operator::equal, ruvia::db_expr::value("operate")), sql::integer(2) }, { ruvia::db_expr::binary(level, ruvia::db_binary_operator::equal, ruvia::db_expr::value("view")), sql::integer(1) } }, sql::integer(0));
+    using Op = ruvia::db_binary_operator;
+    const auto has = [&](std::string_view action) {
+        return ruvia::db_expr::binary(level, Op::json_has_key, ruvia::db_expr::value(action));
+    };
+    return ruvia::db_expr::case_when(
+        {
+            { has("manage"), sql::integer(4) },
+            { ruvia::db_expr::binary(has("control"), Op::or_, has("write")), sql::integer(2) },
+            { has("read"), sql::integer(1) },
+        },
+        sql::integer(0)
+    );
 }
 
 ruvia::db_expr DeviceAccessService::remoteControlEnabled(const ruvia::db_expr& params) {

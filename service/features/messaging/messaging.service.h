@@ -3,32 +3,33 @@
 #include <array>
 #include <charconv>
 #include <chrono>
-#include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
-#include <ruvia/context.h>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_repository.h>
 #include <exception>
 #include <optional>
-#include <ruvia/redis_orm.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
+
+#include <ruvia/context.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_value.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/redis_orm.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/http.h"
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
-#include <ruvia/model_value.h>
 #include "service/common/worker.h"
 #include "service/features/access/access.entity.h"
 #include "service/features/live/live.service.h"
@@ -392,6 +393,7 @@ class OutboxService {
             std::string stream;
             std::string_view group;
         };
+
         std::vector<StreamMetricSpec> streams;
         streams.reserve(4 + serviceWorkerCount_ + collectorWorkerCount_);
         streams.push_back({ "runtime_config", service::message::configuration::runtimeChangesStream(), "iot-engine:runtime-reconciler" });
@@ -432,6 +434,43 @@ class OutboxService {
         }
 
         co_await publishDiagnostics(context);
+    }
+
+    template <typename Context>
+    static ruvia::task<bool> tryAcquireOutboxLease(Context& context, std::string_view holderId) {
+        const auto reply = co_await ruvia::redis(context).set(
+            "iot:coordinator:outbox:lease",
+            holderId,
+            { .condition_ = ruvia::redis_set_condition::if_absent,
+              .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::milliseconds(5000)) }
+        );
+        co_return reply.applied();
+    }
+
+    template <typename Context>
+    static ruvia::task<bool> renewOutboxLease(Context& context, std::string_view holderId) {
+        static constexpr std::string_view kRenewScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+)lua";
+        const std::string_view keys[]{ "iot:coordinator:outbox:lease" };
+        const std::string_view args[]{ holderId, "5000" };
+        const auto reply = co_await ruvia::redis(context).eval(kRenewScript, keys, args);
+        co_return reply.kind() == ruvia::redis_value::kind_type::integer&& reply.integer() == 1;
+    }
+
+    template <typename Context>
+    static ruvia::task<void> releaseOutboxLease(Context& context, std::string_view holderId) {
+        static constexpr std::string_view kReleaseScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+)lua";
+        try {
+            const std::string_view keys[]{ "iot:coordinator:outbox:lease" };
+            const std::string_view args[]{ holderId };
+            (void)co_await ruvia::redis(context).eval(kReleaseScript, keys, args);
+        } catch (...) {
+        }
     }
 
     // No aggregate business query on the health lease. Unchanged diagnostics

@@ -7,15 +7,14 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/context.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/context.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/http.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
@@ -85,15 +84,11 @@ inline constexpr auto kBrowserLifetime = std::chrono::seconds(60);
 
 class Service final {
   public:
-    static ruvia::task<std::string> executeBrowserOperation(ruvia::web_worker_context& c, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
+    template <typename Context>
+    static ruvia::task<std::string> executeBrowserOperation(Context& c, std::string_view operation, const service::message::serial_debug::Request& input, ruvia::stop_token stop = {}) {
         if (stop.stop_requested()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "串口操作已取消", 503);
         }
-        const auto parsedInput = ruvia::parse_json<service::message::serial_debug::Request>(payload);
-        if (!parsedInput.has_value()) {
-            throw std::invalid_argument("invalid serial debug request");
-        }
-        const auto& input = parsedInput.value();
 
         const auto user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view()), node = std::string(input.get<"nodeId">().view());
         if (!ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection) || !ruvia::uuid::try_parse(node)) {
@@ -128,7 +123,7 @@ class Service final {
             }
             service::message::serial_debug::OpenReply reply;
             reply.set<"id">(id);
-            co_return service::message::rpc::encode(reply);
+            co_return ruvia::to_json(reply);
         }
         const auto bindingKey = BrowserBindingRecord::key(id);
         const auto stored = co_await ruvia::redis(c).get(bindingKey);
@@ -159,10 +154,10 @@ class Service final {
                     throw std::runtime_error("invalid stored serial debug event");
                 }
                 auto event = std::move(parsedEvent).take_value();
-                if (event.get<"sequence">() <= cursor) {
+                if (event.template get<"sequence">() <= cursor) {
                     continue;
                 }
-                const auto sequence = event.get<"sequence">();
+                const auto sequence = event.template get<"sequence">();
                 if (sequence != cursor + 1) {
                     service::common::fail(17028, "串口接收缓冲区已溢出，请重新打开调试", 409);
                 }
@@ -171,7 +166,7 @@ class Service final {
             }
             service::message::serial_debug::EventsReply reply;
             reply.set<"events">(std::move(events)).set<"cursor">(cursor);
-            co_return service::message::rpc::encode(reply);
+            co_return ruvia::to_json(reply);
         }
         const auto sequenceKey = BrowserBindingRecord::sequenceKey(id);
         if (operation == "serial-close") {

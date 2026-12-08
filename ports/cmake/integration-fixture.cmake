@@ -102,6 +102,7 @@ function(fixture_write_configuration index)
         "JWT_SECRET=architecture-test-only-access-secret-000000000"
         "JWT_REFRESH_SECRET=architecture-test-only-refresh-secret-00000000"
         "IOT_SECRET_KEY=architecture-test-only-aead-secret-000000000000"
+        "IOT_INITIAL_ADMIN_PASSWORD=architecture-test-only-admin-pass"
         "IOT_ALLOW_PRIVATE_OUTBOUND=true"
         "DB_HOST=${db_host}"
         "DB_PORT=${db_port}"

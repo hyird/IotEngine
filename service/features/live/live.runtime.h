@@ -4,15 +4,21 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ruvia/redis_executor.h>
-#include <ruvia/worker_timer.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
+#include "service/common/live_hub.h"
 #include "service/common/message_live.h"
+#include "service/common/worker.h"
 #include "service/features/live/live.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
@@ -20,12 +26,15 @@
 
 namespace service::live {
 
-// Durable runtime-config relay. API subscribers own their Pub/Sub connections;
-// this runtime never reads their notifications.
+// Owns the Worker's single Redis Pub/Sub connection (multiplexed through LiveHub
+// for all SSE, auth revocation, and outbox wakeup channels) and the durable
+// runtime-config relay stream for Collector Workers.
 class LiveChangeRuntime final {
   public:
-    explicit LiveChangeRuntime(std::size_t collectorWorkerCount)
-        : collectorWorkerCount_(collectorWorkerCount) {
+    LiveChangeRuntime(
+        std::size_t collectorWorkerCount,
+        std::shared_ptr<service::common::LiveHub> hub = {}
+    ) : collectorWorkerCount_(collectorWorkerCount), hub_(std::move(hub)) {
         if (collectorWorkerCount_ == 0) {
             throw std::invalid_argument("live runtime requires collector workers");
         }
@@ -55,11 +64,99 @@ class LiveChangeRuntime final {
     ~LiveChangeRuntime() { stop(); }
 
   private:
-    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+    ruvia::task<void> pumpPubSub(ruvia::web_worker_context& context, std::optional<service::utils::WorkerReady*>& initialReady, ruvia::stop_token stop) {
+        if (!hub_) {
+            if (initialReady) {
+                (*initialReady)->set_value();
+                initialReady.reset();
+            }
+            co_return;
+        }
+        const auto& scope = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        auto channels = service::message::live::allTopicChannels(scope);
+        const auto outboxChannel = service::message::live::outboxNotifyChannel(scope);
+        const auto revokeChannel = service::message::live::authRevokeChannel(scope);
+        const auto sessionPattern = service::message::live::sessionChannelPattern(scope);
+        channels.push_back(outboxChannel);
+        channels.push_back(revokeChannel);
+        hub_->configureChannels(outboxChannel, revokeChannel);
+
+        std::vector<std::string_view> channelViews;
+        channelViews.reserve(channels.size());
+        for (const auto& name : channels) {
+            channelViews.emplace_back(name);
+        }
+        const std::string_view patterns[]{ sessionPattern };
+
+        bool connectedOnce = false;
+        while (!stop.stop_requested()) {
+            bool interrupted = false;
+            try {
+                auto subscription = ruvia::redis(context).with_options({ .stop_token_ = stop }).subscription();
+                co_await subscription.subscribe(channelViews);
+                std::set<std::string_view> confirmed;
+                while (confirmed.size() != channelViews.size()) {
+                    const auto event = co_await subscription.read();
+                    if (!event) {
+                        throw std::runtime_error("live hub subscription closed before subscribe confirmation");
+                    }
+                    if (const auto* conf = event->confirmation(); conf && conf->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && conf->name()) {
+                        confirmed.insert(*conf->name());
+                    } else if (const auto* msg = event->message()) {
+                        hub_->dispatch(msg->channel(), msg->payload());
+                    }
+                }
+                co_await subscription.psubscribe(patterns);
+                bool patternConfirmed = false;
+                while (!patternConfirmed) {
+                    const auto event = co_await subscription.read();
+                    if (!event) {
+                        throw std::runtime_error("live hub subscription closed before psubscribe confirmation");
+                    }
+                    if (const auto* conf = event->confirmation(); conf && conf->kind() == ruvia::redis_pubsub_confirmation_kind::pattern_subscribed && conf->name() && *conf->name() == sessionPattern) {
+                        patternConfirmed = true;
+                    } else if (const auto* msg = event->message()) {
+                        hub_->dispatch(msg->channel(), msg->payload());
+                    }
+                }
+                const bool recovered = connectedOnce;
+                connectedOnce = true;
+                hub_->onSubscriptionReady(recovered);
+                if (initialReady) {
+                    (*initialReady)->set_value();
+                    initialReady.reset();
+                }
+                while (const auto event = co_await subscription.read()) {
+                    if (const auto* msg = event->message()) {
+                        hub_->dispatch(msg->channel(), msg->payload());
+                    }
+                }
+                if (!stop.stop_requested()) {
+                    throw std::runtime_error("live hub subscription ended");
+                }
+            } catch (const std::exception& error) {
+                if (stop.stop_requested()) {
+                    break;
+                }
+                LOG_WARN << "live hub Pub/Sub interrupted: " << error.what();
+                hub_->onSubscriptionLost();
+                if (initialReady) {
+                    (*initialReady)->set_value();
+                    initialReady.reset();
+                }
+                interrupted = true;
+            }
+            if (interrupted) {
+                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(200), stop);
+            }
+        }
+        hub_->onSubscriptionLost();
+    }
+
+    ruvia::task<void> relayRuntimeChanges(ruvia::web_worker_context& context, std::string cursor, ruvia::stop_token stop) {
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ std::string(service::message::live::kChanges) };
-        std::vector<std::string> cursors{ co_await service::utils::redis::lastEntryId(redis, streams.front()) };
-        ready.set_value();
+        std::vector<std::string> cursors{ std::move(cursor) };
         while (!stop.stop_requested()) {
             bool failed = false;
             try {
@@ -92,9 +189,21 @@ class LiveChangeRuntime final {
         }
     }
 
+    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+        const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
+        auto cursor = co_await service::utils::redis::lastEntryId(redis, service::message::live::kChanges);
+        std::optional<service::utils::WorkerReady*> initialReady{ &ready };
+        ruvia::task_scope scope(context.worker());
+        const ruvia::stop_group childStop({ stop, scope.token() });
+        scope.spawn(pumpPubSub(context, initialReady, childStop.token()));
+        scope.spawn(relayRuntimeChanges(context, std::move(cursor), childStop.token()));
+        co_await scope.join();
+    }
+
     std::unique_ptr<ruvia::stop_source> stop_;
     std::optional<ruvia::root_task<void>> stopped_;
     std::size_t collectorWorkerCount_;
+    std::shared_ptr<service::common::LiveHub> hub_;
 };
 
 } // namespace service::live

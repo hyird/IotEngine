@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include <ruvia/binary_text_encoding.h>
@@ -16,6 +17,7 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/streaming.h>
 
+#include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
@@ -23,7 +25,7 @@
 #include "service/modules/gb28181/gb28181.entity.h"
 #include "service/modules/gb28181/gb28181.error.h"
 #include "service/modules/gb28181/gb28181.types.h"
-#include "service/utils/rpc_client.h"
+#include "service/modules/system/auth/auth.service.h"
 
 namespace service::gb28181 {
 
@@ -51,17 +53,42 @@ class Gb28181Service final {
 
     template <typename Context>
     [[nodiscard]] ruvia::task<GbDeviceListDto> devices(Context& c) const {
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         const auto raw = co_await call(c, "devices", "{}");
         auto response = detail::parseResponse<service::message::gb28181::DeviceListResponse>(raw);
         auto result = *std::move(response).template take<"data">();
         if (!result.template get<"items">()) {
             result.template set<"items">(ruvia::boxed_array<GbDeviceDto>{});
         }
+        if (!actor.superadmin) {
+            const std::array<ruvia::borrowed_text, 1> allowedColumns{ { "resource_id" } };
+            auto allowedBuilder = db(c).template repository<service::auth::entities::ResourceGrantEntity>().query_builder("allowed");
+            allowedBuilder.select({ { "id", ruvia::db_expr::column("resource_id", "allowed") } })
+                .with("allowed", service::auth::ResourceAcl::accessibleIdsQuery(actor, "gb_device", "read"), { .columns_ = allowedColumns })
+                .from_cte("allowed");
+            const auto allowedRows = co_await allowedBuilder.get_raw_many();
+            std::unordered_set<std::string> allowed;
+            allowed.reserve(allowedRows.size());
+            for (const auto& row : allowedRows) {
+                if (const auto value = row[0].value(); value && !value->empty()) {
+                    allowed.emplace(*value);
+                }
+            }
+            ruvia::boxed_array<GbDeviceDto> filtered{};
+            for (auto& item : *result.template get<"items">()) {
+                const auto itemId = item.template get<"id">() ? item.template get<"id">()->view() : std::string_view{};
+                if (!itemId.empty() && allowed.contains(std::string(itemId))) {
+                    filtered.push_back(std::move(item));
+                }
+            }
+            result.template set<"items">(std::move(filtered));
+        }
         co_return std::move(result);
     }
 
     template <typename Context>
     ruvia::task<void> queryCatalog(Context& c, std::string_view deviceId) const {
+        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "read");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         co_await callVoid(c, "catalog", service::message::rpc::encode(payload));
@@ -69,6 +96,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> renameDevice(Context& c, std::string_view deviceId, std::string_view name) const {
+        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "write");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"name">(name);
@@ -77,6 +105,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> renameChannel(Context& c, std::string_view deviceId, std::string_view channelId, std::string_view name) const {
+        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "write");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
@@ -86,6 +115,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> ptz(Context& c, std::string_view deviceId, std::string_view channelId, std::string_view action, std::uint8_t speed) const {
+        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "control");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
@@ -96,6 +126,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> ptzPosition(Context& c, std::string_view deviceId, std::string_view channelId, double pan, double tilt, double zoom) const {
+        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "control");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
@@ -107,6 +138,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<GbPreviewStartDto> startPreview(Context& c, std::string_view deviceId, std::string_view channelId) const {
+        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "read");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
@@ -158,7 +190,8 @@ class Gb28181Service final {
   private:
     template <typename Context>
     static ruvia::task<std::string> call(Context& c, std::string_view operation, std::string payload) {
-        co_return co_await service::utils::callRpc(c, service::message::gb28181::kRpcComponent, operation, std::move(payload));
+        co_return co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
+            .executeOperation(service::common::connectionContext(c), operation, std::move(payload));
     }
 
     template <typename Context>

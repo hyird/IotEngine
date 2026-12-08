@@ -181,6 +181,7 @@ class LinkService {
         auto countBuilder = db(c).template repository<entities::LinkEntity>().query_builder();
         countBuilder.select({ { "value0", ruvia::db_expr::count() } });
         applyFilters(countBuilder, keyword, mode, protocol, status);
+        co_await applyLinkScope(c, countBuilder);
         const auto countRows = co_await countBuilder.get_raw_many();
         const std::int64_t total = countRows.empty()
             ? 0
@@ -188,6 +189,7 @@ class LinkService {
 
         auto query = linkSelect(db(c));
         applyFilters(query, keyword, mode, protocol, status);
+        co_await applyLinkScope(c, query);
         query.order_by((entities::LinkEntity::column<"execution">() == "edge"), ruvia::order_direction::desc)
             .add_order_by(entities::LinkEntity::column<"id">().to_expr(), ruvia::order_direction::desc)
             .limit(static_cast<std::uint64_t>(pageSize))
@@ -215,6 +217,7 @@ class LinkService {
             co_return links;
         }
         applyFilters(query, keyword, mode, protocol, status);
+        co_await applyLinkScope(c, query);
         query.and_where(ruvia::db_expr::binary(ruvia::db_expr::column(entities::LinkEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values).is_true());
         const auto rows = co_await query.get_raw_many();
         co_await fillMany(c, links, rows);
@@ -252,6 +255,11 @@ class LinkService {
         }
         ruvia::boxed_array<LinkItemDto> items{};
         co_await fillMany(c, items, rows);
+        if (!c.userId.empty()) {
+            const auto ownerId = items.front().template get<"createdBy">() ? items.front().template get<"createdBy">()->view() : std::string_view{};
+            const auto edgeNodeId = items.front().template get<"edgeNodeId">() ? items.front().template get<"edgeNodeId">()->view() : std::string_view{};
+            co_await requireLinkAccess(c, id, ownerId, "read", edgeNodeId);
+        }
         co_return std::move(items.front());
     }
 
@@ -311,16 +319,24 @@ class LinkService {
         link.set<"created_by">(c.userId);
         link.set<"execution">("collector");
         (void)co_await transaction.template repository<entities::LinkEntity>().insert(link);
+        co_await service::auth::ResourceAcl::grantCreatorManage(
+            transaction,
+            c.template worker_state<service::common::UuidV7State>(),
+            c.userId,
+            "link",
+            id
+        );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
     ruvia::task<ruvia::boxed_array<LinkDebugAcquisitionDto>> debugPackets(Context& c, std::string_view id) {
         const auto link = co_await detail(c, id);
-        if (link.template get<"execution">() && link.template get<"execution">()->view() == "edge") {
-            co_await requireOwner(c, link.template get<"createdBy">()->view());
-        }
+        const auto ownerId = link.template get<"createdBy">() ? link.template get<"createdBy">()->view() : std::string_view{};
+        const auto edgeNodeId = link.template get<"edgeNodeId">() ? link.template get<"edgeNodeId">()->view() : std::string_view{};
+        co_await requireLinkAccess(c, id, ownerId, "control", edgeNodeId);
         auto leaseBuilder = db(c).template repository<entities::LinkEntity>().query_builder();
         leaseBuilder.select({ { "debug_enabled", entities::LinkEntity::column<"debug_enabled">().to_expr() } }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null());
         const auto leaseRows = co_await leaseBuilder.get_raw_many();
@@ -443,14 +459,13 @@ return result
     template <typename Context>
     ruvia::task<void> setDebug(Context& c, std::string_view id, bool enabled) {
         const auto link = co_await detail(c, id);
+        const auto ownerId = link.template get<"createdBy">() ? link.template get<"createdBy">()->view() : std::string_view{};
         const auto edgeNodeId = link.template get<"edgeNodeId">()
             ? std::string(link.template get<"edgeNodeId">()->view())
             : std::string{};
-        if (link.template get<"execution">() && link.template get<"execution">()->view() == "edge") {
-            co_await requireOwner(c, link.template get<"createdBy">()->view());
-            if (enabled) {
-                co_await requireEdgeDebugNode(c, edgeNodeId);
-            }
+        co_await requireLinkAccess(c, id, ownerId, "control", edgeNodeId);
+        if (link.template get<"execution">() && link.template get<"execution">()->view() == "edge" && enabled) {
+            co_await requireEdgeDebugNode(c, edgeNodeId);
         }
         auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
@@ -468,6 +483,9 @@ return result
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         }
         co_await transaction.commit();
+        if (changed) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
         if (enabled) {
             co_await DebugIdle::touch(redis(c), debugKeys(id));
             DebugIdle::watch(
@@ -534,6 +552,7 @@ return result
         }
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         if (!edgeNodeId.empty() && ruvia::uuid::try_parse(actor) && co_await edgeDebugNodeAvailable(c, edgeNodeId)) {
             (void)co_await service::edge_node::EdgeService::queueSnapshot(c, edgeNodeId, actor);
         }
@@ -550,7 +569,7 @@ return result
         if (rows.empty()) {
             service::common::fail(15001, "链路不存在", 404);
         }
-        co_await requireOwner(c, rows.front()[2].value().value_or(std::string_view{}));
+        co_await requireLinkAccess(c, id, rows.front()[2].value().value_or(std::string_view{}), "write");
 
         const auto name = std::string(body.get<"name">().view());
         const auto protocol = std::string(body.get<"protocol">().view());
@@ -580,6 +599,9 @@ return result
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         }
         co_await transaction.commit();
+        if (updated.affected_rows() != 0) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
     }
 
     template <typename Context>
@@ -595,7 +617,7 @@ return result
         if (link->template get<"execution">() == "edge") {
             service::common::fail(15002, "边缘连接由设备配置管理，不能单独删除", 400);
         }
-        co_await requireOwner(c, link->template get<"created_by">());
+        co_await requireLinkAccess(c, id, link->template get<"created_by">(), "manage");
         ruvia::db_find_options used;
         used.where_ = service::device::entities::DeviceEntity::column<"link_id">() == id &&
             service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
@@ -612,6 +634,7 @@ return result
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -1213,14 +1236,47 @@ return res
         }
     }
 
+    template <typename Context, typename Builder>
+    static ruvia::task<void> applyLinkScope(Context& c, Builder& builder) {
+        if (c.userId.empty()) {
+            co_return;
+        }
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (actor.superadmin) {
+            co_return;
+        }
+        const auto ownerMatch = entities::LinkEntity::column<"created_by">() == actor.userId;
+        const auto directGrant = ruvia::db_expr::binary(
+                                     entities::LinkEntity::column<"id">().to_expr().cast(ruvia::db_data_type::text),
+                                     ruvia::db_binary_operator::in,
+                                     ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "link", "read"))
+        )
+                                     .is_true();
+        const auto edgeNodeGrant = ruvia::db_expr::binary(
+                                       entities::LinkEntity::column<"edge_node_id">().to_expr().cast(ruvia::db_data_type::text),
+                                       ruvia::db_binary_operator::in,
+                                       ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))
+        )
+                                       .is_true();
+        builder.and_where((ownerMatch || directGrant) || edgeNodeGrant);
+    }
+
     template <typename Context>
-    ruvia::task<void> requireOwner(Context& c, std::string_view ownerId) {
+    ruvia::task<void> requireLinkAccess(Context& c, std::string_view linkId, std::string_view ownerId, std::string_view requiredAction, std::string_view edgeNodeId = {}) {
         if (c.userId == ownerId) {
             co_return;
         }
-        if (!co_await service::auth::AuthService::isSuperAdmin(c, c.userId)) {
-            service::common::fail(15007, "只能修改或删除自己创建的链路", 403);
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (actor.superadmin) {
+            co_return;
         }
+        if (co_await service::auth::ResourceAcl::hasAccess(c, actor, "link", linkId, requiredAction)) {
+            co_return;
+        }
+        if (!edgeNodeId.empty() && co_await service::auth::ResourceAcl::hasAccess(c, actor, "edge_node", edgeNodeId, requiredAction)) {
+            co_return;
+        }
+        service::common::fail(15007, "没有链路操作权限", 403);
     }
 
     std::string cachedPublicIp_;

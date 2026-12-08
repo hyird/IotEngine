@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <terminal.pb.h>
+
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
@@ -15,7 +16,6 @@
 #include "service/common/http.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/features/edge/edge.config.h"
@@ -173,15 +173,11 @@ namespace webpb = ::iot::edge::terminal::v1;
 
 class TerminalService final {
   public:
-    static ruvia::task<std::string> executeBrowserOperation(ruvia::web_worker_context& c, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
+    template <typename Context>
+    static ruvia::task<std::string> executeBrowserOperation(Context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop = {}) {
         if (stop.stop_requested()) {
             service::common::fail(17022, "终端操作已取消", 409);
         }
-        const auto parsedInput = ruvia::parse_json<service::message::terminal::Request>(payload);
-        if (!parsedInput.has_value()) {
-            throw std::invalid_argument("invalid terminal request");
-        }
-        const auto& input = parsedInput.value();
 
         const auto node = std::string(input.get<"nodeId">().view()), id = std::string(input.get<"sessionId">().view()), user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view());
         if (!ruvia::uuid::try_parse(node) || !ruvia::uuid::try_parse(id) || !ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection)) {
@@ -229,7 +225,7 @@ class TerminalService final {
             co_await enqueueBrowserInput(c, binding, id, open);
             service::message::terminal::OpenReply reply;
             reply.set<"id">(id);
-            co_return service::message::rpc::encode(reply);
+            co_return ruvia::to_json(reply);
         }
         const auto stored = co_await ruvia::redis(c).get(bindingKey);
         if (!stored && operation == "terminal-close") {
@@ -301,7 +297,7 @@ class TerminalService final {
             }
             service::message::terminal::EventsReply reply;
             reply.set<"events">(std::move(events)).set<"more">(more);
-            co_return service::message::rpc::encode(reply);
+            co_return ruvia::to_json(reply);
         }
         if (operation == "terminal-input-status") {
             const auto& sequence = input.get<"sequence">();
@@ -317,7 +313,7 @@ class TerminalService final {
             }
             service::message::terminal::InputStatusReply reply;
             reply.set<"acknowledged">(status == InputAckStatus::Acknowledged);
-            co_return service::message::rpc::encode(reply);
+            co_return ruvia::to_json(reply);
         }
         auto command = envelope();
         if (operation == "terminal-write") {

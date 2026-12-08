@@ -920,41 +920,40 @@ namespace service::access {
 
 class AccessOperationService final {
   public:
-    static ruvia::task<std::string> executeOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
-        if (stop.stop_requested()) {
-            service::common::fail(service::common::kServiceUnavailableErrorCode, "Access projection cancelled", 503);
-        }
-        if (operation == service::message::access::kRefreshOperation) {
-            co_await session::refresh(context);
-            co_return "{}";
-        }
-        if (operation == service::message::access::kAuditOperation) {
-            const auto parsedRequest = ruvia::parse_json<service::message::access::AuditRequest>(payload);
-            if (!parsedRequest.has_value()) {
-                throw std::invalid_argument("invalid access audit request");
-            }
-            const auto& request = parsedRequest.value();
-
-            const auto text = [](const std::optional<ruvia::string>& value) {
-                return value ? std::string(value->view()) : std::string{};
-            };
-            const auto json = [](const std::optional<ruvia::json_value>& value) {
-                return value ? std::string(value->view()) : std::string("{}");
-            };
-            const auto& httpStatus = request.get<"httpStatus">();
-            const auto status = httpStatus.value_or(200);
-            const auto action = text(request.get<"action">());
-            const auto accessKeyId = text(request.get<"accessKeyId">());
-            const auto method = text(request.get<"method">());
-            const auto target = text(request.get<"target">());
-            const auto requestIp = text(request.get<"requestIp">());
-            const auto deviceId = text(request.get<"deviceId">());
-            const auto requestPayload = json(request.get<"requestPayload">());
-            const auto responsePayload = json(request.get<"responsePayload">());
-            co_await audit::publish(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()), action, accessKeyId, method, target, requestIp, status, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId, deviceId, requestPayload, responsePayload);
-            co_return "{}";
-        }
-        service::common::fail(10002, "Unknown access operation", 400);
+    template <typename Context>
+    static ruvia::task<void> audit(Context& context, const service::message::access::AuditRequest& request) {
+        const auto text = [](const std::optional<ruvia::string>& value) {
+            return value ? std::string(value->view()) : std::string{};
+        };
+        const auto json = [](const std::optional<ruvia::json_value>& value) {
+            return value ? std::string(value->view()) : std::string("{}");
+        };
+        const auto& httpStatus = request.get<"httpStatus">();
+        const auto status = httpStatus.value_or(200);
+        const auto action = text(request.get<"action">());
+        const auto accessKeyId = text(request.get<"accessKeyId">());
+        const auto method = text(request.get<"method">());
+        const auto target = text(request.get<"target">());
+        const auto requestIp = text(request.get<"requestIp">());
+        const auto deviceId = text(request.get<"deviceId">());
+        const auto requestPayload = json(request.get<"requestPayload">());
+        const auto responsePayload = json(request.get<"responsePayload">());
+        const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        co_await audit::publish(
+            ruvia::redis(context),
+            identity.channels,
+            service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()),
+            action,
+            accessKeyId,
+            method,
+            target,
+            requestIp,
+            status,
+            identity.instanceId,
+            deviceId,
+            requestPayload,
+            responsePayload
+        );
     }
 };
 

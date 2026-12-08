@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -58,6 +59,7 @@
 
 #include "service/common/advisory_lock.h"
 #include "service/common/database.h"
+#include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
@@ -74,6 +76,7 @@
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.error.h"
 #include "service/modules/edge_node/edge_node.types.h"
+#include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.service.h"
@@ -81,7 +84,6 @@
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
-#include "service/utils/rpc_client.h"
 #include "service/utils/uuid.h"
 
 namespace service::edge_node::debug {
@@ -279,6 +281,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<std::string> dtuChannels(Context& c, std::string_view nodeId) {
+        co_await requireNodeAccess(c, nodeId, "read");
         auto nodeBuilder = db(c).template repository<entities::EdgeNodeEntity>().query_builder();
         nodeBuilder.select({ { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "dtu")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
         const auto nodes = co_await nodeBuilder.get_raw_many();
@@ -308,6 +311,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<IoStateDto> ioState(Context& c, std::string_view nodeId) {
+        co_await requireNodeAccess(c, nodeId, "read");
         auto database = db(c);
         co_return co_await loadIoState(c, database, nodeId);
     }
@@ -315,6 +319,7 @@ class EdgeService {
     template <typename Context>
     ruvia::task<TaskDto> controlIo(Context& c, std::string_view nodeId, const IoControlBody& body) {
         using Task = entities::EdgeTaskEntity;
+        co_await requireNodeAccess(c, nodeId, "control");
         const auto id = body.template get<"idempotencyKey">().view();
         const auto channel = body.template get<"channel">().view();
         const auto preLease = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
@@ -388,6 +393,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> saveDtuChannel(Context& c, std::string_view nodeId, const DtuChannelBody& body) {
+        co_await requireNodeAccess(c, nodeId, "write");
         co_await requireNodeCapability(c, nodeId, "dtu", "DTU 透传");
         const auto stringValue = [](const auto& value, std::string_view fallback) {
             return value ? value->view() : fallback;
@@ -528,6 +534,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> deleteDtuChannel(Context& c, std::string_view nodeId, std::string_view channelId) {
+        co_await requireNodeAccess(c, nodeId, "write");
         ruvia::db_query query;
         auto queryBuilder = db(c).template repository<entities::EdgeDtuEntity>().delete_builder();
         queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));
@@ -540,23 +547,27 @@ class EdgeService {
     }
 
     template <typename Context>
+    ruvia::task<void> syncNode(Context& c, std::string_view nodeId) {
+        co_await requireNodeAccess(c, nodeId, "control");
+        (void)co_await queueSnapshot(c, nodeId, c.userId);
+    }
+
+    template <typename Context>
     static ruvia::task<std::uint64_t> queueSnapshot(Context& context, std::string_view nodeId, std::string_view userId) {
         if (!ruvia::uuid::try_parse(nodeId)) {
             service::common::fail(17001, "边缘节点不存在", 404);
         }
-        const auto revision = co_await service::utils::callRpc(
-            context,
-            service::message::edge::kRpcComponent,
-            service::message::edge::kQueueSnapshotOperation,
-            service::message::rpc::encodeLinePair(nodeId, userId)
-        );
-        const auto parsed = service::utils::parseInt64(
-            std::optional<std::string_view>(revision)
-        );
-        if (!parsed || *parsed < 0) {
+        const auto& port = service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered");
+        std::int64_t revision = -1;
+        if constexpr (std::is_same_v<std::remove_cvref_t<Context>, ruvia::web_worker_context>) {
+            revision = co_await port.queueSnapshotFromWorker(context, nodeId, userId);
+        } else {
+            revision = co_await port.queueSnapshot(service::common::connectionContext(context), nodeId, userId);
+        }
+        if (revision < 0) {
             service::common::fail(17005, "边缘配置生成失败", 502);
         }
-        co_return static_cast<std::uint64_t>(*parsed);
+        co_return static_cast<std::uint64_t>(revision);
     }
 
     template <typename Context>
@@ -634,6 +645,7 @@ class EdgeService {
     template <typename Context>
     ruvia::task<ruvia::boxed_array<EdgeNodeDto>> inventory(Context& c) {
         auto query = nodeSelect(db(c));
+        co_await applyEdgeNodeScope(c, query);
         query.order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"sort_order">(), "node"))
             .add_order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"created_at">(), "node"), ruvia::order_direction::desc)
             .add_order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">(), "node"));
@@ -649,6 +661,7 @@ class EdgeService {
             co_return ruvia::boxed_array<EdgeNodeDto>{};
         }
         query.where(ruvia::db_expr::binary(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">(), "node"), Op::in, ruvia::db_expr::list(values)).is_true());
+        co_await applyEdgeNodeScope(c, query);
         query.order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"sort_order">(), "node"))
             .add_order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"created_at">(), "node"), ruvia::order_direction::desc)
             .add_order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">(), "node"));
@@ -726,6 +739,7 @@ class EdgeService {
     template <typename Context>
     ruvia::task<std::string> vpnState(Context& c, std::string_view nodeId) {
         co_await service::middleware::authPort(c).requirePermission(c, c.userId, "iot:vpn:query");
+        co_await requireNodeAccess(c, nodeId, "read");
         const auto peers = co_await service::vpn::VpnService::instance().peers(c, std::nullopt, nodeId);
         const auto routes = co_await service::vpn::VpnService::instance().routes(c, std::nullopt, nodeId);
         co_return "{\"peers\":" + peers + ",\"routes\":" + routes + "}";
@@ -741,6 +755,7 @@ class EdgeService {
         auto countBuilder = db(c).template repository<entities::EdgeNodeEntity>().query_builder("node");
         countBuilder.select({ { "value0", ruvia::db_expr::count() } }).template join<entities::EdgeNodeGroupEntity>(ruvia::db_join_type::left, "group_item", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"group_id">(), "node") == ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"id">(), "group_item"));
         applyNodeFilters(countBuilder, keyword, status, groupId);
+        co_await applyEdgeNodeScope(c, countBuilder);
         const auto countRows = co_await countBuilder.get_raw_many();
         const auto total = countRows.empty()
             ? std::int64_t{ 0 }
@@ -748,6 +763,7 @@ class EdgeService {
 
         auto query = nodeSelect(db(c));
         applyNodeFilters(query, keyword, status, groupId);
+        co_await applyEdgeNodeScope(c, query);
         query.order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"sort_order">(), "node"))
             .add_order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"created_at">(), "node"), ruvia::order_direction::desc)
             .add_order_by(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">(), "node"))
@@ -885,6 +901,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<EdgeNodeDto> detail(Context& c, std::string_view id) {
+        co_await requireNodeAccess(c, id, "read");
         auto query = nodeSelect(db(c));
         query.where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">(), "node") == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
             .limit(1);
@@ -918,12 +935,21 @@ class EdgeService {
         const std::string name = body.get<"name">() ? std::string(body.get<"name">()->view()) : std::string{};
         std::string_view stage = "database";
         try {
-            auto updateBuilder = db(c).template repository<entities::EdgeNodeEntity>().update_builder();
+            auto transaction = co_await db(c).begin_transaction();
+            auto updateBuilder = transaction.template repository<entities::EdgeNodeEntity>().update_builder();
             updateBuilder.set({ entities::EdgeNodeEntity::column_name<"enrollment_status">(), ruvia::db_expr::value(status) }).set({ entities::EdgeNodeEntity::column_name<"name">(), nullableText(name) }).set({ entities::EdgeNodeEntity::column_name<"approved_by">(), ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid) }).set({ entities::EdgeNodeEntity::column_name<"approved_at">(), ruvia::db_expr::now() }).set({ entities::EdgeNodeEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).returning({ { "imei", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"imei">()) } });
             const auto updated = co_await updateBuilder.get_raw_many();
             if (updated.empty()) {
                 service::common::fail(17001, "边缘节点不存在", 404);
             }
+            co_await service::auth::ResourceAcl::grantCreatorManage(
+                transaction,
+                c.template worker_state<service::common::UuidV7State>(),
+                c.userId,
+                "edge_node",
+                id
+            );
+            co_await transaction.commit();
             const auto key = service::message::edge::authKey(
                 updated.front()[0].value().value_or(std::string_view{})
             );
@@ -1013,6 +1039,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> renameNode(Context& c, std::string_view id, const NodeNameBody& body) {
+        co_await requireNodeAccess(c, id, "write");
         const auto& nameValue = body.get<"name">();
         if (nameValue.view().empty()) {
             service::common::fail(17003, "节点名称不能为空", 400);
@@ -1038,10 +1065,12 @@ class EdgeService {
         // 链路列表展示边缘连接所属节点名称；节点模块不读取链路表，名称实际变化时通知链路查询。
         co_await service::system::OutboxService::enqueueQueryChange(transaction, "link", "", service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
     ruvia::task<void> setNodeGroup(Context& c, std::string_view id, const NodeGroupBody& body) {
+        co_await requireNodeAccess(c, id, "write");
         const auto& maybeGroup = body.get<"groupId">();
         if (!maybeGroup) {
             service::common::fail(17003, "节点分组参数不能为空", 400);
@@ -1066,6 +1095,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> queueNetwork(Context& c, std::string_view nodeId, const NetworkBody& body) {
+        co_await requireNodeAccess(c, nodeId, "write");
         const auto& configs = body.get<"interfaces">();
         const auto& preference = body.get<"uplinkPreference">();
         const bool switchMode = body.get<"switchMode">().value_or(false);
@@ -1279,6 +1309,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> validateFirmwareTarget(Context& c, std::string_view nodeId) {
+        co_await requireNodeAccess(c, nodeId, "manage");
         co_await requireNodeCapability(c, nodeId, "firmwareUpdate", "远程刷写");
     }
 
@@ -1617,25 +1648,34 @@ class EdgeService {
             (!sessionId.empty() && !ruvia::uuid::try_parse(sessionId))) {
             service::common::fail(17021, "串口会话身份无效", 400);
         }
+        if (operation == "serial-open") {
+            co_await requireNodeAccess(c, nodeId, "control");
+        }
         service::message::serial_debug::Request request{};
         request.template set<"nodeId">(nodeId).template set<"userId">(c.userId).template set<"connectionId">(connectionId).template set<"sessionId">(sessionId);
         fill(request);
-        co_return co_await service::utils::callRpc(c, service::message::serial_debug::kRpcComponent, operation, service::message::rpc::encode(request));
+        co_return co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+            .executeSerialOperation(service::common::connectionContext(c), operation, request);
     }
 
     template <typename Context, typename Fill = void (*)(service::message::terminal::Request&)>
     ruvia::task<std::string> terminalOperation(Context& c, std::string_view nodeId, std::string_view sessionId, std::string_view connectionId, std::string_view operation, Fill fill = [](service::message::terminal::Request&) {
     }) {
+        if (operation == "terminal-open") {
+            co_await requireNodeAccess(c, nodeId, "control");
+        }
         service::message::terminal::Request request{};
         request.template set<"nodeId">(nodeId).template set<"sessionId">(sessionId).template set<"connectionId">(connectionId).template set<"userId">(c.userId);
         fill(request);
-        co_return co_await service::utils::callRpc(c, service::message::terminal::kRpcComponent, operation, service::message::rpc::encode(request));
+        co_return co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+            .executeTerminalOperation(service::common::connectionContext(c), operation, request);
     }
 
     static std::int64_t resolveLogsLimit(const LogsQuery& query) noexcept;
 
     template <typename Context>
     ruvia::task<LogsDto> logSnapshot(Context& c, std::string_view nodeId, const LogsQuery& query) {
+        co_await requireNodeAccess(c, nodeId, "read");
         co_await requireNodeCapability(c, nodeId, "logs", "节点日志");
         LogsDto output{};
         ruvia::boxed_array<LogLineDto> lines{};
@@ -1667,6 +1707,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<LogsDto> logs(Context& c, std::string_view nodeId, const LogsQuery& query) {
+        co_await requireNodeAccess(c, nodeId, "read");
         co_await requireNodeCapability(c, nodeId, "logs", "节点日志");
         const auto session = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
         if (!session) {
@@ -1726,6 +1767,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<ModbusGatewayBody> modbusGateway(Context& c, std::string_view nodeId, const ModbusGatewayBody* settings = nullptr) {
+        co_await requireNodeAccess(c, nodeId, settings ? "write" : "read");
         module_pb::ModbusGatewayRequest request;
         if (settings) {
             const auto& name = settings->template get<"interfaceName">();
@@ -1752,6 +1794,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> reorderModbusGateway(Context& c, std::string_view nodeId, const ModbusGatewayOrderBody& body) {
+        co_await requireNodeAccess(c, nodeId, "write");
         co_await requireNodeCapability(c, nodeId, "modbusGatewayOrder", "Modbus 网关拖拽排序（请升级节点固件）");
         std::uint8_t digest[32]{};
         if (ruvia::decode_hex(body.template get<"expectedDigest">().view(), std::as_writable_bytes(std::span(digest))) != sizeof(digest)) {
@@ -1778,6 +1821,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<ModbusGatewayPointsDto> modbusGatewayPoints(Context& c, std::string_view nodeId, const ModbusGatewayPointsQuery& query) {
+        co_await requireNodeAccess(c, nodeId, "read");
         const auto page = query.template get<"page">();
         const auto pageSize = query.template get<"pageSize">();
         module_pb::ModbusGatewayRequest request;
@@ -1828,6 +1872,7 @@ class EdgeService {
 
     template <typename Context>
     ruvia::task<void> setLogLevel(Context& c, std::string_view nodeId, const LogLevelBody& body) {
+        co_await requireNodeAccess(c, nodeId, "control");
         co_await requireNodeCapability(c, nodeId, "logs", "节点日志");
         const auto session = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
         if (!session) {
@@ -2039,7 +2084,8 @@ class EdgeService {
     template <typename Context>
     static ruvia::task<void> scheduleFirmwareCleanup(Context& c, std::string_view stage) {
         try {
-            (void)co_await service::utils::callRpc(c, service::message::edge::firmware::kRpcComponent, service::message::edge::firmware::kScheduleCleanupOperation, std::string{});
+            co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+                .scheduleFirmwareCleanup(service::common::connectionContext(c));
         } catch (const std::exception& error) {
             // 回收由下一次固件事件或进程重启时重算；调度失败不改变已完成的业务结果。
             LOG_WARN << "edge firmware cleanup schedule failed: stage=" << stage << " error=" << error.what();
@@ -2052,7 +2098,8 @@ class EdgeService {
         if (!request.SerializeToString(&requestPayload)) {
             service::common::fail(17010, "边缘命令编码失败", 500);
         }
-        (void)co_await service::utils::callRpc(context, service::message::edge::kRpcComponent, operation, service::message::rpc::encodeLinePair(nodeId, requestPayload));
+        (void)co_await service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered")
+            .executeNodeOperation(service::common::connectionContext(context), operation, nodeId, requestPayload);
     }
 
     template <typename Context, typename Database>
@@ -2739,6 +2786,59 @@ class EdgeService {
             }
         }
         co_return version;
+    }
+
+    template <typename Context, typename Builder>
+    static ruvia::task<void> applyEdgeNodeScope(Context& c, Builder& builder) {
+        if (c.userId.empty()) {
+            co_return;
+        }
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (actor.superadmin) {
+            co_return;
+        }
+        const auto pendingMatch = ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">(), "node") == "pending";
+        const auto approverMatch = ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"approved_by">(), "node") == ruvia::db_expr::value(actor.userId).cast(Type::uuid);
+        const auto grantMatch = ruvia::db_expr::binary(
+                                    ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">(), "node").cast(Type::text),
+                                    Op::in,
+                                    ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))
+        )
+                                    .is_true();
+        builder.and_where((pendingMatch || approverMatch) || grantMatch);
+    }
+
+    template <typename Context>
+    static ruvia::task<void> requireNodeAccess(Context& c, std::string_view nodeId, std::string_view requiredAction) {
+        if (!ruvia::uuid::try_parse(nodeId)) {
+            service::common::fail(kNotFoundErrorCode, "边缘节点不存在", 404);
+        }
+        if (c.userId.empty()) {
+            co_return;
+        }
+        auto nodeBuilder = db(c).template repository<entities::EdgeNodeEntity>().query_builder();
+        nodeBuilder.select({
+                               { "enrollment_status", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">()) },
+                               { "approved_by", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"approved_by">()).cast(Type::text) },
+                           })
+            .where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid))
+            .limit(1);
+        const auto rows = co_await nodeBuilder.get_raw_many();
+        if (rows.empty()) {
+            service::common::fail(kNotFoundErrorCode, "边缘节点不存在", 404);
+        }
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (actor.superadmin) {
+            co_return;
+        }
+        const auto status = rows.front()[0].value().value_or(std::string_view{});
+        const auto approvedBy = rows.front()[1].value().value_or(std::string_view{});
+        if ((requiredAction == "read" && status == "pending") ||
+            (!approvedBy.empty() && approvedBy == actor.userId) ||
+            co_await service::auth::ResourceAcl::hasAccess(c, actor, "edge_node", nodeId, requiredAction)) {
+            co_return;
+        }
+        service::common::fail(kPermissionDeniedErrorCode, "没有边缘节点操作权限", 403);
     }
 
     template <typename Context>

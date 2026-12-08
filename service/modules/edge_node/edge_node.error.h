@@ -10,6 +10,7 @@ inline constexpr std::int64_t kInvalidRequestErrorCode{ 17003 };
 inline constexpr std::int64_t kCapabilityUnsupportedErrorCode{ 17004 };
 inline constexpr std::int64_t kDispatchFailedErrorCode{ 17005 };
 inline constexpr std::int64_t kStateConflictErrorCode{ 17006 };
+inline constexpr std::int64_t kPermissionDeniedErrorCode{ 17007 };
 inline constexpr std::int64_t kDeleteConflictErrorCode{ 17008 };
 inline constexpr std::int64_t kInUseErrorCode{ 17009 };
 inline constexpr std::int64_t kEncodingFailedErrorCode{ 17010 };

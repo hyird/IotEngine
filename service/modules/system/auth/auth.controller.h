@@ -1,10 +1,11 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
-#include <ruvia/controller.h>
-#include <ruvia/model_json.h>
 #include <string>
 #include <string_view>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -21,6 +22,9 @@ class AuthController final {
     RUVIA_POST("/refresh", refresh, ruvia::json_body<RefreshBody>);
     RUVIA_POST("/logout", logout);
     RUVIA_GET("/me", me, service::middleware::AuthMiddleware);
+    RUVIA_GET("/grants", listGrants, service::middleware::AuthMiddleware);
+    RUVIA_PUT("/grants", upsertGrant, service::middleware::AuthMiddleware, ruvia::json_body<UpsertResourceGrantBody>);
+    RUVIA_DELETE("/grants", revokeGrant, service::middleware::AuthMiddleware, ruvia::json_body<RevokeResourceGrantBody>);
     RUVIA_ROUTES_END
 
   public:
@@ -30,6 +34,8 @@ class AuthController final {
             &verifyAccessToken,
             &AuthService::requirePermission<service::middleware::RequestContext>,
             &currentUserSnapshot,
+            &verifySession,
+            &isRevoked,
         };
     }
 
@@ -41,12 +47,23 @@ class AuthController final {
                 service::middleware::AccessTokenState::valid,
                 std::move(payload.userId),
                 payload.expiresAt ? std::optional(*payload.expiresAt + std::chrono::seconds(15)) : std::nullopt,
+                std::move(payload.sessionId),
+                payload.tokenVersion,
+                0,
             };
         } catch (const JwtExpiredError&) {
             return { service::middleware::AccessTokenState::expired, {} };
         } catch (...) {
             return { service::middleware::AccessTokenState::invalid, {} };
         }
+    }
+
+    static ruvia::task<void> verifySession(ruvia::context& c, service::middleware::AccessTokenCheck& check) {
+        co_await AuthService::instance().verifyActiveSession(c, check);
+    }
+
+    static bool isRevoked(ruvia::context& c, const service::middleware::AuthenticatedUser& user) {
+        return AuthService::isCachedSessionRevoked(c, user);
     }
 
     static ruvia::task<std::string> currentUserSnapshot(service::middleware::RequestContext& request) {
@@ -63,12 +80,32 @@ class AuthController final {
     }
 
     ruvia::task<ruvia::http_response> logout(ruvia::context& c) {
+        co_await AuthService::instance().logout(c);
         co_return c.json(service::common::operation("退出成功"));
     }
 
     ruvia::task<ruvia::http_response> me(ruvia::context& c) {
         const auto principal = service::middleware::requireAuth(c);
         co_return c.json(service::common::ok<CurrentUserResponse>(co_await AuthService::instance().current(c, principal.userId)));
+    }
+
+    ruvia::task<ruvia::http_response> listGrants(ruvia::context& c) {
+        const auto principal = service::middleware::requireAuth(c);
+        const auto resourceType = c.request().query("resource_type").value_or("");
+        const auto resourceId = c.request().query("resource_id").value_or("");
+        co_return c.json(service::common::ok<ResourceGrantListResponse>(co_await ResourceAcl::listGrants(c, principal.userId, resourceType, resourceId)));
+    }
+
+    ruvia::task<ruvia::http_response> upsertGrant(ruvia::context& c, const UpsertResourceGrantBody& body) {
+        const auto principal = service::middleware::requireAuth(c);
+        co_await ResourceAcl::upsertGrant(c, principal.userId, body);
+        co_return c.json(service::common::operation("授权更新成功"));
+    }
+
+    ruvia::task<ruvia::http_response> revokeGrant(ruvia::context& c, const RevokeResourceGrantBody& body) {
+        const auto principal = service::middleware::requireAuth(c);
+        co_await ResourceAcl::revokeGrant(c, principal.userId, body);
+        co_return c.json(service::common::operation("授权已撤销"));
     }
 };
 

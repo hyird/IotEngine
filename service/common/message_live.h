@@ -123,13 +123,80 @@ struct ChangeSet final {
     }
 };
 
-
 inline std::string sessionKey(std::string_view sessionId) {
     return "iot:live:session:" + std::string(sessionId);
 }
 
 inline std::string sessionChannel(const RedisChannelScope& scope, std::string_view sessionId) {
     return scope.name({ "live:session:", sessionId });
+}
+
+inline std::string sessionChannelPattern(const RedisChannelScope& scope) {
+    return scope.name({ "live:session:*" });
+}
+
+inline std::string outboxNotifyChannel(const RedisChannelScope& scope) {
+    return scope.name({ "outbox:notify" });
+}
+
+inline std::string authRevokeChannel(const RedisChannelScope& scope) {
+    return scope.name({ "auth:revoke" });
+}
+
+inline std::vector<std::string> allTopicChannels(const RedisChannelScope& scope) {
+    static constexpr std::array<std::string_view, 21> kTopics{
+        topic::kDevice,
+        topic::kDeviceGroup,
+        topic::kDeviceState,
+        topic::kDeviceRealtime,
+        topic::kDeviceHistory,
+        topic::kLink,
+        topic::kProtocol,
+        topic::kEdge,
+        topic::kEdgeGroup,
+        topic::kEdgeDtu,
+        topic::kEdgeIo,
+        topic::kEdgeLogs,
+        topic::kAlert,
+        topic::kAlertRule,
+        topic::kAccess,
+        topic::kVpn,
+        topic::kGb28181,
+        topic::kCommand,
+        topic::kPacketDebug,
+        topic::kAuth,
+        topic::kRuntimeConfig,
+    };
+    std::vector<std::string> channels;
+    channels.reserve(kTopics.size());
+    for (const auto name : kTopics) {
+        channels.push_back(channel(scope, name));
+    }
+    return channels;
+}
+
+struct AuthRevokeEvent final {
+    std::string_view kind;
+    std::string_view targetId;
+};
+
+inline std::string encodeAuthRevoke(std::string_view kind, std::string_view targetId = {}) {
+    if (targetId.empty()) {
+        return std::string(kind);
+    }
+    std::string encoded;
+    encoded.reserve(kind.size() + targetId.size() + 1);
+    encoded.append(kind).push_back(':');
+    encoded.append(targetId);
+    return encoded;
+}
+
+inline AuthRevokeEvent decodeAuthRevoke(std::string_view payload) noexcept {
+    const auto separator = payload.find(':');
+    if (separator == std::string_view::npos) {
+        return { payload, {} };
+    }
+    return { payload.substr(0, separator), payload.substr(separator + 1) };
 }
 
 } // namespace service::message::live

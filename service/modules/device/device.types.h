@@ -1,11 +1,12 @@
 #pragma once
-#include <ruvia/json_value.h>
 #include <cctype>
 #include <cstdint>
-#include <ruvia/model_schema.h>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include <ruvia/json_value.h>
+#include <ruvia/model_schema.h>
 
 #include "service/common/device_parameter.h"
 #include "service/common/http.h"
@@ -27,9 +28,7 @@ RUVIA_MODEL(DeviceDebugAcquisitionDto, RUVIA_REQUIRED_FIELD(id, ruvia::string), 
 
 RUVIA_MODEL(DeviceEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::string, RUVIA_UUID("调试设备 ID 必须是 UUID")), RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::string, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
 RUVIA_MODEL(DeviceSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::string, RUVIA_UUID("sessionId 必须是 UUID")));
-RUVIA_MODEL(DeviceEventsScopeBody,
-    RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("调试设备 ID 必须是 UUID")),
-    RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::string, RUVIA_NULLABLE, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
+RUVIA_MODEL(DeviceEventsScopeBody, RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("调试设备 ID 必须是 UUID")), RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::string, RUVIA_NULLABLE, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
 RUVIA_MODEL(DeviceDebugBody, RUVIA_REQUIRED_FIELD(enabled, bool));
 
 enum class DeviceAccessLevel : std::int64_t {
@@ -42,6 +41,7 @@ enum class DeviceAccessLevel : std::int64_t {
 struct DeviceActor final {
     std::string userId;
     std::string departmentId;
+    std::string departmentPath;
     bool superadmin{};
     bool canEdit{};
     bool canDelete{};

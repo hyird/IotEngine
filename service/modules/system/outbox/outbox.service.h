@@ -1,18 +1,37 @@
 #pragma once
 
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_repository.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include <ruvia/db_executor.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/redis_executor.h>
+
+#include "service/common/message_live.h"
+#include "service/common/worker.h"
 #include "service/modules/system/outbox/outbox.entity.h"
+#include "service/utils/log.h"
 
 namespace service::system {
 
 class OutboxService final {
   public:
+    template <typename Context>
+    static ruvia::task<void> notifyCommitted(Context& context) {
+        try {
+            const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>();
+            if (!identity) {
+                co_return;
+            }
+            const auto channel = service::message::live::outboxNotifyChannel(identity->channels);
+            (void)co_await redis(context).command("PUBLISH", channel, "1");
+        } catch (const std::exception& error) {
+            LOG_WARN << "outbox notify publish failed: " << error.what();
+        }
+    }
+
     template <typename Database>
     static ruvia::task<void> enqueueQueryChange(Database& database, std::string_view topic, std::string_view aggregateId, std::string_view eventId) {
         using entities::OutboxEventEntity;

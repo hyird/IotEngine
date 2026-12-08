@@ -347,7 +347,8 @@ class GbProjectionService {
 
     // Northbound queries read the durable Service projection directly.  The
     // Collector never exposes its in-memory registry to HTTP workers.
-    static ruvia::task<ProjectionSnapshot> loadSnapshot(ruvia::web_worker_context& context) {
+    template <typename Context>
+    static ruvia::task<ProjectionSnapshot> loadSnapshot(Context& context) {
         co_return co_await hydrate(context);
     }
 
@@ -569,7 +570,8 @@ class GbProjectionService {
         return parsed;
     }
 
-    static ruvia::task<ProjectionSnapshot> hydrate(ruvia::web_worker_context& context) {
+    template <typename Context>
+    static ruvia::task<ProjectionSnapshot> hydrate(Context& context) {
         ProjectionSnapshot snapshot;
         std::unordered_map<std::string, std::size_t> deviceIndexes;
 
@@ -1143,11 +1145,12 @@ class GbControlService final {
         co_return;
     }
 
+    template <typename Context>
     static ruvia::task<std::string> executeOperation(
-        ruvia::web_worker_context& context,
+        Context& context,
         std::string_view operation,
         std::string_view payload,
-        ruvia::stop_token stop
+        ruvia::stop_token stop = {}
     ) {
         if (stop.stop_requested()) {
             service::common::fail(23005, "GB28181 operation cancelled", 503);
@@ -1274,7 +1277,8 @@ class GbControlService final {
     static constexpr std::string_view kOwnerLeaseMs{ "15000" };
     static constexpr std::string_view kCollectorStreamTtlSeconds{ "600" };
 
-    static service::message::gb28181::Health healthJson(ruvia::web_worker_context& context, const ConfigProjectionRecord& state) {
+    template <typename Context>
+    static service::message::gb28181::Health healthJson(Context& context, const ConfigProjectionRecord& state) {
         (void)context;
         auto ports = ruvia::parse_json<service::message::gb28181::MediaPorts>(state.mediaPorts);
         auto capabilities = ruvia::parse_json<service::message::gb28181::MediaCapabilities>(state.mediaCapabilities);
@@ -1312,8 +1316,9 @@ class GbControlService final {
         }
     }
 
+    template <typename Context>
     static ruvia::task<std::optional<ControlResultRecord>> readControlReply(
-        ruvia::web_worker_context& context,
+        Context& context,
         std::string_view topic,
         std::string_view resultKey,
         const std::string& controlKey,
@@ -1347,7 +1352,7 @@ class GbControlService final {
                     // An uncertain XADD must never be retried: the caller
                     // records cancellation and leaves execution owner fencing.
                     publishAttempted = true;
-                    co_await GbControlService::publishControlCommand(redis, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
+                    co_await GbControlService::publishControlCommand(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
                     published = true;
                 }
                 while (!stop.stop_requested()) {
@@ -1381,8 +1386,9 @@ class GbControlService final {
         co_return std::nullopt;
     }
 
+    template <typename Context>
     static ruvia::task<std::string> dispatchToCollector(
-        ruvia::web_worker_context& context,
+        Context& context,
         std::string_view operation,
         std::string_view payload,
         std::string ownerKey,
@@ -1464,8 +1470,9 @@ class GbControlService final {
         co_return std::move(response->payload);
     }
 
+    template <typename Context>
     static ruvia::task<std::string> dispatchByOwnerKey(
-        ruvia::web_worker_context& context,
+        Context& context,
         std::string_view operation,
         std::string_view payload,
         std::string ownerKey,

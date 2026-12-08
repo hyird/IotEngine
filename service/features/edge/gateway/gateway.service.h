@@ -806,17 +806,10 @@ class GatewayService final {
         co_return delay;
     }
 
-    static ruvia::task<std::string> scheduleFirmwareCleanup(
-        ruvia::web_worker_context& context,
-        std::string_view operation,
-        std::string_view payload,
-        ruvia::stop_token
-    ) {
-        if (operation != service::message::edge::firmware::kScheduleCleanupOperation || !payload.empty()) {
-            service::common::fail(10002, "Invalid firmware cleanup request", 400);
-        }
-        context.worker_state<FirmwareCleanupSignal>().request();
-        co_return std::string{};
+    template <typename Context>
+    static ruvia::task<void> requestFirmwareCleanup(Context& context) {
+        context.template worker_state<FirmwareCleanupSignal>().request();
+        co_return;
     }
 
   private:

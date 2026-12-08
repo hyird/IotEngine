@@ -5,28 +5,31 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <google/protobuf/util/json_util.h>
 #include <limits>
 #include <map>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <utility>
 #include <vector>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/database.h"
 #include "service/common/advisory_lock.h"
+#include "service/common/database.h"
+#include "service/common/feature_ports.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
@@ -50,13 +53,11 @@
 #include "service/features/telemetry/derived/derived.service.h"
 #include "service/features/telemetry/latest/latest.service.h"
 #include "service/features/telemetry/telemetry.service.h"
-#include <ruvia/binary_text_encoding.h>
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
 #include "service/utils/redis.h"
-#include "service/utils/rpc_client.h"
 #include "service/utils/startup.h"
 #include "service/utils/uuid.h"
 
@@ -918,39 +919,11 @@ class ProjectionService final {
         const auto integer = [](auto value) {
             return ruvia::db_expr::value(static_cast<std::int64_t>(value)).cast(ruvia::db_data_type::big_int);
         };
-        const auto vpn = ruvia::pg_expr::jsonb_build_object({
-            text("supportsVpn"), boolean(false), text("wireguardVersion"), text(std::string_view{}), text("agentVersion"), text(std::string_view{}), text("publicKey"), text(std::string_view{})
-        });
-        const auto capability = ruvia::pg_expr::jsonb_build_object({
-            text("derivedOutputTypes"), boolean(hello.supports_derived_output_types()),
-            text("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()),
-            text("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()),
-            text("modbusGateway"), boolean(hello.supports_modbus_gateway()),
-            text("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()),
-            text("networkConfig"), boolean(hello.supports_network_config()),
-            text("firmwareUpdate"), boolean(hello.supports_firmware_update()),
-            text("firmwareStream"), boolean(hello.supports_firmware_stream()),
-            text("platformConfig"), boolean(hello.supports_platform_config()),
-            text("deviceConfig"), boolean(hello.supports_device_config()),
-            text("networkConfigVersion"), integer(hello.network_config_version()),
-            text("modemControl"), boolean(hello.supports_modem_control()),
-            text("commandStartBefore"), boolean(hello.supports_command_start_before()),
-            text("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()),
-            text("externalIo"), ruvia::db_expr::value(R"({"supported":false,"channels":[]})").cast(ruvia::db_data_type::jsonb),
-            text("logs"), boolean(hello.supports_logs()),
-            text("terminal"), boolean(false),
-            text("serialDebug"), boolean(false),
-            text("vpn"), vpn
-        });
-        const auto signal = ruvia::pg_expr::jsonb_build_object({
-            text("csq"), integer(hello.signal_csq()), text("rssiDbm"), integer(hello.signal_rssi_dbm()), text("percent"), integer(hello.signal_percent())
-        });
-        const auto mobile = ruvia::pg_expr::jsonb_build_object({
-            text("available"), boolean(hello.modem_available()), text("simState"), text(simState(hello.sim_state())), text("iccid"), text(hello.iccid()), text("signal"), signal, text("registered"), boolean(hello.mobile_registered()), text("registrationStatus"), integer(hello.mobile_registration_status()), text("apn"), text(hello.apn()), text("operator"), text(hello.mobile_operator()), text("connected"), boolean(hello.mobile_connected()), text("ipv4"), text(hello.mobile_ipv4())
-        });
-        const auto config = ruvia::pg_expr::jsonb_build_object({
-            text("activeVersion"), integer(hello.last_applied_config_version()), text("desiredVersion"), integer(0), text("state"), text("idle"), text("message"), text(std::string_view{})
-        });
+        const auto vpn = ruvia::pg_expr::jsonb_build_object({ text("supportsVpn"), boolean(false), text("wireguardVersion"), text(std::string_view{}), text("agentVersion"), text(std::string_view{}), text("publicKey"), text(std::string_view{}) });
+        const auto capability = ruvia::pg_expr::jsonb_build_object({ text("derivedOutputTypes"), boolean(hello.supports_derived_output_types()), text("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()), text("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), text("modbusGateway"), boolean(hello.supports_modbus_gateway()), text("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("networkConfig"), boolean(hello.supports_network_config()), text("firmwareUpdate"), boolean(hello.supports_firmware_update()), text("firmwareStream"), boolean(hello.supports_firmware_stream()), text("platformConfig"), boolean(hello.supports_platform_config()), text("deviceConfig"), boolean(hello.supports_device_config()), text("networkConfigVersion"), integer(hello.network_config_version()), text("modemControl"), boolean(hello.supports_modem_control()), text("commandStartBefore"), boolean(hello.supports_command_start_before()), text("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("externalIo"), ruvia::db_expr::value(R"({"supported":false,"channels":[]})").cast(ruvia::db_data_type::jsonb), text("logs"), boolean(hello.supports_logs()), text("terminal"), boolean(false), text("serialDebug"), boolean(false), text("vpn"), vpn });
+        const auto signal = ruvia::pg_expr::jsonb_build_object({ text("csq"), integer(hello.signal_csq()), text("rssiDbm"), integer(hello.signal_rssi_dbm()), text("percent"), integer(hello.signal_percent()) });
+        const auto mobile = ruvia::pg_expr::jsonb_build_object({ text("available"), boolean(hello.modem_available()), text("simState"), text(simState(hello.sim_state())), text("iccid"), text(hello.iccid()), text("signal"), signal, text("registered"), boolean(hello.mobile_registered()), text("registrationStatus"), integer(hello.mobile_registration_status()), text("apn"), text(hello.apn()), text("operator"), text(hello.mobile_operator()), text("connected"), boolean(hello.mobile_connected()), text("ipv4"), text(hello.mobile_ipv4()) });
+        const auto config = ruvia::pg_expr::jsonb_build_object({ text("activeVersion"), integer(hello.last_applied_config_version()), text("desiredVersion"), integer(0), text("state"), text("idle"), text("message"), text(std::string_view{}) });
         const auto outbox = ruvia::pg_expr::jsonb_build_object({ text("records"), integer(0), text("bytes"), integer(0) });
         const auto log = ruvia::pg_expr::jsonb_build_object({ text("level"), config::detail::textDefault(text(hello.log_level()), "info") });
         const auto status = ruvia::pg_expr::jsonb_build_object({ text("config"), config, text("outbox"), outbox, text("log"), log });
@@ -975,11 +948,7 @@ class ProjectionService final {
         );
         const auto reportedCapabilities = ruvia::pg_expr::json_concat(
             ruvia::db_expr::excluded(service::edge::persistence::EdgeNodeEntity::column<"capability">().name()),
-            ruvia::pg_expr::jsonb_build_object({
-                text("terminal"), config::detail::booleanText(ruvia::pg_expr::json_get_text(existingCapability, "terminal")),
-                text("serialDebug"), config::detail::booleanText(ruvia::pg_expr::json_get_text(existingCapability, "serialDebug")),
-                text("vpn"), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(existingCapability, "vpn"), ruvia::pg_expr::json_get(Node::column<"capability">().excluded(), "vpn") })
-            })
+            ruvia::pg_expr::jsonb_build_object({ text("terminal"), config::detail::booleanText(ruvia::pg_expr::json_get_text(existingCapability, "terminal")), text("serialDebug"), config::detail::booleanText(ruvia::pg_expr::json_get_text(existingCapability, "serialDebug")), text("vpn"), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(existingCapability, "vpn"), ruvia::pg_expr::json_get(Node::column<"capability">().excluded(), "vpn") }) })
         );
         const auto currentCapabilities =
             hello.supports_network_config() && hello.network_config_version() >= service::message::edge::managed_network::kConfigVersion
@@ -999,18 +968,16 @@ class ProjectionService final {
 
         const std::array<ruvia::borrowed_text, 2> conflictColumns1{ { Node::column<"platform_id">().name(), Node::column<"imei">().name() } };
         conflict.conflict_target_ = conflictColumns1;
-        const std::array<ruvia::db_assignment, 10> conflictUpdates2{ {
-            Node::column<"model">().set_excluded(),
-            Node::column<"software_version">().set_excluded(),
-            Node::column<"hostname">().set_excluded(),
-            Node::column<"architecture">().set_excluded(),
-            Node::column<"openwrt_release">().set_excluded(),
-            { Node::column<"capability">().name(), capabilityUpdate },
-            { Node::column<"mobile">().name(), mobileUpdate },
-            { Node::column<"status">().name(), statusUpdate },
-            { Node::column<"last_seen_at">().name(), ruvia::db_expr::call("now") },
-            { Node::column<"updated_at">().name(), ruvia::db_expr::call("now") }
-        } };
+        const std::array<ruvia::db_assignment, 10> conflictUpdates2{ { Node::column<"model">().set_excluded(),
+                                                                       Node::column<"software_version">().set_excluded(),
+                                                                       Node::column<"hostname">().set_excluded(),
+                                                                       Node::column<"architecture">().set_excluded(),
+                                                                       Node::column<"openwrt_release">().set_excluded(),
+                                                                       { Node::column<"capability">().name(), capabilityUpdate },
+                                                                       { Node::column<"mobile">().name(), mobileUpdate },
+                                                                       { Node::column<"status">().name(), statusUpdate },
+                                                                       { Node::column<"last_seen_at">().name(), ruvia::db_expr::call("now") },
+                                                                       { Node::column<"updated_at">().name(), ruvia::db_expr::call("now") } } };
         const std::array<ruvia::borrowed_text, 10> updatedColumns3{ { Node::column<"model">().name(), Node::column<"software_version">().name(), Node::column<"hostname">().name(), Node::column<"architecture">().name(), Node::column<"openwrt_release">().name(), Node::column<"capability">().name(), Node::column<"mobile">().name(), Node::column<"status">().name(), Node::column<"last_seen_at">().name(), Node::column<"updated_at">().name() } };
         conflict.update_columns_ = updatedColumns3;
         conflict.update_set_ = conflictUpdates2;
@@ -1029,10 +996,7 @@ class ProjectionService final {
             target
                 .select({ (ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"id">().name(), "task")).as("task_id"), (ruvia::db_expr::column(service::edge::persistence::EdgeFirmwareEntity::column<"id">().name(), "firmware")).as("firmware_id") })
                 .from(service::edge::persistence::EdgeTaskEntity::table_name(), "task")
-                .join(ruvia::db_join_type::inner, service::edge::persistence::EdgeFirmwareEntity::table_name(),
-                    service::edge::persistence::EdgeFirmwareEntity::column<"id">("firmware").to_expr().cast(ruvia::db_data_type::text) ==
-                        ruvia::pg_expr::json_get_text(service::edge::persistence::EdgeTaskEntity::column<"request">("task").to_expr(), "firmware_id"),
-                    "firmware")
+                .join(ruvia::db_join_type::inner, service::edge::persistence::EdgeFirmwareEntity::table_name(), service::edge::persistence::EdgeFirmwareEntity::column<"id">("firmware").to_expr().cast(ruvia::db_data_type::text) == ruvia::pg_expr::json_get_text(service::edge::persistence::EdgeTaskEntity::column<"request">("task").to_expr(), "firmware_id"), "firmware")
                 .where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"node_id">().name(), "task") == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
                 .and_where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"task_type">().name(), "task") == ruvia::db_expr::value(std::string_view{ "firmware" }))
                 .and_where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"status">().name(), "task") == ruvia::db_expr::value(std::string_view{ "running" }))
@@ -1043,11 +1007,7 @@ class ProjectionService final {
             ruvia::pg_query completed;
             const auto rebootedResult = ruvia::pg_expr::json_concat(
                 ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"result">().name(), "task"),
-                ruvia::pg_expr::jsonb_build_object({
-                    text("state"), text("rebooted"),
-                    text("message"), text("firmware reboot confirmed"),
-                    text("softwareVersion"), text(hello.software_version())
-                })
+                ruvia::pg_expr::jsonb_build_object({ text("state"), text("rebooted"), text("message"), text("firmware reboot confirmed"), text("softwareVersion"), text(hello.software_version()) })
             );
             completed.update(service::edge::persistence::EdgeTaskEntity::table_name(), "task")
                 .set({ service::edge::persistence::EdgeTaskEntity::column<"status">().name(), ruvia::db_expr::value(std::string_view{ "succeeded" }) })
@@ -1059,11 +1019,7 @@ class ProjectionService final {
                 .returning({ ruvia::db_expr::column("firmware_id", "target") });
 
             auto recoveryBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeFirmwareEntity>().update_builder("firmware");
-            recoveryBuilder.with("target", target).with("completed", completed.query())
-                .set({ service::edge::persistence::EdgeFirmwareEntity::column<"version">().name(), (ruvia::db_expr::value(std::string_view(hello.software_version()))).cast(ruvia::db_data_type::text) })
-                .update_from_cte("completed")
-                .where(ruvia::db_expr::column(service::edge::persistence::EdgeFirmwareEntity::column<"id">().name(), "firmware") == ruvia::db_expr::column("firmware_id", "completed"))
-                .returning({ { "id", (ruvia::db_expr::column(service::edge::persistence::EdgeFirmwareEntity::column<"id">().name(), "firmware")).cast(ruvia::db_data_type::text) } });
+            recoveryBuilder.with("target", target).with("completed", completed.query()).set({ service::edge::persistence::EdgeFirmwareEntity::column<"version">().name(), (ruvia::db_expr::value(std::string_view(hello.software_version()))).cast(ruvia::db_data_type::text) }).update_from_cte("completed").where(ruvia::db_expr::column(service::edge::persistence::EdgeFirmwareEntity::column<"id">().name(), "firmware") == ruvia::db_expr::column("firmware_id", "completed")).returning({ { "id", (ruvia::db_expr::column(service::edge::persistence::EdgeFirmwareEntity::column<"id">().name(), "firmware")).cast(ruvia::db_data_type::text) } });
             const auto rebooted = co_await recoveryBuilder.get_raw_many();
             if (!rebooted.empty()) {
                 scheduleFirmwareCleanup(context);
@@ -1087,33 +1043,12 @@ class ProjectionService final {
             ruvia::db_binary_operator::and_,
             ruvia::db_expr::binary(receivedVersion, ruvia::db_binary_operator::greater, integer(0))
         );
-        const auto config = ruvia::pg_expr::jsonb_build_object({
-            text("activeVersion"),
-            receivedVersion,
-            text("desiredVersion"),
-            desiredVersion,
-            text("state"),
-            ruvia::db_expr::case_when({ { applied, text("applied") } }, config::detail::configState(status)),
-            text("message"),
-            ruvia::db_expr::case_when(
-                { { applied, text(std::string_view{}) } },
-                ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "message"), ruvia::db_expr::value(std::string_view{}) })
-            )
-        });
-        const auto signal = ruvia::pg_expr::jsonb_build_object({
-            text("csq"),
-            integer(heartbeat.signal_csq()),
-            text("rssiDbm"),
-            integer(heartbeat.signal_rssi_dbm()),
-            text("percent"),
-            integer(heartbeat.signal_percent())
-        });
+        const auto config = ruvia::pg_expr::jsonb_build_object({ text("activeVersion"), receivedVersion, text("desiredVersion"), desiredVersion, text("state"), ruvia::db_expr::case_when({ { applied, text("applied") } }, config::detail::configState(status)), text("message"), ruvia::db_expr::case_when({ { applied, text(std::string_view{}) } }, ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "message"), ruvia::db_expr::value(std::string_view{}) })) });
+        const auto signal = ruvia::pg_expr::jsonb_build_object({ text("csq"), integer(heartbeat.signal_csq()), text("rssiDbm"), integer(heartbeat.signal_rssi_dbm()), text("percent"), integer(heartbeat.signal_percent()) });
         const auto existingMobile = Node::column<"mobile">().to_expr();
         const auto apn = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(text(heartbeat.apn()), ruvia::db_expr::value(std::string_view{})), ruvia::pg_expr::json_get_text(existingMobile, "apn"), ruvia::db_expr::value(std::string_view{}) });
         const auto operatorName = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(text(heartbeat.mobile_operator()), ruvia::db_expr::value(std::string_view{})), ruvia::pg_expr::json_get_text(existingMobile, "operator"), ruvia::db_expr::value(std::string_view{}) });
-        const auto mobile = ruvia::pg_expr::jsonb_build_object({
-            text("available"), boolean(heartbeat.modem_available()), text("simState"), text(simState(heartbeat.sim_state())), text("iccid"), text(heartbeat.iccid()), text("signal"), signal, text("registered"), boolean(heartbeat.mobile_registered()), text("registrationStatus"), integer(heartbeat.mobile_registration_status()), text("apn"), apn, text("operator"), operatorName, text("connected"), boolean(heartbeat.mobile_connected()), text("ipv4"), text(heartbeat.mobile_ipv4())
-        });
+        const auto mobile = ruvia::pg_expr::jsonb_build_object({ text("available"), boolean(heartbeat.modem_available()), text("simState"), text(simState(heartbeat.sim_state())), text("iccid"), text(heartbeat.iccid()), text("signal"), signal, text("registered"), boolean(heartbeat.mobile_registered()), text("registrationStatus"), integer(heartbeat.mobile_registration_status()), text("apn"), apn, text("operator"), operatorName, text("connected"), boolean(heartbeat.mobile_connected()), text("ipv4"), text(heartbeat.mobile_ipv4()) });
         const auto utcNow = ruvia::db_expr::call("timezone", { text("UTC"), ruvia::db_expr::call("now") });
         const auto currentMonth = ruvia::db_expr::call("to_char", { utcNow, text("YYYY-MM") });
         const auto currentDay = ruvia::db_expr::call("to_char", { utcNow, text("YYYY-MM-DD") });
@@ -1160,34 +1095,14 @@ class ProjectionService final {
                 { { sameSample, ruvia::db_expr::coalesce({ trafficText("day"), currentDay }) } },
                 currentDay
             );
-            return ruvia::pg_expr::jsonb_build_object({
-                text("uploadBytes"), text(std::to_string(sample.upload_bytes())),
-                text("downloadBytes"), text(std::to_string(sample.download_bytes())),
-                text("intervalMs"), text(std::to_string(sample.interval_ms())),
-                text("sampleId"), text(std::to_string(sample.sample_id())),
-                text("month"), monthValue,
-                text("monthlyUploadBytes"), periodTotal("monthlyUploadBytes", continueMonth, sample.upload_bytes()),
-                text("monthlyDownloadBytes"), periodTotal("monthlyDownloadBytes", continueMonth, sample.download_bytes()),
-                text("day"), dayValue,
-                text("dailyUploadBytes"), periodTotal("dailyUploadBytes", continueDay, sample.upload_bytes()),
-                text("dailyDownloadBytes"), periodTotal("dailyDownloadBytes", continueDay, sample.download_bytes())
-            });
+            return ruvia::pg_expr::jsonb_build_object({ text("uploadBytes"), text(std::to_string(sample.upload_bytes())), text("downloadBytes"), text(std::to_string(sample.download_bytes())), text("intervalMs"), text(std::to_string(sample.interval_ms())), text("sampleId"), text(std::to_string(sample.sample_id())), text("month"), monthValue, text("monthlyUploadBytes"), periodTotal("monthlyUploadBytes", continueMonth, sample.upload_bytes()), text("monthlyDownloadBytes"), periodTotal("monthlyDownloadBytes", continueMonth, sample.download_bytes()), text("day"), dayValue, text("dailyUploadBytes"), periodTotal("dailyUploadBytes", continueDay, sample.upload_bytes()), text("dailyDownloadBytes"), periodTotal("dailyDownloadBytes", continueDay, sample.download_bytes()) });
         };
         const auto tcpTraffic = buildTraffic("tcpTraffic", heartbeat.has_tcp_traffic(), heartbeat.tcp_traffic());
         const auto vpnTraffic = buildTraffic("vpnTraffic", heartbeat.has_vpn_traffic(), heartbeat.vpn_traffic());
         auto queryBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeNodeEntity>().update_builder();
-        queryBuilder.set({ Node::column<"status">().name(), ruvia::pg_expr::jsonb_build_object({
-                        text("config"), config,
-                        text("outbox"), ruvia::pg_expr::jsonb_build_object({ text("records"), integer(heartbeat.outbox_records()), text("bytes"), integer(heartbeat.outbox_bytes()) }),
-                        text("tcpTraffic"), tcpTraffic,
-                        text("vpnTraffic"), vpnTraffic,
-                        text("log"), ruvia::pg_expr::jsonb_build_object({ text("level"), config::detail::textDefault(text(heartbeat.log_level()), "info") })
-                    }) })
+        queryBuilder.set({ Node::column<"status">().name(), ruvia::pg_expr::jsonb_build_object({ text("config"), config, text("outbox"), ruvia::pg_expr::jsonb_build_object({ text("records"), integer(heartbeat.outbox_records()), text("bytes"), integer(heartbeat.outbox_bytes()) }), text("tcpTraffic"), tcpTraffic, text("vpnTraffic"), vpnTraffic, text("log"), ruvia::pg_expr::jsonb_build_object({ text("level"), config::detail::textDefault(text(heartbeat.log_level()), "info") }) }) })
             .set({ Node::column<"mobile">().name(), mobile })
-            .set({ Node::column<"capability">().name(), ruvia::db_expr::call("jsonb_set", {
-                        Node::column<"capability">().to_expr(), config::detail::jsonPath("{modemControl}"),
-                        ruvia::db_expr::call("to_jsonb", { boolean(heartbeat.supports_modem_control()) }), boolean(true)
-                    }) })
+            .set({ Node::column<"capability">().name(), ruvia::db_expr::call("jsonb_set", { Node::column<"capability">().to_expr(), config::detail::jsonPath("{modemControl}"), ruvia::db_expr::call("to_jsonb", { boolean(heartbeat.supports_modem_control()) }), boolean(true) }) })
             .set({ Node::column<"last_seen_at">().name(), ruvia::db_expr::call("now") })
             .set({ Node::column<"updated_at">().name(), ruvia::db_expr::call("now") })
             .where(Node::column<"id">().to_expr() == uuid(nodeId));
@@ -1274,9 +1189,10 @@ class ProjectionService final {
         std::size_t count = 0;
         for (const auto& port : report.switch_ports()) {
             if (port.empty() || port.size() > 32 || !std::all_of(port.begin(), port.end(), [](char value) {
-                return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
-                    (value >= '0' && value <= '9') || value == '_' || value == '-' || value == '.' || value == ':';
-            }) || std::find(seen.begin(), seen.begin() + count, port) != seen.begin() + count) {
+                    return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                        (value >= '0' && value <= '9') || value == '_' || value == '-' || value == '.' || value == ':';
+                }) ||
+                std::find(seen.begin(), seen.begin() + count, port) != seen.begin() + count) {
                 return std::nullopt;
             }
             seen[count++] = port;
@@ -1431,12 +1347,7 @@ class ProjectionService final {
         };
         if (report.has_vpn()) {
             capabilityFields.push_back(text("vpn"));
-            capabilityFields.push_back(ruvia::pg_expr::jsonb_build_object({
-                text("supportsVpn"), ruvia::db_expr::value(report.vpn().supports_vpn()).cast(ruvia::db_data_type::boolean),
-                text("wireguardVersion"), text(report.vpn().wireguard_version()),
-                text("agentVersion"), text(report.vpn().agent_version()),
-                text("publicKey"), text(vpnPublicKey)
-            }));
+            capabilityFields.push_back(ruvia::pg_expr::jsonb_build_object({ text("supportsVpn"), ruvia::db_expr::value(report.vpn().supports_vpn()).cast(ruvia::db_data_type::boolean), text("wireguardVersion"), text(report.vpn().wireguard_version()), text("agentVersion"), text(report.vpn().agent_version()), text("publicKey"), text(vpnPublicKey) }));
         }
         // The report replaces this section in full. Missing or invalid data no longer authorizes network presets.
         const auto withoutManagedNetwork = ruvia::db_expr::binary(capabilityColumn, ruvia::db_binary_operator::subtract, text("managedNetwork"));
@@ -1468,7 +1379,7 @@ class ProjectionService final {
             // belong to the VPN feature; it receives the reported key as an event.
             service::message::vpn::EdgeCapability capability;
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey);
-            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability));
+            (void)co_await notifyVpn(context, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability));
         }
     }
 
@@ -1535,7 +1446,7 @@ class ProjectionService final {
                 .set<"enabled">(row[1].value().value_or(std::string_view{ "true" }) != "false")
                 .set<"applied">(applied)
                 .set<"errorMessage">(std::string_view(result.error_message()));
-            co_await notifyFeature(context, workerIndex, service::message::vpn::kRpcComponent, service::message::vpn::kEdgeConfigResultOperation, service::message::rpc::encode(event));
+            co_await notifyVpn(context, service::message::vpn::kEdgeConfigResultOperation, service::message::rpc::encode(event));
         }
     }
 
@@ -1636,10 +1547,7 @@ class ProjectionService final {
         const auto removePlatform = ruvia::db_expr::value(result.success()).cast(ruvia::db_data_type::boolean).is_true() &&
             (ruvia::db_expr::column("task_type", "task") == ruvia::db_expr::value("platform_delete"));
         updated.update(service::edge::persistence::EdgeNodePlatformEntity::table_name(), "target")
-            .set({ service::edge::persistence::EdgeNodePlatformEntity::column<"status">().name(), ruvia::pg_expr::jsonb_build_object({
-                service::common::database::text("state"), service::common::database::text(result.success() ? "applied" : "failed"),
-                service::common::database::text("message"), service::common::database::text(result.message())
-            }) })
+            .set({ service::edge::persistence::EdgeNodePlatformEntity::column<"status">().name(), ruvia::pg_expr::jsonb_build_object({ service::common::database::text("state"), service::common::database::text(result.success() ? "applied" : "failed"), service::common::database::text("message"), service::common::database::text(result.message()) }) })
             .set({ service::edge::persistence::EdgeNodePlatformEntity::column<"updated_at">().name(), ruvia::db_expr::call("now") })
             .update_from("transitioned", "task")
             .where(ruvia::db_expr::column(service::edge::persistence::EdgeNodePlatformEntity::column<"node_id">().name(), "target") == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
@@ -1648,11 +1556,7 @@ class ProjectionService final {
             .returning({ ruvia::db_expr::column(service::edge::persistence::EdgeNodePlatformEntity::column<"platform_id">().name(), "target") });
 
         auto cleanupBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeNodePlatformEntity>().delete_builder("target");
-        cleanupBuilder.with("transitioned", transitioned).with("updated", updated.query())
-            .delete_using_cte("transitioned", "task")
-            .where(removePlatform)
-            .and_where(ruvia::db_expr::column(service::edge::persistence::EdgeNodePlatformEntity::column<"node_id">().name(), "target") == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
-            .and_where(ruvia::db_expr::column(service::edge::persistence::EdgeNodePlatformEntity::column<"platform_id">().name(), "target") == ruvia::db_expr::column("platform_id", "task"));
+        cleanupBuilder.with("transitioned", transitioned).with("updated", updated.query()).delete_using_cte("transitioned", "task").where(removePlatform).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeNodePlatformEntity::column<"node_id">().name(), "target") == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeNodePlatformEntity::column<"platform_id">().name(), "target") == ruvia::db_expr::column("platform_id", "task"));
         (void)co_await cleanupBuilder.execute();
     }
 
@@ -1663,8 +1567,8 @@ class ProjectionService final {
         }
         using Node = service::edge::persistence::EdgeNodeEntity;
         using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
-        using ruvia::db_expr;
         using ruvia::db_data_type;
+        using ruvia::db_expr;
         using service::common::database::uuid;
         const auto digest = ruvia::encode_lower_hex(result.sha256());
         const auto revisionValue = db_expr::value(static_cast<std::int64_t>(result.revision())).cast(db_data_type::big_int);
@@ -2280,31 +2184,12 @@ class ProjectionService final {
         }
     }
 
-    // Appends a request to this Worker's own RPC Stream for another feature on
-    // the same Worker; nobody waits for the reply. A failed append propagates, so
-    // the source entry stays unacknowledged and its retry sends the event again.
-    static ruvia::task<void> notifyFeature(ruvia::web_worker_context& context, std::size_t workerIndex, std::string_view component, std::string_view operation, std::string payload) {
-        using Contract = service::message::rpc::Contract;
-        const auto id = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
-        const auto deadline =
-            Contract::now() + std::chrono::duration_cast<std::chrono::milliseconds>(Contract::timeout).count();
-        const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        const auto requestStream = Contract::requests(identity.instanceId, workerIndex);
-        const auto arguments = Contract::requestArguments(
-            requestStream,
-            id,
-            component,
-            operation,
-            std::move(payload),
-            deadline
-        );
-        const auto inputChannel = service::message::consumer::inputChannel(identity.channels, requestStream);
-        const std::string_view keys[]{ requestStream, inputChannel };
-        const std::vector<std::string_view> argViews(arguments.begin() + 3, arguments.end());
-        const auto reply = co_await ruvia::redis(context).eval(service::utils::kEnqueueRpcScript, keys, argViews);
-        if (reply.kind() != ruvia::redis_value::kind_type::string) {
-            service::utils::redis::throwValue("edge feature notification", reply);
-        }
+    static ruvia::task<std::string> notifyVpn(ruvia::web_worker_context& context, std::string_view operation, std::string payload) {
+        co_return co_await service::common::requirePort<service::common::VpnControlPort>(
+            context,
+            "VPN control port is not registered"
+        )
+            .notifyFromWorker(context, operation, payload);
     }
 
     // A firmware task reached a terminal state: its image may expire in an hour.

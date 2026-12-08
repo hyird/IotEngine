@@ -83,17 +83,6 @@ ruvia::task<void> refresh(Context& context) {
     co_await transaction.commit();
 }
 
-inline ruvia::task<std::string> executeRefreshOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "Data sync operation cancelled", 503);
-    }
-    if (operation != service::message::sync::kRefreshOperation) {
-        service::common::fail(10002, "Unknown data sync operation", 400);
-    }
-    co_await refresh(context);
-    co_return "{}";
-}
-
 // 返回批次中拥有启用规则的源设备；投影尚未就绪时先刷新。
 template <typename Context>
 ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, const std::set<std::string, std::less<>>& deviceIds) {

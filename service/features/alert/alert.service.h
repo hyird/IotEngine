@@ -403,17 +403,6 @@ ruvia::task<void> refresh(Context& context) {
     co_await transaction.commit();
 }
 
-inline ruvia::task<std::string> executeRefreshOperation(ruvia::web_worker_context& context, std::string_view operation, std::string_view, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "Alert operation cancelled", 503);
-    }
-    if (operation != service::message::alert::kRefreshOperation) {
-        service::common::fail(10002, "Unknown alert operation", 400);
-    }
-    co_await refresh(context);
-    co_return "{}";
-}
-
 } // namespace service::alert::metadata
 
 namespace service::alert {

@@ -15,13 +15,17 @@
 
 #include "service/common/database.h"
 #include "service/common/http.h"
+#include "service/common/message_live.h"
 #include "service/common/uuid.h"
+#include "service/common/worker.h"
+#include "service/modules/system/auth/auth.entity.h"
 #include "service/modules/system/dept/dept.entity.h"
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
 #include "service/modules/system/user/user.error.h"
 #include "service/modules/system/user/user.types.h"
+#include "service/utils/log.h"
 #include "service/utils/password.h"
 #include "service/utils/uuid.h"
 
@@ -220,6 +224,16 @@ class UserService {
             }
             changed = true;
         }
+        const bool securityRelevantChange = body.get<"status">().has_value() ||
+            body.get<"password">().has_value() ||
+            body.get<"roleIds">().has_value();
+        if (securityRelevantChange) {
+            changes.push_back({
+                entities::UserEntity::column_name<"token_version">(),
+                ruvia::db_expr::binary(ruvia::db_expr::column(entities::UserEntity::column_name<"token_version">()), ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })),
+            });
+            changed = true;
+        }
         auto tx = co_await db(c).begin_transaction();
         if (changed) {
             changes.push_back({ entities::UserEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
@@ -228,7 +242,21 @@ class UserService {
         if (body.get<"roleIds">()) {
             co_await replaceRoles(tx, id, *body.get<"roleIds">(), c.template worker_state<service::common::UuidV7State>());
         }
+        if (securityRelevantChange) {
+            const ruvia::db_assignment revokeSession[]{
+                { service::auth::entities::AuthSessionEntity::column_name<"revoked_at">(), ruvia::db_expr::now() },
+                { service::auth::entities::AuthSessionEntity::column_name<"updated_at">(), ruvia::db_expr::now() },
+            };
+            (void)co_await tx.template repository<service::auth::entities::AuthSessionEntity>().update(
+                service::auth::entities::AuthSessionEntity::column<"user_id">() == id &&
+                    service::auth::entities::AuthSessionEntity::column<"revoked_at">().is_null(),
+                revokeSession
+            );
+        }
         co_await tx.commit();
+        if (securityRelevantChange) {
+            co_await publishUserRevocation(c, id);
+        }
     }
 
     template <typename Context>
@@ -247,17 +275,45 @@ class UserService {
             service::common::fail(12004, "内置管理员不能删除", 400);
         }
         co_await ensureTargetManageable(c, operatorId, id, username);
+        auto tx = co_await db(c).begin_transaction();
         const ruvia::db_assignment deletionChanges[]{
+            { "token_version", ruvia::db_expr::binary(ruvia::db_expr::column(entities::UserEntity::column_name<"token_version">()), ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })) },
             { "deleted_at", ruvia::db_expr::now() },
             { "updated_at", ruvia::db_expr::now() }
         };
-        (void)co_await db(c).template repository<entities::UserEntity>().update(
+        (void)co_await tx.template repository<entities::UserEntity>().update(
             entities::UserEntity::column<"id">() == id,
             deletionChanges
         );
+        const ruvia::db_assignment revokeSession[]{
+            { service::auth::entities::AuthSessionEntity::column_name<"revoked_at">(), ruvia::db_expr::now() },
+            { service::auth::entities::AuthSessionEntity::column_name<"updated_at">(), ruvia::db_expr::now() },
+        };
+        (void)co_await tx.template repository<service::auth::entities::AuthSessionEntity>().update(
+            service::auth::entities::AuthSessionEntity::column<"user_id">() == id &&
+                service::auth::entities::AuthSessionEntity::column<"revoked_at">().is_null(),
+            revokeSession
+        );
+        co_await tx.commit();
+        co_await publishUserRevocation(c, id);
     }
 
   private:
+    template <typename Context>
+    static ruvia::task<void> publishUserRevocation(Context& c, std::string_view userId) {
+        try {
+            const auto& identity = c.template worker_state<std::optional<service::common::WorkerIdentity>>();
+            if (!identity) {
+                co_return;
+            }
+            const auto payload = service::message::live::encodeAuthRevoke("user", userId);
+            (void)co_await redis(c).command("PUBLISH", service::message::live::authRevokeChannel(identity->channels), payload);
+            (void)co_await redis(c).command("PUBLISH", service::message::live::channel(identity->channels, service::message::live::topic::kAuth), userId);
+        } catch (const std::exception& error) {
+            LOG_WARN << "publish user auth revocation failed: " << error.what();
+        }
+    }
+
     template <typename Context>
     static ruvia::db_query_builder<entities::UserEntity> userSelect(Context& c) {
         using entities::UserEntity;

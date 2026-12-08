@@ -1,17 +1,11 @@
 #pragma once
 
-#include <ruvia/redis_executor.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <exception>
 #include <map>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <string>
@@ -20,8 +14,16 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/http.h"
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+
 #include "service/common/advisory_lock.h"
+#include "service/common/feature_ports.h"
+#include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/timestamp.h"
@@ -35,9 +37,9 @@
 #include "service/modules/sync/sync.entity.h"
 #include "service/modules/sync/sync.error.h"
 #include "service/modules/sync/sync.types.h"
+#include "service/modules/system/auth/auth.service.h"
 #include "service/utils/expression.h"
 #include "service/utils/number.h"
-#include "service/utils/rpc_client.h"
 #include "service/utils/text.h"
 #include "service/utils/uuid.h"
 
@@ -69,8 +71,9 @@ class SyncRuleService final {
             service::common::fail(kSyncValidationError, "分页超出范围", 400);
         }
         const auto actor = co_await accessService_.actor(c, c.userId);
+        const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         ruvia::db_query q;
-        auto builder = rulePageQuery(c, q, actor, parameters, page, pageSize);
+        auto builder = rulePageQuery(c, q, actor, aclActor, parameters, page, pageSize);
         const auto rows = co_await builder.get_raw_many();
 
         std::vector<std::pair<std::string, std::string>> points;
@@ -137,7 +140,7 @@ class SyncRuleService final {
             }
         }
         if (rows.empty() && page > 1) {
-            total = co_await visibleCount(c, actor, parameters);
+            total = co_await visibleCount(c, actor, aclActor, parameters);
         }
         SyncRulePageDto result;
         result.template set<"list">(std::move(list))
@@ -195,15 +198,26 @@ class SyncRuleService final {
         auto insert = transaction.template repository<Rule>().insert_builder();
         insert.insert_from(columns, values.query());
         (void)co_await insert.execute();
+        co_await service::auth::ResourceAcl::grantCreatorManage(
+            transaction,
+            c.template worker_state<service::common::UuidV7State>(),
+            c.userId,
+            "sync_task",
+            id
+        );
         co_await transaction.commit();
-        (void)co_await service::utils::callRpc(c, service::message::sync::kRpcComponent, service::message::sync::kRefreshOperation, "{}");
+        co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
+            .refresh(service::common::connectionContext(c));
     }
 
     // 修改规则会清空同步状态：下一条源样本按新定义重新建立基线并写入。
     template <typename Context>
     ruvia::task<void> update(Context& c, std::string_view id, const SyncRuleInput& input) {
         const auto existing = co_await requireRule(c, id);
-        co_await requireAccess(c, existing.first, existing.second, false);
+        const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (!aclActor.superadmin && !co_await service::auth::ResourceAcl::hasAccess(c, aclActor, "sync_task", id, "write")) {
+            co_await requireAccess(c, existing.first, existing.second, false);
+        }
         const auto rule = co_await validated(c, input);
         auto transaction = co_await db(c).begin_transaction();
         co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
@@ -227,13 +241,17 @@ class SyncRuleService final {
         }
         co_await clearState(c, transaction, id);
         co_await transaction.commit();
-        (void)co_await service::utils::callRpc(c, service::message::sync::kRpcComponent, service::message::sync::kRefreshOperation, "{}");
+        co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
+            .refresh(service::common::connectionContext(c));
     }
 
     template <typename Context>
     ruvia::task<void> remove(Context& c, std::string_view id) {
         const auto existing = co_await requireRule(c, id);
-        co_await requireAccess(c, existing.first, existing.second, false);
+        const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (!aclActor.superadmin && !co_await service::auth::ResourceAcl::hasAccess(c, aclActor, "sync_task", id, "manage")) {
+            co_await requireAccess(c, existing.first, existing.second, false);
+        }
         auto transaction = co_await db(c).begin_transaction();
         auto removal = transaction.template repository<Rule>().update_builder();
         removal.set({ Rule::column_name<"deleted_at">(), ruvia::db_expr::call("now") })
@@ -245,7 +263,8 @@ class SyncRuleService final {
         }
         co_await clearState(c, transaction, id);
         co_await transaction.commit();
-        (void)co_await service::utils::callRpc(c, service::message::sync::kRpcComponent, service::message::sync::kRefreshOperation, "{}");
+        co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
+            .refresh(service::common::connectionContext(c));
     }
 
   private:
@@ -491,8 +510,10 @@ class SyncRuleService final {
             ids.push_back(ruvia::db_expr(ruvia::db_expr::value(id).expression(q)).cast(Type::uuid).expression(q));
         }
         const auto combined = ruvia::pg_expr::json_concat(
-            ruvia::pg_expr::json_concat(derivedArray(Model::column<"config">().with_alias("p").to_expr()), derivedArray(Model::column<"config">().with_alias("io").to_expr())).expression(q),
-            derivedArray(IoSource::column<"derived_config">().with_alias("s").to_expr())).expression(q);
+                                  ruvia::pg_expr::json_concat(derivedArray(Model::column<"config">().with_alias("p").to_expr()), derivedArray(Model::column<"config">().with_alias("io").to_expr())).expression(q),
+                                  derivedArray(IoSource::column<"derived_config">().with_alias("s").to_expr())
+        )
+                                  .expression(q);
         auto builder = database.template repository<Device>().query_builder("d");
         builder.select({ { "id", Device::column<"id">().with_alias("d").to_expr().cast(Type::text).expression(q) }, { "derived", ruvia::db_expr(ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr(ruvia::db_expr::value("derivedPoints").expression(q)).cast(Type::text).expression(q), combined }).expression(q)).cast(Type::text).expression(q) } })
             .template join<Model>(ruvia::db_join_type::left, "p", Model::column<"id">("p") == Device::column<"protocol_config_id">("d"))
@@ -556,15 +577,23 @@ class SyncRuleService final {
         co_return names;
     }
 
-    // 规则可见范围：未删除，源与目标设备都在当前账号的数据范围内；可按名称关键字筛选。
-    static void visibleRules(auto& builder, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
+    // 规则可见范围：未删除，源与目标设备都在当前账号的数据范围内，或当前账号被授予了该规则的只读权限；可按名称关键字筛选。
+    static void visibleRules(auto& builder, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters) {
         const auto rank = std::string_view(service::device::kAccessRankColumn);
         service::device::DeviceAccessService::addScopedDevicesCtes(builder, actor);
         builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", ruvia::db_expr::column(Device::column_name<"id">(), "sd") == Rule::column<"source_device_id">("r").to_expr())
             .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", ruvia::db_expr::column(Device::column_name<"id">(), "td") == Rule::column<"target_device_id">("r").to_expr())
-            .and_where(Rule::column<"deleted_at">().with_alias("r").to_expr().is_null())
-            .and_where(ruvia::db_expr::column(rank, "sd") > 0)
-            .and_where(ruvia::db_expr::column(rank, "td") > 0);
+            .and_where(Rule::column<"deleted_at">().with_alias("r").to_expr().is_null());
+        if (!aclActor.superadmin) {
+            const auto deviceScope = (ruvia::db_expr::column(rank, "sd") > 0) && (ruvia::db_expr::column(rank, "td") > 0);
+            const auto ruleGrant = ruvia::db_expr::binary(
+                                       Rule::column<"id">("r").to_expr().cast(Type::text),
+                                       Op::in,
+                                       ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(aclActor, "sync_task", "read"))
+            )
+                                       .is_true();
+            builder.and_where(deviceScope || ruleGrant);
+        }
         if (const auto& keyword = parameters.template get<"keyword">(); keyword && !service::utils::trim(keyword->view()).empty()) {
             builder.and_where(Rule::column<"name">("r").ilike("%" + service::utils::trim(keyword->view()) + "%"));
         }
@@ -574,7 +603,7 @@ class SyncRuleService final {
     // 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
     // 无法完成对称转移所需的尾调用（C4737）。渲染的表达式借用 q，q 须存活到查询执行结束。
     template <typename Context>
-    static auto rulePageQuery(Context& c, ruvia::db_query& q, const service::device::DeviceActor& actor, const SyncListQuery& parameters, std::int64_t page, std::int64_t pageSize) {
+    static auto rulePageQuery(Context& c, ruvia::db_query& q, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters, std::int64_t page, std::int64_t pageSize) {
         using Operation = service::command::entities::CommandOperationEntity;
         auto builder = db(c).template repository<Rule>().query_builder("r");
         const auto timestamp = [&q](const ruvia::db_expr& value) {
@@ -583,7 +612,7 @@ class SyncRuleService final {
         builder.select({ { "id", Rule::column<"id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", Rule::column<"source_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "sd").expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", Rule::column<"target_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "td").expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", Rule::column<"deadband">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "status", Rule::column<"status">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", State::column<"observed_at_ms">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", State::column<"command_id">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).over(ruvia::db_window_options{}).expression(q)).cast(Type::text).expression(q) }, { "lower_limit", Rule::column<"lower_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "upper_limit", Rule::column<"upper_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "clamped", ruvia::db_expr::coalesce({ State::column<"clamped">().with_alias("st").to_expr(), ruvia::db_expr::value(false).expression(q) }).expression(q) } })
             .template join<State>(ruvia::db_join_type::left, "st", State::column<"rule_id">("st") == Rule::column<"id">("r"))
             .template join<Operation>(ruvia::db_join_type::left, "co", Operation::column<"id">("co") == State::column<"command_id">("st"));
-        visibleRules(builder, actor, parameters);
+        visibleRules(builder, actor, aclActor, parameters);
         builder.order_by(Rule::column<"created_at">().with_alias("r").to_expr(), ruvia::order_direction::desc)
             .add_order_by(Rule::column<"id">().with_alias("r").to_expr(), ruvia::order_direction::desc)
             .limit(static_cast<std::uint64_t>(pageSize))
@@ -592,10 +621,10 @@ class SyncRuleService final {
     }
 
     template <typename Context>
-    static ruvia::task<std::int64_t> visibleCount(Context& c, const service::device::DeviceActor& actor, const SyncListQuery& parameters) {
+    static ruvia::task<std::int64_t> visibleCount(Context& c, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters) {
         auto builder = db(c).template repository<Rule>().query_builder("r");
         builder.select({ { "total", ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }).cast(Type::text) } });
-        visibleRules(builder, actor, parameters);
+        visibleRules(builder, actor, aclActor, parameters);
         const auto rows = co_await builder.get_raw_many();
         co_return rows.empty() ? 0 : service::utils::parseInt64(rows.front()[0].value()).value_or(0);
     }

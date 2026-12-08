@@ -1,16 +1,17 @@
 #pragma once
 
 #include <any>
-#include <ruvia/context.h>
 #include <cstdint>
-#include <ruvia/db_executor.h>
 #include <functional>
-#include <ruvia/http_client.h>
 #include <map>
-#include <ruvia/redis_executor.h>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <ruvia/context.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/http_client.h>
+#include <ruvia/redis_executor.h>
 
 namespace service::middleware {
 
@@ -78,6 +79,8 @@ class RequestContext {
     State& worker_state() const { return connection_.worker_state<State>(); }
 
     auto stop_token() const { return stop; }
+
+    [[nodiscard]] ruvia::context& connection() const noexcept { return connection_; }
 
     const auto& env() const { return connection_.env(); }
 

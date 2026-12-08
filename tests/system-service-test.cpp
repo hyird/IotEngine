@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -5,6 +6,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -15,10 +17,13 @@
 #include <ruvia/test_app.h>
 
 #include "service/common/http.h"
+#include "service/common/live_hub.h"
 #include "service/common/message_collector.h"
+#include "service/common/message_live.h"
 #include "service/config/process.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
+#include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/operations/operations.controller.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/utils/crypto.h"
@@ -333,6 +338,209 @@ void requireInternalEndpointGuard() {
     requireResponse(app, validToken, 200, "{\"status\":\"alive\"}", "valid internal bearer token must be permitted");
 }
 
+void requireJwtSessionRoundtrip() {
+    struct EnvContext final {
+        ruvia::env envData;
+
+        [[nodiscard]] const ruvia::env& env() const noexcept { return envData; }
+    };
+
+    const std::filesystem::path envPath = std::filesystem::path(IOT_TEST_BUILD_DIRECTORY) / "system-service-jwt.env";
+    {
+        std::ofstream out(envPath, std::ios::binary | std::ios::trunc);
+        out << "JWT_SECRET=01234567890123456789012345678901\n"
+            << "JWT_REFRESH_SECRET=abcdefghijklmnopqrstuvwxyz012345\n";
+    }
+    EnvContext ctx;
+    ctx.envData.load_dotenv(envPath, { .missing_file_ = ruvia::dotenv_missing_file_policy::require });
+    std::error_code removeError;
+    std::filesystem::remove(envPath, removeError);
+
+    const service::auth::JwtPayload payload{
+        .userId = "01950000-0000-7000-8000-000000000001",
+        .username = "alice",
+        .sessionId = "01950000-0000-7000-8000-000000000002",
+        .tokenVersion = 3,
+    };
+    const auto accessToken = service::auth::AuthTokenService::signAccessToken(ctx, payload);
+    const auto verified = service::auth::AuthTokenService::verifyAccessToken(ctx, accessToken);
+    require(verified.userId == payload.userId, "verified access token lost userId");
+    require(verified.username == payload.username, "verified access token lost username");
+    require(verified.sessionId == payload.sessionId, "verified access token lost sessionId");
+    require(verified.tokenVersion == payload.tokenVersion, "verified access token lost tokenVersion");
+
+    auto tampered = accessToken;
+    tampered.back() = tampered.back() == 'a' ? 'b' : 'a';
+    bool rejectedTampered = false;
+    try {
+        (void)service::auth::AuthTokenService::verifyAccessToken(ctx, tampered);
+    } catch (const service::auth::JwtInvalidError&) {
+        rejectedTampered = true;
+    }
+    require(rejectedTampered, "tampered JWT signature must fail verification");
+
+    const auto refreshToken = service::auth::AuthTokenService::signRefreshToken(ctx, payload);
+    bool rejectedWrongType = false;
+    try {
+        (void)service::auth::AuthTokenService::verifyAccessToken(ctx, refreshToken);
+    } catch (const service::auth::JwtInvalidError&) {
+        rejectedWrongType = true;
+    }
+    require(rejectedWrongType, "refresh token must not verify as access token");
+
+    ruvia::jwt_sign_options missingSid;
+    missingSid.secret_ = "01234567890123456789012345678901";
+    missingSid.issuer_ = "iot-engine";
+    missingSid.audience_ = "iot-engine-web";
+    missingSid.subject_ = payload.userId;
+    missingSid.expires_in_ = std::chrono::minutes(5);
+    const std::array<ruvia::jwt_claim_view, 4> noSidClaims{ {
+        { .name_ = "user_id", .value_ = payload.userId },
+        { .name_ = "username", .value_ = payload.username },
+        { .name_ = "token_type", .value_ = "access" },
+        { .name_ = "ver", .value_ = "3" },
+    } };
+    missingSid.claims_ = noSidClaims;
+    const auto withoutSid = ruvia::sign_jwt(missingSid);
+    bool rejectedMissingSid = false;
+    try {
+        (void)service::auth::AuthTokenService::verifyAccessToken(ctx, withoutSid);
+    } catch (const service::auth::JwtInvalidError&) {
+        rejectedMissingSid = true;
+    }
+    require(rejectedMissingSid, "access token without sid must fail verification");
+}
+
+void requireAuthSessionCacheAndLiveHub() {
+    service::auth::AuthSessionCache cache;
+    const std::string userA = "01950000-0000-7000-8000-000000000011";
+    const std::string userB = "01950000-0000-7000-8000-000000000012";
+    const std::string sessionA1 = "01950000-0000-7000-8000-000000000101";
+    const std::string sessionA2 = "01950000-0000-7000-8000-000000000102";
+    const std::string sessionB1 = "01950000-0000-7000-8000-000000000201";
+
+    cache.storeVerified(sessionA1, userA, 1);
+    cache.storeVerified(sessionA2, userA, 1);
+    cache.storeVerified(sessionB1, userB, 1);
+    const auto epochA1 = cache.lookupVerified(sessionA1, userA, 1);
+    const auto epochB1 = cache.lookupVerified(sessionB1, userB, 1);
+    require(epochA1.has_value() && epochB1.has_value(), "stored sessions should hit session cache");
+    require(!cache.lookupVerified(sessionA1, userA, 2).has_value(), "mismatched tokenVersion must miss cache");
+
+    cache.applyRevocation("session", sessionA1);
+    require(!cache.lookupVerified(sessionA1, userA, 1).has_value(), "revoked session must be evicted");
+    require(cache.isKnownRevoked(userA, sessionA1, *epochA1), "revoked session must remain in tombstone");
+    require(cache.lookupVerified(sessionA2, userA, 1).has_value(), "sibling session should survive single-session revocation");
+
+    const auto epochA2 = cache.lookupVerified(sessionA2, userA, 1);
+    require(epochA2.has_value(), "sessionA2 must exist before user revocation");
+    cache.applyRevocation("user", userA);
+    require(!cache.lookupVerified(sessionA2, userA, 1).has_value(), "user revocation must evict user sessions");
+    require(cache.isKnownRevoked(userA, sessionA2, *epochA2), "user revocation must bump user epoch");
+    require(cache.lookupVerified(sessionB1, userB, 1).has_value(), "unrelated user session must remain cached");
+
+    auto hub = std::make_shared<service::common::LiveHub>();
+    hub->configureChannels("outbox:notify", "auth:revoke");
+    int outboxNotifications = 0;
+    std::string lastRevokeKind;
+    std::string lastRevokeTarget;
+    hub->setOutboxNotify([&] {
+        ++outboxNotifications;
+    });
+    hub->setAuthRevoke([&](std::string_view kind, std::string_view targetId) {
+        lastRevokeKind = kind;
+        lastRevokeTarget = targetId;
+    });
+
+    int wakes = 0;
+    service::common::LiveHub::Subscriber subA(
+        hub,
+        { "topic:device" },
+        std::optional<std::string>{ "live:session:" + sessionA1 },
+        userA,
+        sessionA1,
+        [&] {
+            ++wakes;
+        }
+    );
+    service::common::LiveHub::Subscriber subB(
+        hub,
+        { "topic:device" },
+        std::nullopt,
+        userB,
+        sessionB1,
+        [&] {
+        }
+    );
+
+    hub->dispatch("topic:device", "dev-1");
+    require(wakes == 1 && subA.hasPending(), "LiveHub dispatch must queue matching channel and wake subscriber");
+    const auto drained = subA.drain();
+    require(drained.size() == 1 && drained.front().first == "topic:device" && drained.front().second == "dev-1", "drained message mismatch");
+    require(!subA.consumeOverflow(), "normal delivery must not set overflow");
+
+    for (std::size_t i = 0; i <= service::common::LiveHub::kMaxQueueDepth; ++i) {
+        hub->dispatch("topic:device", "flood");
+    }
+    require(subA.consumeOverflow() && subA.drain().empty(), "overflow beyond kMaxQueueDepth must collapse queue to overflow");
+
+    hub->dispatch("live:session:" + sessionA1, "scope");
+    require(subA.consumeScopeChanged() && !subB.consumeScopeChanged(), "session channel must toggle scopeChanged only for matching subscriber");
+
+    hub->onSubscriptionReady(true);
+    require(outboxNotifications == 1 && lastRevokeKind == "all" && subA.consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
+
+    hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("session", sessionA1));
+    require(subA.revoked() && !subB.revoked(), "session revocation must revoke only matching subscriber");
+    hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("user", userB));
+    require(subB.revoked() && lastRevokeKind == "user" && lastRevokeTarget == userB, "user revocation must revoke user subscriber and invoke callback");
+}
+
+void requireResourceAclContracts() {
+    constexpr std::array<std::string_view, 10> kExpectedTypes{
+        "device",
+        "device_group",
+        "link",
+        "edge_node",
+        "open_access_key",
+        "open_webhook",
+        "sync_task",
+        "alert_rule",
+        "gb_device",
+        "vpn_network",
+    };
+    for (const auto type : kExpectedTypes) {
+        require(service::auth::ResourceAcl::isSupportedResourceType(type), "supported ACL resource type rejected");
+    }
+    require(!service::auth::ResourceAcl::isSupportedResourceType("tenant"), "unsupported ACL resource type must be rejected");
+    require(!service::auth::ResourceAcl::isSupportedResourceType(""), "empty ACL resource type must be rejected");
+
+    ruvia::array<ruvia::string> validActions;
+    validActions.emplace_back("read");
+    validActions.emplace_back("write");
+    validActions.emplace_back("read");
+    require(service::auth::ResourceAcl::normalizeActionsJson(validActions) == "[\"read\",\"write\"]", "normalizeActionsJson must deduplicate actions");
+
+    bool rejectedEmpty = false;
+    try {
+        ruvia::array<ruvia::string> emptyActions;
+        (void)service::auth::ResourceAcl::normalizeActionsJson(emptyActions);
+    } catch (const ruvia::http_error&) {
+        rejectedEmpty = true;
+    }
+    require(rejectedEmpty, "empty actions must be rejected");
+
+    bool rejectedInvalidAction = false;
+    try {
+        ruvia::array<ruvia::string> badActions;
+        badActions.emplace_back("delete");
+        (void)service::auth::ResourceAcl::normalizeActionsJson(badActions);
+    } catch (const ruvia::http_error&) {
+        rejectedInvalidAction = true;
+    }
+    require(rejectedInvalidAction, "unsupported action must be rejected");
+}
+
 } // namespace
 
 int main() {
@@ -345,6 +553,9 @@ int main() {
         requireOutboundSsrfPolicy();
         requireTextAndProcessValidation();
         requireInternalEndpointGuard();
+        requireJwtSessionRoundtrip();
+        requireAuthSessionCacheAndLiveHub();
+        requireResourceAclContracts();
         std::cout << "system service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

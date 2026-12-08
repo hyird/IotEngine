@@ -6,6 +6,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -27,8 +28,10 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
+#include "service/common/live_hub.h"
 #include "service/common/message_live.h"
 #include "service/common/worker.h"
+#include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
@@ -185,12 +188,24 @@ enum class LiveWait {
     Stopped,
 };
 
-// Request-owned SSE transport, not a business reader or Worker state. Its only
-// I/O is the dedicated subscription; modules retain all query/scope decisions.
+// Request-owned SSE transport backed by the Worker's single LiveHub Pub/Sub
+// multiplexer. Modules retain all query and authorization snapshot decisions.
 class LiveSubscription final {
   public:
-    LiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, std::optional<std::string> sessionChannel = std::nullopt)
-        : context_(context), stop_(std::move(cancellation)), topics_(std::move(topics)), sessionChannel_(std::move(sessionChannel)), wake_(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 })) {
+    LiveSubscription(
+        ruvia::context& context,
+        std::vector<std::string> topics,
+        ruvia::stop_token cancellation,
+        std::optional<std::string> sessionChannel = std::nullopt
+    ) : hub_(context.template worker_state<std::shared_ptr<service::common::LiveHub>>()),
+        topics_(std::move(topics)),
+        sessionChannel_(std::move(sessionChannel)),
+        combinedStop_({ std::move(cancellation), revokedStop_.token() }),
+        stopToken_(combinedStop_.token()),
+        wake_(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 })) {
+        if (!hub_) {
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "实时订阅服务未装配", 503);
+        }
         std::sort(topics_.begin(), topics_.end());
         topics_.erase(std::unique(topics_.begin(), topics_.end()), topics_.end());
         const auto& scope = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
@@ -200,21 +215,50 @@ class LiveSubscription final {
         if (sessionChannel_) {
             channels_.push_back(*sessionChannel_);
         }
+        std::string userId;
+        std::string sessionId;
+        try {
+            const auto& auth = context.request_state<AuthenticatedUser>();
+            userId = auth.userId;
+            sessionId = auth.sessionId;
+        } catch (const std::logic_error&) {
+        }
+        subscriber_ = std::make_unique<service::common::LiveHub::Subscriber>(
+            hub_,
+            channels_,
+            sessionChannel_,
+            std::move(userId),
+            std::move(sessionId),
+            [this] {
+                notify();
+            }
+        );
+        syncFromHub();
     }
 
-    [[nodiscard]] bool ready() const { return ready_; }
+    ~LiveSubscription() { subscriber_.reset(); }
 
-    [[nodiscard]] const ruvia::stop_token& stop_token() const { return stop_; }
+    [[nodiscard]] bool ready() {
+        syncFromHub();
+        return ready_;
+    }
+
+    [[nodiscard]] const ruvia::stop_token& stop_token() const { return stopToken_; }
 
     [[nodiscard]] auto generation() const { return authorization.generation(); }
 
     ruvia::task<LiveWait> wait(std::chrono::milliseconds timeout) {
+        syncFromHub();
+        if (subscriber_ && subscriber_->revoked()) {
+            co_return LiveWait::Stopped;
+        }
         if (ready_ && (!pending_.empty() || scopeChanged_)) {
             co_return LiveWait::Changed;
         }
-        const auto result = co_await wake_.second.receive({ .timeout_ = timeout, .stop_token_ = stop_ });
-        if (failure_) {
-            std::rethrow_exception(failure_);
+        const auto result = co_await wake_.second.receive({ .timeout_ = timeout, .stop_token_ = stopToken_ });
+        syncFromHub();
+        if (subscriber_ && subscriber_->revoked()) {
+            co_return LiveWait::Stopped;
         }
         if (result.has_value()) {
             co_return LiveWait::Changed;
@@ -222,83 +266,19 @@ class LiveSubscription final {
         co_return result.status() == ruvia::wait_status::timed_out ? LiveWait::TimedOut : LiveWait::Stopped;
     }
 
-    [[nodiscard]] service::message::live::ChangeSet take() { return std::exchange(pending_, {}); }
+    [[nodiscard]] service::message::live::ChangeSet take() {
+        syncFromHub();
+        return std::exchange(pending_, {});
+    }
 
-    [[nodiscard]] bool takeScopeChanged() noexcept { return std::exchange(scopeChanged_, false); }
+    [[nodiscard]] bool takeScopeChanged() {
+        syncFromHub();
+        return std::exchange(scopeChanged_, false);
+    }
 
-    ruvia::task<void> read(ruvia::stop_token stop) {
-        bool connected = false;
-        try {
-            std::vector<std::string_view> names;
-            for (const auto& channel : channels_) {
-                names.push_back(channel);
-            }
-            while (!stop.stop_requested()) {
-                try {
-                    auto subscription = ruvia::redis(context_).with_options({ .stop_token_ = stop }).subscription();
-                    co_await subscription.subscribe(names);
-                    std::set<std::string_view> confirmed;
-                    while (confirmed.size() != names.size()) {
-                        const auto event = co_await subscription.read();
-                        if (!event) {
-                            if (stop.stop_requested()) {
-                                co_return;
-                            }
-                            throw std::runtime_error("SSE subscription closed before confirmation");
-                        }
-                        if (const auto* confirmation = event->confirmation()) {
-                            if (confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
-                                const auto name = std::find(names.begin(), names.end(), confirmation->name());
-                                if (name != names.end()) {
-                                    confirmed.insert(*name);
-                                }
-                            }
-                        } else if (const auto* message = event->message()) {
-                            accept(*message);
-                        }
-                    }
-                    // Queries already in flight may have repopulated the cache
-                    // after loss was observed. Auth messages published in that
-                    // unpositioned interval were not delivered to this socket.
-                    // Re-establish the authorization generation before exposing
-                    // readiness or allowing a recovery snapshot to use the cache.
-                    authorization.invalidate();
-                    ready_ = true;
-                    pending_.recovered = connected;
-                    connected = true;
-                    notify();
-                    while (const auto event = co_await subscription.read()) {
-                        if (const auto* message = event->message()) {
-                            accept(*message);
-                        } else if (const auto* confirmation = event->confirmation(); confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
-                            throw std::runtime_error("SSE subscription was removed");
-                        }
-                    }
-                    if (!stop.stop_requested()) {
-                        throw std::runtime_error("SSE subscription closed");
-                    }
-                } catch (const std::exception& failure) {
-                    if (stop.stop_requested()) {
-                        co_return;
-                    }
-                    LOG_WARN << "SSE Redis subscription interrupted: " << failure.what();
-                    const bool lost = std::exchange(ready_, false);
-                    pending_ = {};
-                    authorization.invalidate();
-                    if (lost) {
-                        notify();
-                    }
-                }
-                if (!stop.stop_requested()) {
-                    (void)co_await ruvia::sleep_for(context_.worker(), std::chrono::seconds(1), stop);
-                }
-            }
-        } catch (...) {
-            ready_ = false;
-            authorization.invalidate();
-            failure_ = std::current_exception();
-            notify();
-        }
+    ruvia::task<void> read(ruvia::stop_token) {
+        syncFromHub();
+        co_return;
     }
 
     AuthorizationCache authorization;
@@ -306,13 +286,42 @@ class LiveSubscription final {
   private:
     void notify() { (void)wake_.first.send(1); }
 
-    void accept(const ruvia::redis_pubsub_message& message) {
-        if (sessionChannel_ && message.channel() == *sessionChannel_) {
-            scopeChanged_ = true;
-            notify();
+    void syncFromHub() {
+        if (!hub_ || !subscriber_) {
             return;
         }
-        const auto found = std::find(channels_.begin(), channels_.end(), message.channel());
+        if (subscriber_->revoked()) {
+            authorization.invalidate();
+            revokedStop_.request_stop();
+            return;
+        }
+        if (!hub_->ready()) {
+            if (std::exchange(ready_, false)) {
+                pending_ = {};
+                authorization.invalidate();
+            }
+            return;
+        }
+        if (!ready_) {
+            authorization.invalidate();
+            ready_ = true;
+            pending_.recovered = connectedOnce_;
+            connectedOnce_ = true;
+        }
+        if (subscriber_->consumeOverflow()) {
+            authorization.invalidate();
+            pending_.recovered = true;
+        }
+        if (subscriber_->consumeScopeChanged()) {
+            scopeChanged_ = true;
+        }
+        for (auto& [channel, payload] : subscriber_->drain()) {
+            accept(channel, payload);
+        }
+    }
+
+    void accept(std::string_view channel, std::string_view payload) {
+        const auto found = std::find(channels_.begin(), channels_.end(), channel);
         if (found == channels_.end()) {
             return;
         }
@@ -324,20 +333,22 @@ class LiveSubscription final {
         if (topic == service::message::live::topic::kAuth || topic == service::message::live::topic::kAccess) {
             authorization.invalidate();
         }
-        pending_.add(topic, message.payload());
-        notify();
+        pending_.add(topic, payload);
     }
 
-    ruvia::context& context_;
-    ruvia::stop_token stop_;
+    std::shared_ptr<service::common::LiveHub> hub_;
     std::vector<std::string> topics_;
     std::optional<std::string> sessionChannel_;
     std::vector<std::string> channels_;
+    ruvia::stop_source revokedStop_;
+    ruvia::stop_group combinedStop_;
+    ruvia::stop_token stopToken_;
     std::pair<ruvia::channel_sender<int>, ruvia::channel_receiver<int>> wake_;
+    std::unique_ptr<service::common::LiveHub::Subscriber> subscriber_;
     service::message::live::ChangeSet pending_;
     bool scopeChanged_ = false;
-    std::exception_ptr failure_;
     bool ready_ = false;
+    bool connectedOnce_ = false;
 };
 
 // Always stop and join the reader before its subscription, pending values and

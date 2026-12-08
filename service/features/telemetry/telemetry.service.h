@@ -27,7 +27,6 @@
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
-#include "service/common/message_rpc.h"
 #include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
@@ -184,28 +183,46 @@ class TelemetryService {
         co_return co_await latest::nextDeadline(redis);
     }
 
-    static ruvia::task<std::string> executeProjection(ruvia::web_worker_context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop) {
-        if (stop.stop_requested()) {
-            service::common::fail(service::common::kServiceUnavailableErrorCode, "Telemetry operation cancelled", 503);
-        }
-        const auto pair = service::message::rpc::decodeLinePair(payload);
-        const auto id = pair ? pair->first : payload;
+    template <typename Context>
+    static ruvia::task<void> initializeDevice(Context& context, std::string_view id, std::string_view deviceCode) {
         if (!ruvia::uuid::try_parse(id)) {
             service::common::fail(10002, "Invalid telemetry object identifier", 400);
         }
-        if (operation == service::message::telemetry::kInitializeOperation && pair) {
-            co_await latest::initializeDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id, pair->second);
-            co_await latest::projectDevice(context, id);
-        } else if (operation == service::message::telemetry::kProjectDeviceOperation) {
-            co_await latest::projectDevice(context, id);
-        } else if (operation == service::message::telemetry::kProjectProtocolOperation) {
-            co_await latest::projectProtocol(context, id);
-        } else if (operation == service::message::telemetry::kEraseDeviceOperation) {
-            co_await latest::eraseDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id);
-        } else {
-            service::common::fail(10002, "Unknown telemetry operation", 400);
+        co_await latest::initializeDevice(
+            ruvia::redis(context),
+            context.template worker_state<std::optional<common::WorkerIdentity>>().value().channels,
+            id,
+            deviceCode
+        );
+        co_await latest::projectDevice(context, id);
+    }
+
+    template <typename Context>
+    static ruvia::task<void> projectDevice(Context& context, std::string_view id) {
+        if (!ruvia::uuid::try_parse(id)) {
+            service::common::fail(10002, "Invalid telemetry object identifier", 400);
         }
-        co_return "{}";
+        co_await latest::projectDevice(context, id);
+    }
+
+    template <typename Context>
+    static ruvia::task<void> projectProtocol(Context& context, std::string_view id) {
+        if (!ruvia::uuid::try_parse(id)) {
+            service::common::fail(10002, "Invalid telemetry object identifier", 400);
+        }
+        co_await latest::projectProtocol(context, id);
+    }
+
+    template <typename Context>
+    static ruvia::task<void> eraseDevice(Context& context, std::string_view id) {
+        if (!ruvia::uuid::try_parse(id)) {
+            service::common::fail(10002, "Invalid telemetry object identifier", 400);
+        }
+        co_await latest::eraseDevice(
+            ruvia::redis(context),
+            context.template worker_state<std::optional<common::WorkerIdentity>>().value().channels,
+            id
+        );
     }
 
     static ruvia::task<void> ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
