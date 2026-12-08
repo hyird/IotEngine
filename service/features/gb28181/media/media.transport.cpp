@@ -1,7 +1,6 @@
 #include "service/features/gb28181/media/media.transport.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -677,15 +676,9 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
             // temporarily opens TCP probes before the passive RTP listener;
             // an immediate rebind can therefore collide with those probes on
             // macOS. Explicit ports take the direct UDP/TCP bind path instead.
-            errno = 0;
             auto* raw = mk_rtp_server_create2(requestedPort, 1, kDefaultVhost.data(), kRtpApp.data(), streamId.c_str());
             if (raw == nullptr) {
-                const int bindErrno = errno;
-                if (bindErrno != 0 && bindErrno != EADDRINUSE) {
-                    LOG_WARN << "[GB28181][ZLM SDK] RTP open failed without EADDRINUSE, stream=" << streamId
-                             << ", port=" << requestedPort << ", errno=" << bindErrno;
-                    break;
-                }
+                lastError = "RTP listener bind failed on port " + std::to_string(requestedPort);
                 continue;
             }
 

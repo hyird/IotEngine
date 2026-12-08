@@ -450,6 +450,29 @@ string(REPLACE
     "return (mk_rtp_server)server.release();"
     PATCHED_MK_RTP_SERVER_CONTENT
     "${PATCHED_MK_RTP_SERVER_CONTENT}")
+string(FIND
+    "${PATCHED_MK_RTP_SERVER_CONTENT}"
+    "catch (const std::exception &ex)"
+    MK_RTP_CATCH_INDEX)
+if(MK_RTP_CATCH_INDEX EQUAL -1)
+    string(REPLACE
+        "    std::unique_ptr<RtpServer::Ptr> server(new RtpServer::Ptr(new RtpServer));"
+        "    try {\n        std::unique_ptr<RtpServer::Ptr> server(new RtpServer::Ptr(new RtpServer));"
+        PATCHED_MK_RTP_SERVER_CONTENT
+        "${PATCHED_MK_RTP_SERVER_CONTENT}")
+    string(REPLACE
+        "    return (mk_rtp_server)server.release();"
+        "        return (mk_rtp_server)server.release();\n    } catch (const std::exception &ex) {\n        WarnL << ex.what();\n        return nullptr;\n    }"
+        PATCHED_MK_RTP_SERVER_CONTENT
+        "${PATCHED_MK_RTP_SERVER_CONTENT}")
+endif()
+string(FIND
+    "${PATCHED_MK_RTP_SERVER_CONTENT}"
+    "catch (const std::exception &ex)"
+    PATCHED_MK_RTP_CATCH_INDEX)
+if(PATCHED_MK_RTP_CATCH_INDEX EQUAL -1)
+    message(FATAL_ERROR "Unable to patch ZLMediaKit RTP C API exception boundary")
+endif()
 if(PATCHED_MK_RTP_SERVER_CONTENT STREQUAL MK_RTP_SERVER_CONTENT)
     message(STATUS "ZLMediaKit RTP C API exception ownership already patched")
 else()

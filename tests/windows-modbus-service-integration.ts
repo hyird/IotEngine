@@ -17,6 +17,7 @@ let revokeSession = false;
 let largeCatalog = false;
 let loginCalls = 0;
 let refreshCalls = 0;
+let logoutCalls = 0;
 let currentAccess = 'acc-1';
 let currentRefresh = 'ref-1';
 
@@ -72,6 +73,12 @@ const platform = Bun.serve({
         const auth = request.headers.get('authorization');
         if (revokeSession || auth !== `Bearer ${currentAccess}`) {
             return Response.json({ code: 11005, message: 'token expired' }, { status: 401 });
+        }
+
+        if (url.pathname === '/v1/auth/logout') {
+            logoutCalls++;
+            revokeSession = true;
+            return Response.json({ code: 0, message: 'ok', data: null });
         }
 
         if (url.pathname === '/v1/modbus-server/devices') {
@@ -481,8 +488,10 @@ try {
         true
     );
     assert.equal((await rpc({ action: 'execute', request: { command: 'start' } })).ok, true);
+    const logoutBefore = logoutCalls;
     const loggedOut = (await rpc({ action: 'execute', request: { command: 'logout' } })) as any;
     assert.equal(loggedOut.ok, true);
+    assert.equal(logoutCalls, logoutBefore + 1);
     assert.equal(loggedOut.response.state.running, false);
     assert.equal(loggedOut.response.state.loggedIn, false);
     assert.deepEqual(loggedOut.response.settings, validSettings);

@@ -222,12 +222,15 @@ ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::str
             userInsert.insert_from(userCols, userVals.query());
             (void)co_await userInsert.execute();
 
-            const std::array<std::string_view, 2> roleCols{
+            const auto userRoleId = service::utils::nextUuid(uuidState);
+            const std::array<std::string_view, 3> roleCols{
+                UserRole::column_name<"id">(),
                 UserRole::column_name<"user_id">(),
                 UserRole::column_name<"role_id">(),
             };
             ruvia::db_values_builder roleVals(roleCols);
             roleVals.row({
+                ruvia::db_expr::value(userRoleId).cast(Type::uuid),
                 ruvia::db_expr::value(userId).cast(Type::uuid),
                 ruvia::db_expr::value("00000000-0000-7000-8000-000000000001").cast(Type::uuid),
             });

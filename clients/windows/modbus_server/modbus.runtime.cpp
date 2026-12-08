@@ -124,8 +124,7 @@ ModbusRuntime::ModbusRuntime(
       sessionRenewalInterval_(sessionRenewalInterval), tokens_(std::move(tokens)), transport_(collectEndpoints(settings_)) {
     for (const auto& slave : settings_.slaves) {
         auto binding = bindings_.try_emplace(slave.deviceId).first;
-        auto& table = slaves_.try_emplace(SlaveKey{ slave.tcp.address, slave.tcp.port, slave.unit },
-                                          binding->first, binding->second).first->second.registers;
+        auto& table = slaves_.try_emplace(SlaveKey{ slave.tcp.address, slave.tcp.port, slave.unit }, binding->first, binding->second).first->second.registers;
         for (const auto& point : slave.mappings) {
             if (point.readable) {
                 binding->second.elements.emplace(point.elementId);
@@ -177,6 +176,38 @@ Json ModbusRuntime::status() const {
     std::lock_guard lock(mutex_);
     const auto& transportMessage = !fatalTransportError_.empty() ? fatalTransportError_ : transportError_;
     return { { "running", true }, { "ready", ready_ }, { "sessionExpired", sessionExpired_ }, { "platform", platformStatus_ }, { "transportError", transportMessage }, { "writeError", writeError_ } };
+}
+
+Tokens ModbusRuntime::currentTokens() const {
+    std::lock_guard lock(mutex_);
+    return tokens_;
+}
+
+void logoutSession(const PlatformAddress& address, const Tokens& tokens, std::stop_token stop) noexcept {
+    const Json emptyBody = Json::object();
+    const auto sendLogout = [&](std::string_view accessToken) {
+        (void)iotvpn::requestJson(address.host, address.port, address.tls, "POST", "/v1/auth/logout", accessToken, &emptyBody, stop);
+    };
+    if (!tokens.access.empty()) {
+        try {
+            sendLogout(tokens.access);
+            return;
+        } catch (const PlatformHttpError& error) {
+            if (!error.isTokenExpired() || tokens.refresh.empty()) {
+                return;
+            }
+        } catch (...) {
+            return;
+        }
+    }
+    if (tokens.refresh.empty()) {
+        return;
+    }
+    try {
+        const auto renewed = renewSession(address, tokens.refresh, stop);
+        sendLogout(renewed.access);
+    } catch (...) {
+    }
 }
 
 Json ModbusRuntime::request(std::string_view method, std::string_view path, std::string_view token, const Json& body, std::stop_token stop) const {

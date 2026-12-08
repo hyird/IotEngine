@@ -29,11 +29,21 @@ struct ServiceStorage {
 
 inline ServiceStorage defaultServiceStorage() {
     return {
-        [] { return loadConfiguration(); },
-        [](const Json& config) { saveConfiguration(config); },
-        [] { return loadRefresh(); },
-        [](std::string_view refresh) { saveRefresh(refresh); },
-        [] { clearRefresh(); },
+        [] {
+            return loadConfiguration();
+        },
+        [](const Json& config) {
+            saveConfiguration(config);
+        },
+        [] {
+            return loadRefresh();
+        },
+        [](std::string_view refresh) {
+            saveRefresh(refresh);
+        },
+        [] {
+            clearRefresh();
+        },
     };
 }
 
@@ -155,11 +165,22 @@ class GatewayService {
                 tokens_.refresh = storage_.loadRefresh();
             }
         } else if (command == "logout") {
+            Tokens activeTokens = runtime_ ? runtime_->currentTokens() : tokens_;
+            if (activeTokens.refresh.empty()) {
+                try {
+                    activeTokens.refresh = storage_.loadRefresh();
+                } catch (...) {
+                }
+            }
             std::exception_ptr stopFailure;
             try {
                 stop();
             } catch (...) {
                 stopFailure = std::current_exception();
+            }
+            if (!activeTokens.access.empty() || !activeTokens.refresh.empty()) {
+                RequestTimeout timeout(stop_, std::chrono::seconds(5));
+                logoutSession(platform_, activeTokens, timeout.token());
             }
             storage_.clearRefresh();
             tokens_ = {};
@@ -177,12 +198,16 @@ class GatewayService {
     class RequestTimeout {
       public:
         RequestTimeout(std::stop_token parent, std::chrono::seconds timeout)
-            : forward_(parent, [this] { source_.request_stop(); }),
+            : forward_(parent, [this] {
+                  source_.request_stop();
+              }),
               timer_([this, timeout](std::stop_token timerStop) {
                   std::mutex mutex;
                   std::unique_lock lock(mutex);
                   std::condition_variable_any wake;
-                  wake.wait_for(lock, timerStop, timeout, [] { return false; });
+                  wake.wait_for(lock, timerStop, timeout, [] {
+                      return false;
+                  });
                   if (!timerStop.stop_requested()) {
                       source_.request_stop();
                   }
@@ -204,8 +229,12 @@ class GatewayService {
     void scheduleStartupRetry() {
         startupRetry_ = std::jthread([this](std::stop_token retryStop) {
             std::stop_source combined;
-            std::stop_callback forwardRetry(retryStop, [&combined] { combined.request_stop(); });
-            std::stop_callback forwardShutdown(stop_, [&combined] { combined.request_stop(); });
+            std::stop_callback forwardRetry(retryStop, [&combined] {
+                combined.request_stop();
+            });
+            std::stop_callback forwardShutdown(stop_, [&combined] {
+                combined.request_stop();
+            });
             const auto wakeStop = combined.get_token();
             auto delay = initialRetryDelay_;
             while (!wakeStop.stop_requested()) {
@@ -213,7 +242,9 @@ class GatewayService {
                     std::mutex waitMutex;
                     std::unique_lock waitLock(waitMutex);
                     std::condition_variable_any wake;
-                    wake.wait_for(waitLock, wakeStop, delay, [] { return false; });
+                    wake.wait_for(waitLock, wakeStop, delay, [] {
+                        return false;
+                    });
                 }
                 if (wakeStop.stop_requested()) {
                     return;

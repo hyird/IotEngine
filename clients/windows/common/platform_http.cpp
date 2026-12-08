@@ -1,7 +1,5 @@
 #include "platform_http.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -10,6 +8,7 @@
 #include <cwctype>
 #include <mutex>
 #include <span>
+#include <windows.h>
 #include <winhttp.h>
 
 #include "text.h"
@@ -63,13 +62,26 @@ HINTERNET sharedSession(bool stream) {
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
-            WINHTTP_FLAG_ASYNC);
+            WINHTTP_FLAG_ASYNC
+        );
         if (!handle) {
             win32Error("Cannot initialize HTTPS transport");
         }
         if (!WinHttpSetTimeouts(handle, 10000, 15000, 15000, stream ? 65000 : 45000)) {
             WinHttpCloseHandle(handle);
             win32Error("Cannot configure HTTPS timeouts");
+        }
+        const auto configureProtocols = [&](DWORD flags) {
+            return WinHttpSetOption(handle, WINHTTP_OPTION_SECURE_PROTOCOLS, &flags, sizeof(flags));
+        };
+        if (
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+            !configureProtocols(WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3) &&
+#endif
+            !configureProtocols(WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2)
+        ) {
+            WinHttpCloseHandle(handle);
+            win32Error("Cannot configure HTTPS TLS protocols");
         }
         target = handle;
     }

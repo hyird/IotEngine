@@ -16,79 +16,116 @@ namespace {
 std::string value(const Json& object, const char* key) {
     return object.is_object() && object.contains(key) && object[key].is_string() ? object[key].get<std::string>() : std::string{};
 }
+
 std::vector<std::string> strings(const Json& object, const char* key) {
-    if (!object.is_object() || !object.contains(key) || !object[key].is_array()) return {};
+    if (!object.is_object() || !object.contains(key) || !object[key].is_array()) {
+        return {};
+    }
     return object[key].get<std::vector<std::string>>();
 }
+
 std::string now() {
-    const auto stamp = std::time(nullptr); std::tm utc{}; gmtime_s(&utc, &stamp);
-    char output[32]{}; std::strftime(output, sizeof(output), "%Y-%m-%dT%H:%M:%SZ", &utc); return output;
+    const auto stamp = std::time(nullptr);
+    std::tm utc{};
+    gmtime_s(&utc, &stamp);
+    char output[32]{};
+    std::strftime(output, sizeof(output), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return output;
 }
+
 Json sessionFromLogin(const Json& data) {
     const Json user = data.value("user", Json::object());
-    Json result{{"serverUrl", PlatformUrl}, {"userId", value(user, "id")}, {"username", value(user, "username")},
-        {"token", value(data, "token")}, {"refreshToken", value(data, "refresh_token")}};
-    for (const auto* key : {"userId", "username", "token", "refreshToken"})
-        if (value(result, key).empty()) throw std::runtime_error("平台登录响应不完整。");
-    for (const auto* key : {"token", "refreshToken"}) {
+    Json result{ { "serverUrl", PlatformUrl }, { "userId", value(user, "id") }, { "username", value(user, "username") }, { "token", value(data, "token") }, { "refreshToken", value(data, "refresh_token") } };
+    for (const auto* key : { "userId", "username", "token", "refreshToken" }) {
+        if (value(result, key).empty()) {
+            throw std::runtime_error("平台登录响应不完整。");
+        }
+    }
+    for (const auto* key : { "token", "refreshToken" }) {
         const auto text = value(result, key);
-        if (text.size() > 16384 || std::any_of(text.begin(), text.end(), [](unsigned char c) { return c <= 32 || c >= 127; }))
+        if (text.size() > 16384 || std::any_of(text.begin(), text.end(), [](unsigned char c) {
+                return c <= 32 || c >= 127;
+            })) {
             throw std::runtime_error("平台令牌格式无效。");
+        }
     }
     return result;
 }
-bool flag(const Json& state, const char* name) { return state.contains(name) && state[name].is_boolean() && state[name].get<bool>(); }
+
+bool flag(const Json& state, const char* name) {
+    return state.contains(name) && state[name].is_boolean() && state[name].get<bool>();
+}
 
 bool isPlatformOrigin(std::string_view url) {
     std::string normalized(url);
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
     const std::string portSuffix = ":" + std::to_string(PlatformPort);
     return normalized == PlatformUrl || normalized == std::string(PlatformUrl) + "/" ||
         normalized == std::string(PlatformUrl) + portSuffix || normalized == std::string(PlatformUrl) + portSuffix + "/";
 }
+
 std::string stateName(ConnectionState state) {
     switch (state) {
-        case ConnectionState::LoggedOut: return "LoggedOut";
-        case ConnectionState::Authenticated: return "Authenticated";
-        case ConnectionState::AuthorizationRequired: return "AuthorizationRequired";
-        case ConnectionState::Connecting: return "Connecting";
-        case ConnectionState::Connected: return "Connected";
-        case ConnectionState::Disconnected: return "Disconnected";
-        case ConnectionState::Retrying: return "Retrying";
-        case ConnectionState::Revoked: return "Revoked";
-        case ConnectionState::Error: return "Error";
-        case ConnectionState::Stopped: return "Stopped";
+        case ConnectionState::LoggedOut:
+            return "LoggedOut";
+        case ConnectionState::Authenticated:
+            return "Authenticated";
+        case ConnectionState::AuthorizationRequired:
+            return "AuthorizationRequired";
+        case ConnectionState::Connecting:
+            return "Connecting";
+        case ConnectionState::Connected:
+            return "Connected";
+        case ConnectionState::Disconnected:
+            return "Disconnected";
+        case ConnectionState::Retrying:
+            return "Retrying";
+        case ConnectionState::Revoked:
+            return "Revoked";
+        case ConnectionState::Error:
+            return "Error";
+        case ConnectionState::Stopped:
+            return "Stopped";
     }
     return "Error";
 }
-}
+} // namespace
 
 Json VpnServiceStatus::toJson() const {
-    return {{"state", state}, {"serverUrl", PlatformUrl}, {"username", username}, {"peerId", peerId},
-        {"assignedIpv4", assignedIpv4}, {"edgeNodeIds", edgeNodeIds}, {"allowedRoutes", allowedRoutes},
-        {"lastSyncAt", lastSyncAt.empty() ? Json(nullptr) : Json(lastSyncAt)}, {"error", error}, {"tunnelRunning", tunnelRunning}, {"vpnEnabled", vpnEnabled}};
+    return { { "state", state }, { "serverUrl", PlatformUrl }, { "username", username }, { "peerId", peerId }, { "assignedIpv4", assignedIpv4 }, { "edgeNodeIds", edgeNodeIds }, { "allowedRoutes", allowedRoutes }, { "lastSyncAt", lastSyncAt.empty() ? Json(nullptr) : Json(lastSyncAt) }, { "error", error }, { "tunnelRunning", tunnelRunning }, { "vpnEnabled", vpnEnabled } };
 }
+
 VpnConnectionService::VpnConnectionService(std::shared_ptr<IClientStateStore> store, std::shared_ptr<IPlatformVpnApi> api, std::unique_ptr<WireGuardTunnel> tunnel, RetryTiming retryTiming)
     : store_(std::move(store)), api_(std::move(api)), tunnel_(std::move(tunnel)), retryTiming_(retryTiming) {
     tunnel_->stop(); // No cached authorization may start the tunnel on a new service boot.
     state_ = store_->load();
-    if (!state_.is_object()) throw std::runtime_error("本机登录状态无效。");
+    if (!state_.is_object()) {
+        throw std::runtime_error("本机登录状态无效。");
+    }
     if (state_.contains("session") && state_["session"].is_object()) {
         const auto& old = state_["session"];
         if (!isPlatformOrigin(value(old, "serverUrl"))) {
-            state_ = Json::object(); store_->save(state_);
+            state_ = Json::object();
+            store_->save(state_);
         } else {
             // Validate existing token fields using the same rules as fresh login.
-            state_["session"] = sessionFromLogin({{"token", value(old, "token")}, {"refresh_token", value(old, "refreshToken")},
-                {"user", {{"id", value(old, "userId")}, {"username", value(old, "username")}}}});
+            state_["session"] = sessionFromLogin({ { "token", value(old, "token") }, { "refresh_token", value(old, "refreshToken") }, { "user", { { "id", value(old, "userId") }, { "username", value(old, "username") } } } });
         }
     }
-    setStatus(state_.contains("session") && state_["session"].is_object()
-        ? (flag(state_, "authenticationRequired") ? ConnectionState::AuthorizationRequired : ConnectionState::Authenticated)
-        : ConnectionState::LoggedOut);
+    setStatus(state_.contains("session") && state_["session"].is_object() ? (flag(state_, "authenticationRequired") ? ConnectionState::AuthorizationRequired : ConnectionState::Authenticated) : ConnectionState::LoggedOut);
 }
-VpnServiceStatus VpnConnectionService::status() const { std::lock_guard lock(statusGate_); return status_; }
-Json VpnConnectionService::success() const { return {{"success", true}, {"status", status().toJson()}}; }
+
+VpnServiceStatus VpnConnectionService::status() const {
+    std::lock_guard lock(statusGate_);
+    return status_;
+}
+
+Json VpnConnectionService::success() const {
+    return { { "success", true }, { "status", status().toJson() } };
+}
+
 void VpnConnectionService::setStatus(ConnectionState state, std::string error, bool synced) {
     auto name = stateName(state);
     auto current = status();
@@ -97,181 +134,291 @@ void VpnConnectionService::setStatus(ConnectionState state, std::string error, b
     }
     current.state = std::move(name);
     current.error = std::move(error);
-    current.username = value(state_.value("session", Json::object()), "username"); current.peerId = value(state_, "peerId");
+    current.username = value(state_.value("session", Json::object()), "username");
+    current.peerId = value(state_, "peerId");
     current.edgeNodeIds = strings(state_, "edgeNodeIds");
     current.vpnEnabled = flag(state_, "connectRequested");
     const auto config = state_.value("lastConfig", Json::object());
     current.assignedIpv4 = value(config, "assignedIpv4");
     current.allowedRoutes = state == ConnectionState::Connected ? strings(config, "allowedRoutes") : std::vector<std::string>{};
-    if (!current.allowedRoutes.empty() && std::find(current.allowedRoutes.begin(), current.allowedRoutes.end(), VpnHubRoute) == current.allowedRoutes.end())
+    if (!current.allowedRoutes.empty() && std::find(current.allowedRoutes.begin(), current.allowedRoutes.end(), VpnHubRoute) == current.allowedRoutes.end()) {
         current.allowedRoutes.insert(current.allowedRoutes.begin(), std::string(VpnHubRoute));
-    try { current.tunnelRunning = tunnel_->running(); } catch (...) { current.tunnelRunning = false; }
-    if (synced) current.lastSyncAt = now();
-    std::lock_guard lock(statusGate_); status_ = std::move(current);
+    }
+    try {
+        current.tunnelRunning = tunnel_->running();
+    } catch (...) {
+        current.tunnelRunning = false;
+    }
+    if (synced) {
+        current.lastSyncAt = now();
+    }
+    std::lock_guard lock(statusGate_);
+    status_ = std::move(current);
 }
+
 void VpnConnectionService::cancelActiveWatch() noexcept {
     std::shared_ptr<std::stop_source> active;
     {
         std::lock_guard lock(watchGate_);
         active = watch_;
     }
-    if (active) active->request_stop();
+    if (active) {
+        active->request_stop();
+    }
 }
+
 void VpnConnectionService::invalidateWatch() {
     ++generation_;
     cancelActiveWatch();
     changes_.notify_all();
 }
+
 void VpnConnectionService::requireSession() const {
-    if (!state_.contains("session") || !state_["session"].is_object() || flag(state_, "authenticationRequired"))
+    if (!state_.contains("session") || !state_["session"].is_object() || flag(state_, "authenticationRequired")) {
         throw PlatformHttpError("请先登录平台。", 401, 11004);
+    }
 }
+
 void VpnConnectionService::requirePeer() const {
     requireSession();
-    if (value(state_, "peerId").empty() || value(state_, "publicKey").empty() || value(state_, "privateKey").empty())
+    if (value(state_, "peerId").empty() || value(state_, "publicKey").empty() || value(state_, "privateKey").empty()) {
         throw std::invalid_argument("请先选择设备并应用。");
+    }
 }
+
 bool VpnConnectionService::shouldWatch() const {
     return flag(state_, "connectRequested") && !flag(state_, "authenticationRequired") && state_.contains("session") && state_["session"].is_object() && !value(state_, "peerId").empty();
 }
+
 void VpnConnectionService::refreshLocked(std::string_view expected, std::stop_token stop) {
     requireSession();
     const auto previous = state_["session"];
-    if (value(previous, "token") != expected) return;
+    if (value(previous, "token") != expected) {
+        return;
+    }
     auto next = sessionFromLogin(api_->refresh(value(previous, "refreshToken"), stop));
-    if (value(next, "userId") != value(previous, "userId")) throw PlatformHttpError("刷新身份与当前账号不一致。", 401, 11006);
-    state_["session"] = std::move(next); store_->save(state_);
+    if (value(next, "userId") != value(previous, "userId")) {
+        throw PlatformHttpError("刷新身份与当前账号不一致。", 401, 11006);
+    }
+    state_["session"] = std::move(next);
+    store_->save(state_);
 }
+
 Json VpnConnectionService::authorized(const std::function<Json(std::string_view)>& request, std::stop_token stop) {
     requireSession();
     auto token = value(state_["session"], "token");
-    try { return request(token); }
-    catch (const PlatformHttpError& error) {
-        if (!error.isTokenExpired()) throw;
+    try {
+        return request(token);
+    } catch (const PlatformHttpError& error) {
+        if (!error.isTokenExpired()) {
+            throw;
+        }
         refreshLocked(token, stop);
         return request(value(state_["session"], "token"));
     }
 }
+
 void VpnConnectionService::rememberPendingRevocation(std::string_view peerId) {
     const auto id = canonicalId(peerId);
     auto& pending = state_["pendingRevocations"];
-    if (!pending.is_array()) pending = Json::array();
+    if (!pending.is_array()) {
+        pending = Json::array();
+    }
     const auto owner = value(state_.value("session", Json::object()), "userId");
-    for (const auto& entry : pending)
-        if (value(entry, "peerId") == id && value(entry, "userId") == owner) return;
-    pending.push_back({{"peerId", id}, {"userId", owner}});
+    for (const auto& entry : pending) {
+        if (value(entry, "peerId") == id && value(entry, "userId") == owner) {
+            return;
+        }
+    }
+    pending.push_back({ { "peerId", id }, { "userId", owner } });
 }
+
 void VpnConnectionService::clearLocalPeer(std::string_view peerId) {
-    if (peerId.empty() || value(state_, "peerId") != peerId) return;
-    state_.erase("peerId"); state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
+    if (peerId.empty() || value(state_, "peerId") != peerId) {
+        return;
+    }
+    state_.erase("peerId");
+    state_.erase("publicKey");
+    state_.erase("privateKey");
+    state_.erase("lastConfig");
 }
+
 Json VpnConnectionService::recoverPendingEnrollment(std::stop_token stop, bool release) {
-    if (!state_.contains("pendingEnrollment")) return Json();
-    if (!state_["pendingEnrollment"].is_object() || state_["pendingEnrollment"].empty())
+    if (!state_.contains("pendingEnrollment")) {
+        return Json();
+    }
+    if (!state_["pendingEnrollment"].is_object() || state_["pendingEnrollment"].empty()) {
         throw std::runtime_error("待确认的客户端注册信息无效。");
+    }
     requireSession();
     const auto owner = value(state_["pendingEnrollment"], "userId"), currentOwner = value(state_["session"], "userId");
-    if (owner.empty() || owner != currentOwner)
+    if (owner.empty() || owner != currentOwner) {
         throw std::runtime_error("上一账号的客户端注册尚未确认，请先恢复原账号完成释放。");
+    }
     auto body = state_["pendingEnrollment"];
     body.erase("userId");
     const auto publicKey = value(body, "publicKey");
     const auto ids = strings(body, "edgeNodeIds");
-    if (publicKey.empty() || ids.empty()) throw std::runtime_error("待确认的客户端注册信息无效。");
+    if (publicKey.empty() || ids.empty()) {
+        throw std::runtime_error("待确认的客户端注册信息无效。");
+    }
     const auto before = state_;
     Json config;
     try {
-        config = authorized([&](std::string_view token) { return api_->apply(token, {}, body, stop); }, stop);
+        config = authorized([&](std::string_view token) {
+            return api_->apply(token, {}, body, stop);
+        },
+                            stop);
     } catch (const PlatformHttpError& error) {
         const bool serverConfirmedMissing = (error.httpStatus == 410 && error.code == 21009) ||
             (error.httpStatus == 400 && error.code == 21001);
-        if (!serverConfirmedMissing) throw;
+        if (!serverConfirmedMissing) {
+            throw;
+        }
         // The server has already discarded the idempotent enrollment or confirmed
         // the public key was never persisted (e.g. selected edge is invalid). It is
         // safe to remove the marker and generate a fresh key on the next apply.
         state_.erase("pendingEnrollment");
         if (value(state_, "peerId").empty()) {
-            state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
+            state_.erase("publicKey");
+            state_.erase("privateKey");
+            state_.erase("lastConfig");
         }
-        try { store_->save(state_); }
-        catch (...) {
-            const auto session = state_.value("session", Json()); state_ = before;
-            if (!session.is_null()) state_["session"] = session;
+        try {
+            store_->save(state_);
+        } catch (...) {
+            const auto session = state_.value("session", Json());
+            state_ = before;
+            if (!session.is_null()) {
+                state_["session"] = session;
+            }
             throw;
         }
         return Json();
     }
     const auto peer = canonicalId(value(config, "peerId"));
-    if (value(config, "publicKey") != publicKey) throw std::runtime_error("平台返回的待确认客户端密钥不一致。");
+    if (value(config, "publicKey") != publicKey) {
+        throw std::runtime_error("平台返回的待确认客户端密钥不一致。");
+    }
     const auto enrollment = state_["pendingEnrollment"];
-    state_["peerId"] = peer; state_["publicKey"] = publicKey;
-    state_["edgeNodeIds"] = ids; state_.erase("pendingEnrollment");
-    if (release) rememberPendingRevocation(peer);
-    try { store_->save(state_); }
-    catch (...) {
-        const auto session = state_.value("session", Json()); state_ = before;
-        if (!session.is_null()) state_["session"] = session;
+    state_["peerId"] = peer;
+    state_["publicKey"] = publicKey;
+    state_["edgeNodeIds"] = ids;
+    state_.erase("pendingEnrollment");
+    if (release) {
+        rememberPendingRevocation(peer);
+    }
+    try {
+        store_->save(state_);
+    } catch (...) {
+        const auto session = state_.value("session", Json());
+        state_ = before;
+        if (!session.is_null()) {
+            state_["session"] = session;
+        }
         state_["pendingEnrollment"] = enrollment;
         throw;
     }
     return config;
 }
+
 void VpnConnectionService::retryPendingRevocations(std::stop_token stop) {
     const auto owner = value(state_.value("session", Json::object()), "userId");
-    if (owner.empty()) return;
+    if (owner.empty()) {
+        return;
+    }
     std::exception_ptr firstFailure;
     if (!state_.contains("pendingRevocations") || !state_["pendingRevocations"].is_array()) {
         return;
     }
-    Json remaining = Json::array(); bool changed = false;
+    Json remaining = Json::array();
+    bool changed = false;
     for (const auto& entry : state_["pendingRevocations"]) {
         const auto peer = value(entry, "peerId"), entryOwner = value(entry, "userId");
         if (peer.empty() || entryOwner.empty()) {
-            if (!firstFailure) firstFailure = std::make_exception_ptr(std::runtime_error("待撤销客户端身份无效。"));
-            remaining.push_back(entry); continue;
+            if (!firstFailure) {
+                firstFailure = std::make_exception_ptr(std::runtime_error("待撤销客户端身份无效。"));
+            }
+            remaining.push_back(entry);
+            continue;
         }
-        if (entryOwner != owner) { remaining.push_back(entry); continue; }
+        if (entryOwner != owner) {
+            remaining.push_back(entry);
+            continue;
+        }
         try {
-            authorized([&](std::string_view token) { api_->remove(token, peer, stop); return Json(); }, stop);
-            clearLocalPeer(peer); changed = true;
+            authorized([&](std::string_view token) {
+                api_->remove(token, peer, stop);
+                return Json();
+            },
+                       stop);
+            clearLocalPeer(peer);
+            changed = true;
         } catch (const PlatformHttpError& error) {
-            if (vpnPeerUnavailable(error)) { clearLocalPeer(peer); changed = true; }
-            else { if (!firstFailure) firstFailure = std::current_exception(); remaining.push_back(entry); }
+            if (vpnPeerUnavailable(error)) {
+                clearLocalPeer(peer);
+                changed = true;
+            } else {
+                if (!firstFailure) {
+                    firstFailure = std::current_exception();
+                }
+                remaining.push_back(entry);
+            }
         } catch (...) {
-            if (!firstFailure) firstFailure = std::current_exception(); remaining.push_back(entry);
+            if (!firstFailure) {
+                firstFailure = std::current_exception();
+            }
+            remaining.push_back(entry);
         }
     }
     if (changed) {
-        if (remaining.empty()) state_.erase("pendingRevocations");
-        else state_["pendingRevocations"] = std::move(remaining);
+        if (remaining.empty()) {
+            state_.erase("pendingRevocations");
+        } else {
+            state_["pendingRevocations"] = std::move(remaining);
+        }
         store_->save(state_);
     }
-    if (firstFailure) std::rethrow_exception(firstFailure);
+    if (firstFailure) {
+        std::rethrow_exception(firstFailure);
+    }
 }
+
 Json VpnConnectionService::disconnectLocked(std::stop_token stop) {
     const auto selected = state_.value("edgeNodeIds", Json::array());
     const auto peer = value(state_, "peerId");
     state_["connectRequested"] = false;
     tunnel_->stop();
-    if (!peer.empty() && state_.contains("session") && state_["session"].is_object()) rememberPendingRevocation(peer);
+    if (!peer.empty() && state_.contains("session") && state_["session"].is_object()) {
+        rememberPendingRevocation(peer);
+    }
     // Persist the stopped state and pending identity before any network request. A failed
     // DELETE must leave enough information to retry after a restart or re-login.
     store_->save(state_);
-    if (!peer.empty() || state_.contains("pendingEnrollment")) requireSession();
+    if (!peer.empty() || state_.contains("pendingEnrollment")) {
+        requireSession();
+    }
     if (state_.contains("pendingEnrollment")) {
         recoverPendingEnrollment(stop, true);
     }
     retryPendingRevocations(stop);
     state_["edgeNodeIds"] = selected;
     state_["connectRequested"] = false;
-    state_.erase("peerId"); state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
+    state_.erase("peerId");
+    state_.erase("publicKey");
+    state_.erase("privateKey");
+    state_.erase("lastConfig");
     state_.erase("pendingEnrollment");
-    store_->save(state_); setStatus(ConnectionState::Disconnected); return success();
+    store_->save(state_);
+    setStatus(ConnectionState::Disconnected);
+    return success();
 }
+
 void VpnConnectionService::apiFailure(const PlatformHttpError& error) {
     if (vpnAuthorizationRequired(error) || vpnPeerUnavailable(error)) {
         const auto peer = value(state_, "peerId");
-        state_["connectRequested"] = false; state_["authenticationRequired"] = vpnAuthorizationRequired(error);
+        state_["connectRequested"] = false;
+        state_["authenticationRequired"] = vpnAuthorizationRequired(error);
         invalidateWatch();
         tunnel_->stop();
         if (vpnPeerUnavailable(error)) {
@@ -280,19 +427,24 @@ void VpnConnectionService::apiFailure(const PlatformHttpError& error) {
             rememberPendingRevocation(peer);
             clearLocalPeer(peer);
         }
-        setStatus(vpnAuthorizationRequired(error) ? ConnectionState::AuthorizationRequired : ConnectionState::Revoked, error.what()); store_->save(state_);
+        setStatus(vpnAuthorizationRequired(error) ? ConnectionState::AuthorizationRequired : ConnectionState::Revoked, error.what());
+        store_->save(state_);
     } else {
         setStatus(shouldWatch() ? ConnectionState::Retrying : ConnectionState::Error, error.what());
         store_->save(state_);
     }
 }
+
 void VpnConnectionService::loginLocked(const Json& request, std::stop_token stop) {
-    if (request.contains("serverUrl") && !request["serverUrl"].is_null() && !isPlatformOrigin(value(request, "serverUrl")))
+    if (request.contains("serverUrl") && !request["serverUrl"].is_null() && !isPlatformOrigin(value(request, "serverUrl"))) {
         throw std::invalid_argument(std::string("平台地址已固定为 ") + PlatformUrl + "。");
+    }
     const auto user = value(request, "username");
     auto password = value(request, "password");
-    SecretStringGuard passwordGuard{password};
-    if (user.empty() || password.empty()) throw std::invalid_argument("请输入用户名和密码。");
+    SecretStringGuard passwordGuard{ password };
+    if (user.empty() || password.empty()) {
+        throw std::invalid_argument("请输入用户名和密码。");
+    }
     auto next = sessionFromLogin(api_->login(user, password, stop));
     const auto nextOwner = value(next, "userId");
     const auto previous = state_.value("session", Json::object());
@@ -300,25 +452,36 @@ void VpnConnectionService::loginLocked(const Json& request, std::stop_token stop
     const auto pending = state_.value("pendingRevocations", Json::array());
     const auto pendingEnrollment = state_.value("pendingEnrollment", Json::object());
     auto hasForeignPending = [&](std::string_view owner) {
-        if (state_.contains("pendingEnrollment") && (!pendingEnrollment.is_object() || pendingEnrollment.empty())) return true;
+        if (state_.contains("pendingEnrollment") && (!pendingEnrollment.is_object() || pendingEnrollment.empty())) {
+            return true;
+        }
         if (pendingEnrollment.is_object() && !pendingEnrollment.empty()) {
             const auto enrollmentOwner = value(pendingEnrollment, "userId");
-            if (enrollmentOwner.empty() || enrollmentOwner != owner) return true;
+            if (enrollmentOwner.empty() || enrollmentOwner != owner) {
+                return true;
+            }
         }
         if (pending.is_array()) {
             for (const auto& entry : pending) {
                 const auto entryOwner = value(entry, "userId");
-                if (entryOwner.empty() || entryOwner != owner) return true;
+                if (entryOwner.empty() || entryOwner != owner) {
+                    return true;
+                }
             }
-        } else if (!pending.is_null() && !pending.empty()) return true;
+        } else if (!pending.is_null() && !pending.empty()) {
+            return true;
+        }
         return false;
     };
-    if (hasForeignPending(previousOwner.empty() ? nextOwner : previousOwner))
+    if (hasForeignPending(previousOwner.empty() ? nextOwner : previousOwner)) {
         throw std::runtime_error("上一账号的客户端尚未完成释放，请先恢复原账号完成清理。");
+    }
     if (!previousOwner.empty() && previousOwner != nextOwner) {
         tunnel_->stop();
         const auto oldPeer = value(state_, "peerId");
-        if (!oldPeer.empty()) rememberPendingRevocation(oldPeer);
+        if (!oldPeer.empty()) {
+            rememberPendingRevocation(oldPeer);
+        }
         state_["connectRequested"] = false;
         store_->save(state_);
         try {
@@ -328,29 +491,37 @@ void VpnConnectionService::loginLocked(const Json& request, std::stop_token stop
             retryPendingRevocations(stop);
         } catch (const PlatformHttpError& error) {
             if (!vpnAuthorizationRequired(error)) {
-                state_["connectRequested"] = false; store_->save(state_);
+                state_["connectRequested"] = false;
+                store_->save(state_);
                 throw std::runtime_error("切换账号前无法撤销旧连接，请恢复原账号权限或在平台撤销后重试。");
             }
             // Previous account is disabled/deleted/revoked; server SSE lease expiry will reclaim its peer.
             state_.erase("pendingEnrollment");
             state_.erase("pendingRevocations");
         } catch (...) {
-            state_["connectRequested"] = false; store_->save(state_);
+            state_["connectRequested"] = false;
+            store_->save(state_);
             throw std::runtime_error("切换账号前无法撤销旧连接，请恢复原账号权限或在平台撤销后重试。");
         }
         const auto remaining = state_.value("pendingRevocations", Json::array());
         if (state_.contains("pendingEnrollment") || (remaining.is_array() && !remaining.empty()) ||
             (!remaining.is_array() && !remaining.empty())) {
-            state_["connectRequested"] = false; store_->save(state_);
+            state_["connectRequested"] = false;
+            store_->save(state_);
             throw std::runtime_error("切换账号前无法完成旧连接清理，请恢复原账号权限或在平台撤销后重试。");
         }
         state_ = Json::object();
-        state_["session"] = std::move(next); state_["authenticationRequired"] = false;
-        store_->save(state_); setStatus(ConnectionState::Authenticated);
+        state_["session"] = std::move(next);
+        state_["authenticationRequired"] = false;
+        store_->save(state_);
+        setStatus(ConnectionState::Authenticated);
         return;
     }
-    state_["session"] = std::move(next); state_["authenticationRequired"] = false;
-    if (state_.contains("pendingEnrollment") || (pending.is_array() && !pending.empty())) state_["connectRequested"] = false;
+    state_["session"] = std::move(next);
+    state_["authenticationRequired"] = false;
+    if (state_.contains("pendingEnrollment") || (pending.is_array() && !pending.empty())) {
+        state_["connectRequested"] = false;
+    }
     store_->save(state_);
     if (state_.contains("pendingEnrollment") || (pending.is_array() && !pending.empty())) {
         try {
@@ -359,30 +530,37 @@ void VpnConnectionService::loginLocked(const Json& request, std::stop_token stop
             }
             retryPendingRevocations(stop);
         } catch (...) {
-            state_["connectRequested"] = false; store_->save(state_);
+            state_["connectRequested"] = false;
+            store_->save(state_);
             throw std::runtime_error("当前账号仍有待清理的客户端连接，请网络恢复后重试。");
         }
         const auto remaining = state_.value("pendingRevocations", Json::array());
         if (state_.contains("pendingEnrollment") || (remaining.is_array() && !remaining.empty()) ||
             (!remaining.is_array() && !remaining.empty())) {
-            state_["connectRequested"] = false; store_->save(state_);
+            state_["connectRequested"] = false;
+            store_->save(state_);
             throw std::runtime_error("当前账号仍有待清理的客户端连接，请完成清理后重试。");
         }
     }
     setStatus(flag(state_, "connectRequested") ? ConnectionState::Connecting : ConnectionState::Authenticated);
 }
+
 void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop) {
     requireSession();
-    if (!request.contains("edgeNodeIds") || !request["edgeNodeIds"].is_array() || request["edgeNodeIds"].size() > 64)
+    if (!request.contains("edgeNodeIds") || !request["edgeNodeIds"].is_array() || request["edgeNodeIds"].size() > 64) {
         throw std::invalid_argument("请选择有效设备，单个客户端最多选择 64 台。");
+    }
     std::set<std::string> selected;
     for (const auto& id : request["edgeNodeIds"]) {
-        if (!id.is_string()) throw std::invalid_argument("设备编号无效。");
+        if (!id.is_string()) {
+            throw std::invalid_argument("设备编号无效。");
+        }
         selected.insert(canonicalId(id.get<std::string>()));
     }
     const std::vector<std::string> ids(selected.begin(), selected.end());
-    if (request.contains("vpnEnabled") && !request["vpnEnabled"].is_boolean())
+    if (request.contains("vpnEnabled") && !request["vpnEnabled"].is_boolean()) {
         throw std::invalid_argument("VPN 开关状态无效。");
+    }
     if (!request.value("vpnEnabled", true)) {
         state_["edgeNodeIds"] = ids;
         (void)disconnectLocked(stop);
@@ -391,22 +569,29 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
     retryPendingRevocations(stop);
     const auto currentOwner = value(state_["session"], "userId");
     if (state_.contains("pendingRevocations") && state_["pendingRevocations"].is_array()) {
-        for (const auto& entry : state_["pendingRevocations"])
-            if (value(entry, "userId") != currentOwner)
+        for (const auto& entry : state_["pendingRevocations"]) {
+            if (value(entry, "userId") != currentOwner) {
                 throw std::runtime_error("上一账号的客户端尚未完成释放，请先恢复原账号完成清理。");
+            }
+        }
     }
     if (state_.contains("pendingEnrollment") &&
-        (!state_["pendingEnrollment"].is_object() || state_["pendingEnrollment"].empty()))
+        (!state_["pendingEnrollment"].is_object() || state_["pendingEnrollment"].empty())) {
         throw std::runtime_error("待确认的客户端注册信息无效。");
-    if (state_.contains("pendingEnrollment") && value(state_["pendingEnrollment"], "userId") != currentOwner)
+    }
+    if (state_.contains("pendingEnrollment") && value(state_["pendingEnrollment"], "userId") != currentOwner) {
         throw std::runtime_error("上一账号的客户端注册尚未确认，请先恢复原账号完成释放。");
+    }
     if (state_.contains("pendingEnrollment")) {
         const auto pendingIds = strings(state_["pendingEnrollment"], "edgeNodeIds");
         if (ids == pendingIds) {
-            state_["edgeNodeIds"] = ids; state_["connectRequested"] = true; store_->save(state_);
+            state_["edgeNodeIds"] = ids;
+            state_["connectRequested"] = true;
+            store_->save(state_);
             const auto config = recoverPendingEnrollment(stop);
             if (config.is_object()) {
-                state_["connectRequested"] = true; store_->save(state_);
+                state_["connectRequested"] = true;
+                store_->save(state_);
                 acceptConfig(config, stop);
                 return;
             }
@@ -419,30 +604,49 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
     auto peer = value(state_, "peerId");
     if (ids.empty()) {
         state_["edgeNodeIds"] = Json::array();
-        if (!peer.empty()) { (void)disconnectLocked(stop); return; }
-        state_["connectRequested"] = false; state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
-        tunnel_->stop(); setStatus(ConnectionState::Disconnected); store_->save(state_); return;
+        if (!peer.empty()) {
+            (void)disconnectLocked(stop);
+            return;
+        }
+        state_["connectRequested"] = false;
+        state_.erase("publicKey");
+        state_.erase("privateKey");
+        state_.erase("lastConfig");
+        tunnel_->stop();
+        setStatus(ConnectionState::Disconnected);
+        store_->save(state_);
+        return;
     }
     Json config;
     if (!peer.empty()) {
         try {
-            const Json patchBody{{"edgeNodeIds", ids}};
-            config = authorized([&](std::string_view token) { return api_->apply(token, peer, patchBody, stop); }, stop);
+            const Json patchBody{ { "edgeNodeIds", ids } };
+            config = authorized([&](std::string_view token) {
+                return api_->apply(token, peer, patchBody, stop);
+            },
+                                stop);
         } catch (const PlatformHttpError& error) {
-            if (!vpnPeerUnavailable(error)) throw;
+            if (!vpnPeerUnavailable(error)) {
+                throw;
+            }
             clearLocalPeer(peer);
             peer.clear();
             store_->save(state_);
         }
     }
     if (peer.empty()) {
-        Json body{{"edgeNodeIds", ids}};
+        Json body{ { "edgeNodeIds", ids } };
         if (value(state_, "publicKey").empty() || value(state_, "privateKey").empty()) {
-            state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
-            auto keys = tunnel_->generateKeys(); state_["publicKey"] = keys.first; state_["privateKey"] = keys.second;
+            state_.erase("publicKey");
+            state_.erase("privateKey");
+            state_.erase("lastConfig");
+            auto keys = tunnel_->generateKeys();
+            state_["publicKey"] = keys.first;
+            state_["privateKey"] = keys.second;
         }
-        wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1]{}; DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
-        body["name"] = GetComputerNameW(computer, &count) ? utf8({computer, count}) : "Windows";
+        wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1]{};
+        DWORD count = MAX_COMPUTERNAME_LENGTH + 1;
+        body["name"] = GetComputerNameW(computer, &count) ? utf8({ computer, count }) : "Windows";
         body["publicKey"] = state_["publicKey"];
         body["userId"] = currentOwner;
         state_["edgeNodeIds"] = ids;
@@ -451,29 +655,50 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
         auto requestBody = body;
         requestBody.erase("userId");
         try {
-            config = authorized([&](std::string_view token) { return api_->apply(token, {}, requestBody, stop); }, stop);
+            config = authorized([&](std::string_view token) {
+                return api_->apply(token, {}, requestBody, stop);
+            },
+                                stop);
         } catch (const PlatformHttpError& error) {
             if (error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus != 408 && error.httpStatus != 429) {
                 // Server deterministically rejected this fresh enrollment without creating a peer.
                 state_.erase("pendingEnrollment");
                 if (value(state_, "peerId").empty()) {
-                    state_.erase("publicKey"); state_.erase("privateKey"); state_.erase("lastConfig");
+                    state_.erase("publicKey");
+                    state_.erase("privateKey");
+                    state_.erase("lastConfig");
                 }
-                try { store_->save(state_); } catch (...) {}
+                try {
+                    store_->save(state_);
+                } catch (...) {
+                }
             }
             throw;
         }
     }
     const auto assignedPeer = canonicalId(value(config, "peerId"));
-    if (!peer.empty() && canonicalId(peer) != assignedPeer) { tunnel_->stop(); throw std::runtime_error("平台返回了其他客户端身份。"); }
-    state_["peerId"] = assignedPeer; state_["edgeNodeIds"] = ids; state_["connectRequested"] = !ids.empty(); state_.erase("pendingEnrollment");
-    if (ids.empty() || strings(config, "allowedRoutes").empty()) tunnel_->stop();
-    store_->save(state_); acceptConfig(config, stop);
+    if (!peer.empty() && canonicalId(peer) != assignedPeer) {
+        tunnel_->stop();
+        throw std::runtime_error("平台返回了其他客户端身份。");
+    }
+    state_["peerId"] = assignedPeer;
+    state_["edgeNodeIds"] = ids;
+    state_["connectRequested"] = !ids.empty();
+    state_.erase("pendingEnrollment");
+    if (ids.empty() || strings(config, "allowedRoutes").empty()) {
+        tunnel_->stop();
+    }
+    store_->save(state_);
+    acceptConfig(config, stop);
 }
+
 Json VpnConnectionService::logoutLocked(std::stop_token stop) {
-    state_["connectRequested"] = false; tunnel_->stop();
+    state_["connectRequested"] = false;
+    tunnel_->stop();
     const auto peer = value(state_, "peerId");
-    if (!peer.empty() && state_.contains("session") && state_["session"].is_object()) rememberPendingRevocation(peer);
+    if (!peer.empty() && state_.contains("session") && state_["session"].is_object()) {
+        rememberPendingRevocation(peer);
+    }
     store_->save(state_);
     std::string warning;
     try {
@@ -486,98 +711,170 @@ Json VpnConnectionService::logoutLocked(std::stop_token stop) {
         warning = "本机已退出，平台客户端未能撤销，恢复原账号后将继续重试。";
     }
     const auto pending = state_.value("pendingRevocations", Json::array());
+    if (state_.contains("session") && state_["session"].is_object()) {
+        try {
+            authorized([&](std::string_view token) {
+                api_->logout(token, stop);
+                return Json();
+            },
+                       stop);
+        } catch (...) {
+        }
+    }
     const bool hasEnrollment = state_.contains("pendingEnrollment");
     const auto enrollment = state_.value("pendingEnrollment", Json::object());
     const auto publicKey = value(state_, "publicKey");
     auto privateKey = value(state_, "privateKey");
-    SecretStringGuard privateKeyGuard{privateKey};
+    SecretStringGuard privateKeyGuard{ privateKey };
     state_ = Json::object();
-    if (!pending.empty()) state_["pendingRevocations"] = pending;
+    if (!pending.empty()) {
+        state_["pendingRevocations"] = pending;
+    }
     if (hasEnrollment) {
         state_["pendingEnrollment"] = enrollment;
-        if (enrollment.is_object()) state_["edgeNodeIds"] = strings(enrollment, "edgeNodeIds");
-        if (!publicKey.empty()) state_["publicKey"] = publicKey;
-        if (!privateKey.empty()) state_["privateKey"] = privateKey;
-        if (warning.empty()) warning = "本机已退出，平台客户端注册尚未确认，恢复原账号后将继续重试。";
+        if (enrollment.is_object()) {
+            state_["edgeNodeIds"] = strings(enrollment, "edgeNodeIds");
+        }
+        if (!publicKey.empty()) {
+            state_["publicKey"] = publicKey;
+        }
+        if (!privateKey.empty()) {
+            state_["privateKey"] = privateKey;
+        }
+        if (warning.empty()) {
+            warning = "本机已退出，平台客户端注册尚未确认，恢复原账号后将继续重试。";
+        }
     }
     api_->closeSession();
-    store_->save(state_); setStatus(ConnectionState::LoggedOut, warning);
-    auto result = success(); if (!warning.empty()) result["message"] = warning; return result;
+    store_->save(state_);
+    setStatus(ConnectionState::LoggedOut, warning);
+    auto result = success();
+    if (!warning.empty()) {
+        result["message"] = warning;
+    }
+    return result;
 }
+
 Json VpnConnectionService::executeCommand(const Json& request, std::stop_token stop) {
     const auto command = value(request, "command");
-    if (command == "status") return success();
+    if (command == "status") {
+        return success();
+    }
     const bool mutates = command == "login" || command == "apply" || command == "connect" || command == "sync" || command == "disconnect" || command == "logout";
-    if (mutates) cancelActiveWatch();
+    if (mutates) {
+        cancelActiveWatch();
+    }
     std::lock_guard lock(gate_);
-    if (mutates) invalidateWatch();
+    if (mutates) {
+        invalidateWatch();
+    }
     try {
-        if (stop.stop_requested()) throw std::runtime_error("操作已取消。");
-        if (command == "login") loginLocked(request, stop);
-        else if (command == "devices") {
-            auto devices = authorized([&](std::string_view token) { return api_->devices(token, stop); }, stop);
-            auto result = success(); result["devices"] = std::move(devices); return result;
-        } else if (command == "apply") applyLocked(request, stop);
-        else if (command == "connect" || command == "sync") {
+        if (stop.stop_requested()) {
+            throw std::runtime_error("操作已取消。");
+        }
+        if (command == "login") {
+            loginLocked(request, stop);
+        } else if (command == "devices") {
+            auto devices = authorized([&](std::string_view token) {
+                return api_->devices(token, stop);
+            },
+                                      stop);
+            auto result = success();
+            result["devices"] = std::move(devices);
+            return result;
+        } else if (command == "apply") {
+            applyLocked(request, stop);
+        } else if (command == "connect" || command == "sync") {
             requireSession();
             // A reconnect must settle every locally retained revoke before it
             // can read the old configuration or allocate a new peer.
             retryPendingRevocations(stop);
             if (command == "connect" && request.contains("edgeNodeIds")) {
-                applyLocked({{"edgeNodeIds", request.at("edgeNodeIds")}, {"vpnEnabled", true}}, stop);
+                applyLocked({ { "edgeNodeIds", request.at("edgeNodeIds") }, { "vpnEnabled", true } }, stop);
             } else if (command == "connect" && value(state_, "peerId").empty()) {
                 const auto selected = strings(state_, "edgeNodeIds");
-                if (selected.empty()) throw std::invalid_argument("请先选择设备并应用。");
-                applyLocked({{"edgeNodeIds", selected}}, stop);
+                if (selected.empty()) {
+                    throw std::invalid_argument("请先选择设备并应用。");
+                }
+                applyLocked({ { "edgeNodeIds", selected } }, stop);
             } else {
                 requirePeer();
-                if (command == "connect") { state_["connectRequested"] = true; store_->save(state_); setStatus(ConnectionState::Connecting); }
+                if (command == "connect") {
+                    state_["connectRequested"] = true;
+                    store_->save(state_);
+                    setStatus(ConnectionState::Connecting);
+                }
                 try {
-                    auto config = authorized([&](std::string_view token) { return api_->config(token, value(state_, "peerId"), stop); }, stop);
+                    auto config = authorized([&](std::string_view token) {
+                        return api_->config(token, value(state_, "peerId"), stop);
+                    },
+                                             stop);
                     acceptConfig(config, stop);
                 } catch (const PlatformHttpError& error) {
-                    if (!vpnPeerUnavailable(error) || !flag(state_, "connectRequested")) throw;
+                    if (!vpnPeerUnavailable(error) || !flag(state_, "connectRequested")) {
+                        throw;
+                    }
                     const auto selected = strings(state_, "edgeNodeIds");
                     clearLocalPeer(value(state_, "peerId"));
                     store_->save(state_);
-                    if (selected.empty()) throw;
-                    applyLocked({{"edgeNodeIds", selected}, {"vpnEnabled", true}}, stop);
+                    if (selected.empty()) {
+                        throw;
+                    }
+                    applyLocked({ { "edgeNodeIds", selected }, { "vpnEnabled", true } }, stop);
                 }
             }
         } else if (command == "disconnect") {
             return disconnectLocked(stop);
-        } else if (command == "logout") return logoutLocked(stop);
-        else return {{"success", false}, {"message", "不支持的客户端命令。"}, {"status", status().toJson()}};
-        if (mutates) changes_.notify_all();
+        } else if (command == "logout") {
+            return logoutLocked(stop);
+        } else {
+            return { { "success", false }, { "message", "不支持的客户端命令。" }, { "status", status().toJson() } };
+        }
+        if (mutates) {
+            changes_.notify_all();
+        }
         return success();
     } catch (const PlatformHttpError& error) {
         const bool preserveActiveSession = (command == "login" && state_.contains("session") && state_["session"].is_object() && !flag(state_, "authenticationRequired")) ||
             (command == "devices" && !vpnAuthorizationRequired(error));
         if (!preserveActiveSession) {
-            try { apiFailure(error); } catch (const std::exception& failure) { setStatus(ConnectionState::Error, failure.what()); }
+            try {
+                apiFailure(error);
+            } catch (const std::exception& failure) {
+                setStatus(ConnectionState::Error, failure.what());
+            }
         }
-        changes_.notify_all(); return {{"success", false}, {"message", error.what()}, {"status", status().toJson()}};
+        changes_.notify_all();
+        return { { "success", false }, { "message", error.what() }, { "status", status().toJson() } };
     } catch (const std::exception& error) {
         if (command == "devices") {
-            return {{"success", false}, {"message", error.what()}, {"status", status().toJson()}};
+            return { { "success", false }, { "message", error.what() }, { "status", status().toJson() } };
         }
         const bool hasActiveSession = command == "login" && state_.contains("session") && state_["session"].is_object() && !flag(state_, "authenticationRequired");
         if (mutates && !hasActiveSession) {
-            try { tunnel_->stop(); } catch (...) { }
+            try {
+                tunnel_->stop();
+            } catch (...) {
+            }
         }
         if (!hasActiveSession) {
             setStatus(ConnectionState::Error, error.what());
         }
         changes_.notify_all();
-        return {{"success", false}, {"message", error.what()}, {"status", status().toJson()}};
+        return { { "success", false }, { "message", error.what() }, { "status", status().toJson() } };
     }
 }
+
 bool VpnConnectionService::equivalentConfig(const Json& a, const Json& b) {
-    for (const auto* key : {"publicKey", "assignedIpv4", "hubPublicKey", "hubEndpoint", "hubListenPort", "mtu", "persistentKeepalive"})
-        if (a.value(key, Json()) != b.value(key, Json())) return false;
+    for (const auto* key : { "publicKey", "assignedIpv4", "hubPublicKey", "hubEndpoint", "hubListenPort", "mtu", "persistentKeepalive" }) {
+        if (a.value(key, Json()) != b.value(key, Json())) {
+            return false;
+        }
+    }
     const auto normalize = [](std::vector<std::string> routes) {
-        if (!routes.empty() && std::find(routes.begin(), routes.end(), VpnHubRoute) == routes.end())
+        if (!routes.empty() && std::find(routes.begin(), routes.end(), VpnHubRoute) == routes.end()) {
             routes.emplace_back(VpnHubRoute);
+        }
         std::sort(routes.begin(), routes.end());
         routes.erase(std::unique(routes.begin(), routes.end()), routes.end());
         return routes;
@@ -585,28 +882,39 @@ bool VpnConnectionService::equivalentConfig(const Json& a, const Json& b) {
     return normalize(strings(a, "allowedRoutes")) == normalize(strings(b, "allowedRoutes"));
 }
 void VpnConnectionService::acceptConfig(const Json& config, std::stop_token stop) try {
-    if (stop.stop_requested()) throw std::runtime_error("操作已取消。");
+    if (stop.stop_requested()) {
+        throw std::runtime_error("操作已取消。");
+    }
     const auto selected = strings(state_, "edgeNodeIds"), edges = strings(config, "edgeNodeIds");
     if (value(config, "peerId") != value(state_, "peerId") || value(config, "publicKey") != value(state_, "publicKey") ||
-        std::any_of(edges.begin(), edges.end(), [&](const auto& id) { return std::find(selected.begin(), selected.end(), canonicalId(id)) == selected.end(); })) {
-        tunnel_->stop(); throw std::runtime_error("平台配置与当前客户端身份或设备选择不一致。");
+        std::any_of(edges.begin(), edges.end(), [&](const auto& id) {
+            return std::find(selected.begin(), selected.end(), canonicalId(id)) == selected.end();
+        })) {
+        tunnel_->stop();
+        throw std::runtime_error("平台配置与当前客户端身份或设备选择不一致。");
     }
     const auto routes = strings(config, "allowedRoutes");
     if (!flag(state_, "connectRequested") || routes.empty()) {
-        tunnel_->stop(); state_["lastConfig"] = config; store_->save(state_);
-        setStatus(ConnectionState::Disconnected, routes.empty() && flag(state_, "connectRequested") ? "所选设备暂时没有可用网络。" : "", true); return;
+        tunnel_->stop();
+        state_["lastConfig"] = config;
+        store_->save(state_);
+        setStatus(ConnectionState::Disconnected, routes.empty() && flag(state_, "connectRequested") ? "所选设备暂时没有可用网络。" : "", true);
+        return;
     }
     if (!tunnel_->running() || !state_.contains("lastConfig") || !state_["lastConfig"].is_object() || !equivalentConfig(state_["lastConfig"], config)) {
         auto privateKey = value(state_, "privateKey");
-        SecretStringGuard privateKeyGuard{privateKey};
+        SecretStringGuard privateKeyGuard{ privateKey };
         tunnel_->apply(config, privateKey);
     }
-    state_["lastConfig"] = config; store_->save(state_); setStatus(ConnectionState::Connected, "", true);
+    state_["lastConfig"] = config;
+    store_->save(state_);
+    setStatus(ConnectionState::Connected, "", true);
 } catch (...) {
     // Never leave a tunnel running after rejecting or failing to persist a new configuration.
     tunnel_->stop();
     throw;
 }
+
 void VpnConnectionService::run(std::stop_token stop) {
     unsigned failures = 0;
     std::optional<std::uint64_t> retryGeneration;
@@ -616,36 +924,54 @@ void VpnConnectionService::run(std::stop_token stop) {
         std::uint64_t generation;
         {
             std::unique_lock lock(gate_);
-            changes_.wait(lock, stop, [&] { return shouldWatch(); });
-            if (stop.stop_requested()) break;
+            changes_.wait(lock, stop, [&] {
+                return shouldWatch();
+            });
+            if (stop.stop_requested()) {
+                break;
+            }
             watch = std::make_shared<std::stop_source>();
             {
                 std::lock_guard watchLock(watchGate_);
                 watch_ = watch;
             }
-            generation = generation_; peer = value(state_, "peerId"); accessToken = value(state_["session"], "token");
+            generation = generation_;
+            peer = value(state_, "peerId");
+            accessToken = value(state_["session"], "token");
         }
-        if (retryGeneration != generation) { failures = 0; retryGeneration = generation; }
+        if (retryGeneration != generation) {
+            failures = 0;
+            retryGeneration = generation;
+        }
         const auto connectedAt = std::chrono::steady_clock::now();
         bool receivedSnapshot = false;
-        std::stop_callback cancel(stop, [watch] { watch->request_stop(); });
+        std::stop_callback cancel(stop, [watch] {
+            watch->request_stop();
+        });
         bool refreshed = false;
         for (;;) {
             try {
                 api_->watchConfig(accessToken, peer, [&](const Json& config) {
                     std::lock_guard lock(gate_);
-                    if (generation != generation_ || !shouldWatch() || watch->stop_requested()) return;
+                    if (generation != generation_ || !shouldWatch() || watch->stop_requested()) {
+                        return;
+                    }
                     acceptConfig(config, watch->get_token());
                     receivedSnapshot = true;
                     refreshed = false;
-                }, watch->get_token());
-                if (!watch->stop_requested()) throw std::runtime_error("配置订阅已结束，正在重新连接。");
+                },
+                                  watch->get_token());
+                if (!watch->stop_requested()) {
+                    throw std::runtime_error("配置订阅已结束，正在重新连接。");
+                }
             } catch (const PlatformHttpError& error) {
                 if (!refreshed && error.isTokenExpired()) {
                     std::string refreshToken, expectedUserId, currentAccess;
                     {
                         std::lock_guard lock(gate_);
-                        if (generation != generation_ || watch->stop_requested()) break;
+                        if (generation != generation_ || watch->stop_requested()) {
+                            break;
+                        }
                         if (state_.contains("session") && state_["session"].is_object() && !flag(state_, "authenticationRequired")) {
                             currentAccess = value(state_["session"], "token");
                             refreshToken = value(state_["session"], "refreshToken");
@@ -682,13 +1008,17 @@ void VpnConnectionService::run(std::stop_token stop) {
                             continue;
                         } catch (const PlatformHttpError& refreshError) {
                             std::lock_guard lock(gate_);
-                            if (generation != generation_ || watch->stop_requested() || !shouldWatch()) break;
+                            if (generation != generation_ || watch->stop_requested() || !shouldWatch()) {
+                                break;
+                            }
                             apiFailure(refreshError);
                             ++failures;
                             break;
                         } catch (const std::exception& failure) {
                             std::lock_guard lock(gate_);
-                            if (generation != generation_ || watch->stop_requested() || !shouldWatch()) break;
+                            if (generation != generation_ || watch->stop_requested() || !shouldWatch()) {
+                                break;
+                            }
                             setStatus(ConnectionState::Retrying, failure.what());
                             ++failures;
                             break;
@@ -696,12 +1026,16 @@ void VpnConnectionService::run(std::stop_token stop) {
                     }
                 }
                 std::lock_guard lock(gate_);
-                if (generation != generation_ || watch->stop_requested()) break;
+                if (generation != generation_ || watch->stop_requested()) {
+                    break;
+                }
                 try {
                     // Never silently re-enroll in background on peer revocation/unavailability:
                     // stop the tunnel and surface Revoked so administrator revocation takes effect.
                     apiFailure(error);
-                } catch (const std::exception& failure) { setStatus(ConnectionState::Retrying, failure.what()); }
+                } catch (const std::exception& failure) {
+                    setStatus(ConnectionState::Retrying, failure.what());
+                }
                 ++failures;
             } catch (const std::exception& error) {
                 std::lock_guard lock(gate_);
@@ -716,23 +1050,38 @@ void VpnConnectionService::run(std::stop_token stop) {
         std::unique_lock lock(gate_);
         {
             std::lock_guard watchLock(watchGate_);
-            if (watch_ == watch) watch_.reset();
+            if (watch_ == watch) {
+                watch_.reset();
+            }
         }
-        if (generation != generation_ || watch->stop_requested() || !shouldWatch()) continue;
+        if (generation != generation_ || watch->stop_requested() || !shouldWatch()) {
+            continue;
+        }
         // An initial snapshot followed by an immediate disconnect must not reset the retry limit.
-        if (receivedSnapshot && std::chrono::steady_clock::now() - connectedAt >= retryTiming_.stableWindow) failures = 1;
+        if (receivedSnapshot && std::chrono::steady_clock::now() - connectedAt >= retryTiming_.stableWindow) {
+            failures = 1;
+        }
         if (failures >= 9) {
             tunnel_->stop();
             setStatus(ConnectionState::Error, "配置订阅多次重连失败，请手动连接或同步后重试。");
-            changes_.wait(lock, stop, [&] { return generation_ != generation || !shouldWatch(); });
+            changes_.wait(lock, stop, [&] {
+                return generation_ != generation || !shouldWatch();
+            });
             continue;
         }
         const auto delay = std::min(retryTiming_.maxDelay, retryTiming_.baseDelay * (1U << std::min(failures, 5U)));
-        changes_.wait_for(lock, stop, delay, [&] { return generation_ != generation || !shouldWatch(); });
+        changes_.wait_for(lock, stop, delay, [&] {
+            return generation_ != generation || !shouldWatch();
+        });
     }
 }
+
 void VpnConnectionService::stop() {
     cancelActiveWatch();
-    std::lock_guard lock(gate_); invalidateWatch(); api_->closeSession(); tunnel_->stop(); setStatus(ConnectionState::Stopped);
+    std::lock_guard lock(gate_);
+    invalidateWatch();
+    api_->closeSession();
+    tunnel_->stop();
+    setStatus(ConnectionState::Stopped);
 }
-}
+} // namespace iotvpn::service

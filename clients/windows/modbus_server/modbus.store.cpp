@@ -1,12 +1,15 @@
 #include "modbus.store.h"
 
+#include <cstdint>
 #include <span>
+#include <string_view>
+#include <vector>
 
 // clang-format off
 #include <windows.h>
-#include <wincrypt.h>
 // clang-format on
 
+#include "../common/data_protection.h"
 #include "../common/text.h"
 #include "../common/win32.h"
 #include "modbus.config.h"
@@ -17,6 +20,7 @@ namespace {
 using iotvpn::win32Error;
 constexpr wchar_t kSettings[] = L"Configuration";
 constexpr wchar_t kRefresh[] = L"Session";
+constexpr std::string_view kSessionEntropy = "IotEngineModbus.Session.v1";
 
 struct Key {
     HKEY handle{};
@@ -111,21 +115,19 @@ std::string loadRefresh() {
     if (bytes.empty()) {
         return {};
     }
-    DATA_BLOB input{ static_cast<DWORD>(bytes.size()), bytes.data() }, plain{};
-    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
-        win32Error("读取 Modbus 平台登录状态失败");
-    }
+    auto plain = iotvpn::unprotectData(bytes, kSessionEntropy);
 
     struct Clear {
-        DATA_BLOB buffer;
+        std::vector<std::uint8_t>& buffer;
 
         ~Clear() {
-            SecureZeroMemory(buffer.pbData, buffer.cbData);
-            LocalFree(buffer.pbData);
+            if (!buffer.empty()) {
+                SecureZeroMemory(buffer.data(), buffer.size());
+            }
         }
     } clear{ plain };
 
-    const std::string_view data(reinterpret_cast<const char*>(plain.pbData), plain.cbData);
+    const std::string_view data(reinterpret_cast<const char*>(plain.data()), plain.size());
     const auto ownerEnd = data.find('\n');
     if (ownerEnd == data.npos || data.substr(0, ownerEnd) != iotvpn::utf8(installedOwner())) {
         return {};
@@ -140,21 +142,19 @@ std::string loadRefresh() {
 
 void saveRefresh(std::string_view refresh) {
     auto plain = iotvpn::utf8(installedOwner()) + '\n' + std::string(kPlatformOrigin) + '\n' + std::string(refresh);
-    DATA_BLOB input{ static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(plain.data()) }, encrypted{};
-    const auto success = CryptProtectData(&input, L"IotEngine Modbus", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &encrypted);
-    const auto error = GetLastError();
-    SecureZeroMemory(plain.data(), plain.size());
-    if (!success) {
-        win32Error("保护 Modbus 平台登录状态失败", error);
+    std::vector<std::uint8_t> encrypted;
+    try {
+        encrypted = iotvpn::protectData(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size()),
+            kSessionEntropy,
+            L"IotEngine Modbus"
+        );
+    } catch (...) {
+        SecureZeroMemory(plain.data(), plain.size());
+        throw;
     }
-
-    struct Free {
-        BYTE* value;
-
-        ~Free() { LocalFree(value); }
-    } free{ encrypted.pbData };
-
-    writeValue(kRefresh, { encrypted.pbData, encrypted.cbData });
+    SecureZeroMemory(plain.data(), plain.size());
+    writeValue(kRefresh, { encrypted.data(), encrypted.size() });
 }
 
 void clearRefresh() {

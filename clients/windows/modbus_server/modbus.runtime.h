@@ -21,6 +21,7 @@ struct Tokens {
 
 Tokens login(const PlatformAddress& address, std::string_view user, std::string_view password, std::stop_token stop);
 Tokens renewSession(const PlatformAddress& address, std::string_view refresh, std::stop_token stop);
+void logoutSession(const PlatformAddress& address, const Tokens& tokens, std::stop_token stop) noexcept;
 Json platformDevices(const PlatformAddress& address, std::string_view access, std::stop_token stop);
 Json platformPoints(const PlatformAddress& address, std::string_view access, std::string_view device, std::stop_token stop);
 
@@ -38,6 +39,7 @@ class ModbusRuntime {
     );
     ~ModbusRuntime();
     Json status() const;
+    Tokens currentTokens() const;
 
   private:
     struct Device {
@@ -55,6 +57,7 @@ class ModbusRuntime {
     };
 
     using RegisterTable = std::array<std::map<unsigned, const PointMapping*>, 4>;
+
     struct DeviceBinding {
         std::set<std::string_view, std::less<>> elements;
         std::mutex writeGate;
