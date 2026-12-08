@@ -14,7 +14,7 @@
 
 - `ctest --test-dir <构建目录> -R '^(edge-projector|industrial-edge-integration|telemetry-latest)$' --output-on-failure` 运行单元与隔离集成回归；CTest 自动准备集成测试的 API/PostgreSQL/Redis 环境。
 - `edge-projector` 覆盖成功、失败、超时、不匹配的真实标量序列化，空标量不覆盖、ExternalIO 布尔类型和精确小数。
-- `industrial-edge-integration` 模拟真实 Edge WebSocket 配置与命令结果，仅发送 `COMMAND_RESULT`（不补发采集遥测），验证同一 `/v1/device/events` 连接收到真实回读值，同时 `device_data` 和 Redis latest 一致；包括成功、`READBACK_MISMATCH`、失败、缺失值、迟到值及重放幂等。测试内等待数据库/消费者完成仅用于断言，不是业务轮询。
+- `industrial-edge-integration` 模拟真实 Edge WebSocket 配置与命令结果，仅发送 `COMMAND_RESULT`（不补发采集遥测），验证同一 `/v1/devices/events` 连接收到真实回读值，同时 `device_data` 和 Redis latest 一致；包括成功、`READBACK_MISMATCH`、失败、缺失值、迟到值及重放幂等。测试内等待数据库/消费者完成仅用于断言，不是业务轮询。
 
 ## 兼容顺序与回退
 

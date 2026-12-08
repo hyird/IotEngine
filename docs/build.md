@@ -110,20 +110,20 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
 当前固定 Ruvia [`v1.3.0`](https://github.com/hyird/Ruvia/releases/tag/v1.3.0)，校验正式发布归档的 SHA-256，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
-数据库迁移以全新安装基线 `0001_initial` 起步，后续变更按顺序追加增量迁移（如 `0002_device_latest_sequence`），不支持从基线前的旧版本数据库升级。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；device_data 存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
+数据库迁移以全新安装基线 `0001_initial` 起步，后续结构变更按顺序追加增量迁移，不支持从基线前的旧版本数据库升级。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；`device_data` 与 `device_data_acquisition` 双超表存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
 响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。
 需要 SSE 的接口按 HTTP `Accept` 协商：仅提供事件流的接口可接受 `*/*` 或缺失的 `Accept`；同时提供 JSON 和 SSE 的开放查询按权重选择，同权或缺失时优先 JSON。若所有可用表示均被排除（例如 `q=0`），返回 406，不建立订阅或 VPN 租约。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
-每条实时连接和在途 RPC 独占订阅连接，不占普通命令池；订阅确认后才读取快照或发出请求，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
+每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后刷新认证会话失效缓存并重新对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复，业务写事务提交后由所属 Worker 显式发布 `outbox:notify` 唤醒投递。同进程跨层调用直接经由 `service/common/feature_ports.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
 `iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。遥测、命令、配置及设备接入的持久消费流与业务截止时间 wake 流保留；每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。持久键、Stream、结果与专属 UUID 频道不变。
 共享频道命名为一次性切换，不保留裸频道旁路。升级与回滚都须先停止使用同一 Redis 数据库的全部旧版本 IotEngine 进程，再统一启动目标版本，不允许新旧版本滚动混跑；保留持久流，由启动恢复流程处理未确认任务。
-RPC 请求流只属于接入请求的 Service Worker。启动时先通过共享 `kEnsureGroupScript` 原子创建消费组并设置 24 小时 TTL，再开放监视任务与消费者就绪；缺组恢复沿同一入口携带 TTL，不留下 `MKSTREAM` 后未设置过期的窗口。每分钟只续基础设施租约，续租失败在一秒后重试，不执行周期性业务查询。`rpc-startup-lease-integration` 使用独立 MANAGED fixture，在首次就绪时立即检查各 Worker 请求流 TTL，验证缺组重建后的真实 RPC 回执，并在首分钟内 `SIGKILL` 后检查残留租约；测试仅缩短已有的有界 TTL 来验证无人清理时的过期，不修改产品租约配置。
-连接预算须包含普通池、后台持久消费者，以及每条 SSE/WebSocket 和每个在途 RPC 的独立订阅连接，并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
+同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/feature_ports.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/utils/redis.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
+连接预算须包含普通池、后台持久消费者以及每个 Worker `LiveHub` 等组件持有的固定订阅连接（不再随 SSE 连接数或同进程调用线性增长），并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
 运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。回执保留清理按最早到期时间认领。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
 查询直接将拥有存储的 `db_expr` 与 `db_predicate` 交给 Builder；PostgreSQL JSON 字段通过 `pg_expr::json_get()`、`pg_expr::json_get_text()` 读取。
 需要复用 SQL 节点时在目标查询上使用 `expression(query)`，不为转换表达式另建查询。
@@ -155,7 +155,7 @@ SQL 实体列名统一通过实体公开的 `consteval column_name<"字段">()` 
 升级验收包含实际数据库表达式、分页与时间字段读写，以及语句失败后连接的继续使用。
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
-数据库主连接池每个 Service Worker 6 条连接，`coordination`、`fence`、`background` 别名各 2 条，启动时全部建立，取连接最多等待 5 秒；另有每个 Service Worker 一条 Outbox 通知连接，迁移使用独立连接。部署时 PostgreSQL `max_connections` 须覆盖各实例的 Service Worker 数 × 13 条连接。保留 30 秒逐语句查询超时，显式禁用新增的整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。PostgreSQL 通知连接通过公开 `timeout_duration::value()` 读取超时，并使用饱和截止时间计算。
+数据库主连接池每个 Service Worker 6 条连接，`coordination`、`fence`、`background` 别名各 2 条，启动时全部建立，取连接最多等待 5 秒；迁移使用独立连接。部署时 PostgreSQL `max_connections` 须覆盖各实例的 Service Worker 数 × 12 条连接。保留 30 秒逐语句查询超时，显式禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
 独立 PostgreSQL、Redis 客户端分别通过 `db()`、`redis()` 获取操作能力，独立 HTTP 客户端使用 `ref()`。应用通过 `ruvia::use_db`、`ruvia::use_redis` 和 `app.http_client()` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 `event_loop::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。

@@ -7,7 +7,7 @@
 ## 连接与确认
 
 - Broker：`mqtt://host:1883` 或 `mqtts://host:8883`，支持 IPv6。地址不包含用户名、密码、路径、查询参数。
-- 用户名和密码单独配置；查询接口不返回密码。编辑时省略 `password` 保留原值，传 `null` 清除。密码不会进入投递日志。
+- 用户名和密码单独配置；MQTT 密码及 Webhook 签名密钥等敏感凭据在数据库中均使用 `IOT_SECRET_KEY` 进行静态 AEAD 加密存储；查询接口不返回密码。编辑时省略 `password` 保留原值，传 `null` 清除。密码不会进入投递日志。
 - MQTT 3.1.1，QoS 1，`retain=false`。每次投递建立独立 Clean Session，使用唯一 Client ID；完成后断开。
 - 单个 MQTT 报文上限为 1 MiB；超限会记录失败并进入重试队列，需缩小上游负载，否则保留期满后丢弃。
 - TLS 使用系统信任根并验证主机名。投递超时为 1–30 秒，覆盖解析、连接、TLS 和协议确认。
@@ -67,10 +67,10 @@ Topic 固定为 `iot/{deviceId}`，其中 `{deviceId}` 由平台替换为设备 
 
 ## 管理 API
 
-- `GET /api/open-mqtt`：查询；可按 `accessKeyId` 筛选。
-- `POST /api/open-mqtt`：创建。
-- `PUT /api/open-mqtt/:id`：提交完整配置；省略密码保留原值。
-- `DELETE /api/open-mqtt/:id`：删除。
-- `GET /api/open-access-log?mqttId=<id>`：查看成功、失败和重试投递记录，`action=mqtt`，`httpMethod=PUBLISH`，`httpStatus=null`。
+- `GET /v1/open-access/mqtt-configs`：查询；可按 `accessKeyId` 筛选。
+- `POST /v1/open-access/mqtt-configs`：创建。
+- `PUT /v1/open-access/mqtt-configs/:id`：提交完整配置；省略密码保留原值。
+- `DELETE /v1/open-access/mqtt-configs/:id`：删除。
+- `GET /v1/open-access/logs?mqttId=<id>`：查看成功、失败和重试投递记录，`action=mqtt`，`httpMethod=PUBLISH`，`httpStatus=null`。
 
-管理接口沿用 `iot:open-access:query/add/edit/delete`。配置页面使用 HTTP 查询和保存，手动刷新状态，没有业务轮询或额外 SSE。
+管理接口沿用 `iot:open-access:query/add/edit/delete`。配置页面使用 HTTP 查询和保存，手动刷新状态，没有业务轮询或额外 SSE。外部接入侧继续保持既有 Webhook 头部（`X-IOT-Event`、`X-IOT-Timestamp`、`X-IOT-Delivery`、`X-IOT-Signature: sha256=<hex>`）/ 6 种事件信封以及 `/open-api/device/{list,realtime,history,command,alert}` 契约兼容。

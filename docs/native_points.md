@@ -52,7 +52,7 @@ Collector 链路的派生值与数据同步规则由平台计算，可使用全�
 - 能力上报：`CapabilityReport.derived_function_level = 13`（`uint32`）为固件实现的公式函数级别。已部署的 `0.3.70` 等固件不发送该字段（值为 0），在 `supports_derived_points = 10` 为真时视为级别 1；`supports_derived_points` 为假时级别为 0（不支持派生点）。只新增字段，已有字段编号和语义不变。平台把生效级别写入 `edge_node.capability.derivedFunctionLevel`，无需数据库迁移；平台升级前保存、尚无该键的节点记录按 `capability.derivedPoints` 推断（真为 1）。
 - 保存校验：新建、修改设备（包括切换设备型号、外部 IO 方案、设备级派生点、改变边缘连接或从 Collector 链路迁到边缘链路）在同一事务提交前复核设备全部派生点，超出所在节点级别时返回 `18002`（400）；修改设备型号或外部 IO 方案时复核引用它的全部边缘设备，超出级别返回 `16004`（400），节点完全不支持派生点仍为 `16009`（409）。消息指出设备、节点、派生点、所需函数与级别，并提示升级该节点固件。
 - 下发复核：配置构建再次按节点当前级别检查（固件降级、重新上报能力后同样生效）；不满足时整份配置被拒绝，原因写入节点配置状态，手动同步返回 `17012`。
-- 接口：`POST /v1/protocol/configs/validate-expression` 返回 `{requiredFunctionLevel}`，`test-expression` 结果增加 `requiredFunctionLevel`（含单位条件）；派生值编辑器据此及本地目录把级别 2 函数标注为“需新版边缘固件”，数据同步编辑器不标注。
+- 接口：`POST /v1/protocols/validate-expression` 返回 `{requiredFunctionLevel}`，`POST /v1/protocols/test-expression` 结果增加 `requiredFunctionLevel`（含单位条件）；派生值编辑器据此及本地目录把级别 2 函数标注为“需新版边缘固件”，数据同步编辑器不标注。
 - 固件实现须与上表逐项一致（含 `round(a, n)` 的计算方式、整数参数范围与报错条件），才能上报级别 2。固件源码不在本仓库，平台只验证协议字段与门控行为。部署时先升级平台，再刷写支持级别 2 的固件；固件回退到旧版本前，先把该节点设备的派生点改回基础函数。
 
 ## 配置卡片与排序
@@ -124,7 +124,7 @@ SL651 的普通要素和应答要素使用同一个 `position` 配置字段：`p
 
 ### 存储间隔
 
-存储间隔只影响历史表 `device_data`；最新值、在线状态、派生值计算、告警与 SSE 仍处理每个样本。判定在 History 消费者的同一条入库语句内完成：
+存储间隔只影响测点历史表 `device_data`（原始采集报文记录于 `device_data_acquisition` 超表）；最新值、在线状态、派生值计算、告警与 SSE 仍处理每个样本。判定在 History 消费者的同一条入库语句内完成：
 
 - 存储流：同一设备的主协议样本、附加 ExternalIO 方案样本（按样本模型 ID 区分）与平台派生值样本（`source=derived`）各自独立计数，附加 ExternalIO 使用方案自己的存储策略与存储间隔。锚点保存在 `device_data_storage_state(device_id, stream, last_stored_at)`，即该流最近一条落库历史的观测时间。
 - 候选：`report` 的每个样本；`change` 只有任一点位与前一观测不同的样本。候选在间隔为 0、该流尚无锚点，或观测时间不早于“锚点 + 间隔”时落库，并把锚点推进到该观测时间；`change` 必须同时满足“有变化”与“间隔已到”。
