@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
 import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -267,6 +268,9 @@ try {
     // 未曾建立授权订阅的独立资源，避免已关闭旧 socket 的异步清理影响 TTL 证据。
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by,debug_enabled)
         VALUES(${deniedLink},${tag + '_denied'},'Modbus','{"transport":"tcp","interface":"lo","mode":"TCP Client","ip":"127.0.0.1","port":1502}'::jsonb,'disabled','edge',${node},${admin},true)`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(${crypto.randomUUID()},'user',${other},'link',${link},'["read"]'::jsonb,${admin}),
+              (${crypto.randomUUID()},'user',${other},'link',${deniedLink},'["read"]'::jsonb,${admin})`;
     actor = other;
     await request('PUT', `/v1/links/${link}/debug`, { enabled: false }, 15007);
     await redis.send('SET', [`iot:debug:lease:link:${deniedLink}`, '1', 'PX', '60000']);
@@ -288,6 +292,7 @@ try {
         true
     );
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
+    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     await request('PUT', `/v1/links/${link}/debug`, { enabled: false }, 11007);
     actor = admin;
     await db`UPDATE link SET created_by=${other} WHERE id=${link}`;
@@ -341,6 +346,7 @@ try {
     await db`DELETE FROM link WHERE id IN (${link},${deniedLink},${collectorLinks[0]},${collectorLinks[1]})`;
     if (model) await db`DELETE FROM protocol_config WHERE id=${model}`;
     await db`DELETE FROM edge_node WHERE id=${node}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${other}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${other}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${other}`;

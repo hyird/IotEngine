@@ -38,6 +38,7 @@
 #include "service/modules/device/device.entity.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/system/auth/auth.service.h"
+#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.error.h"
 #include "service/modules/vpn/vpn.types.h"
@@ -276,6 +277,7 @@ class VpnService final {
             service::common::fail(21004, "VPN 路由不存在", 404);
         }
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         co_await audit(c, c.userId, "vpn.route.update", "vpn_route", id, "success", "{}");
         co_await queueEdgeConfig(c, edgePeerId);
         (void)co_await reconcileHub(c);
@@ -439,6 +441,7 @@ class VpnService final {
                 id = reusableEdgePeerId;
             }
             co_await transaction.commit();
+            co_await service::system::OutboxService::notifyCommitted(c);
         }
         if (edge) {
             std::exception_ptr failure;
@@ -465,6 +468,7 @@ class VpnService final {
                 service::common::fail(21002, "该 Edge 节点已经加入 VPN 网络", 409);
             }
             co_await transaction.commit();
+            co_await service::system::OutboxService::notifyCommitted(c);
         }
         co_await audit(c, c.userId, reusableEdgePeerId.empty() ? "vpn.peer.create" : "vpn.peer.reactivate", "vpn_peer", id, "success", "{}");
         if (peerType == "edge") {
@@ -494,6 +498,7 @@ class VpnService final {
         if (rows.empty()) {
             service::common::fail(21004, "VPN Peer 不存在或已撤销", 404);
         }
+        co_await service::system::OutboxService::notifyCommitted(c);
         const std::string key(detail::rowValue(rows.front(), 0));
         // Format-only check: any key that may be on the Hub interface must be removable.
         if (service::common::wireguard::validKey(key)) {
@@ -643,6 +648,7 @@ class VpnService final {
             touchBuilder.set({ service::vpn::entities::VpnPeerEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
             (void)co_await touchBuilder.execute();
             co_await tx.commit();
+            co_await service::system::OutboxService::notifyCommitted(c);
             co_await reconcileHub(c);
             // POST retries recover the original registration even if an Edge has
             // since been removed. Selection changes use the dedicated PATCH route.
@@ -683,6 +689,7 @@ class VpnService final {
             (void)co_await selectionBuilder.execute();
         }
         co_await tx.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         co_await audit(c, c.userId, "vpn.desktop.enroll", "vpn_peer", id, "success", "{}");
         (void)co_await reconcileHub(c);
         co_return co_await desktopPeerConfig(c, id);
@@ -736,6 +743,7 @@ class VpnService final {
         touchBuilder.set({ service::vpn::entities::VpnPeerEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
         (void)co_await touchBuilder.execute();
         co_await tx.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         co_await audit(c, c.userId, "vpn.desktop.select", "vpn_peer", id, "success", "{}");
         (void)co_await reconcileHub(c);
         co_return co_await desktopPeerConfig(c, id);
@@ -853,6 +861,9 @@ class VpnService final {
             (void)co_await updateBuilder.execute();
         }
         co_await tx.commit();
+        if (!alreadyRevoked) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
         (void)co_await redis(c).del(service::message::vpn::desktopSessionKey(id));
         if (!alreadyRevoked) {
             if (service::common::wireguard::validKey(publicKey)) {
@@ -1010,6 +1021,9 @@ return 1
             (void)co_await updateBuilder.execute();
         }
         co_await transaction.commit();
+        if (existing.empty() || needsUpdate) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
         co_return networkId;
     }
 
@@ -1298,6 +1312,7 @@ return 1
         removalBuilder.where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "revoked");
         (void)co_await removalBuilder.execute();
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>

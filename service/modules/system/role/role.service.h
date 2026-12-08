@@ -15,15 +15,12 @@
 
 #include "service/common/database.h"
 #include "service/common/http.h"
-#include "service/common/message_live.h"
 #include "service/common/uuid.h"
-#include "service/common/worker.h"
-#include "service/modules/system/auth/auth.entity.h"
+#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.error.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
-#include "service/utils/log.h"
 #include "service/utils/uuid.h"
 
 namespace service::role {
@@ -126,6 +123,7 @@ class RoleService {
             role.set<"description">(description);
         }
         (void)co_await db(c).template repository<entities::RoleEntity>().insert(role);
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -182,38 +180,9 @@ class RoleService {
         if (!changed) {
             co_return;
         }
-        const bool securityRelevantChange = body.get<"status">().has_value() || body.get<"permissions">().has_value();
-        auto tx = co_await db(c).begin_transaction();
         changes.push_back({ entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
-        (void)co_await tx.template repository<entities::RoleEntity>().update(entities::RoleEntity::column<"id">() == id, changes);
-        if (securityRelevantChange) {
-            ruvia::db_query roleUsers;
-            roleUsers.select({ service::user::entities::UserRoleEntity::column<"user_id">().to_expr() })
-                .from(service::user::entities::UserRoleEntity::table_name())
-                .where(service::user::entities::UserRoleEntity::column<"role_id">() == id);
-            const auto userIdsExpr = ruvia::db_expr::subquery(roleUsers);
-            auto bumpUsers = tx.template repository<service::user::entities::UserEntity>().update_builder();
-            bumpUsers
-                .set({
-                    service::user::entities::UserEntity::column_name<"token_version">(),
-                    ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"token_version">()), ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })),
-                })
-                .set({ service::user::entities::UserEntity::column_name<"updated_at">(), ruvia::db_expr::now() })
-                .where(ruvia::db_expr::binary(ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">()), ruvia::db_binary_operator::in, userIdsExpr).is_true());
-            (void)co_await bumpUsers.execute();
-
-            auto revokeSessions = tx.template repository<service::auth::entities::AuthSessionEntity>().update_builder();
-            revokeSessions
-                .set({ service::auth::entities::AuthSessionEntity::column_name<"revoked_at">(), ruvia::db_expr::now() })
-                .set({ service::auth::entities::AuthSessionEntity::column_name<"updated_at">(), ruvia::db_expr::now() })
-                .where(ruvia::db_expr::binary(ruvia::db_expr::column(service::auth::entities::AuthSessionEntity::column_name<"user_id">()), ruvia::db_binary_operator::in, userIdsExpr).is_true())
-                .and_where(ruvia::db_expr::column(service::auth::entities::AuthSessionEntity::column_name<"revoked_at">()).is_null());
-            (void)co_await revokeSessions.execute();
-        }
-        co_await tx.commit();
-        if (securityRelevantChange) {
-            co_await publishRoleRevocation(c, id);
-        }
+        (void)co_await db(c).template repository<entities::RoleEntity>().update(entities::RoleEntity::column<"id">() == id, changes);
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -245,24 +214,10 @@ class RoleService {
             entities::RoleEntity::column<"id">() == id,
             deletionChanges
         );
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
   private:
-    template <typename Context>
-    static ruvia::task<void> publishRoleRevocation(Context& c, std::string_view roleId) {
-        try {
-            const auto& identity = c.template worker_state<std::optional<service::common::WorkerIdentity>>();
-            if (!identity) {
-                co_return;
-            }
-            const auto payload = service::message::live::encodeAuthRevoke("all");
-            (void)co_await redis(c).command("PUBLISH", service::message::live::authRevokeChannel(identity->channels), payload);
-            (void)co_await redis(c).command("PUBLISH", service::message::live::channel(identity->channels, service::message::live::topic::kAuth), roleId);
-        } catch (const std::exception& error) {
-            LOG_WARN << "publish role auth revocation failed: " << error.what();
-        }
-    }
-
     template <typename Context>
     static ruvia::db_query_builder<entities::RoleEntity> roleSelect(Context& c) {
         auto roles = db(c).template repository<entities::RoleEntity>().query_builder("role");

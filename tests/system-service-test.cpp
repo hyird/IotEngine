@@ -437,7 +437,12 @@ void requireAuthSessionCacheAndLiveHub() {
     cache.applyRevocation("user", userA);
     require(!cache.lookupVerified(sessionA2, userA, 1).has_value(), "user revocation must evict user sessions");
     require(cache.isKnownRevoked(userA, sessionA2, *epochA2), "user revocation must bump user epoch");
-    require(cache.lookupVerified(sessionB1, userB, 1).has_value(), "unrelated user session must remain cached");
+    const auto epochBeforeInvalidate = cache.lookupVerified(sessionB1, userB, 1);
+    require(epochBeforeInvalidate.has_value(), "unrelated user session must remain cached");
+
+    cache.applyRevocation("invalidate", {});
+    require(!cache.lookupVerified(sessionB1, userB, 1).has_value(), "cache invalidation must clear verified session cache");
+    require(!cache.isKnownRevoked(userB, sessionB1, *epochBeforeInvalidate), "cache invalidation must not bump global revocation epoch");
 
     auto hub = std::make_shared<service::common::LiveHub>();
     hub->configureChannels("outbox:notify", "auth:revoke");
@@ -488,7 +493,7 @@ void requireAuthSessionCacheAndLiveHub() {
     require(subA.consumeScopeChanged() && !subB.consumeScopeChanged(), "session channel must toggle scopeChanged only for matching subscriber");
 
     hub->onSubscriptionReady(true);
-    require(outboxNotifications == 1 && lastRevokeKind == "all" && subA.consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
+    require(outboxNotifications == 1 && lastRevokeKind == "invalidate" && subA.consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
 
     hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("session", sessionA1));
     require(subA.revoked() && !subB.revoked(), "session revocation must revoke only matching subscriber");

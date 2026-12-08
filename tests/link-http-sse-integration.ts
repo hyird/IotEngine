@@ -65,19 +65,23 @@ function change(topic: string, ...ids: string[]) {
 }
 
 async function pubsubClients() {
+    const fixtureDb = String(Number(new URL(redisUrl).pathname.slice(1) || '0'));
     const clients = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB'])).trim();
     return clients
-        ? clients.split('\n').map((line) =>
-              Object.fromEntries(
-                  line
-                      .trim()
-                      .split(' ')
-                      .map((field) => {
-                          const separator = field.indexOf('=');
-                          return [field.slice(0, separator), field.slice(separator + 1)];
-                      })
+        ? clients
+              .split('\n')
+              .map((line) =>
+                  Object.fromEntries(
+                      line
+                          .trim()
+                          .split(' ')
+                          .map((field) => {
+                              const separator = field.indexOf('=');
+                              return [field.slice(0, separator), field.slice(separator + 1)];
+                          })
+                  )
               )
-          )
+              .filter((client) => client.db === fixtureDb)
         : [];
 }
 
@@ -93,28 +97,29 @@ async function verifySubscriptionRaceAndRecovery() {
     const raceId = crypto.randomUUID();
     const marker = `${tag}_subscription_race`;
     const latest = `${marker}_committed`;
-    const before = new Set((await pubsubClients()).map((client) => client.id));
+    const workerSubscriptions = (await pubsubClients()).filter(
+        (client) => Number(client.psub) >= 1
+    );
+    assert(
+        workerSubscriptions.length >= 1,
+        'Workers must maintain persistent LiveHub Pub/Sub subscriptions'
+    );
     let opening: Promise<SnapshotSubscription> | undefined;
     let first: SnapshotSubscription | undefined;
     let second: SnapshotSubscription | undefined;
-    let clientId = '';
     try {
         await ensureAuthSession(db, admin);
         await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by)
             VALUES(${raceId},${marker},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":59887,"targets":[]}'::jsonb,'disabled','collector',${admin})`;
         await db.begin(async (transaction) => {
             // Block the initial business query without blocking Redis. The SSE
-            // must already own a subscribed connection while its query waits.
+            // must already subscribe via LiveHub while its query waits.
             await transaction`LOCK TABLE link IN ACCESS EXCLUSIVE MODE`;
             opening = subscribe(`/v1/links/events?keyword=${marker}`);
             void opening.catch(() => {});
             const deadline = Date.now() + 10000;
             for (;;) {
-                const clients = (await pubsubClients()).filter(
-                    (client) => !before.has(client.id) && Number(client.sub) >= 3
-                );
-                if (clients.length === 1 && (await linkQueryIsBlocked())) {
-                    clientId = clients[0].id;
+                if (await linkQueryIsBlocked()) {
                     break;
                 }
                 if (Date.now() >= deadline) {
@@ -122,7 +127,7 @@ async function verifySubscriptionRaceAndRecovery() {
                         FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
                         WHERE a.datname=current_database() AND l.relation='link'::regclass AND NOT l.granted`;
                     assert.fail(
-                        `SSE must subscribe before its blocked initial snapshot query: ${JSON.stringify({ clients, waitingQueries })}`
+                        `SSE must reach the link query barrier while LiveHub holds its subscription: ${JSON.stringify(waitingQueries)}`
                     );
                 }
                 await Bun.sleep(10);
@@ -153,17 +158,21 @@ async function verifySubscriptionRaceAndRecovery() {
         );
         assert.equal(
             secondClients.length,
-            1,
-            'each SSE must own a separate Redis subscription connection'
+            0,
+            'SSE must multiplex over Worker LiveHub Pub/Sub without extra per-SSE Redis connections'
         );
-        assert.notEqual(secondClients[0].id, clientId);
-        // Interrupt only the first subscription, not Redis command pools or the
-        // second SSE. Identical persisted state still needs ONE recovery frame.
-        assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', clientId])), 1);
+        // Interrupt the Worker LiveHub Pub/Sub subscriptions, not Redis command pools.
+        // Identical persisted state still needs ONE recovery frame.
+        for (const worker of workerSubscriptions) {
+            assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', worker.id])), 1);
+        }
         const recovered = JSON.parse((await first.next()).data);
         assert.equal(recovered.code, 0);
         assert(recovered.data?.list, 'recovery must be a complete snapshot, not a delta');
         assert.deepEqual(recovered.data, secondInitial);
+        const recoveredSecond = JSON.parse((await second.next()).data);
+        assert.equal(recoveredSecond.code, 0);
+        assert.deepEqual(recoveredSecond.data, secondInitial);
         await Promise.all([first.expectQuiet(1600), second.expectQuiet(1600)]);
         console.log(
             'PASS SSE subscribes before snapshot, closes the snapshot race, and independently recovers once even for identical state'
@@ -308,19 +317,14 @@ async function verifyRuntimeAggregation() {
             await Bun.sleep(10);
         }
         await stream.close();
-        const retiredBy = Date.now() + 10000;
-        for (;;) {
-            const subscribers = (await redis.send('PUBSUB', [
-                'NUMSUB',
-                sharedChannel(redisUrl, 'live:topic:link'),
-            ])) as unknown[];
-            if (Number(subscribers[1]) === 0) break;
-            assert(
-                Date.now() < retiredBy,
-                `closed link view retained its subscription: ${JSON.stringify(subscribers)}`
-            );
-            await Bun.sleep(10);
-        }
+        const subscribers = (await redis.send('PUBSUB', [
+            'NUMSUB',
+            sharedChannel(redisUrl, 'live:topic:link'),
+        ])) as unknown[];
+        assert(
+            Number(subscribers[1]) >= 1,
+            `Worker LiveHub must retain persistent link topic subscription: ${JSON.stringify(subscribers)}`
+        );
         // Cancellation discards the libpq connection. PostgreSQL can retain a
         // blocked backend until its lock wait completes; it must not retain the
         // application's connection-pool lease or its subscription.
@@ -434,11 +438,14 @@ try {
     await ensureAuthSession(db, other);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:link:query","iot:link:edit","iot:link:delete"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${other},${role})`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(${crypto.randomUUID()},'user',${other},'link',${link},'["read"]'::jsonb,${admin})`;
     actor = other;
     await request('POST', '/v1/links', { ...configuration, name: `${tag}_denied` }, 11007);
     await request('PUT', `/v1/links/${link}`, configuration, 15007);
     await request('DELETE', `/v1/links/${link}`, undefined, 15007);
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
+    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     const deniedDebug = await subscribe(
         `/v1/links/events?keyword=${tag}&debugLinkId=${link}`,
         other
@@ -484,6 +491,7 @@ try {
         await db`DELETE FROM outbox_event WHERE aggregate_id=${link}`;
         await db`DELETE FROM link WHERE id=${link}`;
     }
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${other}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${other}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${other}`;

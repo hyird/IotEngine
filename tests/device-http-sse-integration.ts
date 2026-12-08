@@ -6,6 +6,7 @@ import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
+const notifyOutbox = () => redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
 const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID(),
     role = crypto.randomUUID();
@@ -457,6 +458,7 @@ try {
     const commandRows =
         await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
         SELECT gen_random_uuid(),${commandRequest}::uuid,n,${device}::uuid,${tag},'Modbus','ACCEPTED' FROM generate_series(1,256) n RETURNING id`;
+    await notifyOutbox();
     const commandIds = commandRows.map((row: { id: string }) => row.id);
     const commandScope = commandIds.join(',');
     const commands = await subscribe(
@@ -479,6 +481,7 @@ try {
         String(reported + 30000),
     ]);
     await db`UPDATE command_operation SET status='SUCCEEDED',completed_at=NOW(),actual_values='[{"elementId":"reading","name":"读数","kind":"DOUBLE","value":"12.5","unit":"V"}]'::jsonb WHERE request_id=${commandRequest}`;
+    await notifyOutbox();
     console.log('device integration: command batch completion');
     const completion = await commands.next();
     assert.equal(completion.event, 'commands');
@@ -490,6 +493,7 @@ try {
     await commands.close();
     await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
     await db`DELETE FROM command_request WHERE id=${commandRequest}`;
+    await notifyOutbox();
     await request('PUT', `/v1/devices/groups/${group}`, { name: `${tag}_updated` });
     assert.equal(
         (await db`SELECT name FROM device_group WHERE id=${group}`)[0].name,
@@ -619,6 +623,7 @@ try {
     await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
     // Each channel enforces its own permission without terminating authorized channels.
     await db`UPDATE sys_role SET permissions='["iot:device:query"]'::jsonb WHERE id=${role}`;
+    await notifyOutbox();
     await request('GET', modbusCommandEvents, undefined, 11007, user);
     console.log('device integration: channel permission isolation');
     const partial = await subscribe(
@@ -636,6 +641,7 @@ try {
     assert.equal(initialChannels.get('packets').code, 11007);
     assert.equal(initialChannels.get('commands').code, 11007);
     await db`UPDATE sys_role SET permissions='["iot:device-group:query"]'::jsonb WHERE id=${role}`;
+    await notifyOutbox();
     await request('GET', historyPath, undefined, 11007, user);
     await request('GET', `${modbusApi}/devices`, undefined, 11007, user);
     let revokedModbus = await modbus.next();
@@ -688,6 +694,7 @@ try {
 } finally {
     await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
     await db`DELETE FROM command_request WHERE id=${commandRequest}`;
+    await notifyOutbox();
     await redis.send('DEL', [
         `iot:debug:v4:device:${device}`,
         `iot:debug:v4:acquisition:${acquisition}`,

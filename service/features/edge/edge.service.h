@@ -46,6 +46,7 @@
 #include "service/features/edge/edge.types.h"
 #include "service/features/edge/projection/projection.entity.h"
 #include "service/features/edge/session/session.service.h"
+#include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.service.h"
 #include "service/utils/base64.h"
@@ -734,6 +735,7 @@ class ConfigService final {
         (void)co_await insert.execute();
         co_await replaceQueue(c, nodeId, revision, snapshot->wires);
         co_await metadata::publishNode(c, nodeId);
+        co_await service::live::notifyOutboxIfWorker(c);
         co_return true;
     }
 
@@ -757,6 +759,7 @@ class ConfigService final {
         auto built = co_await buildSnapshot(c, fence, nodeId, revision);
         if (!built) {
             co_await fence.commit();
+            co_await service::live::notifyOutboxIfWorker(c);
             if (actorId) {
                 service::common::fail(17012, "节点配置无法下发，请查看配置状态中的原因", 409);
             }
@@ -767,6 +770,7 @@ class ConfigService final {
         co_await fence.commit();
         co_await replaceQueue(c, nodeId, revision, snapshot.wires);
         co_await metadata::publishNode(c, nodeId);
+        co_await service::live::notifyOutboxIfWorker(c);
         co_return revision;
     }
 
@@ -1501,7 +1505,9 @@ class EdgeControlService final {
         const auto now = ruvia::db_expr::binary(ruvia::pg_expr::clock_timestamp().extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
         auto expired = ruvia::db(context).repository<Task>().update_builder();
         expired.set({ Task::column<"status">().name(), ruvia::db_expr::value("failed") }).set({ Task::column<"result">().name(), (ruvia::db_expr::value(R"({"message":"控制发送期限已过，未执行"})")).cast(ruvia::db_data_type::jsonb) }).set({ Task::column<"updated_at">().name(), ruvia::db_expr::call("now") }).set({ Task::column<"completed_at">().name(), ruvia::db_expr::call("now") }).where(pending).and_where(deadline <= now);
-        (void)co_await expired.execute();
+        if ((co_await expired.execute()).affected_rows() > 0) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
         auto next = ruvia::db(context).repository<Task>().query_builder();
         next.select({ { "delay", (ruvia::db_expr::binary(ruvia::db_expr::aggregate("min", { deadline }), ruvia::db_binary_operator::subtract, now)).cast(ruvia::db_data_type::big_int) } }).where(pending);
         const auto rows = co_await next.get_raw_many();

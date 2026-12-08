@@ -46,6 +46,7 @@
 #include "service/features/edge/serial_debug/serial_debug.service.h"
 #include "service/features/edge/session/session.service.h"
 #include "service/features/edge/terminal/terminal.service.h"
+#include "service/features/live/live.service.h"
 #include "service/utils/number.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
@@ -307,6 +308,7 @@ class GatewayService final {
             if (!(co_await claim.execute()).affected_rows()) {
                 co_return result;
             }
+            co_await service::live::notifyOutboxIfWorker(c);
         } else if (result.envelope.has_command_request()) {
             const auto id = service::common::uuidText(result.envelope.command_request().command_id());
             const auto deadlineMs = co_await claimCommand(c, id, identity.nodeId);
@@ -652,6 +654,9 @@ class GatewayService final {
         }
         // 先提交删除记录；提交结果不确定时不删除文件，下一次按孤立文件回收。
         co_await transaction.commit();
+        if (!removedPaths.empty()) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
         result.removedRecords = removedPaths.size();
         const bool hasRemovedPaths = !removedPaths.empty();
         auto removeExpiredFiles = [paths = std::move(removedPaths)]() {

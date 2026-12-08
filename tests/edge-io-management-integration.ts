@@ -11,6 +11,7 @@ import {
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
+const notifyOutbox = () => redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
@@ -142,6 +143,7 @@ const doControl = (channel = 'do1', idempotencyKey = crypto.randomUUID()) => ({
     idempotencyKey,
 });
 try {
+    await ensureAuthSession(db, admin);
     const models = await request('GET', '/v1/protocols/external-io-models');
     assert(
         models.some(
@@ -172,6 +174,7 @@ try {
         16004
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,model,name,enrollment_status,capability) VALUES(${node},${platform},${identity},'Ebyte T113-I ECM30',${tag},'approved',${{ externalIo: { supported: true, channels } }}::jsonb)`;
+    await notifyOutbox();
     await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     await request('GET', ioPath, undefined, 11004, '');
     await request('POST', ioPath, doControl(), 17004);
@@ -252,13 +255,13 @@ try {
         async () => (await request('GET', ioPath)).current,
         'initial node IO status missing'
     );
-    await ensureAuthSession(db, admin);
     const io = await subscribe(`/v1/edge-nodes/events?nodeId=${node}&io=true`, 'io');
     assert.equal((await io.next()).data.channels.length, 3);
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${primary},${primary},'Modbus',${{ storagePolicy: 'change', registers: [] }}::jsonb,${admin}),(${scheme},${scheme},'ExternalIO',${{ storagePolicy: 'report', edgeNodeModel: 'Ebyte T113-I ECM30', points: [{ id: point, name: 'owned output', kind: 'DO', channel: 'do0' }] }}::jsonb,${admin})`;
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by) VALUES(${link},${link},'Modbus',${{ transport: 'tcp', interface: 'lo', mode: 'TCP Client', ip: '127.0.0.1', port: 502 }}::jsonb,'enabled','edge',${node},${admin})`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${owner},${owner},${link},${primary},${{ device_code: '1', remote_control: true, modbus_mode: 'TCP', slave_id: 1 }}::jsonb,${admin})`;
     await db`INSERT INTO device_external_io(device_id,link_id,node_id,protocol_config_id) VALUES(${owner},${link},${node},${scheme})`;
+    await notifyOutbox();
     const state = await request('GET', ioPath);
     assert.equal(
         state.channels.find((row: any) => row.state.channel === 'do0').bindings[0].deviceId,
@@ -270,6 +273,9 @@ try {
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused')`;
     await ensureAuthSession(db, user);
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(${crypto.randomUUID()},'user',${user},'edge_node',${node},'["read"]'::jsonb,${admin})`;
+    await notifyOutbox();
     await request('GET', ioPath, undefined, 0, user);
     await request('POST', ioPath, doControl(), 11007, user);
     const input = doControl();
@@ -331,11 +337,13 @@ try {
     );
     assert.equal(final.channels.find((row: any) => row.state.channel === 'do1').pending, undefined);
     await db`UPDATE protocol_config SET config=jsonb_set(config,'{points,0,channel}','"do1"'::jsonb) WHERE id=${scheme}`;
+    await notifyOutbox();
     await request('POST', ioPath, doControl(), 17006);
     const expired = crypto.randomUUID();
     const currentLease = await redis.get(`iot:edge:session:${node}`);
     assert(currentLease);
     await db`INSERT INTO edge_task(id,node_id,task_type,request,created_by) VALUES(${expired},${node},'io',${{ channel: 'do0', value: true, session: currentLease, startBeforeMs: Date.now() - 1000 }}::jsonb,${admin})`;
+    await notifyOutbox();
     await until(
         async () =>
             (await db`SELECT status FROM edge_task WHERE id=${expired}`)[0]?.status === 'failed',
@@ -388,6 +396,7 @@ try {
     await db`DELETE FROM link WHERE id=${link}`;
     await db`DELETE FROM protocol_config WHERE id IN (${primary},${scheme})`;
     await db`DELETE FROM edge_node WHERE id=${node}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;

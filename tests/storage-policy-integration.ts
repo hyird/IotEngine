@@ -29,6 +29,9 @@ const schemaChecksumQuery = `SELECT string_agg(migration_id || ':' || checksum, 
 
 async function migrate(enabled: boolean, chunkHours: number, expectSuccess = true) {
     const settings = {
+        JWT_SECRET: 'architecture-test-only-access-secret-000000000',
+        JWT_REFRESH_SECRET: 'architecture-test-only-refresh-secret-00000000',
+        IOT_SECRET_KEY: 'architecture-test-only-aead-secret-000000000000',
         DB_HOST: url.hostname,
         DB_PORT: url.port || '5432',
         DB_USERNAME: decodeURIComponent(url.username),
@@ -73,7 +76,7 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
     assert.deepEqual(
         history.map((row) => row.migration_id),
-        ['0001_initial', '0002_device_latest_sequence'],
+        ['0001_initial'],
         'migration history must hold only schema migrations'
     );
     for (const table of ['device_data', 'device_data_acquisition']) {

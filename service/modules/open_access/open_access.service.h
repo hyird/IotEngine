@@ -349,11 +349,14 @@ class AccessService final {
         const auto skipTlsVerify = payload.get<"skipTlsVerify">().value_or(existing.skipTlsVerify);
         const std::string headers(payload.get<"headers">() ? payload.get<"headers">()->view() : existing.headers);
         const auto events = payload.get<"eventTypes">() ? accessStringSet(*payload.get<"eventTypes">()) : existing.events;
-        const auto secret = payload.is_present<"secret">() ? trimAccessText(payload.get<"secret">()) : existing.secret;
+        const bool secretProvided = payload.is_present<"secret">();
+        const auto secret = secretProvided ? trimAccessText(payload.get<"secret">()) : existing.secret;
         co_await ensureWebhookNameAvailable(c, accessKeyId, name, id);
         const auto eventJson = stringArrayJson(events);
         const auto encryptedSecret = secret && !secret->empty()
-            ? service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_webhook:secret:" + std::string(id), *secret)
+            ? (!secretProvided && existing.storedSecret && !existing.storedSecret->empty()
+                   ? *existing.storedSecret
+                   : service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_webhook:secret:" + std::string(id), *secret))
             : std::string{};
         auto transaction = co_await db(c).begin_transaction();
         auto updateBuilder = transaction.template repository<service::open_access::entities::OpenWebhookEntity>().update_builder();
@@ -439,6 +442,7 @@ class AccessService final {
             }
         }
         std::string password;
+        std::string existingCiphertext;
         if (id) {
             auto currentBuilder = db(c).template repository<service::open_access::entities::OpenMqttEntity>().query_builder();
             currentBuilder.select({ { "password", ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"password">()) }, { "access_key_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) == sql::uuid(*id)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null());
@@ -457,9 +461,11 @@ class AccessService final {
                     "open_mqtt:password:" + std::string(*id),
                     storedPassword
                 );
+                existingCiphertext = std::string(storedPassword);
             }
         }
-        if (payload.template is_present<"password">()) {
+        const bool passwordProvided = payload.template is_present<"password">();
+        if (passwordProvided) {
             password = payload.get<"password">() ? std::string(payload.get<"password">()->view()) : "";
         }
         const auto username = payload.get<"username">() ? std::string(payload.get<"username">()->view()) : "";
@@ -479,11 +485,13 @@ class AccessService final {
         const auto targetId = id ? std::string(*id) : service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         const auto encryptedPassword = password.empty()
             ? std::string{}
-            : service::common::encryptPersistedSecret(
-                  service::common::masterSecretKey(c),
-                  "open_mqtt:password:" + targetId,
-                  password
-              );
+            : (!passwordProvided && !existingCiphertext.empty()
+                   ? existingCiphertext
+                   : service::common::encryptPersistedSecret(
+                         service::common::masterSecretKey(c),
+                         "open_mqtt:password:" + targetId,
+                         password
+                     ));
         const auto eventJson = stringArrayJson(events);
         auto transaction = co_await db(c).begin_transaction();
         const auto userValue = ruvia::db_expr::null_if(ruvia::db_expr::value(username), ruvia::db_expr::value(""));
@@ -735,6 +743,7 @@ class AccessService final {
         std::string headers{ "{}" };
         std::set<std::string, std::less<>> events;
         std::optional<std::string> secret;
+        std::optional<std::string> storedSecret;
     };
 
     static std::string requestAccessKey(const ruvia::context_request& request);
@@ -887,6 +896,7 @@ class AccessService final {
         state.headers = std::string(row[6].value().value_or(std::string_view{}));
         state.events = parseStringArray(row[7].value().value_or(std::string_view{}));
         if (const auto rawSecret = row[8].value(); rawSecret && !rawSecret->empty()) {
+            state.storedSecret = std::string(*rawSecret);
             state.secret = service::common::decryptPersistedSecret(
                 service::common::masterSecretKey(c),
                 "open_webhook:secret:" + std::string(id),

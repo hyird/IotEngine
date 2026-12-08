@@ -20,6 +20,7 @@
 #include "service/common/worker.h"
 #include "service/modules/system/auth/auth.entity.h"
 #include "service/modules/system/dept/dept.entity.h"
+#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
@@ -161,6 +162,7 @@ class UserService {
         (void)co_await tx.template repository<entities::UserEntity>().insert(user);
         co_await replaceRoles(tx, id, body.get<"roleIds">(), c.template worker_state<service::common::UuidV7State>());
         co_await tx.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -224,9 +226,8 @@ class UserService {
             }
             changed = true;
         }
-        const bool securityRelevantChange = body.get<"status">().has_value() ||
-            body.get<"password">().has_value() ||
-            body.get<"roleIds">().has_value();
+        const bool securityRelevantChange = body.get<"password">().has_value() ||
+            (body.get<"status">().has_value() && body.get<"status">()->view() != "enabled");
         if (securityRelevantChange) {
             changes.push_back({
                 entities::UserEntity::column_name<"token_version">(),
@@ -256,6 +257,9 @@ class UserService {
         co_await tx.commit();
         if (securityRelevantChange) {
             co_await publishUserRevocation(c, id);
+        }
+        if (changed || body.get<"roleIds">()) {
+            co_await service::system::OutboxService::notifyCommitted(c);
         }
     }
 
@@ -296,6 +300,7 @@ class UserService {
         );
         co_await tx.commit();
         co_await publishUserRevocation(c, id);
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
   private:

@@ -4,6 +4,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { unlink, readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -219,9 +220,13 @@ try {
     await ensureAuthSession(db, user);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:firmware"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(${crypto.randomUUID()},'user',${user},'edge_node',${node},'["read","write","control","manage"]'::jsonb,${admin})`;
+    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     const revoked = await partial('revoked.bin', `Bearer ${signAccessToken(user)}`);
     await until(async () => (await staged()).length === 1, 'revoked upload not staged');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
+    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     revoked.connection.write('bc');
     await Promise.race([
         revoked.closed,
@@ -252,6 +257,7 @@ try {
         await unlink(file.storage_path);
     }
     await db`DELETE FROM edge_node WHERE id=${node}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;

@@ -720,8 +720,8 @@ iot_engine_add_integration(link-http-sse-integration FIXTURE link-sse RUN_SERIAL
 # Redis instance prevents clients started by other fixtures from affecting the
 # subscription count or being selected for a disconnect.
 iot_engine_add_integration_fixture(edge-debug PER_TEST)
-iot_engine_add_integration(edge-serial-debug-integration FIXTURE edge-debug)
-iot_engine_add_integration(edge-terminal-integration FIXTURE edge-debug)
+iot_engine_add_integration(edge-serial-debug-integration FIXTURE edge-debug RUN_SERIAL)
+iot_engine_add_integration(edge-terminal-integration FIXTURE edge-debug RUN_SERIAL)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.env")
     add_custom_target(iot-engine-env ALL

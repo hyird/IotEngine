@@ -40,6 +40,7 @@
 #include "service/features/alert/alert.entity.h"
 #include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.service.h"
+#include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/telemetry/telemetry.protocol.h"
 #include "service/utils/number.h"
@@ -869,6 +870,9 @@ class AlertEvaluationService final {
         resultBuilder.with("incoming", incoming, { .columns_ = sourceColumns9 }).with("states", statesBuilder.query()).with("created", createdBuilder.query()).with("resolved", resolvedBuilder.query()).with("changes", changes, { .materialization_ = ruvia::db_materialization::materialized }).with("queued", queuedBuilder.query()).with("receipted", receiptedBuilder.query()).with("pruned", prunedBuilder.query()).with("relevant", relevant).with("deliverable", deliverable).with("prune_barrier", pruneBarrier).select({ { "value0", (ruvia::db_expr::column("event_id", "deliverable")).cast(Type::text) }, { "event_type", ruvia::db_expr::column("event_type", "deliverable") }, { "value2", (ruvia::db_expr::column("device_id", "deliverable")).cast(Type::text) }, { "device_code", ruvia::db_expr::column("device_code", "deliverable") }, { "value4", (ruvia::db_expr::column("occurred_at_ms", "deliverable")).cast(Type::text) }, { "value5", (ruvia::db_expr::column("data", "deliverable")).cast(Type::text) } }).from_cte("deliverable").join_cte(ruvia::db_join_type::cross, "prune_barrier", "prune_barrier", {}).and_where(ruvia::db_expr::column("pruned_count", "prune_barrier") >= (ruvia::db_expr::value(std::int64_t{ 0 })).cast(Type::big_int)).order_by(ruvia::db_expr::column("created_at", "deliverable")).add_order_by(ruvia::db_expr::column("event_id", "deliverable"));
 
         const auto events = co_await resultBuilder.get_raw_many();
+        if (!events.empty()) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
         auto backgroundDb = ruvia::db(context, "background");
         co_await publishOutboxRows(context, backgroundDb, events);
     }

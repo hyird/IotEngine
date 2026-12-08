@@ -37,9 +37,11 @@ async function request(
 }
 
 async function pubsubIds() {
+    const fixtureDb = Number(new URL(redisUrl).pathname.slice(1) || '0');
     const clients = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB']));
     return new Set(
         clients.split('\n').flatMap((line) => {
+            if (!line.includes(` db=${fixtureDb} `)) return [];
             const id = line.match(/(?:^| )id=(\d+)(?: |$)/)?.[1];
             return id ? [id] : [];
         })
@@ -79,7 +81,7 @@ async function holdTable(table: 'device' | 'sys_role') {
 async function revokeDuringUnpositionedReload(
     roleId: string,
     events: SnapshotSubscription,
-    clientId: string
+    clientIds: string[]
 ) {
     // This fault test has its own fixture and RUN_SERIAL: CLIENT PAUSE affects
     // the Redis server, not only this fixture's selected database.
@@ -94,7 +96,9 @@ async function revokeDuringUnpositionedReload(
         // The first snapshot loaded its grant before waiting on device rows.
         // Gate the *later* groups permission loader, after the cache is cleared.
         releaseRole = await holdTable('sys_role');
-        assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', clientId])), 1);
+        for (const clientId of clientIds) {
+            assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', clientId])), 1);
+        }
         await redis.send('CLIENT', ['PAUSE', '10000', 'ALL']);
         paused = true;
         pauseStartedAt = Date.now();
@@ -165,6 +169,10 @@ try {
     ).data;
     assert.equal(refreshed.user.id, user.id);
     const previousSubscriptions = await pubsubIds();
+    assert(
+        previousSubscriptions.size >= 1,
+        'Workers must maintain persistent LiveHub Pub/Sub subscriptions'
+    );
     stream = await openSnapshotSubscription('/v1/devices/events', refreshed.token, {
         includeUser: true,
     });
@@ -180,7 +188,11 @@ try {
     const ownedSubscriptions = [...(await pubsubIds())].filter(
         (id) => !previousSubscriptions.has(id)
     );
-    assert.equal(ownedSubscriptions.length, 1, 'the SSE must own its Redis subscription');
+    assert.equal(
+        ownedSubscriptions.length,
+        0,
+        'SSE must multiplex over Worker LiveHub Pub/Sub without extra per-SSE Redis connections'
+    );
     await request('PUT', `/v1/users/${user.id}`, { nickname: 'shared user channel' });
     const userChanged = await stream.next();
     assert.equal(userChanged.event, 'user');
@@ -242,7 +254,7 @@ try {
         permissions: ['iot:device:query'],
     });
     for (let count = 0; count < 3; count++) await stream.next();
-    await revokeDuringUnpositionedReload(role.id, stream, ownedSubscriptions[0]);
+    await revokeDuringUnpositionedReload(role.id, stream, [...previousSubscriptions]);
     await stream.close();
     console.log(
         'PASS page SSE shares user profile, permission changes and scoped queries without an extra auth connection'

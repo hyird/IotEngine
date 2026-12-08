@@ -11,6 +11,7 @@ import {
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
+const notifyOutbox = () => redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
@@ -198,6 +199,14 @@ try {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability)
         SELECT x.id,${platform}::uuid,x.imei,${tag + '_inventory'},'approved','{}'::jsonb
         FROM jsonb_to_recordset(${JSON.stringify(inventoryNodes)}::text::jsonb) AS x(id uuid,imei text)`;
+    await notifyOutbox();
+    await until(
+        async () =>
+            (
+                await db`SELECT count(*)::int AS n FROM outbox_event WHERE published_at IS NULL AND dead_lettered_at IS NULL`
+            )[0].n === 0,
+        'seed outbox did not drain'
+    );
     const inventory = await openSnapshotSubscription('/v1/edge-nodes/events', token(admin));
     streams.push(inventory);
     const inventoryEvent = await inventory.next();
@@ -245,6 +254,7 @@ try {
         'delta rows keep the snapshot row shape'
     );
     await db`DELETE FROM edge_node WHERE id=${removedNode.id}`;
+    await notifyOutbox();
     assert.deepEqual(await nextNodes(), {
         code: 0,
         message: 'ok',
@@ -252,6 +262,7 @@ try {
     });
     const addedNode = { id: crypto.randomUUID(), imei: imei() };
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${addedNode.id},${platform},${addedNode.imei},${tag + '_inventory'},'approved','{}'::jsonb)`;
+    await notifyOutbox();
     const added = await nextNodes();
     assert(
         added.data.some((item: { id: string }) => item.id === addedNode.id),
@@ -287,6 +298,9 @@ try {
     await ensureAuthSession(db, user);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:query"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(${crypto.randomUUID()},'user',${user},'edge_node',${node},'["read"]'::jsonb,${admin})`;
+    await notifyOutbox();
     await request('GET', '/v1/edge-nodes', undefined, 0, user);
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node] }, 11007, user, 403);
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node] }, 11004, '', 401);
@@ -338,6 +352,7 @@ try {
     }[];
     const sortingView = new Map(snapshot.map((row) => [row.id, row]));
     await db`UPDATE sys_role SET permissions='["iot:edge:query","iot:edge:edit"]'::jsonb WHERE id=${role}`;
+    await notifyOutbox();
     const selectedOrder = [orderedNodes[3].id, orderedNodes[0].id, foreignNode.id];
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder }, 0, user);
     const afterSort =
@@ -412,6 +427,7 @@ try {
     await refreshedSorting.close();
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder });
     await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${role}`;
+    await notifyOutbox();
     await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${reconnectPeer},${platform},${imei()},${tag + '_reconnect_peer'},'approved')`;
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node, reconnectPeer] });
@@ -1264,6 +1280,7 @@ try {
     streams.push(restricted);
     assert.equal((await restricted.next()).event, 'nodes');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
+    await notifyOutbox();
     let revoked: Awaited<ReturnType<typeof restricted.next>>;
     do {
         revoked = await restricted.next();
@@ -1319,6 +1336,7 @@ try {
 } finally {
     device?.close();
     for (const stream of streams) await stream.close();
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;

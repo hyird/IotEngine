@@ -1,6 +1,23 @@
 import { createHash, createHmac } from 'node:crypto';
 
-export const ADMIN_USER_ID = '00000000-0000-7000-8000-000000000002';
+const FALLBACK_ADMIN_USER_ID = '00000000-0000-7000-8000-000000000002';
+
+async function resolveBootstrappedAdminUserId(): Promise<string> {
+    const url = Bun.env.ARCHITECTURE_DATABASE_URL;
+    if (!url) return FALLBACK_ADMIN_USER_ID;
+    const sql = new Bun.SQL(url);
+    try {
+        const rows =
+            await sql`SELECT id FROM sys_user WHERE username = 'admin' AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1`;
+        return rows.length ? String(rows[0].id) : FALLBACK_ADMIN_USER_ID;
+    } catch {
+        return FALLBACK_ADMIN_USER_ID;
+    } finally {
+        await sql.close();
+    }
+}
+
+export const ADMIN_USER_ID = await resolveBootstrappedAdminUserId();
 export const TEST_ACCESS_SECRET = 'architecture-test-only-access-secret-000000000';
 
 export interface SignAccessTokenOptions {

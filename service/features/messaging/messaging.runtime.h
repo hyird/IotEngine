@@ -120,12 +120,16 @@ class OutboxRuntime final : private OutboxService {
                     LOG_WARN << "outbox coordinator lease error: " << error.what();
                     held = false;
                 }
+                const bool changed = held != isCoordinator;
                 if (held && !isCoordinator) {
                     nextDispatch = Clock::now();
                     metricsRetry = Clock::now();
                 }
                 isCoordinator = held;
                 observability_.setGauge("iot_engine_outbox_coordinator_active", isCoordinator ? 1 : 0);
+                if (changed) {
+                    nextDiagnostics = Clock::now();
+                }
                 nextLeaseCheck = Clock::now() + std::chrono::seconds(2);
             }
 

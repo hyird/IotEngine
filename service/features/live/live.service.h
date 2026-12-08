@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +29,22 @@ ruvia::task<void> publishOutboxNotify(const Redis& redis, const service::message
         // bounded poll if a wakeup notification cannot be published.
         LOG_WARN << "publish outbox notify failed: " << error.what();
     }
+}
+
+template <typename Context>
+ruvia::task<void> notifyOutboxIfWorker(Context& context) {
+    if constexpr (requires {
+                      context.template worker_state<std::optional<service::common::WorkerIdentity>>();
+                      ruvia::redis(context);
+                  }) {
+        try {
+            if (const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>()) {
+                co_await publishOutboxNotify(ruvia::redis(context), identity->channels);
+            }
+        } catch (const std::logic_error&) {
+        }
+    }
+    co_return;
 }
 
 template <typename Redis>

@@ -342,6 +342,7 @@ ruvia::task<void> persistTargetResults(ruvia::web_worker_context& context, const
     }
     auto write = targetResultsWrite<Entity>(context, messages);
     (void)co_await write.execute();
+    co_await service::live::notifyOutboxIfWorker(context);
 }
 
 inline ruvia::task<void> persistResults(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
@@ -451,6 +452,7 @@ inline ruvia::task<void> persistAudits(
     const std::array<ruvia::borrowed_text, 1> conflictColumns5{ { Log::column<"id">().name() } };
     writeBuilder.with("incoming", incoming, { .columns_ = sourceColumns4 }).with("latest_usage", latestUsage.query(), { .materialization_ = ruvia::db_materialization::materialized }).with("usage_updated", usageUpdated.query()).insert_from(writeColumns, logRows).on_conflict({ .conflict_target_ = conflictColumns5, .do_nothing_ = true });
     (void)co_await writeBuilder.execute();
+    co_await service::live::notifyOutboxIfWorker(context);
 }
 
 class DeliveryService final {

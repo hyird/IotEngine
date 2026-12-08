@@ -373,6 +373,7 @@ class EdgeService {
         task.template set<"id">(id).template set<"node_id">(nodeId).template set<"task_type">(service::message::edge::kIoTaskType).template set<"created_by">(c.userId).template set<"request">(std::string_view(json.data(), json.size()));
         (void)co_await transaction.template repository<Task>().insert(task);
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         module_pb::CommandRequest command;
         std::uint8_t bytes[16]{};
         (void)service::common::uuidBytes(id, bytes);
@@ -525,6 +526,7 @@ class EdgeService {
         saveBuilder.insert_from(saveColumns, saveValues.query()).on_conflict(conflict);
         (void)co_await saveBuilder.execute();
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         try {
             (void)co_await queueSnapshot(c, nodeId, c.userId);
         } catch (...) {
@@ -538,7 +540,9 @@ class EdgeService {
         ruvia::db_query query;
         auto queryBuilder = db(c).template repository<entities::EdgeDtuEntity>().delete_builder();
         queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));
-        (void)co_await queryBuilder.execute();
+        if ((co_await queryBuilder.execute()).affected_rows() > 0) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
         try {
             (void)co_await queueSnapshot(c, nodeId, c.userId);
         } catch (...) {
@@ -640,6 +644,7 @@ class EdgeService {
             (void)co_await ordered.execute();
         }
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -835,6 +840,7 @@ class EdgeService {
         queryValues.row({ ruvia::db_expr::value(groupId).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(name), sql::nullableUuid(parentId), ruvia::db_expr::value(status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(sortOrder).cast(ruvia::db_data_type::integer), nullableText(remark), ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid) });
         queryBuilder.insert_from(queryColumns, queryValues.query());
         (void)co_await queryBuilder.execute();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -866,6 +872,7 @@ class EdgeService {
         auto queryBuilder = db(c).template repository<entities::EdgeNodeGroupEntity>().update_builder();
         queryBuilder.set({ entities::EdgeNodeGroupEntity::column_name<"name">(), ruvia::db_expr::value(name) }).set({ entities::EdgeNodeGroupEntity::column_name<"parent_id">(), sql::nullableUuid(parentId) }).set({ entities::EdgeNodeGroupEntity::column_name<"status">(), ruvia::db_expr::value(status).cast({ .custom_name_ = "status_enum" }) }).set({ entities::EdgeNodeGroupEntity::column_name<"sort_order">(), ruvia::db_expr::value(sortOrder).cast(ruvia::db_data_type::integer) }).set({ entities::EdgeNodeGroupEntity::column_name<"remark">(), nullableText(remark) }).set({ entities::EdgeNodeGroupEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"deleted_at">()).is_null());
         (void)co_await queryBuilder.execute();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -897,6 +904,7 @@ class EdgeService {
         if (removed.affected_rows() == 0) {
             service::common::fail(17004, "请先移除子分组和边缘节点", 409);
         }
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -950,6 +958,7 @@ class EdgeService {
                 id
             );
             co_await transaction.commit();
+            co_await service::system::OutboxService::notifyCommitted(c);
             const auto key = service::message::edge::authKey(
                 updated.front()[0].value().value_or(std::string_view{})
             );
@@ -1021,6 +1030,7 @@ class EdgeService {
             service::common::fail(17008, "注册状态已变化，请刷新后重试", 409);
         }
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         const std::array<std::string, 7> keys{
             service::message::edge::authKey(imei),
             service::message::edge::sessionKey(id),
@@ -1091,6 +1101,7 @@ class EdgeService {
         if (updated.empty()) {
             service::common::fail(17001, "边缘节点不存在", 404);
         }
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -1397,6 +1408,7 @@ class EdgeService {
         }
         auto request = co_await createFirmwareTask(c, transaction, nodeId, id, body.get<"keepSettings">());
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
         co_await queueControl(c, nodeId, "queue-firmware", request);
         co_return true;
     }
@@ -1601,6 +1613,7 @@ class EdgeService {
             }
             auto request = co_await createFirmwareTask(c, transaction, nodeId, storageId, body.get<"keepSettings">());
             co_await transaction.commit();
+            co_await service::system::OutboxService::notifyCommitted(c);
             stored = true;
             co_await queueControl(c, nodeId, "queue-firmware", request);
         } catch (...) {
@@ -1911,7 +1924,9 @@ class EdgeService {
         const auto withLevel = ruvia::pg_expr::jsonb_set(withLog, { "log", "level" }, ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(currentLevel).cast(ruvia::db_data_type::text) }));
         auto updateBuilder = db(c).template repository<entities::EdgeNodeEntity>().update_builder();
         updateBuilder.set({ entities::EdgeNodeEntity::column_name<"status">(), withLevel }).set({ entities::EdgeNodeEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-        (void)co_await updateBuilder.execute();
+        if ((co_await updateBuilder.execute()).affected_rows() > 0) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
     }
 
   private:
@@ -2882,6 +2897,7 @@ class EdgeService {
         queryValues.row({ ruvia::db_expr::value(taskId).cast(Type::uuid), ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value("network"), requestJson, ruvia::db_expr::value(c.userId).cast(Type::uuid) });
         queryBuilder.insert_from(queryColumns, queryValues.query());
         (void)co_await queryBuilder.execute();
+        co_await service::system::OutboxService::notifyCommitted(c);
         co_await queueControl(c, nodeId, "queue-network", request);
     }
 };

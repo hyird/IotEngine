@@ -3,7 +3,8 @@ import { apiBase, redisUrl } from './architecture-fixture';
 
 const redis = new Bun.RedisClient(redisUrl);
 const username = `rate_test_${crypto.randomUUID()}`;
-const key = `iot:auth:login-failures:${username}`;
+const ipKey = 'iot:auth:login-failures:ip:127.0.0.1';
+const key = `iot:auth:login-failures:ip-user:127.0.0.1:${username}`;
 async function login() {
     const response = await fetch(`${apiBase}/v1/auth/login`, {
         method: 'POST',
@@ -15,6 +16,7 @@ async function login() {
     return response.json();
 }
 try {
+    await redis.send('DEL', [key, ipKey]);
     // The failure reaching the limit already reports the lock.
     for (let failures = 1; failures <= 5; failures++) {
         const response = await login();
@@ -28,7 +30,7 @@ try {
     assert.equal(blocked.code, 11003);
     assert.equal(await redis.send('GET', [key]), '5');
     assert(Number(await redis.send('PTTL', [key])) <= 10000);
-    await redis.send('DEL', [key]);
+    await redis.send('DEL', [key, ipKey]);
     const fresh = await login();
     assert.equal(fresh.code, 11001);
     assert.equal(await redis.send('GET', [key]), '1');
@@ -36,6 +38,6 @@ try {
         'PASS login failure storage mapping, lock threshold, fixed expiry and fresh window'
     );
 } finally {
-    await redis.send('DEL', [key]);
+    await redis.send('DEL', [key, ipKey]);
     redis.close();
 }

@@ -2,7 +2,7 @@ import { sharedChannel } from './redis_channel.fixture';
 import { databaseUrl, redisUrl, apiBase, publishFixtureEvent } from './architecture-fixture';
 // Run against the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
-import { issueAccessToken, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);

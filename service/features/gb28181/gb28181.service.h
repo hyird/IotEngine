@@ -40,6 +40,7 @@
 #include "service/features/gb28181/gb28181.entity.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/features/gb28181/gb28181.types.h"
+#include "service/features/live/live.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
@@ -510,6 +511,7 @@ class GbProjectionService {
             updateQueryBuilder.set({ service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">(), ruvia::db_expr::value(false) }).set({ service::gb28181::persistence::Gb28181DeviceEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(id))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
             (void)co_await updateQueryBuilder.execute();
             co_await transaction.commit();
+            co_await service::live::notifyOutboxIfWorker(context);
         }
     }
 
@@ -540,6 +542,7 @@ class GbProjectionService {
             updateQueryBuilder.set({ service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">(), ruvia::db_expr::value(false) }).set({ service::gb28181::persistence::Gb28181StreamEntity::column_name<"reader_count">(), ruvia::db_expr::value(0) }).set({ service::gb28181::persistence::Gb28181StreamEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(schema))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
             (void)co_await updateQueryBuilder.execute();
             co_await transaction.commit();
+            co_await service::live::notifyOutboxIfWorker(context);
         }
     }
 
@@ -824,6 +827,7 @@ class GbProjectionService {
         cursorUpdateBuilder.set({ service::gb28181::persistence::Gb28181DeviceEntity::column_name<"projection_cursor">(), projectionCursor(streamMessageId) }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(device.id)));
         (void)co_await cursorUpdateBuilder.execute();
         co_await transaction.commit();
+        co_await service::live::notifyOutboxIfWorker(context);
         co_return true;
     }
 
@@ -882,6 +886,7 @@ class GbProjectionService {
         cursorUpdateBuilder.set({ service::gb28181::persistence::Gb28181StreamEntity::column_name<"projection_cursor">(), projectionCursor(streamMessageId) }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(stream.app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream.stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(stream.schema)));
         (void)co_await cursorUpdateBuilder.execute();
         co_await transaction.commit();
+        co_await service::live::notifyOutboxIfWorker(context);
         co_return true;
     }
 };

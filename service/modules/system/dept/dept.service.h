@@ -17,6 +17,7 @@
 #include "service/modules/system/dept/dept.entity.h"
 #include "service/modules/system/dept/dept.error.h"
 #include "service/modules/system/dept/dept.types.h"
+#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/user/user.entity.h"
 #include "service/utils/uuid.h"
 
@@ -145,6 +146,7 @@ class DeptService {
         department.set<"status">(status);
         (void)co_await tx.template repository<entities::DeptEntity>().insert(department);
         co_await tx.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -258,6 +260,7 @@ class DeptService {
             (void)co_await subtreeUpdate.execute();
         }
         co_await tx.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -281,6 +284,7 @@ class DeptService {
             entities::DeptEntity::column<"id">() == id,
             deletionChanges
         );
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
   private:

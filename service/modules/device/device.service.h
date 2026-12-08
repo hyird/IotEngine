@@ -775,6 +775,7 @@ class DeviceService {
             (void)co_await updateBuilder.execute();
         }
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -1078,6 +1079,7 @@ class DeviceService {
             id
         );
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -1118,6 +1120,7 @@ class DeviceService {
         }
         updateBuilder.set({ service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(id));
         (void)co_await updateBuilder.execute();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -1146,6 +1149,7 @@ class DeviceService {
         auto removeQueryBuilder = db(c).template repository<service::device::entities::DeviceGroupEntity>().update_builder();
         removeQueryBuilder.set({ service::device::entities::DeviceGroupEntity::column_name<"deleted_at">(), ruvia::db_expr::now() }).set({ service::device::entities::DeviceGroupEntity::column_name<"updated_at">(), ruvia::db_expr::now() }).where(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(id));
         (void)co_await removeQueryBuilder.execute();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
   private:
@@ -2412,6 +2416,7 @@ class DeviceShareService {
         auditBuilder.insert_from(auditColumns, auditValues.query());
         (void)co_await auditBuilder.execute();
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -2521,6 +2526,7 @@ class DeviceShareService {
         auditBuilder.insert_from(auditColumns, auditValues.query());
         (void)co_await auditBuilder.execute();
         co_await transaction.commit();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
   private:

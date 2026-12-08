@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { apiBase, databaseUrl } from './architecture-fixture';
+import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 import { openSnapshotSubscription } from './sse-fixture';
 import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl);
+const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const token = await issueAccessToken(db, admin);
 
@@ -255,6 +257,7 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
                 await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
                     VALUES(${crypto.randomUUID()},'config.changed','access_key',${keyId},'created',1,'{}'::jsonb)`;
             });
+            await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
             const headers = {
                 'X-Access-Key': accessKey,
                 Accept: 'application/json',
@@ -327,5 +330,6 @@ try {
     ] as const)
         await verify(protocol, version);
 } finally {
+    redis.close();
     await db.close();
 }

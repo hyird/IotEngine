@@ -596,16 +596,23 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
             bool initial = true;
             bool refresh = true;
             bool recoveryPending = false;
+            using Clock = std::chrono::steady_clock;
+            constexpr auto kKeepaliveInterval = std::chrono::seconds(15);
+            auto nextKeepalive = Clock::now() + kKeepaliveInterval;
             while (!stream.aborted() && !subscription.stop_token().stop_requested()) {
                 auto changes = subscription.take();
                 const bool scopeUpdated = subscription.takeScopeChanged();
                 if (!subscription.ready()) {
                     refresh = true;
-                    const auto woke = co_await subscription.wait(std::chrono::seconds(15));
+                    const auto now = Clock::now();
+                    const auto waitDuration = now >= nextKeepalive
+                        ? std::chrono::milliseconds(1)
+                        : (std::max)(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(nextKeepalive - now));
+                    const auto woke = co_await subscription.wait(waitDuration);
                     if (woke == LiveWait::Stopped) {
                         co_return;
                     }
-                    if (woke == LiveWait::TimedOut) {
+                    if (woke == LiveWait::TimedOut || Clock::now() >= nextKeepalive) {
                         std::string error;
                         try {
                             checkToken();
@@ -617,6 +624,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                             co_return;
                         }
                         co_await context.stream().write(": keepalive\n\n");
+                        nextKeepalive = Clock::now() + kKeepaliveInterval;
                     }
                     continue;
                 }
@@ -639,6 +647,51 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                     }
                 }
                 recoveryPending = recoveryPending || changes.recovered;
+                if (recoveryPending) {
+                    std::optional<AuthenticatedUser> currentUser;
+                    try {
+                        currentUser = context.request_state<AuthenticatedUser>();
+                    } catch (const std::logic_error&) {
+                    }
+                    if (currentUser && !currentUser->sessionId.empty()) {
+                        std::string authFailure;
+                        try {
+                            const auto& port = authPort(context);
+                            if (port.verifySession != nullptr) {
+                                AccessTokenCheck check{
+                                    AccessTokenState::valid,
+                                    currentUser->userId,
+                                    currentUser->expiresAt,
+                                    currentUser->sessionId,
+                                    currentUser->tokenVersion,
+                                    currentUser->authEpoch,
+                                };
+                                co_await port.verifySession(context, check);
+                            }
+                        } catch (const ruvia::http_error& authError) {
+                            authFailure = live_detail::failurePayload(authError);
+                        } catch (const std::logic_error&) {
+                        } catch (const ruvia::db_error& error) {
+                            if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
+                                co_return;
+                            }
+                            LOG_WARN << "SSE recovery session verification failed: " << error.what();
+                            refresh = true;
+                            continue;
+                        } catch (const std::system_error& error) {
+                            if (subscription.stop_token().stop_requested() && error.code() == std::errc::operation_canceled) {
+                                co_return;
+                            }
+                            LOG_WARN << "SSE recovery session verification failed: " << error.what();
+                            refresh = true;
+                            continue;
+                        }
+                        if (!authFailure.empty()) {
+                            co_await stream.write({ .data_ = authFailure, .event_ = "error" });
+                            co_return;
+                        }
+                    }
+                }
                 const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
                 refresh = false;
                 const auto generation = subscription.generation();
@@ -693,6 +746,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                     }
                     sent.insert_or_assign(channel.event, std::pair<std::string, std::string>{ channel.scopeKey, *payload });
                     co_await stream.write({ .data_ = *payload, .event_ = channel.event });
+                    nextKeepalive = Clock::now() + kKeepaliveInterval;
                     if (result.terminal) {
                         closeStream = true;
                     }
@@ -705,7 +759,11 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 }
                 recoveryPending = false;
                 initial = false;
-                const auto woke = co_await subscription.wait(std::chrono::seconds(15));
+                const auto now = Clock::now();
+                const auto waitDuration = now >= nextKeepalive
+                    ? std::chrono::milliseconds(1)
+                    : (std::max)(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(nextKeepalive - now));
+                const auto woke = co_await subscription.wait(waitDuration);
                 if (woke == LiveWait::Stopped) {
                     co_return;
                 }
@@ -719,7 +777,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                     co_await stream.write({ .data_ = error, .event_ = "error" });
                     co_return;
                 }
-                if (woke == LiveWait::TimedOut && subscription.ready()) {
+                if ((woke == LiveWait::TimedOut || Clock::now() >= nextKeepalive) && subscription.ready()) {
                     if (sessionId) {
                         const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
                         (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("EXPIRE", service::message::live::sessionKey(*sessionId), ttlText);
@@ -730,6 +788,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                         onKeepalive();
                     }
                     co_await context.stream().write(": keepalive\n\n");
+                    nextKeepalive = Clock::now() + kKeepaliveInterval;
                 }
             }
         },

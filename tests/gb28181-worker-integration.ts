@@ -211,9 +211,6 @@ try {
         redisUrl,
         `gb28181:projection-receipt:worker:${ownerMatch[1]}:${ownerMatch[2]}`
     );
-    const rpcStreams = (await redis.send('KEYS', [
-        `iot:rpc:requests:${ownerMatch[1]}:worker:*`,
-    ])) as string[];
     type StreamEntry = [string, string[]];
     type BlockedRename = {
         controlEntry: string;
@@ -278,19 +275,13 @@ try {
                     field(fields, 'device_id') === device && field(fields, 'custom_name') === name
             );
         }, 'blocked metadata projection must be published');
-        const rpcs = (
-            await Promise.all(rpcStreams.map((stream) => renameEntries(stream, name)))
-        ).flat();
-        assert.equal(rpcs.length, 1, 'the blocked rename must have one pending HTTP RPC');
-        const rpcId = field(rpcs[0]![1], 'id');
-        assert(rpcId, 'the pending HTTP RPC must identify its reply');
         return {
             controlEntry,
             projectionEntry,
             replyTopic,
             resultKey,
             cancelKey,
-            topics: [sharedChannel(redisUrl, `rpc:reply:${rpcId}`), replyTopic, projectionTopic],
+            topics: [replyTopic, projectionTopic],
         };
     }
 
@@ -319,8 +310,8 @@ try {
         );
         assert.deepEqual(
             subscribers.map((client) => client.subscriptions),
-            [1, 1, 1],
-            'the HTTP RPC, GB control and projection waiters each own an independent subscription'
+            [1, 1],
+            'the GB control and projection waiters each own an independent subscription'
         );
         return subscribers.map((client) => client.id);
     }
@@ -349,8 +340,8 @@ try {
         );
         assert.deepEqual(
             await subscriberCounts(receipt.topics),
-            [1, 1, 1],
-            'all three receipt topics must be subscribed while the projection is blocked'
+            [1, 1],
+            'both receipt topics must be subscribed while the projection is blocked'
         );
         const subscribers = await renameSubscribers();
         for (const id of subscribers) {
@@ -361,7 +352,7 @@ try {
                 (await subscriberCounts(receipt.topics)).every((count) => count === 1)
                     ? true
                     : undefined,
-            'all three waiters must recreate their lost receipt subscriptions',
+            'both waiters must recreate their lost receipt subscriptions',
             5000
         );
         recoveredSubscribers = await renameSubscribers();
@@ -391,7 +382,7 @@ try {
                 ? true
                 : undefined;
         },
-        'returning the committed result must release all three receipt subscriptions',
+        'returning the committed result must release both receipt subscriptions',
         5000
     );
     assert.equal(
@@ -629,8 +620,8 @@ try {
         );
         assert.deepEqual(
             await subscriberCounts(delayed.topics),
-            [0, 0, 1],
-            'cancellation must release both reply waiters without abandoning the blocked projection'
+            [0, 1],
+            'cancellation must release the reply waiter without abandoning the blocked projection'
         );
         heartbeat = exchange('MESSAGE', keepalive);
         await Bun.sleep(500);

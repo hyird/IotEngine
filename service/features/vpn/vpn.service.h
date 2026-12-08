@@ -46,6 +46,7 @@
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/projection/projection.entity.h"
 #include "service/features/edge/session/session.service.h"
+#include "service/features/live/live.service.h"
 #include "service/features/vpn/firewall/firewall.transport.h"
 #include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
@@ -243,7 +244,9 @@ class VpnRuntimeService final {
             .where(ruvia::db_expr::column(Peer::column<"peer_type">().name()) == ruvia::db_expr::value("edge"))
             .and_where(ruvia::db_expr::column(Peer::column<"status">().name()) == ruvia::db_expr::value("revoked"))
             .and_where(edgeRevokedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs));
-        (void)co_await staleEdgeBuilder.execute();
+        if ((co_await staleEdgeBuilder.execute()).affected_rows() > 0) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
 
         const auto updatedIdleMs = (ruvia::db_expr::call(
                                         "floor",
@@ -317,6 +320,7 @@ class VpnRuntimeService final {
                 .where(ruvia::db_expr::binary(ruvia::db_expr::column(Peer::column<"id">().name()), Op::in, ruvia::db_expr::list(expiredPeerIds)).is_true())
                 .and_where(ruvia::db_expr::column(Peer::column<"status">().name()) != ruvia::db_expr::value("revoked"));
             (void)co_await revokeBuilder.execute();
+            co_await service::live::notifyOutboxIfWorker(context);
         }
         co_return nextExpiryMs;
     }
@@ -429,7 +433,9 @@ class VpnRuntimeService final {
             .where(ruvia::db_expr::binary(publicKeyCol, Op::in, ruvia::db_expr::list(publicKeys)).is_true())
             .and_where(ruvia::db_expr::column(PeerRow::column<"status">().name()) == ruvia::db_expr::value("active"))
             .and_where(handshakeCol.is_null() || handshakeCol < targetTimestamp);
-        (void)co_await handshakeBuilder.execute();
+        if ((co_await handshakeBuilder.execute()).affected_rows() > 0) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
     }
 };
 
@@ -529,6 +535,9 @@ class VpnHubKeyService final {
             (void)co_await updateBuilder.execute();
         }
         co_await transaction.commit();
+        if (persist) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
         co_return config;
     }
 };
@@ -559,6 +568,7 @@ class VpnEdgeService final {
         co_await VpnRuntimeService::lockAddressAllocation(transaction);
         co_await syncEdgeBridgeRoutes(transaction, peerId, networkId, edgeNodeId, actorId, context.template worker_state<service::common::UuidV7State>());
         co_await transaction.commit();
+        co_await service::live::notifyOutboxIfWorker(context);
     }
 
     struct ActivatedPeer final {
@@ -579,6 +589,9 @@ class VpnEdgeService final {
         peers.reserve(rows.size());
         for (const auto& row : rows) {
             peers.push_back(ActivatedPeer{ feature_detail::rowText(row, 0), feature_detail::rowText(row, 1), feature_detail::rowText(row, 2) });
+        }
+        if (!peers.empty()) {
+            co_await service::live::notifyOutboxIfWorker(context);
         }
         co_return peers;
     }
@@ -610,7 +623,9 @@ class VpnEdgeService final {
         const auto lastError = applied ? std::string_view{} : result.get<"errorMessage">().view();
         auto updateBuilder = db(context).template repository<persistence::VpnRouteEntity>().update_builder("route");
         updateBuilder.set({ Route::column<"status">().name(), status }).set({ Route::column<"last_error">().name(), (ruvia::db_expr::value(lastError)).cast(ruvia::db_data_type::text) }).set({ Route::column<"updated_at">().name(), ruvia::db_expr::call("now") }).where(ruvia::db_expr::column(Route::column<"edge_peer_id">().name(), "route") == (ruvia::db_expr::value(peerId)).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::subquery(revision) == (ruvia::db_expr::value(result.get<"configVersion">())).cast(ruvia::db_data_type::big_int));
-        (void)co_await updateBuilder.execute();
+        if ((co_await updateBuilder.execute()).affected_rows() > 0) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
     }
 
     // Queue a complete, versioned VPN configuration for an Edge peer. The actor
@@ -711,6 +726,7 @@ class VpnEdgeService final {
         revisionBuilder.set({ PeerRow::column<"config_revision">().name(), ruvia::db_expr::value(nextVersion) }).set({ PeerRow::column<"updated_at">().name(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(PeerRow::column<"id">().name()) == (ruvia::db_expr::value(peerId)).cast(ruvia::db_data_type::uuid));
         (void)co_await revisionBuilder.execute();
         co_await configuration.commit();
+        co_await service::live::notifyOutboxIfWorker(c);
         co_await service::edge::dispatch::enqueue(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, wire);
     }
 

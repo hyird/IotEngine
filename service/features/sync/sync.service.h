@@ -32,6 +32,7 @@
 #include "service/features/command/command.types.h"
 #include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.service.h"
+#include "service/features/live/live.service.h"
 #include "service/features/sync/sync.entity.h"
 #include "service/features/sync/sync.types.h"
 #include "service/features/telemetry/telemetry.protocol.h"
@@ -452,6 +453,9 @@ class SynchronizationService final {
         const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, prefetched, stop, preloadedModels);
         co_await recordSynced(transaction, rule.id, message, value, outcome);
         co_await transaction.commit();
+        if (!outcome.commandId.empty()) {
+            co_await service::live::notifyOutboxIfWorker(context);
+        }
     }
 };
 

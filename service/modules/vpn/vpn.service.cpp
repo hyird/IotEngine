@@ -17,7 +17,9 @@ ruvia::task<void> VpnService::closeDesktopSessionOnWorker(ruvia::web_worker_cont
         .set({ Peer::column_name<"updated_at">(), ruvia::db_expr::now() })
         .where(ruvia::db_expr::column(Peer::column_name<"id">()) == ruvia::db_expr::value(peerId).cast(ruvia::db_data_type::uuid))
         .and_where(ruvia::db_expr::column(Peer::column_name<"status">()) == "active");
-    (void)co_await touchBuilder.execute();
+    if ((co_await touchBuilder.execute()).affected_rows() > 0) {
+        co_await service::system::OutboxService::notifyCommitted(c);
+    }
     co_await reconcileHub(c);
 }
 

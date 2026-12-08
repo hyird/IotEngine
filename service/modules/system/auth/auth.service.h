@@ -32,6 +32,7 @@
 #include "service/modules/system/auth/auth.error.h"
 #include "service/modules/system/auth/auth.types.h"
 #include "service/modules/system/dept/dept.entity.h"
+#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.types.h"
 #include "service/modules/system/user/user.entity.h"
@@ -55,6 +56,10 @@ class AuthSessionCache final {
     static constexpr auto kTombstoneTtl = std::chrono::seconds(120);
 
     void applyRevocation(std::string_view kind, std::string_view targetId) {
+        if (kind == "invalidate") {
+            sessions_.clear();
+            return;
+        }
         if (kind == "all") {
             ++globalEpoch_;
             sessions_.clear();
@@ -709,6 +714,7 @@ class ResourceAcl final {
         builder.insert_from(cols, values.query())
             .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
         (void)co_await builder.execute();
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -730,7 +736,9 @@ class ResourceAcl final {
             .and_where(Grant::column<"subject_id">() == subjectId)
             .and_where(Grant::column<"resource_type">() == resourceType)
             .and_where(Grant::column<"resource_id">() == resourceId);
-        (void)co_await removeBuilder.execute();
+        if ((co_await removeBuilder.execute()).affected_rows() > 0) {
+            co_await service::system::OutboxService::notifyCommitted(c);
+        }
     }
 };
 

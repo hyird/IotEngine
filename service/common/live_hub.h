@@ -166,7 +166,7 @@ class LiveHub final : public std::enable_shared_from_this<LiveHub> {
                 onOutboxNotify_();
             }
             if (onAuthRevoke_) {
-                onAuthRevoke_("all", {});
+                onAuthRevoke_("invalidate", {});
             }
         }
     }
