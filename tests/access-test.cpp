@@ -42,7 +42,14 @@ int main() {
         require(service::common::utcTimestampFromMilliseconds(999) == "1970-01-01T00:00:00Z", "UTC timestamp must use seconds precision");
         require(service::common::utcTimestampFromMilliseconds(-1) == "1969-12-31T23:59:59Z", "UTC timestamp must floor negative milliseconds");
         require(service::auth::AuthTokenService::duration("15m", std::chrono::seconds(1)) == std::chrono::minutes(15), "JWT duration suffix parsing changed");
-        require(service::auth::AuthTokenService::duration("1x", std::chrono::hours(1)) == std::chrono::hours(1), "JWT duration accepted trailing non-duration bytes");
+        require(service::auth::AuthTokenService::duration("", std::chrono::hours(1)) == std::chrono::hours(1), "empty JWT duration must use fallback");
+        bool invalidDurationRejected = false;
+        try {
+            (void)service::auth::AuthTokenService::duration("1x", std::chrono::hours(1));
+        } catch (const std::invalid_argument&) {
+            invalidDurationRejected = true;
+        }
+        require(invalidDurationRejected, "JWT duration accepted trailing non-duration bytes");
         const auto now = service::common::utcTimestampNow();
         require(now.size() == 20 && now[4] == '-' && now[7] == '-' && now[10] == 'T' && now[13] == ':' && now[16] == ':' && now[19] == 'Z', "current timestamp must use the RFC 3339 wire format");
         const auto key = service::open_access::generateAccessKey();

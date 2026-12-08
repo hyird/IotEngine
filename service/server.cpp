@@ -17,6 +17,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/db_migration.h>
 #include <ruvia/event_loop.h>
+#include <ruvia/http_client_ip.h>
 #include <ruvia/http_error.h>
 #include <ruvia/one_shot.h>
 #include <ruvia/redis_executor.h>
@@ -365,6 +366,9 @@ struct ApplicationComponents {
     std::string host;
     std::uint16_t port{};
     bool accessLog{ false };
+    std::vector<std::string> trustedProxies;
+    std::string publicIpEndpoint;
+    std::string internalMetricsToken;
     std::string instanceId;
     std::vector<std::shared_ptr<ServiceWorkerComponents>> workers;
     std::shared_ptr<CollectorWorkers> collectorWorkers;
@@ -406,6 +410,9 @@ ApplicationComponents createComponents(
     components.host = std::move(process.host);
     components.port = process.port;
     components.accessLog = process.accessLog;
+    components.trustedProxies = std::move(process.trustedProxies);
+    components.publicIpEndpoint = std::move(process.publicIpEndpoint);
+    components.internalMetricsToken = std::move(process.internalMetricsToken);
     service::common::UuidV7State processUuid;
     components.instanceId = service::utils::nextUuid(processUuid);
     components.collectorWorkers = std::make_shared<CollectorWorkers>();
@@ -701,11 +708,24 @@ void configureServer(
                 &service::command::CommandService::fillOperations<service::middleware::RequestContext>,
             };
         })
+        .use_worker_state<service::common::ClientIpResolver>([trustedProxies = components.trustedProxies, token = components.internalMetricsToken] {
+            ruvia::http_client_ip_options options;
+            options.enabled_ = !trustedProxies.empty();
+            options.trusted_proxies_ = trustedProxies;
+            return service::common::ClientIpResolver(std::move(options), token);
+        })
         .use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
         .install(ruvia::use_db(std::move(components.database)))
-        .install(ruvia::use_redis(std::move(components.serviceRedis)))
-        .http_client({ .alias_ = "link-public-ip", .base_url_ = "http://ip.sb", .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" })
-        .on_start(std::move(applicationStart))
+        .install(ruvia::use_redis(std::move(components.serviceRedis)));
+    if (!components.publicIpEndpoint.empty()) {
+        app.http_client({
+            .alias_ = "link-public-ip",
+            .base_url_ = components.publicIpEndpoint,
+            .max_response_bytes_ = 64U * 1024U,
+            .user_agent_ = "curl/8.0",
+        });
+    }
+    app.on_start(std::move(applicationStart))
         .on_stop([applicationLifecycle, observability] {
             // Keep runtime diagnostics alive until every component has stopped.
             (void)observability;
@@ -735,7 +755,7 @@ int main(int argc, char* argv[]) {
         const auto commandLine = parseCommandLine(argc, argv);
         auto& app = ruvia::app();
         app.load_dotenv();
-        auto process = service::config::ProcessConfig::fromEnv(app.env());
+        auto process = service::config::ProcessConfig::fromEnv(app.env(), !commandLine.migrateOnly);
         const auto edge = service::edge::config::Config::fromEnv(app.env());
         const auto vpn = service::vpn::config::fromEnv(app.env());
         const auto policy = service::messaging::outbox::Policy::fromEnv(app.env());

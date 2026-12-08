@@ -1,10 +1,13 @@
 #include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numbers>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "service/utils/expression.h"
@@ -232,6 +235,51 @@ void levels() {
     (void)Expression(chain);
     invalid(chain + "+x");
 }
+
+service::utils::ExprValue evalTyped(std::string_view text, const std::map<std::string, service::utils::ExprValue, std::less<>>& inputs = {}) {
+    return Expression(text).evaluateValue([&](std::string_view name) {
+        return inputs.at(std::string(name));
+    });
+}
+
+void typedSemantics() {
+    using service::utils::ExprValue;
+    // 64-bit integers above 2^53 preserve exact precision.
+    require(std::get<bool>(evalTyped("9007199254740992 == 9007199254740993")) == false, "64-bit inequality lost precision");
+    require(std::get<std::int64_t>(evalTyped("9007199254740992 + 1")) == 9007199254740993LL, "64-bit int64 addition failed");
+    require(std::get<std::uint64_t>(evalTyped("18446744073709551615 - 5")) == 18446744073709551610ULL, "uint64 subtraction failed");
+    require(std::get<std::int64_t>(evalTyped("-9223372036854775808")) == (std::numeric_limits<std::int64_t>::min)(), "INT64_MIN literal failed");
+    require(std::get<std::int64_t>(evalTyped("x * 2 + 1", { { "x", std::int64_t{ 1000000000000LL } } })) == 2000000000001LL, "int64 variable arithmetic failed");
+
+    // Exact cross-type ordering between int64, uint64 and double.
+    require(std::get<bool>(evalTyped("i > 9007199254740992.0", { { "i", std::int64_t{ 9007199254740993LL } } })), "int64 > double precision check failed");
+    require(std::get<bool>(evalTyped("i < u", { { "i", std::int64_t{ -1 } }, { "u", std::uint64_t{ 1 } } })), "int64(-1) < uint64(1) failed");
+    require(std::get<bool>(evalTyped("u > 9223372036854775807", { { "u", (std::numeric_limits<std::uint64_t>::max)() } })), "uint64 max comparison failed");
+    require(std::get<bool>(evalTyped("u < 18446744073709551616.0", { { "u", (std::numeric_limits<std::uint64_t>::max)() } })), "uint64 < 2^64 double check failed");
+
+    // 64-bit bitwise and 16-digit BCD.
+    require(std::get<std::uint64_t>(evalTyped("shl(u, 63)", { { "u", std::uint64_t{ 1 } } })) == (std::uint64_t{ 1 } << 63), "64-bit shl failed");
+    require(std::get<std::int64_t>(evalTyped("bit(u, 63)", { { "u", std::uint64_t{ 1 } << 63 } })) == 1, "64-bit bit(..., 63) failed");
+    require(std::get<std::uint64_t>(evalTyped("bitand(u, 255)", { { "u", (std::numeric_limits<std::uint64_t>::max)() } })) == 255ULL, "64-bit bitand failed");
+    require(std::get<std::uint64_t>(evalTyped("shr(u, 63)", { { "u", (std::numeric_limits<std::uint64_t>::max)() } })) == 1ULL, "64-bit shr failed");
+    require(std::get<std::uint64_t>(evalTyped("bcd2dec(dec2bcd(u))", { { "u", std::uint64_t{ 9999999999999999ULL } } })) == 9999999999999999ULL, "64-bit 16-digit BCD round-trip failed");
+
+    // Bool and string values, plus EdgeNode capability exclusion for string literals.
+    require(std::get<bool>(evalTyped("status == \"alarm\" && active == true", { { "status", std::string("alarm") }, { "active", true } })), "typed bool/string predicate failed");
+    require(std::get<std::string>(evalTyped("if(active, \"a\\\"b\", \"off\")", { { "active", true } })) == "a\"b", "string escape literal failed");
+    require(Expression("status == \"ok\"").requiredFunctionLevel() > Expression::kExtendedFunctionLevel, "string literal must require level above EdgeNode 2");
+
+    // Checked overflow errors.
+    for (const auto* expr : { "9223372036854775807 + 1", "18446744073709551615 + 1", "-9223372036854775807 - 2", "10000000000 * 10000000000" }) {
+        bool threw = false;
+        try {
+            (void)evalTyped(expr);
+        } catch (const std::domain_error&) {
+            threw = true;
+        }
+        require(threw, std::string("overflow expression did not throw: ") + expr);
+    }
+}
 } // namespace
 
 int main() {
@@ -243,6 +291,7 @@ int main() {
         bits();
         bcdValues();
         levels();
+        typedSemantics();
         std::cout << "expression tests passed\n";
         return 0;
     } catch (const std::exception& error) {

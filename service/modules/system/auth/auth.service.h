@@ -1,17 +1,18 @@
 #pragma once
-#include <ruvia/db_executor.h>
-#include <ruvia/app.h>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/db_query.h>
-#include <ruvia/jwt.h>
 #include <limits>
-#include <ruvia/redis_executor.h>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/app.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_query.h>
+#include <ruvia/jwt.h>
+#include <ruvia/redis_executor.h>
 
 #include "service/common/database.h"
 #include "service/common/http.h"
@@ -23,12 +24,18 @@
 #include "service/modules/system/user/user.entity.h"
 #include "service/utils/password.h"
 #include "service/utils/redis.h"
+#include "service/utils/text.h"
 
 namespace service::auth {
 
 class AuthTokenService final {
   public:
     static std::string requiredSecret(const ruvia::env& env, std::string_view name) {
+        const auto access = env.get("JWT_SECRET");
+        const auto refresh = env.get("JWT_REFRESH_SECRET");
+        if (access && refresh && *access == *refresh) {
+            throw std::runtime_error("JWT_REFRESH_SECRET must differ from JWT_SECRET");
+        }
         const auto value = env.get(name);
         if (!value || value->size() < 32) {
             throw std::runtime_error(std::string(name) + " must contain at least 32 characters");
@@ -36,29 +43,11 @@ class AuthTokenService final {
         return std::string(*value);
     }
 
-    static std::chrono::seconds duration(std::string_view value, std::chrono::seconds fallback) {
+    static std::chrono::seconds duration(std::string_view value, std::chrono::seconds fallback, std::string_view name = "JWT_EXPIRES_IN") {
         if (value.empty()) {
             return fallback;
         }
-        std::int64_t multiplier = 1;
-        const char suffix = value.back();
-        if (suffix == 'm') {
-            multiplier = 60;
-        } else if (suffix == 'h') {
-            multiplier = 3600;
-        } else if (suffix == 'd') {
-            multiplier = 86400;
-        }
-        const bool hasSuffix = suffix == 's' || suffix == 'm' || suffix == 'h' || suffix == 'd';
-        const auto number = hasSuffix ? value.substr(0, value.size() - 1) : value;
-        std::int64_t amount = 0;
-        const auto [end, error] =
-            std::from_chars(number.data(), number.data() + number.size(), amount);
-        if (number.empty() || error != std::errc{} || end != number.data() + number.size() ||
-            amount <= 0 || amount > std::numeric_limits<std::int64_t>::max() / multiplier) {
-            return fallback;
-        }
-        return std::chrono::seconds(amount * multiplier);
+        return service::utils::parsePositiveDuration(value, name);
     }
 
     template <typename Context>
@@ -69,7 +58,7 @@ class AuthTokenService final {
         options.issuer_ = "iot-engine";
         options.audience_ = "iot-engine-web";
         options.subject_ = payload.userId;
-        options.expires_in_ = duration(c.env().get(durationName).value_or(""), fallback);
+        options.expires_in_ = duration(c.env().get(durationName).value_or(""), fallback, durationName);
         const std::array<ruvia::jwt_claim_view, 3> claims{ {
             { .name_ = "user_id", .value_ = payload.userId },
             { .name_ = "username", .value_ = payload.username },
@@ -199,9 +188,7 @@ class AuthService {
             auto query = enabledRoles(c, userId);
             query.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", service::user::entities::UserEntity::column<"id">().with_alias("u").to_expr() == service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr())
                 .and_where(service::user::entities::UserEntity::column<"status">().with_alias("u") == "enabled" && service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").is_null())
-                .and_where(service::role::entities::RoleEntity::column<"code">().with_alias("r") == "superadmin" ||
-                    service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key("*") ||
-                    service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key(permission));
+                .and_where(service::role::entities::RoleEntity::column<"code">().with_alias("r") == "superadmin" || service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key("*") || service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key(permission));
             co_return co_await query.get_exists();
         };
         bool allowed = false;

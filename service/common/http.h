@@ -9,6 +9,8 @@
 #include <utility>
 
 #include <ruvia/context.h>
+#include <ruvia/crypto.h>
+#include <ruvia/http_client_ip.h>
 #include <ruvia/http_error.h>
 #include <ruvia/model_schema.h>
 
@@ -133,8 +135,24 @@ inline void requireUuid(std::int64_t code, std::string_view value, std::string_v
     }
 }
 
+struct ClientIpResolver final {
+    ruvia::http_client_ip_extractor extractor;
+    std::string internalMetricsToken;
+
+    ClientIpResolver() = default;
+
+    explicit ClientIpResolver(ruvia::http_client_ip_options options, std::string token = {})
+        : extractor(std::move(options)), internalMetricsToken(std::move(token)) {}
+};
+
+[[nodiscard]] inline ruvia::http_client_ip_result resolveClientIp(const ruvia::context& context) {
+    const auto& resolver = context.worker_state<ClientIpResolver>();
+    const ruvia::http_header_range_view headers(context.request().header_fields().entries());
+    return resolver.extractor.resolve(context.connection().client().address(), headers);
+}
+
 inline std::string clientIp(const ruvia::context& context) {
-    return context.connection().client().address().to_string();
+    return resolveClientIp(context).address().to_string();
 }
 
 } // namespace service::common

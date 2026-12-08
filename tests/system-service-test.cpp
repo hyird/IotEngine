@@ -1,5 +1,8 @@
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
@@ -8,13 +11,19 @@
 #include <string_view>
 
 #include <ruvia/controller.h>
+#include <ruvia/env.h>
 #include <ruvia/test_app.h>
 
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
+#include "service/config/process.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
+#include "service/modules/system/operations/operations.controller.h"
 #include "service/modules/system/role/role.types.h"
+#include "service/utils/crypto.h"
+#include "service/utils/network.h"
+#include "service/utils/text.h"
 
 namespace {
 
@@ -171,6 +180,159 @@ void requireWorkerMetricSnapshotContract() {
     require(worker0 != service::message::worker_metrics::snapshotId(0, "other"), "snapshots from different processes share an identity");
 }
 
+void requireAeadEncryption() {
+    const std::string masterKey = "0123456789abcdef0123456789abcdef";
+    const std::string otherKey = "abcdef0123456789abcdef0123456789";
+
+    const auto c1 = service::utils::encryptSecret(masterKey, "webhook:1", "secret-token-xyz");
+    const auto c2 = service::utils::encryptSecret(masterKey, "webhook:1", "secret-token-xyz");
+    require(c1.starts_with("v1:") && c1 != c2, "AEAD ciphertexts must be versioned and non-deterministic");
+    require(service::utils::decryptSecret(masterKey, "webhook:1", c1) == "secret-token-xyz", "AEAD decrypt round-trip failed");
+    require(service::utils::decryptSecret(masterKey, "webhook:2", c1) == std::nullopt, "wrong AAD must fail AEAD verification");
+    require(service::utils::decryptSecret(otherKey, "webhook:1", c1) == std::nullopt, "wrong master key must fail AEAD verification");
+
+    auto tampered = c1;
+    tampered.back() = tampered.back() == 'A' ? 'B' : 'A';
+    require(service::utils::decryptSecret(masterKey, "webhook:1", tampered) == std::nullopt, "tampered ciphertext must be rejected");
+    require(service::utils::decryptSecret(masterKey, "webhook:1", "plain-legacy") == std::nullopt, "unversioned ciphertext must be rejected");
+
+    const auto emptyEnc = service::utils::encryptSecret(masterKey, "sync:1", "");
+    require(service::utils::decryptSecret(masterKey, "sync:1", emptyEnc) == "", "empty plaintext AEAD round-trip failed");
+
+    bool rejectedWeakKey = false;
+    try {
+        (void)service::utils::encryptSecret("short-key", "ctx", "val");
+    } catch (const std::invalid_argument&) {
+        rejectedWeakKey = true;
+    }
+    require(rejectedWeakKey, "AEAD must reject master keys shorter than 32 bytes");
+}
+
+void requireOutboundSsrfPolicy() {
+    using service::utils::network::isAllowedOutboundAddress;
+    // Public unicast IPv4/IPv6 allowed regardless of private setting.
+    require(isAllowedOutboundAddress("8.8.8.8", false), "public IPv4 rejected");
+    require(isAllowedOutboundAddress("2606:4700:4700::1111", false), "public IPv6 rejected");
+
+    // Loopback, RFC1918, CGNAT and ULA denied by default, allowed only with allowPrivate=true.
+    for (const auto* priv : { "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.10", "100.64.0.1", "::1", "::ffff:127.0.0.1", "fc00::1" }) {
+        require(!isAllowedOutboundAddress(priv, false), "private/loopback destination must be blocked by default");
+        require(isAllowedOutboundAddress(priv, true), "private/loopback destination must be permitted when allowPrivate=true");
+    }
+
+    // Metadata, link-local, unspecified and multicast are ALWAYS forbidden.
+    for (const auto* never : { "0.0.0.0", "::", "169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "224.0.0.1", "ff02::1", "not-an-ip" }) {
+        require(!isAllowedOutboundAddress(never, false), "dangerous address must be blocked when allowPrivate=false");
+        require(!isAllowedOutboundAddress(never, true), "dangerous address must remain blocked even when allowPrivate=true");
+    }
+}
+
+void requireTextAndProcessValidation() {
+    require(service::utils::escapeLikePattern(R"(a%b_c\d)") == R"(a\%b\_c\\d)", "LIKE pattern escaping failed");
+    require(service::utils::parsePositiveDuration("30s", "TTL") == std::chrono::seconds(30), "30s failed");
+    require(service::utils::parsePositiveDuration("5m", "TTL") == std::chrono::minutes(5), "5m failed");
+    require(service::utils::parsePositiveDuration("2h", "TTL") == std::chrono::hours(2), "2h failed");
+    require(service::utils::parsePositiveDuration("7d", "TTL") == std::chrono::hours(24 * 7), "7d failed");
+    for (const auto* bad : { "", "0s", "-5m", "1w", "abc" }) {
+        bool threw = false;
+        try {
+            (void)service::utils::parsePositiveDuration(bad, "TTL");
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "invalid duration was accepted");
+    }
+
+    const std::filesystem::path envPath = std::filesystem::path(IOT_TEST_BUILD_DIRECTORY) / "system-service-test.env";
+    auto loadEnv = [&](ruvia::env& loaded, std::string_view content) {
+        std::ofstream out(envPath, std::ios::binary | std::ios::trunc);
+        out << content;
+        out.close();
+        loaded.load_dotenv(envPath, { .missing_file_ = ruvia::dotenv_missing_file_policy::require });
+    };
+
+    {
+        ruvia::env base;
+        loadEnv(
+            base,
+            "JWT_SECRET=01234567890123456789012345678901\n"
+            "JWT_REFRESH_SECRET=abcdefghijklmnopqrstuvwxyz012345\n"
+            "IOT_SECRET_KEY=secret-key-0123456789abcdef01234\n"
+            "TRUSTED_PROXIES=127.0.0.1, 10.0.0.0/8\n"
+        );
+        const auto okConfig = service::config::ProcessConfig::fromEnv(base, true);
+        require(okConfig.trustedProxies.size() == 2 && okConfig.secretKey.size() == 32, "valid ProcessConfig rejected");
+    }
+    {
+        ruvia::env sameJwt;
+        loadEnv(
+            sameJwt,
+            "JWT_SECRET=01234567890123456789012345678901\n"
+            "JWT_REFRESH_SECRET=01234567890123456789012345678901\n"
+            "IOT_SECRET_KEY=secret-key-0123456789abcdef01234\n"
+        );
+        bool rejected = false;
+        try {
+            (void)service::config::ProcessConfig::fromEnv(sameJwt, true);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "ProcessConfig must reject identical JWT access and refresh secrets");
+    }
+    {
+        ruvia::env httpEndpoint;
+        loadEnv(
+            httpEndpoint,
+            "JWT_SECRET=01234567890123456789012345678901\n"
+            "JWT_REFRESH_SECRET=abcdefghijklmnopqrstuvwxyz012345\n"
+            "IOT_SECRET_KEY=secret-key-0123456789abcdef01234\n"
+            "PUBLIC_IP_ENDPOINT=http://ip.example.com\n"
+        );
+        bool rejected = false;
+        try {
+            (void)service::config::ProcessConfig::fromEnv(httpEndpoint, true);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "ProcessConfig must reject plaintext http PUBLIC_IP_ENDPOINT by default");
+    }
+    {
+        ruvia::env migrateOnly;
+        loadEnv(migrateOnly, "DB_DATABASE=iot\n");
+        (void)service::config::ProcessConfig::fromEnv(migrateOnly, false);
+    }
+    std::error_code removeError;
+    std::filesystem::remove(envPath, removeError);
+}
+
+void requireInternalEndpointGuard() {
+    ruvia::test_app app;
+    app.controllers<service::system::OperationsController>();
+    app.use_worker_state<service::common::ClientIpResolver>([] {
+        ruvia::http_client_ip_options options;
+        options.enabled_ = true;
+        options.trusted_proxies_ = { "127.0.0.1" };
+        return service::common::ClientIpResolver(std::move(options), "metrics-token-123456");
+    });
+    app.on_error(&renderError);
+
+    requireResponse(app, ruvia::test_request::get("/internal/health/live").remote("127.0.0.1"), 200, "{\"status\":\"alive\"}", "direct loopback live check failed");
+
+    auto proxiedExternal = ruvia::test_request::get("/internal/health/live").remote("127.0.0.1");
+    proxiedExternal.header("X-Forwarded-For", "203.0.113.9");
+    require(app.dispatch(proxiedExternal).status().value() == 403, "proxied external /internal request without token must be forbidden");
+
+    require(app.dispatch(ruvia::test_request::get("/internal/health/live").remote("203.0.113.9")).status().value() == 403, "direct external /internal request without token must be forbidden");
+
+    auto wrongToken = ruvia::test_request::get("/internal/health/live").remote("127.0.0.1");
+    wrongToken.header("Authorization", "Bearer wrong-token");
+    require(app.dispatch(wrongToken).status().value() == 401, "invalid internal token must be rejected with 401");
+
+    auto validToken = ruvia::test_request::get("/internal/health/live").remote("203.0.113.9");
+    validToken.header("Authorization", "Bearer metrics-token-123456");
+    requireResponse(app, validToken, 200, "{\"status\":\"alive\"}", "valid internal bearer token must be permitted");
+}
+
 } // namespace
 
 int main() {
@@ -179,6 +341,10 @@ int main() {
         requireUnwiredAuthenticationFailsClosed();
         requireRolePermissionValidation();
         requireWorkerMetricSnapshotContract();
+        requireAeadEncryption();
+        requireOutboundSsrfPolicy();
+        requireTextAndProcessValidation();
+        requireInternalEndpointGuard();
         std::cout << "system service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

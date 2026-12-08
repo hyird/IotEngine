@@ -35,7 +35,7 @@ service/
 ├── modules/<module>/        # 管理 API 与业务操作；system/<module>/ 为系统管理
 ├── features/<feature>/      # 后台任务、设备协议、消息消费
 │   └── <component>/         # 独立协议、传输或运行职责子组件，最多一级
-├── common/                  # 无 I/O 公共契约、消息格式与键名，无子目录
+├── common/                  # 无 I/O 公共契约、消息格式、键名与同进程能力端口（`*Port`），无子目录
 ├── config/                  # 进程配置与数据库迁移（schema.cpp）
 ├── middleware/              # 认证、权限、日志、请求校验横切逻辑
 ├── utils/                   # 无业务归属的无状态工具
@@ -80,7 +80,7 @@ flowchart LR
     rt["features/*.runtime"] --> ft["transport / protocol / config"]
     rt --> fs["features/*.service"]
     fs --> fe["features/*.entity"]
-    ms -. "仅经 service/common 契约 + DB / Redis" .- fs
+    ms -. "仅经 service/common 契约/Port + DB / Redis" .- fs
 ```
 
 | 调用方 | 允许依赖 |
@@ -88,12 +88,12 @@ flowchart LR
 | 页面 (`web/pages`) | 所属 `service`、`types`、`schema`，其他模块公开的 `service`、`types`，公共 UI 与状态接口 |
 | `controller` | 所属 `service`、`types`，`middleware`（禁跨模块引他模块 `service`/`types`/`entity`） |
 | `runtime` | 所属 `service`、`protocol`、`transport`、`config`（禁直接引他 feature 实现） |
-| `service` | 所属 `entity` 与 `types`、同层公开接口、`common` 与 `utils`（`features` 禁引 `middleware`） |
+| `service` | 所属 `entity` 与 `types`、同层公开接口、`common`（含能力 `*Port`）与 `utils`（禁跨层引对侧 `.entity.h`；同层同表按 §4 复用所属组件公开实体，`features` 禁引 `middleware`） |
 | `entity`、`types`、`config`、`protocol` | 无 I/O 类型与工具（禁传递包含实现头或含 `co_await`） |
 | `transport` | 协议类型、网络、第三方 SDK（不反向引 `service`/`runtime`/`controller`） |
 | `server.cpp` | 公开装配入口 |
 
-- **跨层隔离硬约束**：依赖无环，不访他组件内部状态，公共代码不反向依赖业务或页面。Controller 管管理请求接入，Transport 管设备协议接入（使用 Ruvia 唯一路由注册入口，不复制协议判断），Runtime 驱动连接与任务，Service 管业务与数据库操作（不接管生命周期，模块内禁自建线程/`io_context`/`event_loop_pool`）。`modules` 与 `features` 互不引用或直接调用，只经 Redis 消息或数据库交互（不借共享层、回调、全局对象或装配入口绕过）；双方共享的消息格式、Redis 键名与 Stream、RPC 请求与回执、advisory lock ID 及版本仅在 `service/common/` 对应分域契约头定义一次，禁重复字面量。前端会话状态仅负责读写，认证刷新归所属 Service 并在应用入口注入请求层。
+- **跨层隔离硬约束**：依赖无环，不访他组件内部状态，公共代码不反向依赖业务或页面。Controller 管管理请求接入，Transport 管设备协议接入（使用 Ruvia 唯一路由注册入口，不复制协议判断），Runtime 驱动连接与任务，Service 管业务与数据库操作（不接管生命周期，模块内禁自建线程/`io_context`/`event_loop_pool`）。`modules` 与 `features` 互不直接 `#include` 或直接调用：同 Worker 进程内的跨域协作只能通过 `service/common/` 中的无 I/O 契约端口（`*Port`，由 `server.cpp` 在 `use_worker_state` 装配绑定）或 DB/Redis 通信，跨 Worker/跨进程仅经 Redis 消息或数据库（不借全局对象、静态单例或绕过边界的私有回调直调）；双方共享的消息格式、Redis 键名与 Stream、任务投递契约、advisory lock ID 及版本仅在 `service/common/` 对应分域契约头定义一次，禁重复字面量。前端会话状态仅负责读写，认证刷新归所属 Service 并在应用入口注入请求层。
 
 ## 2. Worker 并发、生命期与内存安全
 

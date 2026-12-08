@@ -4,17 +4,22 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace service::utils {
+
+using ExprValue = std::variant<bool, std::int64_t, std::uint64_t, double, std::string>;
 
 // Bounded, side-effect-free numeric expressions. No scripts or external calls.
 // Function level 1 is the original library every derived-point capable EdgeNode
@@ -73,9 +78,15 @@ class Expression final {
         return value(root_, resolve);
     }
 
+    [[nodiscard]] ExprValue evaluateValue(const std::function<ExprValue(std::string_view)>& resolve) const {
+        return valueTyped(root_, resolve);
+    }
+
   private:
     enum class Operation : std::uint8_t {
         Number,
+        Boolean,
+        String,
         Variable,
         Not,
         Negate,
@@ -213,13 +224,21 @@ class Expression final {
         Binary{ "%", Operation::Modulo, 5 },
     };
 
+    enum class LiteralKind : std::uint8_t {
+        Double = 0,
+        Int64,
+        Uint64,
+    };
+
     // Node indexes and variable indexes are below kMaxNodes and fit one byte.
     struct Node {
         Operation operation{};
+        LiteralKind literalKind{ LiteralKind::Double };
         std::uint8_t count{};
         std::uint8_t variable{};
         std::array<std::uint8_t, kMaxArguments> arguments{};
         double number{};
+        std::uint64_t unsignedValue{};
     };
 
     [[noreturn]] static void fail() { throw std::invalid_argument("表达式无效或超过复杂度限制"); }
@@ -292,6 +311,51 @@ class Expression final {
             }
         }
         space();
+        if (position_ < text_.size() && (text_[position_] == '"' || text_[position_] == '\'')) {
+            const char quote = text_[position_++];
+            std::string literal;
+            bool closed = false;
+            while (position_ < text_.size()) {
+                const char ch = text_[position_++];
+                if (ch == quote) {
+                    closed = true;
+                    break;
+                }
+                if (ch == '\\') {
+                    if (position_ >= text_.size()) {
+                        fail();
+                    }
+                    const char esc = text_[position_++];
+                    switch (esc) {
+                        case '\\':
+                        case '"':
+                        case '\'':
+                            literal.push_back(esc);
+                            break;
+                        case 'n':
+                            literal.push_back('\n');
+                            break;
+                        case 'r':
+                            literal.push_back('\r');
+                            break;
+                        case 't':
+                            literal.push_back('\t');
+                            break;
+                        default:
+                            fail();
+                    }
+                } else {
+                    literal.push_back(ch);
+                }
+            }
+            if (!closed || strings_.size() >= kMaxNodes) {
+                fail();
+            }
+            const auto index = static_cast<std::uint8_t>(strings_.size());
+            strings_.push_back(std::move(literal));
+            use("string", kExtendedFunctionLevel + 1U);
+            return add({ .operation = Operation::String, .variable = index });
+        }
         auto start = position_;
         while (position_ < text_.size()) {
             const auto c = text_[position_];
@@ -308,6 +372,13 @@ class Expression final {
             });
             if (constant != kConstants.end()) {
                 use(constant->name, constant->level);
+                if (name == "true" || name == "false") {
+                    return add({
+                        .operation = Operation::Boolean,
+                        .number = constant->value,
+                        .unsignedValue = constant->value != 0.0 ? 1ULL : 0ULL,
+                    });
+                }
                 return add({ .operation = Operation::Number, .number = constant->value });
             }
             if (take("(")) {
@@ -321,6 +392,9 @@ class Expression final {
             }
             auto variable = std::find(variables_.begin(), variables_.end(), name);
             if (variable == variables_.end()) {
+                if (variables_.size() >= kMaxNodes) {
+                    fail();
+                }
                 variable = variables_.emplace(variables_.end(), name);
             }
             return add({ .operation = Operation::Variable, .variable = static_cast<std::uint8_t>(variable - variables_.begin()) });
@@ -330,8 +404,26 @@ class Expression final {
         if (error != std::errc{} || end == text_.data() + position_ || !std::isfinite(number)) {
             fail();
         }
+        const std::string_view token(text_.data() + position_, static_cast<std::size_t>(end - (text_.data() + position_)));
         position_ = static_cast<std::size_t>(end - text_.data());
-        return add({ .operation = Operation::Number, .number = number });
+        if (!token.empty() && std::all_of(token.begin(), token.end(), [](char c) {
+                return c >= '0' && c <= '9';
+            })) {
+            std::uint64_t integerVal = 0;
+            const auto [uEnd, uErr] = std::from_chars(token.data(), token.data() + token.size(), integerVal);
+            if (uErr == std::errc{} && uEnd == token.data() + token.size()) {
+                const auto kind = integerVal <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())
+                    ? LiteralKind::Int64
+                    : LiteralKind::Uint64;
+                return add({
+                    .operation = Operation::Number,
+                    .literalKind = kind,
+                    .number = number,
+                    .unsignedValue = integerVal,
+                });
+            }
+        }
+        return add({ .operation = Operation::Number, .literalKind = LiteralKind::Double, .number = number });
     }
 
     std::size_t parse(int minimum, unsigned depth) {
@@ -523,6 +615,8 @@ class Expression final {
                 return static_cast<double>(result);
             }
             case Operation::Number:
+            case Operation::Boolean:
+            case Operation::String:
             case Operation::Variable:
             case Operation::Or:
             case Operation::And:
@@ -536,7 +630,10 @@ class Expression final {
         const auto& node = nodes_[index];
         switch (node.operation) {
             case Operation::Number:
+            case Operation::Boolean:
                 return node.number;
+            case Operation::String:
+                throw std::domain_error("数值表达式不支持字符串常量");
             case Operation::Variable: {
                 const auto result = resolve(variables_[node.variable]);
                 if (!std::isfinite(result)) {
@@ -564,11 +661,642 @@ class Expression final {
         return result;
     }
 
+    static bool isTruthyTyped(const ExprValue& v) {
+        return std::visit(
+            [](const auto& item) -> bool {
+                using T = std::decay_t<decltype(item)>;
+                if constexpr (std::is_same_v<T, bool>) {
+                    return item;
+                } else if constexpr (std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t>) {
+                    return item != 0;
+                } else if constexpr (std::is_same_v<T, double>) {
+                    if (!std::isfinite(item)) {
+                        throw std::domain_error("输入不是有限数值");
+                    }
+                    return item != 0.0;
+                } else {
+                    return !item.empty();
+                }
+            },
+            v
+        );
+    }
+
+    static double toDoubleTyped(const ExprValue& v) {
+        return std::visit(
+            [](const auto& item) -> double {
+                using T = std::decay_t<decltype(item)>;
+                if constexpr (std::is_same_v<T, bool>) {
+                    return item ? 1.0 : 0.0;
+                } else if constexpr (std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t>) {
+                    return static_cast<double>(item);
+                } else if constexpr (std::is_same_v<T, double>) {
+                    if (!std::isfinite(item)) {
+                        throw std::domain_error("输入不是有限数值");
+                    }
+                    return item;
+                } else {
+                    throw std::domain_error("字符串不支持数值运算");
+                }
+            },
+            v
+        );
+    }
+
+    static std::uint64_t toUint64Exact(const ExprValue& v, std::string_view function) {
+        return std::visit(
+            [function](const auto& item) -> std::uint64_t {
+                using T = std::decay_t<decltype(item)>;
+                if constexpr (std::is_same_v<T, std::uint64_t>) {
+                    return item;
+                } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                    if (item < 0) {
+                        throw std::domain_error(std::string(function) + " 的参数必须是非负整数");
+                    }
+                    return static_cast<std::uint64_t>(item);
+                } else if constexpr (std::is_same_v<T, double>) {
+                    if (!(item >= 0.0 && item <= static_cast<double>(kMaxInteger) && std::trunc(item) == item)) {
+                        throw std::domain_error(std::string(function) + " 的浮点参数必须是 0 到 2^53-1 的整数");
+                    }
+                    return static_cast<std::uint64_t>(item);
+                } else {
+                    throw std::domain_error(std::string(function) + " 不支持当前参数类型");
+                }
+            },
+            v
+        );
+    }
+
+    static ExprValue normalizeNumericBool(const ExprValue& v) {
+        if (const auto* b = std::get_if<bool>(&v)) {
+            return *b ? std::int64_t{ 1 } : std::int64_t{ 0 };
+        }
+        return v;
+    }
+
+    static std::partial_ordering compareIntDouble(std::int64_t i, double d) {
+        if (!std::isfinite(d)) {
+            throw std::domain_error("输入不是有限数值");
+        }
+        constexpr double kMinInt64AsDouble = -9223372036854775808.0;       // exact -2^63
+        constexpr double kMaxInt64PlusOneAsDouble = 9223372036854775808.0; // exact 2^63
+        if (d < kMinInt64AsDouble) {
+            return std::partial_ordering::greater;
+        }
+        if (d >= kMaxInt64PlusOneAsDouble) {
+            return std::partial_ordering::less;
+        }
+        const double truncD = std::trunc(d);
+        const auto di = static_cast<std::int64_t>(truncD);
+        if (i < di) {
+            return std::partial_ordering::less;
+        }
+        if (i > di) {
+            return std::partial_ordering::greater;
+        }
+        const double frac = d - truncD;
+        return 0.0 <=> frac;
+    }
+
+    static std::partial_ordering compareUintDouble(std::uint64_t u, double d) {
+        if (!std::isfinite(d)) {
+            throw std::domain_error("输入不是有限数值");
+        }
+        constexpr double kMaxUint64PlusOneAsDouble = 18446744073709551616.0; // exact 2^64
+        if (d < 0.0) {
+            return std::partial_ordering::greater;
+        }
+        if (d >= kMaxUint64PlusOneAsDouble) {
+            return std::partial_ordering::less;
+        }
+        const double truncD = std::trunc(d);
+        const auto du = static_cast<std::uint64_t>(truncD);
+        if (u < du) {
+            return std::partial_ordering::less;
+        }
+        if (u > du) {
+            return std::partial_ordering::greater;
+        }
+        const double frac = d - truncD;
+        return 0.0 <=> frac;
+    }
+
+    static std::partial_ordering compareTyped(const ExprValue& rawLhs, const ExprValue& rawRhs) {
+        const auto* ls = std::get_if<std::string>(&rawLhs);
+        const auto* rs = std::get_if<std::string>(&rawRhs);
+        if (ls != nullptr || rs != nullptr) {
+            if (ls == nullptr || rs == nullptr) {
+                throw std::domain_error("数据类型不支持比较");
+            }
+            return *ls <=> *rs;
+        }
+        const auto lhs = normalizeNumericBool(rawLhs);
+        const auto rhs = normalizeNumericBool(rawRhs);
+        return std::visit(
+            [](const auto& a, const auto& b) -> std::partial_ordering {
+                using A = std::decay_t<decltype(a)>;
+                using B = std::decay_t<decltype(b)>;
+                if constexpr (std::is_same_v<A, std::string> || std::is_same_v<B, std::string> || std::is_same_v<A, bool> || std::is_same_v<B, bool>) {
+                    throw std::domain_error("数据类型不支持比较");
+                } else if constexpr (std::is_same_v<A, double> && std::is_same_v<B, double>) {
+                    return a <=> b;
+                } else if constexpr (std::is_same_v<A, double> && std::is_same_v<B, std::int64_t>) {
+                    const auto ord = compareIntDouble(b, a);
+                    return ord < 0 ? std::partial_ordering::greater : ord > 0 ? std::partial_ordering::less
+                                                                              : std::partial_ordering::equivalent;
+                } else if constexpr (std::is_same_v<A, std::int64_t> && std::is_same_v<B, double>) {
+                    return compareIntDouble(a, b);
+                } else if constexpr (std::is_same_v<A, double> && std::is_same_v<B, std::uint64_t>) {
+                    const auto ord = compareUintDouble(b, a);
+                    return ord < 0 ? std::partial_ordering::greater : ord > 0 ? std::partial_ordering::less
+                                                                              : std::partial_ordering::equivalent;
+                } else if constexpr (std::is_same_v<A, std::uint64_t> && std::is_same_v<B, double>) {
+                    return compareUintDouble(a, b);
+                } else if constexpr (std::is_integral_v<A> && std::is_integral_v<B>) {
+                    if (std::cmp_less(a, b)) {
+                        return std::partial_ordering::less;
+                    }
+                    if (std::cmp_greater(a, b)) {
+                        return std::partial_ordering::greater;
+                    }
+                    return std::partial_ordering::equivalent;
+                }
+            },
+            lhs,
+            rhs
+        );
+    }
+
+    static std::uint64_t absMagnitude(std::int64_t value) noexcept {
+        return value < 0 ? (std::uint64_t{ 0 } - static_cast<std::uint64_t>(value)) : static_cast<std::uint64_t>(value);
+    }
+
+    static ExprValue signedFromMagnitude(bool negative, std::uint64_t magnitude, bool preferUnsigned) {
+        if (!negative) {
+            if (preferUnsigned || magnitude > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                return magnitude;
+            }
+            return static_cast<std::int64_t>(magnitude);
+        }
+        if (magnitude == 0) {
+            return std::int64_t{ 0 };
+        }
+        constexpr std::uint64_t kInt64MinMag = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) + 1ULL;
+        if (magnitude > kInt64MinMag) {
+            throw std::domain_error("计算结果溢出");
+        }
+        if (magnitude == kInt64MinMag) {
+            return (std::numeric_limits<std::int64_t>::min)();
+        }
+        return -static_cast<std::int64_t>(magnitude);
+    }
+
+    static ExprValue addIntegral(const ExprValue& lhs, const ExprValue& rhs) {
+        if (const auto* la = std::get_if<std::int64_t>(&lhs)) {
+            if (const auto* rb = std::get_if<std::int64_t>(&rhs)) {
+                if ((*rb > 0 && *la > (std::numeric_limits<std::int64_t>::max)() - *rb) ||
+                    (*rb < 0 && *la < (std::numeric_limits<std::int64_t>::min)() - *rb)) {
+                    throw std::domain_error("计算结果溢出");
+                }
+                return static_cast<std::int64_t>(*la + *rb);
+            }
+            const auto ru = std::get<std::uint64_t>(rhs);
+            if (*la >= 0) {
+                const auto lu = static_cast<std::uint64_t>(*la);
+                if (ru > (std::numeric_limits<std::uint64_t>::max)() - lu) {
+                    throw std::domain_error("计算结果溢出");
+                }
+                return static_cast<std::uint64_t>(lu + ru);
+            }
+            const auto absLa = absMagnitude(*la);
+            if (ru >= absLa) {
+                return static_cast<std::uint64_t>(ru - absLa);
+            }
+            return signedFromMagnitude(true, absLa - ru, false);
+        }
+        const auto lu = std::get<std::uint64_t>(lhs);
+        if (const auto* rb = std::get_if<std::int64_t>(&rhs)) {
+            return addIntegral(rhs, lhs);
+        }
+        const auto ru = std::get<std::uint64_t>(rhs);
+        if (ru > (std::numeric_limits<std::uint64_t>::max)() - lu) {
+            throw std::domain_error("计算结果溢出");
+        }
+        return static_cast<std::uint64_t>(lu + ru);
+    }
+
+    static ExprValue subIntegral(const ExprValue& lhs, const ExprValue& rhs) {
+        if (const auto* la = std::get_if<std::int64_t>(&lhs)) {
+            if (const auto* rb = std::get_if<std::int64_t>(&rhs)) {
+                if ((*rb < 0 && *la > (std::numeric_limits<std::int64_t>::max)() + *rb) ||
+                    (*rb > 0 && *la < (std::numeric_limits<std::int64_t>::min)() + *rb)) {
+                    throw std::domain_error("计算结果溢出");
+                }
+                return static_cast<std::int64_t>(*la - *rb);
+            }
+            const auto ru = std::get<std::uint64_t>(rhs);
+            if (*la >= 0) {
+                const auto lu = static_cast<std::uint64_t>(*la);
+                if (lu >= ru) {
+                    return static_cast<std::uint64_t>(lu - ru);
+                }
+                return signedFromMagnitude(true, ru - lu, false);
+            }
+            const auto absLa = absMagnitude(*la);
+            if (ru > (std::numeric_limits<std::uint64_t>::max)() - absLa) {
+                throw std::domain_error("计算结果溢出");
+            }
+            return signedFromMagnitude(true, absLa + ru, false);
+        }
+        const auto lu = std::get<std::uint64_t>(lhs);
+        if (const auto* rb = std::get_if<std::int64_t>(&rhs)) {
+            if (*rb >= 0) {
+                const auto ru = static_cast<std::uint64_t>(*rb);
+                if (lu >= ru) {
+                    return static_cast<std::uint64_t>(lu - ru);
+                }
+                return signedFromMagnitude(true, ru - lu, false);
+            }
+            const auto absRb = absMagnitude(*rb);
+            if (absRb > (std::numeric_limits<std::uint64_t>::max)() - lu) {
+                throw std::domain_error("计算结果溢出");
+            }
+            return static_cast<std::uint64_t>(lu + absRb);
+        }
+        const auto ru = std::get<std::uint64_t>(rhs);
+        if (lu >= ru) {
+            return static_cast<std::uint64_t>(lu - ru);
+        }
+        return signedFromMagnitude(true, ru - lu, false);
+    }
+
+    static ExprValue mulIntegral(const ExprValue& lhs, const ExprValue& rhs) {
+        auto decompose = [](const ExprValue& v) -> std::pair<bool, std::uint64_t> {
+            if (const auto* i = std::get_if<std::int64_t>(&v)) {
+                return { *i < 0, absMagnitude(*i) };
+            }
+            return { false, std::get<std::uint64_t>(v) };
+        };
+        const auto [negA, magA] = decompose(lhs);
+        const auto [negB, magB] = decompose(rhs);
+        if (magA == 0 || magB == 0) {
+            return std::holds_alternative<std::uint64_t>(lhs) || std::holds_alternative<std::uint64_t>(rhs)
+                ? ExprValue{ std::uint64_t{ 0 } }
+                : ExprValue{ std::int64_t{ 0 } };
+        }
+        if (magB > (std::numeric_limits<std::uint64_t>::max)() / magA) {
+            throw std::domain_error("计算结果溢出");
+        }
+        const auto mag = magA * magB;
+        const bool neg = negA != negB;
+        if (!neg && !std::holds_alternative<std::uint64_t>(lhs) && !std::holds_alternative<std::uint64_t>(rhs) &&
+            mag > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+            throw std::domain_error("计算结果溢出");
+        }
+        return signedFromMagnitude(neg, mag, std::holds_alternative<std::uint64_t>(lhs) || std::holds_alternative<std::uint64_t>(rhs));
+    }
+
+    static ExprValue divIntegral(const ExprValue& lhs, const ExprValue& rhs) {
+        auto decompose = [](const ExprValue& v) -> std::pair<bool, std::uint64_t> {
+            if (const auto* i = std::get_if<std::int64_t>(&v)) {
+                return { *i < 0, absMagnitude(*i) };
+            }
+            return { false, std::get<std::uint64_t>(v) };
+        };
+        const auto [negA, magA] = decompose(lhs);
+        const auto [negB, magB] = decompose(rhs);
+        if (magB == 0) {
+            throw std::domain_error("除数不能为零");
+        }
+        if (magA % magB != 0) {
+            return toDoubleTyped(lhs) / toDoubleTyped(rhs);
+        }
+        const bool neg = (magA != 0) && (negA != negB);
+        const auto q = magA / magB;
+        const bool preferUnsigned = std::holds_alternative<std::uint64_t>(lhs) || std::holds_alternative<std::uint64_t>(rhs);
+        if (!neg && !preferUnsigned && q > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+            throw std::domain_error("计算结果溢出");
+        }
+        return signedFromMagnitude(neg, q, preferUnsigned);
+    }
+
+    static ExprValue modIntegral(const ExprValue& lhs, const ExprValue& rhs) {
+        auto decompose = [](const ExprValue& v) -> std::pair<bool, std::uint64_t> {
+            if (const auto* i = std::get_if<std::int64_t>(&v)) {
+                return { *i < 0, absMagnitude(*i) };
+            }
+            return { false, std::get<std::uint64_t>(v) };
+        };
+        const auto [negA, magA] = decompose(lhs);
+        const auto [negB, magB] = decompose(rhs);
+        (void)negB;
+        if (magB == 0) {
+            throw std::domain_error("除数不能为零");
+        }
+        const auto rem = magA % magB;
+        const bool preferUnsigned = std::holds_alternative<std::uint64_t>(lhs) || std::holds_alternative<std::uint64_t>(rhs);
+        return signedFromMagnitude(negA && rem != 0, rem, preferUnsigned);
+    }
+
+    static ExprValue computeTyped(const Node& node, const std::array<ExprValue, kMaxArguments>& a) {
+        switch (node.operation) {
+            case Operation::Not:
+                return !isTruthyTyped(a[0]);
+            case Operation::Negate: {
+                if (std::holds_alternative<std::string>(a[0])) {
+                    throw std::domain_error("字符串不支持算术运算");
+                }
+                const auto v = normalizeNumericBool(a[0]);
+                if (const auto* d = std::get_if<double>(&v)) {
+                    return -(*d);
+                }
+                if (const auto* i = std::get_if<std::int64_t>(&v)) {
+                    if (*i == (std::numeric_limits<std::int64_t>::min)()) {
+                        throw std::domain_error("计算结果溢出");
+                    }
+                    return static_cast<std::int64_t>(-(*i));
+                }
+                return signedFromMagnitude(true, std::get<std::uint64_t>(v), false);
+            }
+            case Operation::Identity: {
+                if (std::holds_alternative<std::string>(a[0])) {
+                    throw std::domain_error("字符串不支持算术运算");
+                }
+                return normalizeNumericBool(a[0]);
+            }
+            case Operation::Equal:
+                return compareTyped(a[0], a[1]) == 0;
+            case Operation::NotEqual:
+                return compareTyped(a[0], a[1]) != 0;
+            case Operation::Less:
+                return compareTyped(a[0], a[1]) < 0;
+            case Operation::Greater:
+                return compareTyped(a[0], a[1]) > 0;
+            case Operation::LessEqual:
+                return compareTyped(a[0], a[1]) <= 0;
+            case Operation::GreaterEqual:
+                return compareTyped(a[0], a[1]) >= 0;
+            case Operation::Add:
+            case Operation::Subtract:
+            case Operation::Multiply:
+            case Operation::Divide:
+            case Operation::Modulo: {
+                if (std::holds_alternative<std::string>(a[0]) || std::holds_alternative<std::string>(a[1])) {
+                    throw std::domain_error("字符串不支持算术运算");
+                }
+                const auto lhs = normalizeNumericBool(a[0]);
+                const auto rhs = normalizeNumericBool(a[1]);
+                if (std::holds_alternative<double>(lhs) || std::holds_alternative<double>(rhs)) {
+                    const double dl = toDoubleTyped(lhs);
+                    const double dr = toDoubleTyped(rhs);
+                    if (node.operation == Operation::Divide || node.operation == Operation::Modulo) {
+                        if (dr == 0.0) {
+                            throw std::domain_error("除数不能为零");
+                        }
+                        const double out = node.operation == Operation::Divide ? dl / dr : std::fmod(dl, dr);
+                        if (!std::isfinite(out)) {
+                            throw std::domain_error("计算结果溢出");
+                        }
+                        return out;
+                    }
+                    const double out = node.operation == Operation::Add ? dl + dr
+                        : node.operation == Operation::Subtract         ? dl - dr
+                                                                        : dl * dr;
+                    if (!std::isfinite(out)) {
+                        throw std::domain_error("计算结果溢出");
+                    }
+                    return out;
+                }
+                switch (node.operation) {
+                    case Operation::Add:
+                        return addIntegral(lhs, rhs);
+                    case Operation::Subtract:
+                        return subIntegral(lhs, rhs);
+                    case Operation::Multiply:
+                        return mulIntegral(lhs, rhs);
+                    case Operation::Divide:
+                        return divIntegral(lhs, rhs);
+                    case Operation::Modulo:
+                        return modIntegral(lhs, rhs);
+                    default:
+                        break;
+                }
+                break;
+            }
+            case Operation::Min:
+            case Operation::Max: {
+                const auto lhs = normalizeNumericBool(a[0]);
+                const auto rhs = normalizeNumericBool(a[1]);
+                const auto ord = compareTyped(lhs, rhs);
+                const bool takeLeft = node.operation == Operation::Min ? (ord <= 0) : (ord >= 0);
+                return takeLeft ? lhs : rhs;
+            }
+            case Operation::Abs: {
+                if (std::holds_alternative<std::string>(a[0])) {
+                    throw std::domain_error("字符串不支持算术运算");
+                }
+                const auto v = normalizeNumericBool(a[0]);
+                if (const auto* d = std::get_if<double>(&v)) {
+                    return std::abs(*d);
+                }
+                if (const auto* u = std::get_if<std::uint64_t>(&v)) {
+                    return *u;
+                }
+                const auto i = std::get<std::int64_t>(v);
+                if (i == (std::numeric_limits<std::int64_t>::min)()) {
+                    return absMagnitude(i);
+                }
+                return static_cast<std::int64_t>(i < 0 ? -i : i);
+            }
+            case Operation::Floor:
+            case Operation::Ceil:
+            case Operation::Trunc: {
+                if (std::holds_alternative<std::string>(a[0])) {
+                    throw std::domain_error("字符串不支持算术运算");
+                }
+                const auto v = normalizeNumericBool(a[0]);
+                if (std::holds_alternative<std::int64_t>(v) || std::holds_alternative<std::uint64_t>(v)) {
+                    return v;
+                }
+                const double d = std::get<double>(v);
+                return node.operation == Operation::Floor ? std::floor(d)
+                    : node.operation == Operation::Ceil   ? std::ceil(d)
+                                                          : std::trunc(d);
+            }
+            case Operation::Round: {
+                if (node.count == 1 && (std::holds_alternative<std::int64_t>(a[0]) || std::holds_alternative<std::uint64_t>(a[0]) || std::holds_alternative<bool>(a[0]))) {
+                    return normalizeNumericBool(a[0]);
+                }
+                const double v = toDoubleTyped(a[0]);
+                return node.count == 1 ? std::round(v) : roundDigits(v, toDoubleTyped(a[1]));
+            }
+            case Operation::Sign: {
+                if (std::holds_alternative<std::string>(a[0])) {
+                    throw std::domain_error("字符串不支持算术运算");
+                }
+                const auto ord = compareTyped(normalizeNumericBool(a[0]), ExprValue{ std::int64_t{ 0 } });
+                return std::int64_t{ ord > 0 ? 1 : ord < 0 ? -1
+                                                           : 0 };
+            }
+            case Operation::Clamp: {
+                const auto val = normalizeNumericBool(a[0]);
+                const auto lo = normalizeNumericBool(a[1]);
+                const auto hi = normalizeNumericBool(a[2]);
+                if (compareTyped(lo, hi) > 0) {
+                    throw std::domain_error("clamp 的下限不能大于上限");
+                }
+                if (compareTyped(val, lo) < 0) {
+                    return lo;
+                }
+                if (compareTyped(val, hi) > 0) {
+                    return hi;
+                }
+                return val;
+            }
+            case Operation::Between:
+                return compareTyped(a[1], a[0]) <= 0 && compareTyped(a[0], a[2]) <= 0;
+            case Operation::Bit: {
+                const auto x = toUint64Exact(a[0], "bit");
+                const auto n = toUint64Exact(a[1], "bit");
+                if (n > 63ULL) {
+                    throw std::domain_error("bit 的位序号必须是 0 到 63 的整数");
+                }
+                const auto bit = (x >> n) & 1ULL;
+                return std::int64_t{ bit != 0 ? 1 : 0 };
+            }
+            case Operation::BitAnd:
+            case Operation::BitOr:
+            case Operation::BitXor: {
+                const auto* fn = node.operation == Operation::BitAnd ? "bitand" : node.operation == Operation::BitOr ? "bitor"
+                                                                                                                     : "bitxor";
+                const auto x = toUint64Exact(a[0], fn);
+                const auto y = toUint64Exact(a[1], fn);
+                const auto res = node.operation == Operation::BitAnd ? (x & y)
+                    : node.operation == Operation::BitOr             ? (x | y)
+                                                                     : (x ^ y);
+                const bool preferUnsigned = std::holds_alternative<std::uint64_t>(a[0]) || std::holds_alternative<std::uint64_t>(a[1]);
+                if (preferUnsigned || res > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                    return res;
+                }
+                return static_cast<std::int64_t>(res);
+            }
+            case Operation::Shl: {
+                const auto x = toUint64Exact(a[0], "shl");
+                const auto n = toUint64Exact(a[1], "shl");
+                const bool preferUnsigned = std::holds_alternative<std::uint64_t>(a[0]);
+                if (x == 0ULL) {
+                    return preferUnsigned ? ExprValue{ std::uint64_t{ 0 } } : ExprValue{ std::int64_t{ 0 } };
+                }
+                if (n > 63ULL || x > ((std::numeric_limits<std::uint64_t>::max)() >> n)) {
+                    throw std::domain_error("shl 的结果超过 64 位无符号整数上限");
+                }
+                const auto res = x << n;
+                if (preferUnsigned || res > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                    return res;
+                }
+                return static_cast<std::int64_t>(res);
+            }
+            case Operation::Shr: {
+                const auto x = toUint64Exact(a[0], "shr");
+                const auto n = toUint64Exact(a[1], "shr");
+                const auto res = n > 63ULL ? std::uint64_t{ 0 } : (x >> n);
+                const bool preferUnsigned = std::holds_alternative<std::uint64_t>(a[0]);
+                if (preferUnsigned || res > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                    return res;
+                }
+                return static_cast<std::int64_t>(res);
+            }
+            case Operation::Bcd2Dec: {
+                auto x = toUint64Exact(a[0], "bcd2dec");
+                std::uint64_t result = 0;
+                for (std::uint64_t weight = 1; x != 0; x >>= 4, weight *= 10ULL) {
+                    if ((x & 0xFULL) > 9ULL) {
+                        throw std::domain_error("bcd2dec 的每个半字节必须是 0 到 9");
+                    }
+                    result += (x & 0xFULL) * weight;
+                }
+                const bool preferUnsigned = std::holds_alternative<std::uint64_t>(a[0]);
+                if (preferUnsigned || result > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                    return result;
+                }
+                return static_cast<std::int64_t>(result);
+            }
+            case Operation::Dec2Bcd: {
+                auto x = toUint64Exact(a[0], "dec2bcd");
+                if (x > 9999999999999999ULL) {
+                    throw std::domain_error("dec2bcd 的输入不能超过 16 位十进制数");
+                }
+                std::uint64_t result = 0;
+                for (unsigned shift = 0; x != 0; x /= 10ULL, shift += 4U) {
+                    result |= (x % 10ULL) << shift;
+                }
+                const bool preferUnsigned = std::holds_alternative<std::uint64_t>(a[0]);
+                if (preferUnsigned || result > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                    return result;
+                }
+                return static_cast<std::int64_t>(result);
+            }
+            default: {
+                std::array<double, kMaxArguments> doubles{};
+                for (std::size_t i = 0; i < node.count; ++i) {
+                    doubles[i] = toDoubleTyped(a[i]);
+                }
+                const double result = compute(node, doubles);
+                if (!std::isfinite(result)) {
+                    throw std::domain_error("计算结果溢出");
+                }
+                return result;
+            }
+        }
+        throw std::logic_error("expression node is evaluated lazily");
+    }
+
+    ExprValue valueTyped(std::size_t index, const std::function<ExprValue(std::string_view)>& resolve) const {
+        const auto& node = nodes_[index];
+        switch (node.operation) {
+            case Operation::Number:
+                if (node.literalKind == LiteralKind::Int64) {
+                    return static_cast<std::int64_t>(node.unsignedValue);
+                }
+                if (node.literalKind == LiteralKind::Uint64) {
+                    return node.unsignedValue;
+                }
+                return node.number;
+            case Operation::Boolean:
+                return node.unsignedValue != 0;
+            case Operation::String:
+                return strings_[node.variable];
+            case Operation::Variable: {
+                auto result = resolve(variables_[node.variable]);
+                if (const auto* d = std::get_if<double>(&result); d && !std::isfinite(*d)) {
+                    throw std::domain_error("输入不是有限数值");
+                }
+                return result;
+            }
+            case Operation::If:
+                return valueTyped(node.arguments[isTruthyTyped(valueTyped(node.arguments[0], resolve)) ? 1 : 2], resolve);
+            case Operation::And:
+                return isTruthyTyped(valueTyped(node.arguments[0], resolve)) &&
+                    isTruthyTyped(valueTyped(node.arguments[1], resolve));
+            case Operation::Or:
+                return isTruthyTyped(valueTyped(node.arguments[0], resolve)) ||
+                    isTruthyTyped(valueTyped(node.arguments[1], resolve));
+            default:
+                break;
+        }
+        std::array<ExprValue, kMaxArguments> arguments{};
+        for (std::size_t i = 0; i < node.count; ++i) {
+            arguments[i] = valueTyped(node.arguments[i], resolve);
+        }
+        return computeTyped(node, arguments);
+    }
+
     std::string_view text_;
     std::size_t position_{};
     std::size_t root_{};
     std::vector<Node> nodes_;
     std::vector<std::string> variables_;
+    std::vector<std::string> strings_;
     std::vector<std::pair<std::string_view, unsigned>> features_;
 };
 } // namespace service::utils

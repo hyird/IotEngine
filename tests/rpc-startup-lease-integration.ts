@@ -1,10 +1,10 @@
-import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { copyFile, link } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
 import { TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 // A MANAGED fixture owns this process. Never kill the shared api fixture.
 const engine = Bun.env.IOT_TEST_ENGINE;
@@ -17,6 +17,8 @@ const api = new URL(apiBase);
 const settings = {
     JWT_SECRET: TEST_ACCESS_SECRET,
     JWT_REFRESH_SECRET: 'architecture-test-only-refresh-secret-00000000',
+    IOT_SECRET_KEY: 'architecture-test-only-aead-secret-000000000000',
+    IOT_ALLOW_PRIVATE_OUTBOUND: 'true',
     DB_HOST: database.hostname,
     DB_PORT: database.port || '5432',
     DB_USERNAME: decodeURIComponent(database.username),

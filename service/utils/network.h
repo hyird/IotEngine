@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/ip_address.h>
+
 namespace service::utils::network {
 
 [[nodiscard]] inline std::string formatIpv4(std::uint32_t address) {
@@ -186,6 +188,46 @@ struct HostPort final {
         output.port = std::to_string(value);
     }
     return AuthorityError::None;
+}
+
+// Rejects SSRF-risk targets (unspecified/0.0.0.0/8, link-local metadata 169.254/16 & fe80::/10,
+// multicast, scoped IPv6) and restricts private/loopback/CGNAT/ULA unless `allowPrivate` is true.
+[[nodiscard]] inline bool isAllowedOutboundAddress(const ruvia::ip_address& address, bool allowPrivate) noexcept {
+    if (address.scope_id() != 0) {
+        return false;
+    }
+    const auto normalized = address.normalized_ipv4();
+    if (normalized.is_link_local() || normalized.is_multicast()) {
+        return false;
+    }
+    if (normalized.family() == ruvia::ip_address_family::ipv4) {
+        if (normalized.bytes()[0] == 0) {
+            return false;
+        }
+    } else {
+        bool allZero = true;
+        for (const auto byte : normalized.bytes()) {
+            if (byte != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        if (allZero) {
+            return false;
+        }
+    }
+    if (allowPrivate) {
+        return true;
+    }
+    return normalized.is_public_unicast();
+}
+
+[[nodiscard]] inline bool isAllowedOutboundAddress(std::string_view ipLiteral, bool allowPrivate) noexcept {
+    const auto parsed = ruvia::ip_address::try_parse(ipLiteral);
+    if (!parsed) {
+        return false;
+    }
+    return isAllowedOutboundAddress(*parsed, allowPrivate);
 }
 
 } // namespace service::utils::network

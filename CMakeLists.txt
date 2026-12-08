@@ -561,7 +561,8 @@ iot_engine_add_test(device-service LARGE
 
 iot_engine_add_test(system-service
     SOURCES tests/system-service-test.cpp
-    LIBRARIES ruvia::db)
+    LIBRARIES ruvia::db OpenSSL::Crypto
+    DEFINITIONS "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
 iot_engine_add_test(gb28181-media
     SOURCES
