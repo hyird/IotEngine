@@ -201,7 +201,7 @@ test('alert records and statistics share the filtered SSE connection and release
         );
         await tick();
         expect(connections).toHaveLength(1);
-        expect(connections[0].url).toBe('/v1/alert/events?page=1&pageSize=20&status=active');
+        expect(connections[0].url).toBe('/v1/alerts/events?page=1&pageSize=20&status=active');
         const first = { id: 'record-1', status: 'active', level: 'warning' };
         const second = { id: 'record-2', status: 'active', level: 'warning' };
         connections[0].writer.enqueue(

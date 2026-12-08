@@ -19,7 +19,7 @@ test('new firmware checks its hash then uploads once with progress', async () =>
             });
             return { reused: false };
         }
-        expect(path).toBe(`/v1/edge/${node}/firmware`);
+        expect(path).toBe(`/v1/edge-nodes/${node}/firmware`);
         expect(body).toBe(file);
         expect(config?.params).toEqual({ fileName: 'test.bin', sizeBytes: 4, keepSettings: true });
         expect(config?.headers).toEqual({ 'Content-Type': 'application/octet-stream' });
@@ -41,7 +41,7 @@ test('existing content is distributed without uploading the file again', async (
         (value) => progress.push(value.percent)
     );
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0][0]).toBe(`/v1/edge/${node}/firmware/reuse`);
+    expect(send.mock.calls[0][0]).toBe(`/v1/edge-nodes/${node}/firmware/reuse`);
     expect(send.mock.calls[0][1]).toEqual({
         sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
         sizeBytes: 3,

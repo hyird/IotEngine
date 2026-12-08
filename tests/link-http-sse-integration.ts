@@ -2,7 +2,7 @@ import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -99,13 +99,14 @@ async function verifySubscriptionRaceAndRecovery() {
     let second: SnapshotSubscription | undefined;
     let clientId = '';
     try {
+        await ensureAuthSession(db, admin);
         await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by)
             VALUES(${raceId},${marker},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":59887,"targets":[]}'::jsonb,'disabled','collector',${admin})`;
         await db.begin(async (transaction) => {
             // Block the initial business query without blocking Redis. The SSE
             // must already own a subscribed connection while its query waits.
             await transaction`LOCK TABLE link IN ACCESS EXCLUSIVE MODE`;
-            opening = subscribe(`/v1/link/events?keyword=${marker}`);
+            opening = subscribe(`/v1/links/events?keyword=${marker}`);
             void opening.catch(() => {});
             const deadline = Date.now() + 10000;
             for (;;) {
@@ -144,7 +145,7 @@ async function verifySubscriptionRaceAndRecovery() {
         }
         await first.expectQuiet(1000);
         const firstClients = new Set((await pubsubClients()).map((client) => client.id));
-        second = await subscribe(`/v1/link/events?keyword=${marker}`);
+        second = await subscribe(`/v1/links/events?keyword=${marker}`);
         const secondInitial = await snapshot(second);
         assert.equal(secondInitial.list[0].name, latest);
         const secondClients = (await pubsubClients()).filter(
@@ -230,7 +231,7 @@ async function verifyRuntimeAggregation() {
         await redis.send('HSET', [runtimeKeys[index], ...Object.entries(fields).flat()]);
     }
     async function detail() {
-        return (await request('GET', `/v1/link?keyword=${runtimeTag}`)).list[0];
+        return (await request('GET', `/v1/links?keyword=${runtimeTag}`)).list[0];
     }
     function healthy(item: any) {
         assert.equal(item.runtime.state, 'connected');
@@ -248,7 +249,7 @@ async function verifyRuntimeAggregation() {
     await worker(0, connected('1234'), [connected('1234'), standby], 1);
     await worker(1, standby, [standby, connected('5678')], 1);
     healthy(await detail());
-    const stream = await subscribe(`/v1/link/events?keyword=${runtimeTag}`);
+    const stream = await subscribe(`/v1/links/events?keyword=${runtimeTag}`);
     healthy((await snapshot(stream)).list[0]);
     // 换到另一 Worker 后仍取同一目标的完整有效状态，不能依赖 Redis 扫描顺序。
     await worker(0, standby, [standby, connected('5678')], 1);
@@ -340,7 +341,8 @@ async function verifyRuntimeAggregation() {
     );
 }
 try {
-    await request('GET', '/v1/link', undefined, 11004);
+    await ensureAuthSession(db, admin);
+    await request('GET', '/v1/links', undefined, 11004);
     actor = admin;
     await verifyRuntimeAggregation();
     await verifySubscriptionRaceAndRecovery();
@@ -358,10 +360,10 @@ try {
         endpoint,
         status: 'disabled',
     };
-    const subscription = await subscribe(`/v1/link/events?keyword=${tag}`);
+    const subscription = await subscribe(`/v1/links/events?keyword=${tag}`);
     assert.equal((await snapshot(subscription)).total, 0);
     const created = snapshot(subscription);
-    await request('POST', '/v1/link', configuration);
+    await request('POST', '/v1/links', configuration);
     const list = await created;
     assert.equal(list.total, 1);
     link = list.list[0].id;
@@ -375,20 +377,22 @@ try {
         )[0].n,
         1
     );
-    assert((await request('GET', '/v1/link/enums')).protocols.includes('Modbus'));
-    await request('PUT', `/v1/link/${link}`, {}, 10001);
-    await request('PUT', `/v1/link/${link}`, { ...configuration, name: '' }, 15002);
-    await request('PUT', `/v1/link/${link}`, { ...configuration, protocol: 'invalid' }, 10001);
-    await request('PUT', `/v1/link/${link}`, { ...configuration, protocol: 'SL651' }, 15006);
+    assert((await request('GET', '/v1/links/enums')).protocols.includes('Modbus'));
+    await request('PUT', `/v1/links/${link}`, {}, 10001);
+    await request('PUT', `/v1/links/${link}`, { ...configuration, name: '' }, 15002);
+    await request('PUT', `/v1/links/${link}`, { ...configuration, protocol: 'invalid' }, 10001);
+    await request('PUT', `/v1/links/${link}`, { ...configuration, protocol: 'SL651' }, 15006);
     const renamed = delta(subscription);
-    await request('PUT', `/v1/link/${link}`, { ...configuration, name: `${tag}_updated` });
+    await request('PUT', `/v1/links/${link}`, { ...configuration, name: `${tag}_updated` });
     assert.deepEqual(
         (await renamed).upsert.map((row) => [row.id, row.name]),
         [[link, `${tag}_updated`]]
     );
     await subscription.close();
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true });
-    const debugSubscription = await subscribe(`/v1/link/events?keyword=${tag}&debugLinkId=${link}`);
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: true });
+    const debugSubscription = await subscribe(
+        `/v1/links/events?keyword=${tag}&debugLinkId=${link}`
+    );
     const debugLinks = await snapshot(debugSubscription);
     assert.equal(debugLinks.list[0].id, link);
     assert.equal(debugLinks.list[0].debug_enabled, true);
@@ -422,20 +426,21 @@ try {
     // Packets of another link must not reload this debug view.
     await change('packet-debug', crypto.randomUUID());
     await debugSubscription.expectQuiet(1000);
-    await request('PUT', `/v1/link/${link}`, { ...configuration, name: `${tag}_debug_open` });
+    await request('PUT', `/v1/links/${link}`, { ...configuration, name: `${tag}_debug_open` });
     assert.equal((await delta(debugSubscription)).upsert[0].name, `${tag}_debug_open`);
     await debugSubscription.close();
-    await request('GET', '/v1/link/events?debugLinkId=invalid', undefined, 10001);
+    await request('GET', '/v1/links/events?debugLinkId=invalid', undefined, 10001);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${other},${other},'unused-test-password')`;
+    await ensureAuthSession(db, other);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:link:query","iot:link:edit","iot:link:delete"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${other},${role})`;
     actor = other;
-    await request('POST', '/v1/link', { ...configuration, name: `${tag}_denied` }, 11007);
-    await request('PUT', `/v1/link/${link}`, configuration, 15007);
-    await request('DELETE', `/v1/link/${link}`, undefined, 15007);
+    await request('POST', '/v1/links', { ...configuration, name: `${tag}_denied` }, 11007);
+    await request('PUT', `/v1/links/${link}`, configuration, 15007);
+    await request('DELETE', `/v1/links/${link}`, undefined, 15007);
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
     const deniedDebug = await subscribe(
-        `/v1/link/events?keyword=${tag}&debugLinkId=${link}`,
+        `/v1/links/events?keyword=${tag}&debugLinkId=${link}`,
         other
     );
     assert.equal((await snapshot(deniedDebug)).total, 1);
@@ -443,12 +448,12 @@ try {
     assert.equal(deniedPacketEvent.event, 'packets');
     assert.equal(JSON.parse(deniedPacketEvent.data).code, 11007);
     actor = admin;
-    await request('PUT', `/v1/link/${link}`, { ...configuration, name: `${tag}_query_only` });
+    await request('PUT', `/v1/links/${link}`, { ...configuration, name: `${tag}_query_only` });
     assert.equal((await delta(deniedDebug)).upsert[0].name, `${tag}_query_only`);
     await deniedDebug.close();
     await request(
         'POST',
-        '/v1/link',
+        '/v1/links',
         {
             name: `${tag}_edge`,
             execution: 'edge',
@@ -459,9 +464,9 @@ try {
         },
         15002
     );
-    await request('DELETE', `/v1/link/${link}`);
-    assert.equal((await request('GET', `/v1/link?keyword=${tag}`)).total, 0);
-    assert.equal((await fetch(apiBase + '/v1/link')).status, 401);
+    await request('DELETE', `/v1/links/${link}`);
+    assert.equal((await request('GET', `/v1/links?keyword=${tag}`)).total, 0);
+    assert.equal((await fetch(apiBase + '/v1/links')).status, 401);
     console.log(
         'PASS link HTTP/SSE: multi-worker target aggregation, failure/recovery, CRUD, typed update validation, committed outbox, debug push and original owner checks'
     );

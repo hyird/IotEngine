@@ -51,7 +51,7 @@ test('node selection loads every HTTP page once and passes cancellation to each 
     const controller = new AbortController();
     const pages: number[] = [];
     const get = spyOn(request, 'get').mockImplementation(async (path, options) => {
-        expect(path).toBe('/v1/edge');
+        expect(path).toBe('/v1/edge-nodes');
         expect(options?.signal).toBe(controller.signal);
         const page = Number(options?.params?.page);
         pages.push(page);

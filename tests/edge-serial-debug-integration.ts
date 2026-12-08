@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { EdgeDebugConnection, DebugOperationError } from '../web/lib/edge_debug_connection';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
     admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+let token = await issueAccessToken(db, admin, { sessionId: crypto.randomUUID() });
 function integer(input: bigint | number) {
     let n = BigInt(input);
     const output: number[] = [];
@@ -62,7 +58,7 @@ function decode(data: Buffer) {
 let connections = 0;
 const channel = new EdgeDebugConnection(() => {
     connections++;
-    return new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge/debug');
+    return new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge-nodes/debug');
 });
 channel.configureSessionRestore(async () => {
     await channel.request('edge.debug.authenticate', { token }, { anonymous: true });
@@ -178,7 +174,7 @@ try {
     // Event table of the debug WebSocket: before authentication every edge debug
     // event exists (authentication validates its body, the others require login);
     // business events stay HTTP and are unknown here.
-    const anonymous = new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge/debug');
+    const anonymous = new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge-nodes/debug');
     const answers = new Map<string, number | undefined>();
     anonymous.onmessage = (event) => {
         const reply = JSON.parse(String(event.data)) as { id: string; error?: { code: number } };
@@ -279,7 +275,7 @@ try {
     );
     assert.equal(outputSubscribers.length, 1, 'serial output must own one dedicated subscription');
     const intruder = new EdgeDebugConnection(
-        () => new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge/debug')
+        () => new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge-nodes/debug')
     );
     intruder.configureSessionRestore(async () => {
         await intruder.request('edge.debug.authenticate', { token }, { anonymous: true });
@@ -390,6 +386,7 @@ try {
     );
     channel.reset();
     await until(async () => closed(logoutSession.id), 'logout left the serial resource open');
+    token = await issueAccessToken(db, admin, { sessionId: crypto.randomUUID() });
     channel.reset();
     socket.send(envelope(26, Buffer.alloc(0)));
     await until(

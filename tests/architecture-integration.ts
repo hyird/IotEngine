@@ -1,9 +1,8 @@
 import { sharedChannel } from './redis_channel.fixture';
 import { databaseUrl, redisUrl, apiBase, publishFixtureEvent } from './architecture-fixture';
 // Run against the disposable architecture fixture, never a deployed database.
-import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { issueAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -17,19 +16,7 @@ const link = id(),
     protocol = id(),
     point = id();
 const instance = id();
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-    iss: 'iot-engine',
-    aud: 'iot-engine-web',
-    sub: admin,
-    user_id: admin,
-    username: 'admin',
-    token_type: 'access',
-    iat: now,
-    exp: now + 3600,
-})}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin, { username: 'admin' });
 async function api(path: string, body?: unknown) {
     const response = await fetch(base + path, {
         method: body ? 'POST' : 'GET',
@@ -130,7 +117,7 @@ try {
     await redis.send('PEXPIRE', [`iot:v3:device:connection:${device}`, '120000']);
     const request = { idempotency_key: id(), elements: [{ elementId: point, value: '1' }] };
     const responses = await Promise.all(
-        Array.from({ length: 8 }, () => api(`/v1/device/${device}/commands`, request))
+        Array.from({ length: 8 }, () => api(`/v1/devices/${device}/commands`, request))
     );
     assert(
         responses.every((response) => response.status === 200),
@@ -141,12 +128,12 @@ try {
     const count =
         await db`SELECT count(*)::int AS count FROM command_operation WHERE id=${commandId}`;
     assert.equal(count[0].count, 1);
-    const conflict = await api(`/v1/device/${device}/commands`, {
+    const conflict = await api(`/v1/devices/${device}/commands`, {
         ...request,
         elements: [{ elementId: point, value: '0' }],
     });
     assert.equal(conflict.status, 409, JSON.stringify(conflict));
-    const missing = await api(`/v1/device/${device}/commands`, { elements: request.elements });
+    const missing = await api(`/v1/devices/${device}/commands`, { elements: request.elements });
     assert.equal(missing.status, 400);
     console.log('PASS concurrent HTTP idempotency; payload conflict; missing key');
 

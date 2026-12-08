@@ -1,12 +1,14 @@
-#include <ruvia/controller.h>
-#include <ruvia/model_binding.h>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 #include <ruvia/test_app.h>
 
+#include "service/features/gb28181/gb28181.config.h"
 #include "service/modules/gb28181/gb28181.types.h"
 
 namespace {
@@ -85,6 +87,67 @@ void testIdentityValidation(ruvia::test_app& app) {
     expect(app, ruvia::test_request::post("/gb-request/name").body(R"({"name":"camera"})", "text/plain"), 415);
     expect(app, ruvia::test_request::post("/gb-request/name").body(R"({"name":"camera"})", "Application/JSON; charset=utf-8"), 200, "camera");
 }
+
+void testConfigValidation() {
+    using service::gb28181::Config;
+
+    Config disabled;
+    disabled.validate();
+
+    auto validEnabled = [] {
+        Config config;
+        config.enabled = true;
+        config.sip.domain = "3402000000";
+        config.sip.id = "34020000002000000001";
+        config.sip.publicIp = "127.0.0.1";
+        config.sip.password = "secret";
+        config.sip.transport = "BOTH";
+        config.media.rtpPublicIp = "127.0.0.1";
+        config.media.playTokenSecret = "0123456789abcdef";
+        return config;
+    };
+    validEnabled().validate();
+
+    auto expectInvalid = [](Config bad, std::string_view label) {
+        bool threw = false;
+        try {
+            bad.validate();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) {
+            throw std::runtime_error("invalid GB28181 config was accepted: " + std::string(label));
+        }
+    };
+
+    {
+        auto cfg = validEnabled();
+        cfg.media.playTokenSecret = "short";
+        expectInvalid(std::move(cfg), "short playTokenSecret");
+    }
+    {
+        auto cfg = validEnabled();
+        cfg.sip.transport = "sctp";
+        expectInvalid(std::move(cfg), "invalid sip.transport");
+    }
+    {
+        auto cfg = validEnabled();
+        cfg.media.rtpPortRangeStart = 30001;
+        cfg.media.rtpPortRangeEnd = 30001;
+        expectInvalid(std::move(cfg), "odd degenerate rtp port range");
+    }
+    {
+        auto cfg = validEnabled();
+        cfg.media.workerThreads = 0;
+        expectInvalid(std::move(cfg), "zero workerThreads");
+    }
+    {
+        auto cfg = validEnabled();
+        cfg.media.tlsEnabled = true;
+        cfg.media.tlsPemPath = "/nonexistent/gb28181-cert.pem";
+        expectInvalid(std::move(cfg), "missing tlsPemPath");
+    }
+}
 } // namespace
 
 int main() {
@@ -93,6 +156,7 @@ int main() {
         app.controllers<GbRequestRoutes>();
         testPtzValidation(app);
         testIdentityValidation(app);
+        testConfigValidation();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "gb28181-request-test failed: %s\n", error.what());
         return 1;

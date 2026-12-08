@@ -1,11 +1,12 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
-#include <ruvia/controller.h>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -19,7 +20,7 @@ namespace service::protocol {
 
 class ProtocolController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/v1/protocol/configs", service::middleware::AuthMiddleware)
+    RUVIA_CONTROLLER_GROUP("/v1/protocols", service::middleware::AuthMiddleware)
     RUVIA_ROUTES_BEGIN(ProtocolController)
     RUVIA_GET("/", list, service::middleware::PermissionMiddleware<"iot:protocol:query">, ruvia::query_model<ProtocolListQuery>);
     RUVIA_GET("/options", options, service::middleware::PermissionMiddleware<"iot:protocol:query">, ruvia::query_model<ProtocolListQuery>);

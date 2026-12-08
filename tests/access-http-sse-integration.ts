@@ -1,7 +1,7 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -69,6 +69,7 @@ async function publicStream(accessKey: string, accept = 'text/event-stream') {
     const timeout = setTimeout(() => controller.abort(), 10000);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
+        await ensureAuthSession(db, admin);
         const response = await fetch(`${apiBase}/open-api/device/list`, {
             headers: { 'X-Access-Key': accessKey, Accept: accept },
             signal: controller.signal,
@@ -120,6 +121,7 @@ async function publicFrames(path: string, accessKey: string) {
     async function next(): Promise<{ event: string; id: string; data: string }> {
         const timer = setTimeout(() => controller.abort(), 20000);
         try {
+            await ensureAuthSession(db, admin);
             for (;;) {
                 pending = pending.replaceAll('\r\n', '\n');
                 const boundary = pending.indexOf('\n\n');
@@ -153,10 +155,11 @@ async function publicFrames(path: string, accessKey: string) {
 const publishChange = (topic: string, ids: string[]) =>
     redis.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), ids.join(',')]);
 try {
-    await request('GET', '/api/open-access-key', undefined, 11004, null);
+    await ensureAuthSession(db, admin);
+    await request('GET', '/v1/open-access/keys', undefined, 11004, null);
     await publicSseError('/open-api/device/list', undefined, 401, 19010);
     await publicSseError('/open-api/device/list', 'ak_invalid', 401, 19010);
-    await request('POST', '/v1/protocol/configs', {
+    await request('POST', '/v1/protocols', {
         protocol: 'Modbus',
         name: tag,
         config: {
@@ -167,7 +170,7 @@ try {
         },
     });
     model = (await db`SELECT id FROM protocol_config WHERE name=${tag}`)[0].id;
-    await request('POST', '/v1/link', {
+    await request('POST', '/v1/links', {
         execution: 'collector',
         name: tag,
         protocol: 'Modbus',
@@ -175,7 +178,7 @@ try {
         status: 'disabled',
     });
     link = (await db`SELECT id FROM link WHERE name=${tag}`)[0].id;
-    await request('POST', '/v1/device', {
+    await request('POST', '/v1/devices', {
         name: tag,
         device_code: tag.replace(/[^a-zA-Z0-9]/g, ''),
         link_id: link,
@@ -191,12 +194,12 @@ try {
     });
     device = (await db`SELECT id FROM device WHERE name=${tag}`)[0].id;
     assert(
-        (await request('GET', '/api/device/options')).some(
+        (await request('GET', '/v1/open-access/devices/options')).some(
             (row: { id: string }) => row.id === device
         )
     );
-    assert(Array.isArray(await request('GET', '/api/open-access-key')));
-    const created = await request('POST', '/api/open-access-key', {
+    assert(Array.isArray(await request('GET', '/v1/open-access/keys')));
+    const created = await request('POST', '/v1/open-access/keys', {
         name: tag,
         status: 'enabled',
         scopes: ['device:realtime'],
@@ -207,10 +210,10 @@ try {
     key = created.id;
     assert.match(created.accessKey, /^ak_[0-9a-f]{48}$/);
     assert(
-        (await request('GET', '/api/open-access-key')).some((row: { id: string }) => row.id === key)
+        (await request('GET', '/v1/open-access/keys')).some((row: { id: string }) => row.id === key)
     );
-    const keys = () => request('GET', '/api/open-access-key');
-    await request('PUT', `/api/open-access-key/${key}`, { name: `${tag}_updated` });
+    const keys = () => request('GET', '/v1/open-access/keys');
+    await request('PUT', `/v1/open-access/keys/${key}`, { name: `${tag}_updated` });
     let stored = (await keys()).find((row: { id: string }) => row.id === key);
     assert.equal(stored.remark, 'retained');
     assert.equal(stored.expiresAt, '2099-01-01T00:00:00Z');
@@ -218,7 +221,7 @@ try {
         (await db`SELECT created_by FROM open_access_key WHERE id=${key}`)[0].created_by,
         admin
     );
-    await request('PUT', `/api/open-access-key/${key}`, { remark: null, expiresAt: null });
+    await request('PUT', `/v1/open-access/keys/${key}`, { remark: null, expiresAt: null });
     stored = (await keys()).find((row: { id: string }) => row.id === key);
     assert.equal(stored.remark, null);
     assert.equal(stored.expiresAt, null);
@@ -228,9 +231,9 @@ try {
         { deviceIds: [] },
         { status: 'invalid' },
     ])
-        await request('PUT', `/api/open-access-key/${key}`, configuration, 19002);
+        await request('PUT', `/v1/open-access/keys/${key}`, configuration, 19002);
     assert.equal((await keys()).find((row: { id: string }) => row.id === key).lastUsedAt, null);
-    const readLogs = () => request('GET', `/api/open-access-log?accessKeyId=${key}&pageSize=10`);
+    const readLogs = () => request('GET', `/v1/open-access/logs?accessKeyId=${key}&pageSize=10`);
     assert.equal((await readLogs()).total, 0);
     assert.equal((await publicList(created.accessKey)).data.list[0].id, device);
     // 后台消费异步落库；仅测试等待提交，产品不轮询 HTTP 或数据库。
@@ -245,7 +248,7 @@ try {
     }
     assert((await keys()).find((row: { id: string }) => row.id === key).lastUsedAt);
     assert((await readLogs()).total >= 1);
-    const rotated = await request('POST', `/api/open-access-key/${key}/rotate`);
+    const rotated = await request('POST', `/v1/open-access/keys/${key}/rotate`);
     assert.notEqual(rotated.accessKey, created.accessKey);
     await publicList(created.accessKey, 401);
     assert.equal((await publicList(rotated.accessKey)).data.list[0].id, device);
@@ -280,10 +283,11 @@ try {
     );
     const revoking = await publicFrames('/open-api/device/list', rotated.accessKey);
     try {
+        await ensureAuthSession(db, admin);
         const first = await revoking.next();
         assert.equal(first.event, 'snapshot');
         assert.equal(JSON.parse(first.data).code, 0);
-        await request('PUT', `/api/open-access-key/${key}`, { status: 'disabled' });
+        await request('PUT', `/v1/open-access/keys/${key}`, { status: 'disabled' });
         let denial = await revoking.next();
         while (denial.event === 'snapshot') denial = await revoking.next();
         assert.equal(
@@ -296,7 +300,7 @@ try {
         revoking.close();
     }
     await publicSseError('/open-api/device/list', rotated.accessKey, 403, 19011);
-    await request('PUT', `/api/open-access-key/${key}`, { status: 'enabled' });
+    await request('PUT', `/v1/open-access/keys/${key}`, { status: 'enabled' });
     const enabledDeadline = Date.now() + 10000;
     for (;;) {
         const response = await fetch(`${apiBase}/open-api/device/list`, {
@@ -327,6 +331,7 @@ try {
         rotated.accessKey
     );
     try {
+        await ensureAuthSession(db, admin);
         const initial = await frames.next();
         assert.equal(initial.event, 'snapshot');
         assert.equal(initial.id, '1');
@@ -341,10 +346,10 @@ try {
     } finally {
         frames.close();
     }
-    const webhooks = () => request('GET', `/api/open-webhook?accessKeyId=${key}`);
+    const webhooks = () => request('GET', `/v1/open-access/webhooks?accessKeyId=${key}`);
     assert.deepEqual(await webhooks(), []);
     webhook = (
-        await request('POST', '/api/open-webhook', {
+        await request('POST', '/v1/open-access/webhooks', {
             accessKeyId: key,
             name: tag,
             url: 'https://example.test/events',
@@ -357,13 +362,16 @@ try {
         })
     ).id;
     assert.equal((await webhooks())[0].id, webhook);
-    await request('PUT', `/api/open-webhook/${webhook}`, { name: `${tag}_updated` });
+    await request('PUT', `/v1/open-access/webhooks/${webhook}`, { name: `${tag}_updated` });
     stored = (await webhooks())[0];
     assert.equal(stored.timeoutSeconds, 9);
     assert.equal(stored.skipTlsVerify, true);
     assert.equal(stored.hasSecret, true);
     assert.deepEqual(stored.headers, { 'X-Trace': tag });
-    await request('PUT', `/api/open-webhook/${webhook}`, { secret: null, skipTlsVerify: false });
+    await request('PUT', `/v1/open-access/webhooks/${webhook}`, {
+        secret: null,
+        skipTlsVerify: false,
+    });
     assert.equal((await webhooks())[0].hasSecret, false);
     assert.equal((await webhooks())[0].skipTlsVerify, false);
     for (const configuration of [
@@ -377,7 +385,7 @@ try {
         { headers: [] },
         { accessKeyId: 'invalid' },
     ])
-        await request('PUT', `/api/open-webhook/${webhook}`, configuration, 19002);
+        await request('PUT', `/v1/open-access/webhooks/${webhook}`, configuration, 19002);
 
     const reserved = [
         'host',
@@ -425,7 +433,7 @@ try {
         const before = (await db`SELECT headers FROM open_webhook WHERE id=${webhook}`)[0].headers;
         await request(
             'PUT',
-            `/api/open-webhook/${webhook}`,
+            `/v1/open-access/webhooks/${webhook}`,
             `{"headers":${headers}}`,
             oracle[0].valid ? 0 : 19002,
             admin,
@@ -436,23 +444,24 @@ try {
             oracle[0].valid ? JSON.parse(headers) : before
         );
     }
-    const logs = await request('GET', `/api/open-access-log?accessKeyId=${key}&page=1&pageSize=10`);
+    const logs = await request('GET', `/v1/open-access/logs?accessKeyId=${key}&page=1&pageSize=10`);
     assert(Array.isArray(logs.list));
     assert.equal(logs.pageSize, 10);
     await request(
         'GET',
-        '/api/open-access-log?page=9223372036854775000&pageSize=100',
+        '/v1/open-access/logs?page=9223372036854775000&pageSize=100',
         undefined,
         19002
     );
-    await request('GET', '/api/open-access-log?deviceId=invalid', undefined, 10001);
+    await request('GET', '/v1/open-access/logs?deviceId=invalid', undefined, 10001);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
+    await ensureAuthSession(db, user);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:open-access:query","iot:open-access:add"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
-    await request('DELETE', `/api/open-access-key/${key}`, undefined, 11007, user);
+    await request('DELETE', `/v1/open-access/keys/${key}`, undefined, 11007, user);
     await request(
         'POST',
-        '/api/open-access-key',
+        '/v1/open-access/keys',
         { name: `${tag}_forbidden`, scopes: ['device:realtime'], deviceIds: [device] },
         19011,
         user
@@ -463,12 +472,12 @@ try {
         )[0].n,
         0
     );
-    await request('DELETE', `/api/open-webhook/${webhook}`);
+    await request('DELETE', `/v1/open-access/webhooks/${webhook}`);
     assert.deepEqual(await webhooks(), []);
     // Expiration must close an already-open SSE without a heartbeat query.
     // The access event may refresh its cached session once, but the deadline
     // itself is enforced locally without another business notification.
-    await request('PUT', `/api/open-access-key/${key}`, {
+    await request('PUT', `/v1/open-access/keys/${key}`, {
         expiresAt: new Date(Date.now() + 10000).toISOString(),
     });
     const expiring = await publicFrames(
@@ -476,6 +485,7 @@ try {
         rotated.accessKey
     );
     try {
+        await ensureAuthSession(db, admin);
         assert.equal((await expiring.next()).event, 'snapshot');
         let expired = await expiring.next();
         while (expired.event === 'snapshot') expired = await expiring.next();
@@ -484,13 +494,13 @@ try {
     } finally {
         expiring.close();
     }
-    await request('DELETE', `/api/open-access-key/${key}`);
+    await request('DELETE', `/v1/open-access/keys/${key}`);
     await publicList(rotated.accessKey, 401);
     for (const path of [
-        '/api/open-access-key',
-        '/api/open-webhook',
-        '/api/open-access-log',
-        '/api/device/options',
+        '/v1/open-access/keys',
+        '/v1/open-access/webhooks',
+        '/v1/open-access/logs',
+        '/v1/open-access/devices/options',
     ])
         assert.equal((await fetch(apiBase + path)).status, 401, path);
     console.log(

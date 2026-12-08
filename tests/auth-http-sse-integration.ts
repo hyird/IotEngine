@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 const sql = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -145,6 +145,7 @@ async function revokeDuringUnpositionedReload(
 }
 let stream: SnapshotSubscription | undefined;
 try {
+    await ensureAuthSession(sql, admin);
     await request('POST', '/v1/roles', { name: tag, code: tag, permissions: [] });
     const [role] = await sql`SELECT id FROM sys_role WHERE code=${tag}`;
     await request('POST', '/v1/users', {
@@ -153,6 +154,7 @@ try {
         role_ids: [role.id],
     });
     const [user] = await sql`SELECT id FROM sys_user WHERE username=${tag}`;
+    await ensureAuthSession(sql, user.id);
     const login = (
         await request('POST', '/v1/auth/login', { username: tag, password: 'local-sse-password' })
     ).data;
@@ -163,7 +165,7 @@ try {
     ).data;
     assert.equal(refreshed.user.id, user.id);
     const previousSubscriptions = await pubsubIds();
-    stream = await openSnapshotSubscription('/v1/device/events', refreshed.token, {
+    stream = await openSnapshotSubscription('/v1/devices/events', refreshed.token, {
         includeUser: true,
     });
     const initialChannels = new Map<string, any>();
@@ -245,7 +247,7 @@ try {
     console.log(
         'PASS page SSE shares user profile, permission changes and scoped queries without an extra auth connection'
     );
-    stream = await openSnapshotSubscription('/v1/device/events', token(user.id, 2), {
+    stream = await openSnapshotSubscription('/v1/devices/events', token(user.id, 2), {
         includeUser: true,
     });
     for (let count = 0; count < 4; count++) assert.notEqual((await stream.next()).event, 'error');

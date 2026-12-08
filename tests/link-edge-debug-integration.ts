@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -41,7 +41,7 @@ async function request(method: string, path: string, body?: unknown, code = 0) {
 
 async function subscribe(userId = admin, debugLinkId = link) {
     const stream = await openSnapshotSubscription(
-        `/v1/link/events?keyword=${tag}&debugLinkId=${debugLinkId}`,
+        `/v1/links/events?keyword=${tag}&debugLinkId=${debugLinkId}`,
         token(userId)
     );
     streams.push(stream);
@@ -131,9 +131,10 @@ async function revisionCount() {
 }
 
 try {
+    await ensureAuthSession(db, admin);
     await db`INSERT INTO edge_node(id,platform_id,imei,name,hostname,enrollment_status,capability)
         VALUES(${node},${platform},${identity},${tag},'fixture-host','approved','{"deviceConfig":true}'::jsonb)`;
-    await request('POST', '/v1/protocol/configs', {
+    await request('POST', '/v1/protocols', {
         protocol: 'Modbus',
         name: tag,
         config: {
@@ -149,11 +150,11 @@ try {
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
         VALUES(${device},${tag},${link},${model},'{"device_code":"1","remote_control":false}'::jsonb,${admin})`;
 
-    const list = await request('GET', `/v1/link?keyword=${tag}`);
+    const list = await request('GET', `/v1/links?keyword=${tag}`);
     assert.equal(list.total, 1);
     assert.equal(list.list[0].name, `${tag} · Modbus`);
     assert.equal(list.list[0].id, link);
-    assert.equal((await request('GET', `/v1/link?keyword=${hiddenName}`)).total, 0);
+    assert.equal((await request('GET', `/v1/links?keyword=${hiddenName}`)).total, 0);
 
     // 手动链路的 ID 故意大于边缘链路，验证先分组排序再分页。
     assert(collectorLinks.every((id) => id > link));
@@ -162,13 +163,13 @@ try {
             VALUES(${id},${tag + '_manual_' + id},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":59889,"targets":[]}'::jsonb,'disabled','collector',${admin})`;
     }
     const expectedOrder = [link, ...collectorLinks];
-    const ordered = await request('GET', `/v1/link?keyword=${tag}`);
+    const ordered = await request('GET', `/v1/links?keyword=${tag}`);
     assert.deepEqual(
         ordered.list.map((entry: { id: string }) => entry.id),
         expectedOrder
     );
     for (let page = 1; page <= expectedOrder.length; page++) {
-        const path = `/v1/link?keyword=${tag}&page=${page}&pageSize=1`;
+        const path = `/v1/links?keyword=${tag}&page=${page}&pageSize=1`;
         const result = await request('GET', path);
         assert.equal(result.total, expectedOrder.length);
         assert.deepEqual(
@@ -176,7 +177,7 @@ try {
             [expectedOrder[page - 1]]
         );
         const stream = await openSnapshotSubscription(
-            path.replace('/v1/link?', '/v1/link/events?'),
+            path.replace('/v1/links?', '/v1/links/events?'),
             token(admin)
         );
         streams.push(stream);
@@ -191,13 +192,13 @@ try {
 
     await request(
         'PUT',
-        `/v1/link/${link}`,
+        `/v1/links/${link}`,
         { name: 'forbidden', protocol: 'Modbus', endpoint: { mode: 'TCP Client', targets: [] } },
         15001
     );
-    await request('DELETE', `/v1/link/${link}`, undefined, 15002);
+    await request('DELETE', `/v1/links/${link}`, undefined, 15002);
 
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true });
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: true });
     assert.equal(await queuedEndpointDebug(), true);
     const revision = await revisionCount();
     const configEvents = Number(
@@ -205,7 +206,7 @@ try {
             await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`
         )[0].n
     );
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true });
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: true });
     assert.equal(await revisionCount(), revision, 'same debug value created another edge revision');
     assert.equal(
         Number(
@@ -232,7 +233,7 @@ try {
         )[0].n
     );
     const renamed = nextLinkRow(subscription, link);
-    await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
+    await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).name, `${tag}_renamed · Modbus`);
     assert.equal(
         Number(
@@ -242,7 +243,7 @@ try {
         ),
         renameCount + 1
     );
-    await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
+    await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal(
         Number(
             (
@@ -260,13 +261,14 @@ try {
     );
 
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${other},${other},'unused-test-password')`;
+    await ensureAuthSession(db, other);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:link:query","iot:link:edit"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${other},${role})`;
     // 未曾建立授权订阅的独立资源，避免已关闭旧 socket 的异步清理影响 TTL 证据。
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by,debug_enabled)
         VALUES(${deniedLink},${tag + '_denied'},'Modbus','{"transport":"tcp","interface":"lo","mode":"TCP Client","ip":"127.0.0.1","port":1502}'::jsonb,'disabled','edge',${node},${admin},true)`;
     actor = other;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: false }, 15007);
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: false }, 15007);
     await redis.send('SET', [`iot:debug:lease:link:${deniedLink}`, '1', 'PX', '60000']);
     const deniedTtl = Number(await redis.send('PTTL', [`iot:debug:lease:link:${deniedLink}`]));
     const denied = await subscribe(other, deniedLink);
@@ -286,16 +288,16 @@ try {
         true
     );
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: false }, 11007);
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: false }, 11007);
     actor = admin;
     await db`UPDATE link SET created_by=${other} WHERE id=${link}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: false });
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: false });
     assert.equal(await queuedEndpointDebug(), false);
     assert.equal(await revisionCount(), revision + 1);
     await db`UPDATE edge_node SET capability='{}'::jsonb WHERE id=${node}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15009);
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: true }, 15009);
     await db`UPDATE link SET debug_enabled=true WHERE id=${link}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: false });
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: false });
     assert.equal(
         (await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled,
         false
@@ -306,17 +308,17 @@ try {
         'unsupported node received an inapplicable debug configuration'
     );
     await db`UPDATE edge_node SET capability='{"deviceConfig":true}'::jsonb,enrollment_status='pending' WHERE id=${node}`;
-    await request('PUT', `/v1/link/${link}/debug`, { enabled: true }, 15009);
+    await request('PUT', `/v1/links/${link}/debug`, { enabled: true }, 15009);
     await db`UPDATE edge_node SET enrollment_status='approved',name='',hostname='fixture-host' WHERE id=${node}`;
     assert.equal(
-        (await request('GET', '/v1/link?keyword=fixture-host')).list.find(
+        (await request('GET', '/v1/links?keyword=fixture-host')).list.find(
             (entry: { id: string }) => entry.id === link
         ).name,
         'fixture-host · Modbus'
     );
     await db`UPDATE edge_node SET hostname='' WHERE id=${node}`;
     assert.equal(
-        (await request('GET', `/v1/link?keyword=${identity}`)).list[0].name,
+        (await request('GET', `/v1/links?keyword=${identity}`)).list[0].name,
         `${identity} · Modbus`
     );
     console.log(

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 // The fixture guard only permits a disposable local database and API.
 const sql = new Bun.SQL(databaseUrl);
@@ -33,6 +33,7 @@ async function request(
 }
 
 try {
+    await ensureAuthSession(sql, admin);
     await request('GET', '/v1/departments', undefined, 401, null);
     await request('GET', '/v1/users', undefined, 401, null);
     await request('POST', '/v1/roles', { name: tag, code: tag, permissions: [] });
@@ -82,6 +83,7 @@ try {
         department_id: root.id,
     });
     const [user] = await sql`SELECT id FROM sys_user WHERE username=${tag}`;
+    await ensureAuthSession(sql, user.id);
     assert.equal(
         (await request('GET', `/v1/users?keyword=${tag}`)).data.list[0].roles[0].id,
         role.id

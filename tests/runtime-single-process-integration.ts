@@ -23,7 +23,7 @@ for (const component of [
         `${component} must run in the same process`
     );
 }
-for (const path of ['/v1/device', '/v1/gb28181/health', '/v1/vpn/networks']) {
+for (const path of ['/v1/devices', '/v1/gb28181/health', '/v1/vpn/networks']) {
     const response = await fetch(base + path, { signal: AbortSignal.timeout(5000) });
     assert.equal(
         response.status,

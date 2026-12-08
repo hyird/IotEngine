@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -207,6 +212,7 @@ async function reconnectFixtureSubscribers() {
 }
 
 try {
+    await ensureAuthSession(db, admin);
     const config = {
         identityProperty: 'serial',
         parameters: [
@@ -294,7 +300,7 @@ try {
         (
             await http(
                 'POST',
-                '/v1/protocol/configs/preview-mqtt',
+                '/v1/protocols/preview-mqtt',
                 { config, topic: 'factory/telemetry', payload: '{}' },
                 false
             )
@@ -314,7 +320,7 @@ try {
                 '{"code":"$param:serial","a":"$time","b":"$time","metrics":{"temperature":"$point:温度"}}',
         },
     ]) {
-        const rejected = await http('POST', '/v1/protocol/configs', {
+        const rejected = await http('POST', '/v1/protocols', {
             protocol: 'MQTT',
             name: `${name}-invalid-time`,
             config: { ...config, reports: [{ ...config.reports[0], ...invalid }] },
@@ -325,7 +331,7 @@ try {
             'inconsistent data time selection must fail before saving'
         );
     }
-    const preview = await ok('POST', '/v1/protocol/configs/preview-mqtt', {
+    const preview = await ok('POST', '/v1/protocols/preview-mqtt', {
         config,
         topic: 'factory/telemetry',
         payload: JSON.stringify({
@@ -334,9 +340,9 @@ try {
     });
     assert.equal(preview.records[0].deviceCode, 'D001');
     assert.equal(preview.records[0].points[0].value, '256');
-    await ok('POST', '/v1/protocol/configs', { protocol: 'MQTT', name, enabled: true, config });
+    await ok('POST', '/v1/protocols', { protocol: 'MQTT', name, enabled: true, config });
     model = (await db`SELECT id FROM protocol_config WHERE name=${name}`)[0].id;
-    await ok('POST', '/v1/link', {
+    await ok('POST', '/v1/links', {
         name,
         protocol: 'MQTT',
         status: 'enabled',
@@ -358,7 +364,7 @@ try {
     });
     link = (await db`SELECT id FROM link WHERE name=${name}`)[0].id;
     for (const code of ['D001', 'D002']) {
-        await ok('POST', '/v1/device', {
+        await ok('POST', '/v1/devices', {
             name: `${name}-${code}`,
             device_code: code,
             link_id: link,
@@ -386,7 +392,7 @@ try {
     };
     const modbusPoints = (actor = admin): Promise<ModbusPoint[]> =>
         ok('GET', `/v1/modbus-server/devices/${devices[0]}/points`, undefined, actor);
-    const card = () => ok('GET', `/v1/device/${devices[0]}`);
+    const card = () => ok('GET', `/v1/devices/${devices[0]}`);
     assert.deepEqual(
         (await card()).cardPointIds,
         [point, enabledPoint, derived],
@@ -417,13 +423,15 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT DISTINCT device_id FROM device_data WHERE device_id IN (${devices[0]},${devices[1]}) AND protocol='MQTT'`
+                await db`SELECT DISTINCT device_id FROM device_data_acquisition WHERE device_id IN (${devices[0]},${devices[1]}) AND protocol='MQTT'`
             ).length === 2,
         'MQTT batch did not reach both devices'
     );
     for (const [index, id] of devices.entries()) {
-        const [row] =
-            await db`SELECT data->'values'->${point}->>'value' AS value, data->'values'->${derived}->>'value' AS derived_value, EXTRACT(EPOCH FROM occurred_at)*1000 AS time FROM device_data WHERE device_id=${id} AND (data->'values') ? ${point} ORDER BY occurred_at DESC LIMIT 1`;
+        const [row] = await db`SELECT
+            (SELECT COALESCE(value_text, value_int::text, value_double::text) FROM device_data WHERE device_id=${id} AND point_id=${point} ORDER BY occurred_at DESC LIMIT 1) AS value,
+            (SELECT COALESCE(value_text, value_int::text, value_double::text) FROM device_data WHERE device_id=${id} AND point_id=${derived} ORDER BY occurred_at DESC LIMIT 1) AS derived_value,
+            (SELECT EXTRACT(EPOCH FROM occurred_at)*1000 FROM device_data WHERE device_id=${id} AND point_id=${point} ORDER BY occurred_at DESC LIMIT 1) AS time`;
         assert(Math.abs(Number(row.value) - (index === 0 ? 256 : 281)) < 0.00001);
         assert(Math.abs(Number(row.derived_value) - (index === 0 ? 24.6 : 27.1)) < 0.00001);
         assert.equal(Number(row.time), time);
@@ -431,11 +439,11 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT id FROM device_data WHERE device_id=${devices[0]} AND data->'values'->${enabledPoint}->>'value'='true' LIMIT 1`
+                await db`SELECT acquisition_id AS id FROM device_data WHERE device_id=${devices[0]} AND point_id=${enabledPoint} AND value_bool=true LIMIT 1`
             ).length === 1,
         'second MQTT report did not use its own mapping'
     );
-    const statePreview = await ok('POST', '/v1/protocol/configs/preview-mqtt', {
+    const statePreview = await ok('POST', '/v1/protocols/preview-mqtt', {
         config,
         topic: 'factory/state',
         payload: JSON.stringify({ device: 'D001', state: { enabled: true }, time }),
@@ -446,9 +454,9 @@ try {
     const connectionKey = `iot:v3:device:connection:${devices[0]}`;
     const previousConnection = await redis.send('HGET', [connectionKey, 'connection_id']);
     const previousAcknowledgements = acknowledgements;
-    await ok('PUT', `/v1/protocol/configs/${model}`, { config: { reports: [config.reports[0]] } });
+    await ok('PUT', `/v1/protocols/${model}`, { config: { reports: [config.reports[0]] } });
     assert.equal(
-        (await ok('GET', `/v1/protocol/configs/${model}`)).config.reports.length,
+        (await ok('GET', `/v1/protocols/${model}`)).config.reports.length,
         1,
         'deleted report survived save'
     );
@@ -478,7 +486,7 @@ try {
             acknowledgements > previousAcknowledgements
         );
     }, 'device did not reconnect and acknowledge telemetry after report configuration changed');
-    const command = await ok('POST', `/v1/device/${devices[0]}/commands`, {
+    const command = await ok('POST', `/v1/devices/${devices[0]}/commands`, {
         idempotency_key: crypto.randomUUID(),
         elements: [
             { elementId: point, value: '15' },
@@ -522,7 +530,7 @@ try {
         ],
     };
     const reportConnection = await redis.send('HGET', [connectionKey, 'connection_id']);
-    await ok('PUT', `/v1/protocol/configs/${model}`, { config: responseConfig });
+    await ok('PUT', `/v1/protocols/${model}`, { config: responseConfig });
     await until(async () => {
         const connection = await redis.send('HGET', [connectionKey, 'connection_id']);
         return resultSubscriptions >= 2 && !!connection && connection !== reportConnection;
@@ -533,9 +541,10 @@ try {
         'control parameter was not projected'
     );
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${viewer},${viewer},'unused-test-password')`;
+    await ensureAuthSession(db, viewer);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:device:query","iot:device:command"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${viewer},${role})`;
-    const sharePath = `/v1/device/${devices[0]}/shares`;
+    const sharePath = `/v1/devices/${devices[0]}/shares`;
     const share = { subject_type: 'user', subject_id: viewer };
     await ok('PUT', sharePath, { shares: [{ ...share, access_level: 'view' }] });
     const viewPoints = await modbusPoints(viewer);
@@ -561,7 +570,7 @@ try {
     );
     let requestNumber = 1000;
     const submit = () =>
-        ok('POST', `/v1/device/${devices[0]}/commands`, {
+        ok('POST', `/v1/devices/${devices[0]}/commands`, {
             idempotency_key: crypto.randomUUID(),
             mqttMessageId: commandMessageId,
             elements: [
@@ -655,7 +664,7 @@ try {
         async () => (await status(expired.command_ids[0])).status === 'SUCCEEDED',
         'result with a missing wake notification was not consumed after reconnect'
     );
-    await ok('PUT', `/v1/protocol/configs/${model}`, {
+    await ok('PUT', `/v1/protocols/${model}`, {
         config: { pointVisibility: { [point]: false } },
     });
     await until(
@@ -663,7 +672,7 @@ try {
             JSON.stringify((await card()).cardPointIds) === JSON.stringify([enabledPoint, derived]),
         'explicitly hidden report point remained on the card'
     );
-    await ok('POST', '/v1/protocol/configs', {
+    await ok('POST', '/v1/protocols', {
         protocol: 'MQTT',
         name: `${name}-legacy`,
         config: {
@@ -674,7 +683,7 @@ try {
         },
     });
     legacyModel = (await db`SELECT id FROM protocol_config WHERE name=${`${name}-legacy`}`)[0].id;
-    await ok('PUT', `/v1/device/${devices[0]}`, { protocol_config_id: legacyModel });
+    await ok('PUT', `/v1/devices/${devices[0]}`, { protocol_config_id: legacyModel });
     await until(
         async () =>
             JSON.stringify((await card()).cardPointIds) ===
@@ -695,14 +704,14 @@ try {
         `PASS MQTT integration: two devices, telemetry, legacy PUBACK, generic parameters, matched device success/failure, timeout without replay, missed result wake recovery`
     );
 } finally {
-    await db`DELETE FROM device_access_grant WHERE user_id=${viewer}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${viewer}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${viewer}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${viewer}`;
-    for (const device of devices) await http('DELETE', `/v1/device/${device}`);
-    if (link) await http('DELETE', `/v1/link/${link}`);
-    if (model) await http('DELETE', `/v1/protocol/configs/${model}`);
-    if (legacyModel) await http('DELETE', `/v1/protocol/configs/${legacyModel}`);
+    for (const device of devices) await http('DELETE', `/v1/devices/${device}`);
+    if (link) await http('DELETE', `/v1/links/${link}`);
+    if (model) await http('DELETE', `/v1/protocols/${model}`);
+    if (legacyModel) await http('DELETE', `/v1/protocols/${legacyModel}`);
     for (const socket of clients) socket.end();
     broker.stop(true);
     redis.close();

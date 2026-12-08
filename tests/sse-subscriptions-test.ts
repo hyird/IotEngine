@@ -73,7 +73,7 @@ test('one healthy SSE connection shares snapshots and cancels only after the las
         refresh: async () => false,
         fetch: (async (url, init) => {
             calls++;
-            expect(String(url)).toBe('/v1/device/events?group=A%26B');
+            expect(String(url)).toBe('/v1/devices/events?group=A%26B');
             expect(new Headers(init?.headers).get('Accept')).toBe('text/event-stream');
             expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer token');
             return wire.response;
@@ -82,7 +82,7 @@ test('one healthy SSE connection shares snapshots and cancels only after the las
     const values: unknown[][] = [[], []];
     const errors: Error[] = [];
     const stream = subscriptions.create(
-        queryUrl('/v1/device/events', { group: 'A&B' }),
+        queryUrl('/v1/devices/events', { group: 'A&B' }),
         'snapshot'
     );
     const first = stream.subscribe({
@@ -125,7 +125,7 @@ test('disconnect retries are bounded, and release cancels an open stream', async
     });
     const errors: Error[] = [],
         interruptions: Array<Error | null> = [];
-    const release = subscriptions.create('/v1/link/events', 'snapshot').subscribe({
+    const release = subscriptions.create('/v1/links/events', 'snapshot').subscribe({
         next: () => {},
         error: (error) => errors.push(error),
         connectionError: (error) => interruptions.push(error),
@@ -154,7 +154,7 @@ test('account replacement aborts old subscriptions and discards a late response'
     const values: unknown[] = [],
         errors: Error[] = [];
     subscriptions
-        .create('/v1/link/events', 'snapshot')
+        .create('/v1/links/events', 'snapshot')
         .subscribe({ next: (value) => values.push(value), error: (error) => errors.push(error) });
     await tick();
     session = { token: 'new', userId: 'new-user' };
@@ -191,7 +191,7 @@ test('expired stream refreshes its token and reconnects with a fresh snapshot', 
     const values: unknown[] = [],
         errors: Error[] = [];
     const release = subscriptions
-        .create('/v1/link/events', 'snapshot')
+        .create('/v1/links/events', 'snapshot')
         .subscribe({ next: (value) => values.push(value), error: (error) => errors.push(error) });
     await tick();
     wire.send('snapshot', { code: 0, data: { id: 'user' } });
@@ -222,7 +222,7 @@ test('a token still rejected after one refresh fails closed instead of refreshin
     });
     const errors: Error[] = [];
     const release = subscriptions
-        .create('/v1/link/events', 'snapshot')
+        .create('/v1/links/events', 'snapshot')
         .subscribe({ next: () => {}, error: (error) => errors.push(error) });
     await tick();
     await tick();
@@ -244,7 +244,7 @@ test('business denial ends the subscription without a retry loop', async () => {
     });
     const errors: Error[] = [];
     const release = subscriptions
-        .create('/v1/link/events', 'snapshot')
+        .create('/v1/links/events', 'snapshot')
         .subscribe({ next: () => {}, error: (error) => errors.push(error) });
     await tick();
     wire.send('error', { code: 11007, message: 'denied' });
@@ -262,7 +262,7 @@ test('device channels share one connection, replay their own snapshots and isola
         session: () => ({ token: 'token', userId: 'user' }),
         refresh: async () => false,
         fetch: (async (url) => {
-            expect(String(url)).toBe('/v1/device/events');
+            expect(String(url)).toBe('/v1/devices/events');
             calls++;
             return wire.response;
         }) as typeof fetch,
@@ -270,7 +270,7 @@ test('device channels share one connection, replay their own snapshots and isola
     const values: Record<string, unknown[]> = { devices: [], groups: [], realtime: [] };
     const errors: Record<string, Error[]> = { devices: [], groups: [], realtime: [] };
     const streams = ['devices', 'groups', 'realtime'].map((name) =>
-        subscriptions.create('/v1/device/events', name)
+        subscriptions.create('/v1/devices/events', name)
     );
     const releases = streams.map((stream, index) => {
         const name = ['devices', 'groups', 'realtime'][index];
@@ -332,7 +332,7 @@ test('entity deltas merge into the page value, keep untouched rows and leave the
     const releaseUser = subscriptions
         .createShared('user')
         .subscribe({ next: (value) => users.push(value), error: (error) => errors.push(error) });
-    const devices = subscriptions.create<Page>('/v1/device/events', 'devices');
+    const devices = subscriptions.create<Page>('/v1/devices/events', 'devices');
     const releasePlain = devices.subscribe({
         next: (value) => pages.push(value),
         error: (error) => errors.push(error),
@@ -436,7 +436,7 @@ test('a delta without a base snapshot rejects only its channel, while a malforme
     const errors: Record<string, Error[]> = { devices: [], realtime: [] };
     const values: Record<string, unknown[]> = { devices: [], realtime: [] };
     const releases = ['devices', 'realtime'].map((name) =>
-        subscriptions.create('/v1/device/events', name).subscribe({
+        subscriptions.create('/v1/devices/events', name).subscribe({
             next: (value) => values[name].push(value),
             error: (error) => errors[name].push(error),
         })
@@ -515,7 +515,7 @@ test('link list and selected debug packets share one wire and isolate packet upd
         );
         await tick();
         expect(requests).toHaveLength(1);
-        expect(requests[0]).toContain('/v1/link/events?');
+        expect(requests[0]).toContain('/v1/links/events?');
         expect(requests[0]).toContain(`debugLinkId=${id}`);
         expect(requests[0]).toContain('keyword=A%26B');
         wire.send('links', { code: 0, data: { list: [{ id }], total: 1 } });
@@ -606,7 +606,7 @@ test('device page API channels share one wire including debug packets and 256 co
         );
         await tick();
         expect(requests).toHaveLength(1);
-        expect(requests[0]).toContain('/v1/device/events?');
+        expect(requests[0]).toContain('/v1/devices/events?');
         expect(requests[0]).toContain(`debugDeviceId=${id}`);
         expect(
             new URL(requests[0], 'http://localhost').searchParams.get('commandIds')?.split(',')
@@ -665,10 +665,10 @@ test('shared user information observes the page connection without a fallback af
         error: (error) => errors.push(error),
     });
     const page = subscriptions
-        .create('/v1/device/events', 'devices')
+        .create('/v1/devices/events', 'devices')
         .subscribe({ next: (value) => pages.push(value), error: (error) => errors.push(error) });
     await tick();
-    expect(requests).toEqual(['/v1/device/events']);
+    expect(requests).toEqual(['/v1/devices/events']);
     wires[0].send('devices', { code: 0, data: ['device'] });
     wires[0].send('user', { code: 0, data: { id: 'user', nickname: 'first' } });
     await tick();
@@ -680,7 +680,7 @@ test('shared user information observes the page connection without a fallback af
     page();
     await tick();
     await tick();
-    expect(requests).toEqual(['/v1/device/events']);
+    expect(requests).toEqual(['/v1/devices/events']);
     expect(wires[0].cancelled()).toBe(true);
     user();
     await tick();
@@ -710,17 +710,17 @@ test('a replacement waits until the cancelled response reader has finished relea
         }) as typeof fetch,
     });
     const observer = { next: () => {}, error: () => {} };
-    const leave = subscriptions.create('/v1/link/events', 'snapshot').subscribe(observer);
+    const leave = subscriptions.create('/v1/links/events', 'snapshot').subscribe(observer);
     await tick();
     leave();
     const release = subscriptions
-        .create(queryUrl('/v1/link/events', { debugLinkId: 'link' }), 'snapshot')
+        .create(queryUrl('/v1/links/events', { debugLinkId: 'link' }), 'snapshot')
         .subscribe(observer);
     await tick();
-    expect(calls).toEqual(['/v1/link/events']);
+    expect(calls).toEqual(['/v1/links/events']);
     finishCancellation();
     await tick();
-    expect(calls).toEqual(['/v1/link/events', '/v1/link/events?debugLinkId=link']);
+    expect(calls).toEqual(['/v1/links/events', '/v1/links/events?debugLinkId=link']);
     release();
     await tick();
     expect(replacement.cancelled()).toBe(true);
@@ -743,16 +743,16 @@ test('page transitions cancel the previous wire without opening an intermediate 
     await tick();
     expect(requests).toEqual([]);
     const first = subscriptions
-        .create('/v1/alert/events', 'records')
+        .create('/v1/alerts/events', 'records')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     expect(wires[0].cancelled()).toBe(false);
     first();
     const second = subscriptions
-        .create('/v1/link/events', 'links')
+        .create('/v1/links/events', 'links')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
-    expect(requests).toEqual(['/v1/alert/events', '/v1/link/events']);
+    expect(requests).toEqual(['/v1/alerts/events', '/v1/links/events']);
     expect(wires[0].cancelled()).toBe(true);
     user();
     await tick();
@@ -784,13 +784,13 @@ test('a denied page does not turn its permission error into a user-profile failu
         error: (error) => userErrors.push(error),
     });
     const page = subscriptions
-        .create('/v1/edge/events', 'snapshot')
+        .create('/v1/edge-nodes/events', 'snapshot')
         .subscribe({ next: () => {}, error: (error) => pageErrors.push(error) });
     await tick();
     wires[0].send('snapshot', { code: 11007, message: 'page denied' });
     await tick();
     await tick();
-    expect(requests).toEqual(['/v1/edge/events']);
+    expect(requests).toEqual(['/v1/edge-nodes/events']);
     expect(wires[0].cancelled()).toBe(true);
     expect(pageErrors[0]?.message).toBe('page denied');
     expect(userErrors).toEqual([]);
@@ -822,7 +822,7 @@ test('shared user snapshots clear on token refresh and never leak across account
         error: (error) => errors.push(error),
     });
     const firstPage = subscriptions
-        .create('/v1/device/events', 'devices')
+        .create('/v1/devices/events', 'devices')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     wires[0].send('user', { code: 0, data: { id: 'first', nickname: 'before' } });
@@ -849,7 +849,7 @@ test('shared user snapshots clear on token refresh and never leak across account
         error: () => {},
     });
     const secondPage = subscriptions
-        .create('/v1/device/events', 'devices')
+        .create('/v1/devices/events', 'devices')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     expect(replacement).toEqual([]);
@@ -882,10 +882,10 @@ test('API-prefixed paths can share the user channel without changing their URLs'
         .createShared('user')
         .subscribe({ next: () => {}, error: (error) => errors.push(error) });
     const page = subscriptions
-        .create('/api/example/events', 'snapshot')
+        .create('/v1/example/events', 'snapshot')
         .subscribe({ next: (value) => values.push(value), error: (error) => errors.push(error) });
     await tick();
-    expect(urls).toEqual(['/api/example/events']);
+    expect(urls).toEqual(['/v1/example/events']);
     wire.send('snapshot', { code: 0, data: [] });
     wire.send('user', { code: 0, data: { id: 'user' } });
     await tick();
@@ -913,7 +913,7 @@ test('manual retry after exhaustion restores the existing live observer beyond t
     });
     const values: unknown[] = [],
         errors: Error[] = [];
-    const stream = subscriptions.create('/v1/device/events', 'devices');
+    const stream = subscriptions.create('/v1/devices/events', 'devices');
     const release = stream.subscribe({
         next: (value) => values.push(value),
         error: (error) => errors.push(error),
@@ -951,8 +951,8 @@ test('a late query reader reuses a healthy channel snapshot without reconnecting
             return wire.response;
         }) as typeof fetch,
     });
-    const list = subscriptions.create('/v1/device/events', 'devices');
-    const metrics = subscriptions.create('/v1/device/events', 'realtime');
+    const list = subscriptions.create('/v1/devices/events', 'devices');
+    const metrics = subscriptions.create('/v1/devices/events', 'realtime');
     const release = list.subscribe({ next: () => {}, error: () => {} });
     try {
         await tick();
@@ -1017,7 +1017,7 @@ test('edge page shares inventory, detail, logs and VPN with isolated named event
         releases.push(getEdgeVpnState(nodeId).subscribe({ next: () => {}, error }));
         await tick();
         expect(requests).toHaveLength(1);
-        expect(requests[0]).toContain('/v1/edge/events?');
+        expect(requests[0]).toContain('/v1/edge-nodes/events?');
         expect(requests[0]).toContain(`nodeId=${nodeId}`);
         wire.send('nodes', {
             code: 0,
@@ -1166,7 +1166,7 @@ for (const termination of ['close', 'error'] as const) {
         const values: unknown[][] = [[], []],
             errors: Error[] = [];
         const states: Array<Array<Error | null>> = [[], []];
-        const stream = subscriptions.create('/v1/device/events', 'snapshot');
+        const stream = subscriptions.create('/v1/devices/events', 'snapshot');
         const releases = values.map((received, index) =>
             stream.subscribe({
                 next: (value) => received.push(value),
@@ -1277,7 +1277,7 @@ for (const recovery of ['automatic', 'manual-page', 'manual-shared'] as const) {
                 });
             },
         });
-        const url = queryUrl('/v1/device/events', { commandIds: commandId });
+        const url = queryUrl('/v1/devices/events', { commandIds: commandId });
         const devices = subscriptions.create<Array<{ id: string; generation: number }>>(
             url,
             'devices'
@@ -1458,23 +1458,23 @@ test('dynamic X-SSE-Session scope updates send one coalesced PUT with nulls with
     const nodes: unknown[] = [];
     const details: unknown[] = [];
     const releaseNodes = subscriptions
-        .create({ path: '/v1/edge/events' }, 'nodes')
+        .create({ path: '/v1/edge-nodes/events' }, 'nodes')
         .subscribe({ next: (v) => nodes.push(v), error: () => {} });
     await tick();
-    expect(calls).toEqual([{ url: '/v1/edge/events', method: 'GET', body: undefined }]);
+    expect(calls).toEqual([{ url: '/v1/edge-nodes/events', method: 'GET', body: undefined }]);
     wire.send('nodes', { code: 0, data: [{ id: nodeId }] });
     await tick();
 
     const releaseDetail1 = subscriptions
-        .create({ path: '/v1/edge/events', scope: { nodeId } }, 'detail')
+        .create({ path: '/v1/edge-nodes/events', scope: { nodeId } }, 'detail')
         .subscribe({ next: (v) => details.push(v), error: () => {} });
     const releaseLogs = subscriptions
-        .create({ path: '/v1/edge/events', scope: { nodeId, logs: true, limit: 48 } }, 'logs')
+        .create({ path: '/v1/edge-nodes/events', scope: { nodeId, logs: true, limit: 48 } }, 'logs')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     expect(calls).toHaveLength(2);
     expect(calls[1]).toEqual({
-        url: '/v1/edge/events/sess-1',
+        url: '/v1/edge-nodes/events/sess-1',
         method: 'PUT',
         body: { limit: 48, logs: true, nodeId },
     });
@@ -1488,13 +1488,13 @@ test('dynamic X-SSE-Session scope updates send one coalesced PUT with nulls with
     releaseDetail1();
     const detailsB: unknown[] = [];
     const releaseDetail2 = subscriptions
-        .create({ path: '/v1/edge/events', scope: { nodeId: nextNodeId } }, 'detail')
+        .create({ path: '/v1/edge-nodes/events', scope: { nodeId: nextNodeId } }, 'detail')
         .subscribe({ next: (v) => detailsB.push(v), error: () => {} });
     await tick();
     expect(detailsB).toEqual([]);
     expect(calls).toHaveLength(3);
     expect(calls[2]).toEqual({
-        url: '/v1/edge/events/sess-1',
+        url: '/v1/edge-nodes/events/sess-1',
         method: 'PUT',
         body: { limit: null, logs: null, nodeId: nextNodeId },
     });
@@ -1530,17 +1530,17 @@ test('missing X-SSE-Session or 404 PUT falls back to reconnecting with merged GE
     });
     const nodeId = '00000000-0000-7000-8000-000000000003';
     const releaseNodes = subscriptions
-        .create({ path: '/v1/edge/events' }, 'nodes')
+        .create({ path: '/v1/edge-nodes/events' }, 'nodes')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     const releaseDetail = subscriptions
-        .create({ path: '/v1/edge/events', scope: { nodeId } }, 'detail')
+        .create({ path: '/v1/edge-nodes/events', scope: { nodeId } }, 'detail')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     expect(calls).toEqual([
-        { url: '/v1/edge/events', method: 'GET' },
-        { url: '/v1/edge/events/sess-0', method: 'PUT' },
-        { url: `/v1/edge/events?nodeId=${nodeId}`, method: 'GET' },
+        { url: '/v1/edge-nodes/events', method: 'GET' },
+        { url: '/v1/edge-nodes/events/sess-0', method: 'PUT' },
+        { url: `/v1/edge-nodes/events?nodeId=${nodeId}`, method: 'GET' },
     ]);
     releaseDetail();
     releaseNodes();
@@ -1562,16 +1562,16 @@ test('missing X-SSE-Session header falls back cleanly to merged GET reconnect', 
     });
     const nodeId = '00000000-0000-7000-8000-000000000004';
     const releaseNodes = subscriptions
-        .create({ path: '/v1/edge/events' }, 'nodes')
+        .create({ path: '/v1/edge-nodes/events' }, 'nodes')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     const releaseDetail = subscriptions
-        .create({ path: '/v1/edge/events', scope: { nodeId } }, 'detail')
+        .create({ path: '/v1/edge-nodes/events', scope: { nodeId } }, 'detail')
         .subscribe({ next: () => {}, error: () => {} });
     await tick();
     expect(calls).toEqual([
-        { url: '/v1/edge/events', method: 'GET' },
-        { url: `/v1/edge/events?nodeId=${nodeId}`, method: 'GET' },
+        { url: '/v1/edge-nodes/events', method: 'GET' },
+        { url: `/v1/edge-nodes/events?nodeId=${nodeId}`, method: 'GET' },
     ]);
     expect(wires[0].cancelled()).toBe(true);
     releaseDetail();

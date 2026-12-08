@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
@@ -10,10 +9,7 @@ const node = crypto.randomUUID(),
 const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 function integer(input: bigint | number) {
     let value = BigInt(input);
     const output: number[] = [];
@@ -58,7 +54,7 @@ function decode(data: Buffer) {
     return fields;
 }
 async function api(method: string, suffix = '', body?: unknown, expected = 200) {
-    const response = await fetch(`${apiBase}/v1/edge/${node}/dtu${suffix}`, {
+    const response = await fetch(`${apiBase}/v1/edge-nodes/${node}/dtu${suffix}`, {
         method,
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
@@ -161,7 +157,7 @@ try {
     await api('PUT', '', { ...config, northHost: 'tcp://127.0.0.1' }, 400);
     await api('PUT', '', { ...config, channelId: crypto.randomUUID() }, 409);
     assert.equal((await api('GET')).data.channels.length, 1);
-    const before = (await db`SELECT count(*)::int AS count FROM device_data`)[0].count;
+    const before = (await db`SELECT count(*)::int AS count FROM device_data_acquisition`)[0].count;
     const trace = Buffer.concat([
         field(1, 1),
         field(2, 'south-rx'),
@@ -191,7 +187,7 @@ try {
     assert.equal(status.traces[0].direction, 'south-rx');
     assert.equal(status.traces[0].payload, Buffer.from('00FF', 'hex').toString('base64'));
     assert.equal(
-        (await db`SELECT count(*)::int AS count FROM device_data`)[0].count,
+        (await db`SELECT count(*)::int AS count FROM device_data_acquisition`)[0].count,
         before,
         'DTU debugging entered telemetry storage'
     );

@@ -652,8 +652,6 @@ foreach(test_name
         protocol-http-integration
         protocol-offset-integration
         protocol-point-integration
-        rpc-integration
-        rpc-receipt-integration
         system-http-integration
         system-orm-integration
         storage-interval-integration
@@ -677,8 +675,6 @@ iot_engine_add_integration(outbox-notification-integration FIXTURE outbox-notifi
 # Fault tests own private Redis and application processes for each execution.
 iot_engine_add_integration_fixture(auth-recovery PER_TEST)
 iot_engine_add_integration(auth-http-sse-integration FIXTURE auth-recovery RUN_SERIAL)
-iot_engine_add_integration_fixture(rpc-startup-lease MANAGED)
-iot_engine_add_integration(rpc-startup-lease-integration FIXTURE rpc-startup-lease)
 
 if(WIN32)
     # The probe comes from the Windows client build (clients/windows).

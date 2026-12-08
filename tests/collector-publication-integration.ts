@@ -1,28 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import net from 'node:net';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const reader = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const tag = `publication-${crypto.randomUUID()}`;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-    iss: 'iot-engine',
-    aud: 'iot-engine-web',
-    sub: admin,
-    user_id: admin,
-    username: 'business-orm-test',
-    token_type: 'access',
-    iat: now,
-    exp: now + 3600,
-})}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET)
-    .update(unsigned)
-    .digest('base64url')}`;
+const token = await issueAccessToken(db, admin, { username: 'business-orm-test' });
 const adminHeaders = {
     Authorization: `Bearer ${token}`,
     'Content-Type': 'application/json',
@@ -118,7 +103,7 @@ function frame(sequence: number, sendingSecond = 5, observationMinute = 4, value
     return Buffer.concat([bytes, Buffer.from([crc >> 8, crc & 255])]);
 }
 try {
-    await jsonRequest('POST', '/v1/protocol/configs', {
+    await jsonRequest('POST', '/v1/protocols', {
         protocol: 'SL651',
         name: tag,
         enabled: true,
@@ -145,7 +130,7 @@ try {
         },
     });
     const protocol = (await db`SELECT id FROM protocol_config WHERE name=${tag}`)[0].id;
-    await jsonRequest('POST', '/v1/link', {
+    await jsonRequest('POST', '/v1/links', {
         name: tag,
         protocol: 'SL651',
         execution: 'collector',
@@ -153,7 +138,7 @@ try {
         endpoint: { transport: 'tcp', mode: 'TCP Server', ip: '0.0.0.0', port, targets: [] },
     });
     const link = (await db`SELECT id FROM link WHERE name=${tag}`)[0].id;
-    await jsonRequest('POST', '/v1/device', {
+    await jsonRequest('POST', '/v1/devices', {
         name: tag,
         device_code: '0000000001',
         link_id: link,
@@ -166,8 +151,8 @@ try {
         registration: { mode: 'OFF' },
     });
     const device = (await db`SELECT id FROM device WHERE name=${tag}`)[0].id;
-    await jsonRequest('PUT', `/v1/device/${device}/debug`, { enabled: true });
-    await jsonRequest('PUT', `/v1/link/${link}/debug`, { enabled: true });
+    await jsonRequest('PUT', `/v1/devices/${device}/debug`, { enabled: true });
+    await jsonRequest('PUT', `/v1/links/${link}/debug`, { enabled: true });
     // Debug switches reach the Collector through the outbox and a new runtime
     // snapshot. A station report is sent once, so capture starts only after
     // every Collector Worker applied a snapshot with both switches on.
@@ -210,7 +195,9 @@ try {
     await until(
         async () =>
             Number(
-                (await db`SELECT count(*) AS n FROM device_data WHERE device_id=${device}`)[0].n
+                (
+                    await db`SELECT count(*) AS n FROM device_data_acquisition WHERE device_id=${device}`
+                )[0].n
             ) > 0,
         'first report was not persisted'
     );
@@ -274,7 +261,7 @@ try {
         );
     }
     const initial = (
-        await db`SELECT id,extract(epoch FROM report_time)*1000 AS sample_time FROM device_data WHERE device_id=${device}`
+        await db`SELECT id,extract(epoch FROM report_time)*1000 AS sample_time FROM device_data_acquisition WHERE device_id=${device}`
     )[0];
     assert.equal(Number(initial.sample_time), Date.parse('2026-09-15T03:04:00Z'));
     for (const second of [0x10, 0x15]) {
@@ -320,13 +307,19 @@ try {
     await until(
         async () =>
             Number(
-                (await db`SELECT count(*) AS n FROM device_data WHERE device_id=${device}`)[0].n
+                (
+                    await db`SELECT count(*) AS n FROM device_data_acquisition WHERE device_id=${device}`
+                )[0].n
             ) >= 3,
         'new observation or corrected value was discarded'
     );
     await Bun.sleep(500);
     assert.equal(
-        Number((await db`SELECT count(*) AS n FROM device_data WHERE device_id=${device}`)[0].n),
+        Number(
+            (
+                await db`SELECT count(*) AS n FROM device_data_acquisition WHERE device_id=${device}`
+            )[0].n
+        ),
         3,
         'replay created duplicate history'
     );

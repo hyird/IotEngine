@@ -20,10 +20,10 @@ const scalar = async (query: Promise<Array<{ value: unknown }>>) =>
 // The installed compression job and chunk interval; a skipped policy keeps both.
 const policyState = () =>
     scalar(db`SELECT concat_ws(':',
-    (SELECT string_agg(job_id::text, ',') FROM timescaledb_information.jobs
-        WHERE hypertable_name='device_data' AND proc_name='policy_compression'),
-    (SELECT time_interval::text FROM timescaledb_information.dimensions
-        WHERE hypertable_name='device_data' AND column_name='report_time')) AS value`);
+    (SELECT string_agg(hypertable_name || ':' || job_id::text, ',' ORDER BY hypertable_name) FROM timescaledb_information.jobs
+        WHERE hypertable_name IN ('device_data', 'device_data_acquisition') AND proc_name='policy_compression'),
+    (SELECT string_agg(hypertable_name || ':' || time_interval::text, ',' ORDER BY hypertable_name) FROM timescaledb_information.dimensions
+        WHERE hypertable_name IN ('device_data', 'device_data_acquisition') AND column_name='report_time')) AS value`);
 const schemaChecksumQuery = `SELECT string_agg(migration_id || ':' || checksum, ',' ORDER BY migration_id) AS value
     FROM sys_schema_migrations WHERE migration_id ~ '^[0-9]{4}_'`;
 
@@ -76,14 +76,21 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
         ['0001_initial', '0002_device_latest_sequence'],
         'migration history must hold only schema migrations'
     );
-    const jobs = await db`SELECT (config->>'compress_after')::interval = interval '168 hours' AS age
-        FROM timescaledb_information.jobs WHERE hypertable_name='device_data' AND proc_name='policy_compression'`;
-    assert.equal(jobs.length, enabled ? 1 : 0, 'unexpected compression policy jobs');
-    if (enabled) assert.equal(jobs[0].age, true, 'unexpected compression age');
-    const [dimension] =
-        await db`SELECT time_interval = make_interval(hours => ${chunkHours}) AS matches
-        FROM timescaledb_information.dimensions WHERE hypertable_name='device_data' AND column_name='report_time'`;
-    assert.equal(dimension?.matches, true, 'unexpected chunk interval');
+    for (const table of ['device_data', 'device_data_acquisition']) {
+        const jobs =
+            await db`SELECT (config->>'compress_after')::interval = interval '168 hours' AS age
+            FROM timescaledb_information.jobs WHERE hypertable_name=${table} AND proc_name='policy_compression'`;
+        assert.equal(
+            jobs.length,
+            enabled ? 1 : 0,
+            `unexpected compression policy jobs for ${table}`
+        );
+        if (enabled) assert.equal(jobs[0].age, true, `unexpected compression age for ${table}`);
+        const [dimension] =
+            await db`SELECT time_interval = make_interval(hours => ${chunkHours}) AS matches
+            FROM timescaledb_information.dimensions WHERE hypertable_name=${table} AND column_name='report_time'`;
+        assert.equal(dimension?.matches, true, `unexpected chunk interval for ${table}`);
+    }
 }
 
 try {

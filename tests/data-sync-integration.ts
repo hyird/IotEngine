@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 // 真实链路：HTTP 建规则 → 源设备经 EdgeNode 上报遥测 → 同步消费者经指令提交写入目标设备 → EdgeNode 收到命令并回执。
 const db = new Bun.SQL(databaseUrl),
@@ -178,7 +183,8 @@ const state = async (rule: string) =>
 // 同步消费者 ACK 后删除条目；历史行出现说明扩出已完成，再等同步流排空即为处理完成的屏障。
 async function processed(recordId: string) {
     await until(
-        async () => (await db`SELECT 1 FROM device_data WHERE id=${recordId}`).length > 0,
+        async () =>
+            (await db`SELECT 1 FROM device_data_acquisition WHERE id=${recordId}`).length > 0,
         `telemetry ${recordId} was not persisted`
     );
     await until(
@@ -206,6 +212,7 @@ const rulePayload = (overrides: Json = {}) => ({
 });
 
 try {
+    await ensureAuthSession(db, admin);
     await until(
         async () => (await fetch(apiBase + '/internal/health/ready')).status === 200,
         'fixture workers are not ready'
@@ -289,7 +296,7 @@ try {
             },
         ],
     };
-    await ok('POST', '/v1/protocol/configs', { name: tag, protocol: 'MC', config });
+    await ok('POST', '/v1/protocols', { name: tag, protocol: 'MC', config });
     model = (await db`SELECT id::text AS id FROM protocol_config WHERE name=${tag}`)[0].id;
     const endpoint = (port: number) => ({
         transport: 'tcp',
@@ -315,7 +322,7 @@ try {
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${`${tag}-${code}`},${deviceLink},${model},${{ device_code: code, ...params }}::jsonb,${admin})`;
     }
     // SQL 夹具绕过设备接口；保存协议是点位目录投影与边缘配置下发的真实触发。
-    await ok('PUT', `/v1/protocol/configs/${model}`, { config });
+    await ok('PUT', `/v1/protocols/${model}`, { config });
     for (const device of [source, target, manual, offline]) {
         await until(
             async () =>
@@ -358,6 +365,8 @@ try {
     // 接口权限：无权限账号全部 403；有接口权限但无设备权限时业务权限 fail closed。
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${denied},${denied},'unused-test-password')`;
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${limited},${limited},'unused-test-password')`;
+    await ensureAuthSession(db, denied);
+    await ensureAuthSession(db, limited);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${limitedRole},${limitedRole},${limitedRole},'["iot:sync:query","iot:sync:add","iot:sync:edit","iot:sync:delete","iot:device:command"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${id()},${limited},${limitedRole})`;
     for (const [method, path] of [
@@ -384,8 +393,8 @@ try {
         18001,
         limited
     );
-    await db`INSERT INTO device_access_grant(id,device_id,user_id,access_level,granted_by) VALUES(${id()},${source},${limited},'view',${admin})`;
-    await db`INSERT INTO device_access_grant(id,device_id,user_id,access_level,granted_by) VALUES(${id()},${target},${limited},'view',${admin})`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by) VALUES(${id()},'user',${limited},'device',${source},'["read"]'::jsonb,${admin})`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by) VALUES(${id()},'user',${limited},'device',${target},'["read"]'::jsonb,${admin})`;
     await rejected(
         'POST',
         '/v1/sync/rules',
@@ -480,7 +489,7 @@ try {
             (item: Json) => item.id === rule.id
         );
     assert.equal(await visibleTo(limited), true, 'rule hidden although both devices are visible');
-    await db`DELETE FROM device_access_grant WHERE user_id=${limited} AND device_id=${target}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${limited} AND resource_type='device' AND resource_id=${target}`;
     assert.equal(await visibleTo(limited), false, 'rule visible without target device access');
     console.log(
         'PASS rule validation: distinct points, writable native target, formula, deadband, write limits, remote control, unique name, direct and derived cycles'
@@ -726,7 +735,7 @@ try {
 } finally {
     socket?.close();
     await db`UPDATE data_sync_rule SET deleted_at=NOW() WHERE name LIKE ${`${tag}%`} AND deleted_at IS NULL`;
-    await db`DELETE FROM device_access_grant WHERE user_id=${limited}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${limited}`;
     await db`UPDATE device SET deleted_at=NOW() WHERE id IN ${db([source, target, manual, offline])}`;
     await db`UPDATE link SET deleted_at=NOW(),status='disabled' WHERE id IN ${db([link, targetLink, manualLink, offlineLink])}`;
     if (model) await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;

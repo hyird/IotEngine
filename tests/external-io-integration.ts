@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
     admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 function integer(input: bigint | number) {
     let n = BigInt(input);
     const output: number[] = [];
@@ -157,12 +153,12 @@ try {
     };
     const primaryName = primary,
         ioName = io;
-    await request('/v1/protocol/configs', {
+    await request('/v1/protocols', {
         name: primaryName,
         protocol: 'Modbus',
         config: primaryConfig,
     });
-    await request('/v1/protocol/configs', {
+    await request('/v1/protocols', {
         name: ioName,
         protocol: 'ExternalIO',
         config: ioConfig,
@@ -272,11 +268,11 @@ try {
         ],
     };
     await request(
-        `/v1/device/${device}`,
+        `/v1/devices/${device}`,
         { externalIo: { protocolConfigId: io, derivedPoints: [definition, chained] } },
         'PUT'
     );
-    const response = await fetch(`${apiBase}/v1/device/${device}`, {
+    const response = await fetch(`${apiBase}/v1/devices/${device}`, {
         headers: { Authorization: `Bearer ${token}` },
     });
     const detail = await response.json();
@@ -305,7 +301,7 @@ try {
     } finally {
         await db`DELETE FROM edge_node WHERE id=${otherNode}`;
     }
-    const invalid = await fetch(`${apiBase}/v1/protocol/configs/${primary}`, {
+    const invalid = await fetch(`${apiBase}/v1/protocols/${primary}`, {
         method: 'PUT',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ config: { registers: [] } }),
@@ -320,7 +316,7 @@ try {
         { ...ioConfig.points[1], group: '开关量' },
     ];
     await request(
-        `/v1/protocol/configs/${io}`,
+        `/v1/protocols/${io}`,
         { config: { points: changedPoints, pointOrder: [ioDerived, output] } },
         'PUT'
     );
@@ -355,7 +351,7 @@ try {
         );
         return points.every((value, index) => value.sort === index);
     }, 'attached IO mixed pointOrder did not use its own model or preserve primary device point order');
-    await request(`/v1/edge/${node}/sync`, {});
+    await request(`/v1/edge-nodes/${node}/sync`, {});
     await until(
         async () =>
             (received.get(31) ?? []).filter((payload) => decode(payload).has(20)).length >= 2,
@@ -445,14 +441,14 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${derived}->>'value'='12'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='12'`
             ).length > 0,
         'cross-source derived value not persisted'
     );
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${combined}->>'value'='14'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${combined} AND COALESCE(value_text, value_int::text, value_double::text)='14'`
             ).length > 0,
         'chained cross-source value not persisted'
     );
@@ -461,15 +457,29 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND data->'values'->${analog}->>'value'='2'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='2'`
             ).length > 0,
         'raw IO value not persisted'
     );
     const rows =
-        await db`SELECT protocol,source,data->'values' AS values FROM device_data WHERE device_id=${device}`;
-    assert(rows.some((row) => row.protocol === 'ExternalIO' && row.values[analog]?.value === 2));
-    assert(rows.some((row) => row.source === 'derived' && row.values[derived]?.value === 12));
-    const accepted = await request(`/v1/device/${device}/commands`, {
+        await db`SELECT protocol,source,point_id,value_int,value_double FROM device_data WHERE device_id=${device}`;
+    assert(
+        rows.some(
+            (row) =>
+                row.protocol === 'ExternalIO' &&
+                row.point_id === analog &&
+                Number(row.value_int ?? row.value_double) === 2
+        )
+    );
+    assert(
+        rows.some(
+            (row) =>
+                row.source === 'derived' &&
+                row.point_id === derived &&
+                Number(row.value_int ?? row.value_double) === 12
+        )
+    );
+    const accepted = await request(`/v1/devices/${device}/commands`, {
         idempotency_key: crypto.randomUUID(),
         elements: [{ elementId: output, value: '1' }],
     });
@@ -479,7 +489,7 @@ try {
     assert.equal((decode(command.get(3) as Buffer).get(1) as Buffer).toString(), output);
     const operation = accepted.data.command_ids[0];
     readbackStream = await openSnapshotSubscription(
-        `/v1/device/events?commandIds=${operation}`,
+        `/v1/devices/events?commandIds=${operation}`,
         token
     );
     const resultAt = Date.now();
@@ -512,7 +522,7 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND model_id=${io} AND protocol='ExternalIO' AND data->'values'->${output}->'value'='true'::jsonb`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND model_id=${io} AND protocol='ExternalIO' AND point_id=${output} AND value_bool=true`
             ).length > 0,
         'ExternalIO DO command readback did not reach history with its own model'
     );
@@ -542,7 +552,7 @@ try {
         async () =>
             Number(
                 (
-                    await db`SELECT count(*) AS count FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND data->'values'->${analog}->>'value'='2'`
+                    await db`SELECT count(*) AS count FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='2'`
                 )[0].count
             ) >= 2,
         'IO report policy inherited the acquisition protocol change policy'
@@ -558,7 +568,7 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${analog}->>'value'='1'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='1'`
             ).length > 0,
         'late IO sample missing from history'
     );
@@ -609,7 +619,7 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${previousDigest.toString('hex')} AND report_time=to_timestamp(${t + 104}/1000.0) AND data->'values'->${derived}->>'value'='8'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${previousDigest.toString('hex')} AND report_time=to_timestamp(${t + 104}/1000.0) AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='8'`
             ).length > 0,
         'late input did not repair historical values across replay page boundaries'
     );
@@ -651,13 +661,9 @@ try {
         'edge session survived disconnect'
     );
     const newRegisters = primaryConfig.registers.map((value) => ({ ...value, address: 101 }));
+    await request(`/v1/protocols/${primary}`, { config: { registers: newRegisters } }, 'PUT');
     await request(
-        `/v1/protocol/configs/${primary}`,
-        { config: { registers: newRegisters } },
-        'PUT'
-    );
-    await request(
-        `/v1/protocol/configs/${io}`,
+        `/v1/protocols/${io}`,
         {
             config: {
                 points: changedPoints.map((point) =>
@@ -674,7 +680,7 @@ try {
         'AI1',
         'scheme channel update must atomically rebuild device reservations'
     );
-    await request(`/v1/edge/${node}/sync`, {});
+    await request(`/v1/edge-nodes/${node}/sync`, {});
     const [newDesired] =
         await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`;
     const newRevision = BigInt(newDesired.revision);
@@ -801,22 +807,25 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE id=${oldRaw} AND data->'values'->${point}->>'value'='99'`
+                await db`SELECT 1 FROM device_data WHERE acquisition_id=${oldRaw} AND point_id=${point} AND COALESCE(value_text, value_int::text, value_double::text)='99'`
             ).length > 0 &&
             (
-                await db`SELECT 1 FROM device_data WHERE id=${oldIo} AND data->'values'->${analog}->>'value'='99'`
+                await db`SELECT 1 FROM device_data WHERE acquisition_id=${oldIo} AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='99'`
             ).length > 0,
         'old snapshot samples did not replay into history'
     );
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${previousDigest.toString('hex')} AND data->'values'->${derived}->>'value'='198'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${previousDigest.toString('hex')} AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='198'`
             ).length > 0,
         'old snapshot cross-source derived history was not recomputed'
     );
     assert.equal(
-        Number((await db`SELECT count(*) AS count FROM device_data WHERE id=${oldRaw}`)[0].count),
+        Number(
+            (await db`SELECT count(*) AS count FROM device_data_acquisition WHERE id=${oldRaw}`)[0]
+                .count
+        ),
         1,
         'replaying a sample twice must not duplicate history'
     );
@@ -829,7 +838,8 @@ try {
         ])
     );
     await until(
-        async () => (await db`SELECT 1 FROM device_data WHERE id=${oldEqual}`).length > 0,
+        async () =>
+            (await db`SELECT 1 FROM device_data_acquisition WHERE id=${oldEqual}`).length > 0,
         'old snapshot sample equal to the current value was incorrectly discarded'
     );
     const latestPrimary = JSON.parse(
@@ -900,7 +910,7 @@ try {
         await tx`UPDATE protocol_config SET name=name||' raced' WHERE id=${io}`;
     });
     await until(
-        async () => (await db`SELECT 1 FROM device_data WHERE id=${raced}`).length > 0,
+        async () => (await db`SELECT 1 FROM device_data_acquisition WHERE id=${raced}`).length > 0,
         'sample queued across configuration switch was not retained as history'
     );
     await until(
@@ -994,7 +1004,7 @@ try {
         'legacy capability not reset'
     );
     received.clear();
-    await request(`/v1/edge/${node}/sync`, {});
+    await request(`/v1/edge-nodes/${node}/sync`, {});
     const [revisionRow] =
         await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`;
     const revision = BigInt(revisionRow.revision);
@@ -1020,7 +1030,7 @@ try {
     console.error(
         'IO integration diagnostics',
         JSON.stringify(
-            await db`SELECT protocol,source,data->'values' AS values FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 8`
+            await db`SELECT protocol,source,point_id,value_int,value_double,value_bool,value_text FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 16`
         )
     );
     throw error;

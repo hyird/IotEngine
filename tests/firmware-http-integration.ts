@@ -4,7 +4,12 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { unlink, readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
@@ -71,7 +76,7 @@ for (let i = 0; i < 14; i++) {
 }
 const identity = base + String((10 - (sum % 10)) % 10);
 const pathFor = (name: string, size: number, keep = true) =>
-    `/v1/edge/${node}/firmware?${new URLSearchParams({ fileName: name, sizeBytes: String(size), keepSettings: String(keep) })}`;
+    `/v1/edge-nodes/${node}/firmware?${new URLSearchParams({ fileName: name, sizeBytes: String(size), keepSettings: String(keep) })}`;
 async function upload(
     name: string,
     body: Uint8Array,
@@ -113,6 +118,7 @@ try {
         async () => (await fetch(apiBase + '/internal/health/ready')).status === 200,
         'Workers not ready'
     );
+    await ensureAuthSession(db, admin);
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
     await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     let sequence = 1n,
@@ -210,6 +216,7 @@ try {
         'PASS HTTP size bounds, authentication, incomplete/oversize payloads and disconnect cleanup'
     );
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
+    await ensureAuthSession(db, user);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:firmware"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     const revoked = await partial('revoked.bin', `Bearer ${signAccessToken(user)}`);

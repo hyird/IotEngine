@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { request, type IncomingMessage } from 'node:http';
 import { databaseUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
@@ -85,6 +85,7 @@ async function open(port: number, path: string): Promise<SnapshotStream> {
         async close() {
             controller.abort();
             try {
+                await ensureAuthSession(db, admin);
                 await reader.cancel();
             } catch (error) {
                 if (!(error instanceof Error) || error.name !== 'AbortError') throw error;
@@ -124,6 +125,7 @@ async function rawPaused(port: number, path: string): Promise<PausedStream> {
                 20000
             );
             try {
+                await ensureAuthSession(db, admin);
                 for await (const chunk of response) {
                     bytes += chunk.length;
                     assert(
@@ -168,7 +170,7 @@ const linkView = (snapshot: LinkSnapshot) => {
 // entity delta of that row, published through the outbox and the live stream.
 const linkId = crypto.randomUUID();
 const marker = `multi-instance-${crypto.randomUUID()}`;
-const eventsPath = `/v1/link/events?page=1&pageSize=10&keyword=${encodeURIComponent(marker)}`;
+const eventsPath = `/v1/links/events?page=1&pageSize=10&keyword=${encodeURIComponent(marker)}`;
 const target = (index: number) => ({
     id: `target-${index}`,
     name: `${marker}-${String(index).padStart(5, '0')}`.padEnd(100, 'n'),
@@ -184,6 +186,7 @@ const endpoint = (targets: number) => ({
 let streams: SnapshotStream[] = [];
 let raw: PausedStream | undefined;
 try {
+    await ensureAuthSession(db, admin);
     await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
         VALUES(${linkId},${marker},'Modbus',${endpoint(1)}::jsonb,${admin},'collector','disabled')`;
     streams = await Promise.all(ports.map((port) => open(port, eventsPath)));
@@ -194,7 +197,7 @@ try {
     );
 
     // A write handled by the second instance must reach the streams of both.
-    await api(ports[1], 'PUT', `/v1/link/${linkId}/debug`, { enabled: true });
+    await api(ports[1], 'PUT', `/v1/links/${linkId}/debug`, { enabled: true });
     const updates = await Promise.all(streams.map((stream) => stream.next()));
     assert(
         updates.every((snapshot) => linkView(snapshot)?.debug_enabled === true),
@@ -230,9 +233,9 @@ try {
     // Changes while the subscriber is paused: the stream must deliver the latest
     // state after resuming instead of an unbounded backlog of older snapshots.
     const latestName = `${marker}-latest`;
-    await api(ports[1], 'PUT', `/v1/link/${linkId}/debug`, { enabled: false });
+    await api(ports[1], 'PUT', `/v1/links/${linkId}/debug`, { enabled: false });
     await db`UPDATE link SET name=${latestName} WHERE id=${linkId}`;
-    await api(ports[1], 'PUT', `/v1/link/${linkId}/debug`, { enabled: true });
+    await api(ports[1], 'PUT', `/v1/links/${linkId}/debug`, { enabled: true });
     // Kernel capacity varies; require a complete latest snapshot after resuming.
     await wait(Number(Bun.env.LIVE_QUERY_SLOW_PAUSE_MS ?? 1500));
     // Each change re-queries committed state, so an earlier event may already

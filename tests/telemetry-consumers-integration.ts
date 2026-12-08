@@ -94,7 +94,7 @@ try {
         unlock = resolve;
     });
     blocking = db.begin(async (tx) => {
-        await tx`LOCK TABLE device_data IN ACCESS EXCLUSIVE MODE`;
+        await tx`LOCK TABLE device_data_acquisition, device_data IN ACCESS EXCLUSIVE MODE`;
         locked();
         await release;
     });
@@ -115,19 +115,23 @@ try {
     await blocking;
     blocking = undefined;
     await until(
-        async () => (await db`SELECT 1 FROM device_data WHERE device_id=${device}`).length === 1,
+        async () =>
+            (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`).length ===
+            1,
         'history consumer did not recover after lock release'
     );
-    const rows = await db`SELECT model_id,data FROM device_data WHERE device_id=${device}`;
+    const rows =
+        await db`SELECT model_id,value_type,quality,extract(epoch FROM occurred_at)*1000 AS occurred_ms FROM device_data WHERE device_id=${device} AND point_id=${point}`;
     assert.equal(rows[0].model_id, model);
-    assert.equal(rows[0].data.values[point].value_type, 'number');
-    assert.equal(rows[0].data.values[point].quality, 'good');
-    assert.equal(rows[0].data.values[point].sample_time_ms, Number(now));
+    assert.equal(rows[0].value_type, 'number');
+    assert.equal(rows[0].quality, 'good');
+    assert.equal(Math.round(Number(rows[0].occurred_ms)), Number(now));
     await publishFixtureEvent(redis, stream, fields, 'telemetry');
     await Bun.sleep(500);
     assert.equal(
-        (await db`SELECT count(*)::int AS count FROM device_data WHERE device_id=${device}`)[0]
-            .count,
+        (
+            await db`SELECT count(*)::int AS count FROM device_data_acquisition WHERE device_id=${device}`
+        )[0].count,
         1
     );
     console.log('PASS history recovery, typed provenance and duplicate ingestion');
@@ -167,10 +171,13 @@ try {
     const slReport = id();
     await publishSlReport(slReport, raw, now, now);
     await until(
-        async () => (await db`SELECT 1 FROM device_data WHERE device_id=${slDevice}`).length === 1,
+        async () =>
+            (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${slDevice}`).length ===
+            1,
         'SL651 initial report did not persist'
     );
-    const stored = (await db`SELECT id FROM device_data WHERE device_id=${slDevice}`)[0].id;
+    const stored = (await db`SELECT id FROM device_data_acquisition WHERE device_id=${slDevice}`)[0]
+        .id;
     assert.equal(stored, slReport, 'history identity must be the collector acquisition ID');
     await Promise.all(
         [5000, 10000].map((offset) =>
@@ -184,13 +191,16 @@ try {
     // A later sample acts as a processing barrier and must remain a separate record.
     await publishSlReport(id(), raw, String(Number(now) + 60000), String(Number(now) + 60000));
     await until(
-        async () => (await db`SELECT 1 FROM device_data WHERE device_id=${slDevice}`).length >= 2,
+        async () =>
+            (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${slDevice}`).length >=
+            2,
         'SL651 next sample was incorrectly deduplicated'
     );
     await Bun.sleep(500);
     assert.equal(
-        (await db`SELECT count(*)::int AS count FROM device_data WHERE device_id=${slDevice}`)[0]
-            .count,
+        (
+            await db`SELECT count(*)::int AS count FROM device_data_acquisition WHERE device_id=${slDevice}`
+        )[0].count,
         2
     );
     console.log(

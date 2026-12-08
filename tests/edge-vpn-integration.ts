@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 // A VPN config result is projected by the Edge projector (edge_task) and then
 // delivered to the VPN feature (vpn_route) as an RPC event. When delivering the
@@ -123,6 +128,7 @@ const routeStatus = async () =>
 // VpnConfigResult{request_id, config_version: 1, applied: true}, sent twice unchanged.
 const vpnResult = Buffer.concat([field(1, bytes(task)), field(2, 1), field(3, 1)]);
 try {
+    await ensureAuthSession(db, admin);
     await until(
         async () => (await fetch(apiBase + '/internal/health/ready')).status === 200,
         'Workers not ready'

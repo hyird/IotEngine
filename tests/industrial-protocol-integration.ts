@@ -1,24 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { apiBase, databaseUrl } from './architecture-fixture';
 
 import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl);
 const admin = ADMIN_USER_ID;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-    iss: 'iot-engine',
-    aud: 'iot-engine-web',
-    sub: admin,
-    user_id: admin,
-    username: 'admin',
-    token_type: 'access',
-    iat: now,
-    exp: now + 3600,
-})}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 
 async function http(method: string, path: string, data?: unknown) {
     const response = await fetch(apiBase + path, {
@@ -38,7 +26,7 @@ async function http(method: string, path: string, data?: unknown) {
 }
 async function commandCompleted(commandId: string) {
     const stream = await openSnapshotSubscription(
-        `/v1/device/events?commandIds=${commandId}`,
+        `/v1/devices/events?commandIds=${commandId}`,
         token
     );
     try {
@@ -204,7 +192,7 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
         commandFastReadInterval: 1,
     };
     try {
-        await http('POST', '/v1/protocol/configs', { name, protocol, config });
+        await http('POST', '/v1/protocols', { name, protocol, config });
         const [model] = await db`SELECT id FROM protocol_config WHERE name=${name}`;
         assert(model, 'API did not persist device type');
         const endpoint = {
@@ -226,15 +214,15 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
         const params = { device_code: '000000000001', target_id: target, remote_control: true };
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
             VALUES(${device},${device},${link},${model.id},${params}::jsonb,${admin})`;
-        await http('PUT', `/v1/device/${device}/debug`, { enabled: true });
+        await http('PUT', `/v1/devices/${device}/debug`, { enabled: true });
         await until(
             async () =>
                 (
-                    await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->'00000000-0000-7000-8000-000000000111'->>'value' IN ('42','42.00')`
+                    await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id='00000000-0000-7000-8000-000000000111' AND COALESCE(value_text, value_int::text, value_double::text) IN ('42','42.00')`
                 ).length > 0,
             `${protocol} ${version} did not collect a persisted value`
         );
-        const result = await http('POST', `/v1/device/${device}/commands`, {
+        const result = await http('POST', `/v1/devices/${device}/commands`, {
             idempotency_key: crypto.randomUUID(),
             elements: [
                 {

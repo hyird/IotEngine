@@ -72,9 +72,9 @@ test('device metadata deltas survive cached and subsequent realtime events on on
     });
     const metadataKey = ['devices', 'list', undefined, undefined];
     const realtimeKey = ['devices', 'realtime', undefined, undefined];
-    const devices = subscriptions.create<Page<Device.Overview>>('/v1/device/events', 'devices');
+    const devices = subscriptions.create<Page<Device.Overview>>('/v1/devices/events', 'devices');
     const realtime = subscriptions.create<Page<Device.RealtimeSnapshot>>(
-        '/v1/device/events',
+        '/v1/devices/events',
         'realtime'
     );
     const errors: Error[] = [];

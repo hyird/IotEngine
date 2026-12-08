@@ -341,28 +341,7 @@ ruvia::task<void> CollectorRuntime::initialize() {
         co_return;
     }
 
-    if (config_.sip.domain.empty() || config_.sip.id.empty() ||
-        config_.sip.publicIp.empty() || config_.sip.password.empty() ||
-        config_.media.rtpPublicIp.empty() ||
-        config_.media.playTokenSecret.size() < 16) {
-        throw std::runtime_error(
-            "GB28181 configuration requires domain, id, public IP, password, "
-            "RTP IP and a media token secret of at least 16 characters"
-        );
-    }
-    const auto randomRtpPort = config_.media.rtpPortRangeStart == 0 &&
-        config_.media.rtpPortRangeEnd == 0;
-    if (!randomRtpPort &&
-        (config_.media.rtpPortRangeStart == 0 ||
-         config_.media.rtpPortRangeStart > config_.media.rtpPortRangeEnd)) {
-        throw std::runtime_error("GB28181 RTP port range is invalid");
-    }
-    if (config_.media.workerThreads <= 0) {
-        throw std::runtime_error("ZLM worker thread count must be positive");
-    }
-    if (config_.media.logLevel < 0 || config_.media.logLevel > 4) {
-        throw std::runtime_error("ZLM log level must be between 0 and 4");
-    }
+    config_.validate();
     if (!media::sdkSupervisor().started()) {
         throw std::runtime_error(
             "ZLMediaKit SDK supervisor must start before GB28181 Collector"
@@ -926,6 +905,16 @@ ruvia::task<void> CollectorRuntime::renewOwnerLease(std::string key, std::string
     }
 
     current->second.expiresAt = operationStarted + std::chrono::seconds(12);
+    if (key.starts_with(control_protocol::stream::kSessionOwnerPrefix)) {
+        const auto sessionId = std::string_view(key).substr(control_protocol::stream::kSessionOwnerPrefix.size());
+        try {
+            (void)co_await redis_.with_options({ .timeout_ = std::chrono::seconds(3) })
+                .command("EXPIRE", control_protocol::stream::sessionDevice(sessionId), "86400");
+        } catch (const std::exception& error) {
+            LOG_WARN << "[GB28181][Collector] session device TTL refresh failed: "
+                     << error.what();
+        }
+    }
     armOwnerLeaseTimer(current->first);
     co_return;
 }
@@ -1212,18 +1201,31 @@ ruvia::task<void> CollectorRuntime::retainPreview(const sip::SipPreviewStartResu
     }
     const auto token = deviceOwnerToken(*device);
     const auto key = control_protocol::stream::sessionOwner(preview.sessionId);
+    const auto sessionDeviceKey = control_protocol::stream::sessionDevice(preview.sessionId);
+    const auto streamDeviceKey = control_protocol::stream::streamDevice(preview.streamId);
     std::exception_ptr failure;
     bool retained = false;
     try {
         retained = co_await retainOwner(key, token, preview.deviceId);
         if (retained) {
             previewOwners_[preview.sessionId] = token;
+            ruvia::redis_set_options mappingOptions;
+            mappingOptions.expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(24));
+            const auto mappingRedis = redis_.with_options({ .timeout_ = std::chrono::seconds(3) });
+            co_await mappingRedis.set(sessionDeviceKey, preview.deviceId, mappingOptions);
+            co_await mappingRedis.set(streamDeviceKey, preview.deviceId, std::move(mappingOptions));
         }
     } catch (...) {
         failure = std::current_exception();
     }
-    if (!retained || !ownsLocal(control_protocol::stream::owner(preview.deviceId), token)) {
+    if (!retained || !ownsLocal(control_protocol::stream::owner(preview.deviceId), token) || failure) {
+        previewOwners_.erase(preview.sessionId);
         (void)sip_->stopPreview(preview.sessionId);
+        try {
+            (void)co_await redis_.with_options({ .timeout_ = std::chrono::seconds(3) }).del(sessionDeviceKey);
+        } catch (const std::exception& error) {
+            LOG_WARN << "[GB28181][Collector] session device cleanup failed: " << error.what();
+        }
         co_await releaseOwner(key, token);
         if (failure) {
             std::rethrow_exception(failure);
@@ -1239,6 +1241,12 @@ ruvia::task<void> CollectorRuntime::releasePreview(std::string sessionId) {
     }
     const auto token = found->second;
     previewOwners_.erase(found);
+    try {
+        (void)co_await redis_.with_options({ .timeout_ = std::chrono::seconds(3) })
+            .del(control_protocol::stream::sessionDevice(sessionId));
+    } catch (const std::exception& error) {
+        LOG_WARN << "[GB28181][Collector] releasePreview session device cleanup failed: " << error.what();
+    }
     co_await releaseOwner(control_protocol::stream::sessionOwner(sessionId), token);
 }
 

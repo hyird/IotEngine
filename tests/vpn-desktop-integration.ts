@@ -632,12 +632,14 @@ try {
         await request('DELETE', `/v1/vpn/desktop/peers/${replacementA.peerId}`, undefined, token)
     );
     check(await request('POST', '/v1/auth/logout', {}, token));
+    check(await request('GET', '/v1/vpn/desktop/devices', undefined, token), 11006);
     const streamB = await openStream(
         `/v1/vpn/desktop/peers/${computerB.peerId}/config/events`,
         secondToken
     );
     assert.equal((await streamB.next()).data.assignedIpv4, computerB.assignedIpv4);
     streamB.close();
+    token = secondToken;
     check(
         await request('DELETE', `/v1/vpn/desktop/peers/${computerB.peerId}`, undefined, secondToken)
     );

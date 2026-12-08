@@ -24,12 +24,27 @@ async function published(id: string) {
     const rows = await db`SELECT published_at IS NOT NULL AS done FROM outbox_event WHERE id=${id}`;
     return rows[0]?.done === true;
 }
+async function notifyOutbox() {
+    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
+}
 async function insert(delaySeconds = 0) {
     const id = crypto.randomUUID();
     ids.push(id);
     await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,available_at)
         VALUES(${id},'query.changed','auth',${id},'test',1,clock_timestamp()+make_interval(secs=>${delaySeconds}))`;
+    await notifyOutbox();
     return id;
+}
+async function coordinatorActive() {
+    const response = await fetch(apiBase + '/internal/metrics', {
+        signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    const matches = [
+        ...text.matchAll(/^iot_engine_outbox_coordinator_active(?:\{[^}]*\})?\s+(\d+)/gm),
+    ];
+    return matches.reduce((sum, match) => sum + Number(match[1]), 0) >= 1;
 }
 async function checks() {
     const response = await fetch(apiBase + '/internal/metrics', {
@@ -45,11 +60,7 @@ async function checks() {
 }
 
 try {
-    await until(async () => {
-        const rows = await db`SELECT count(*)::int AS n FROM pg_stat_activity
-            WHERE datname=current_database() AND application_name='iot-engine-outbox-listener' AND state='idle'`;
-        return rows[0].n >= 1;
-    }, 'LISTEN connection not established');
+    await until(() => coordinatorActive(), 'outbox coordinator lease not established');
     await until(
         async () =>
             (
@@ -107,6 +118,7 @@ try {
         });
         await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
             VALUES(${entityId},'query.changed',${entityTopic},'a,b','test',2),(${legacyId},'query.changed',${legacyTopic},'device','test',1)`;
+        await notifyOutbox();
         await until(
             async () =>
                 (await published(entityId)) &&
@@ -138,33 +150,23 @@ try {
     await until(() => published(locked), 'row skipped while locked was stranded after unlock');
     console.log('PASS concurrent row lock release does not strand pending work');
 
-    const old = await db`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
-        AND application_name='iot-engine-outbox-listener'`;
-    assert(old.length > 0);
-    await db`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database()
-        AND application_name='iot-engine-outbox-listener'`;
-    const recovering = await insert();
+    await redis.send('SET', ['iot:coordinator:outbox:lease', 'test-failover-holder', 'PX', '2500']);
+    await until(
+        async () => !(await coordinatorActive()),
+        'outbox coordinator did not yield preempted lease',
+        10000
+    );
+    const recovering = crypto.randomUUID();
+    ids.push(recovering);
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+        VALUES(${recovering},'query.changed','auth',${recovering},'test',1)`;
     await until(
         () => published(recovering),
-        'reconnected listener did not catch up durable work',
+        'reacquired coordinator did not catch up durable work',
         15000
     );
-    await until(
-        async () => {
-            const now = await db`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
-            AND application_name='iot-engine-outbox-listener' AND state='idle'`;
-            return (
-                now.length >= old.length &&
-                now.every(
-                    (row: { pid: number }) =>
-                        !old.some((previous: { pid: number }) => previous.pid === row.pid)
-                )
-            );
-        },
-        'LISTEN sessions did not reconnect',
-        15000
-    );
-    console.log('PASS listener disconnect/reconnect catches up committed events');
+    await until(() => coordinatorActive(), 'coordinator lease did not recover', 10000);
+    console.log('PASS coordinator failover/reacquire catches up committed events');
 
     // This fixture owns Redis. Temporarily make the destination reject XADD to
     // exercise the actual failure update, backoff and terminal attempt boundary.
@@ -179,6 +181,7 @@ try {
     ids.push(retryId);
     await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
         VALUES(${retryId},'config.changed','access_key',${retryId},'test',1)`;
+    await notifyOutbox();
     await until(async () => {
         const rows = await db`SELECT attempts, last_error, published_at,
             extract(epoch FROM (available_at - occurred_at))::float8 AS delay
@@ -194,6 +197,7 @@ try {
     ids.push(exhaustedId);
     await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,attempts)
         VALUES(${exhaustedId},'config.changed','access_key',${exhaustedId},'test',1,19)`;
+    await notifyOutbox();
     await until(async () => {
         const rows = await db`SELECT attempts, published_at, dead_lettered_at,
             extract(epoch FROM (available_at - dead_lettered_at))::float8 AS delay

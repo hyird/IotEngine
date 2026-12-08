@@ -960,6 +960,9 @@ int main(int argc, char* argv[]) {
         const auto policy = service::messaging::outbox::Policy::fromEnv(app.env());
         const auto runtime = runtimeDirectory(argc > 0 ? argv[0] : nullptr);
         auto gb28181 = service::gb28181::Config::fromEnv(app.env());
+        if (!commandLine.migrateOnly) {
+            gb28181.validate();
+        }
 
         process.database = migrateDatabase(std::move(process.database), app.env());
         if (commandLine.migrateOnly) {

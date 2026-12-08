@@ -8,6 +8,7 @@ import {
     Result,
     Select,
     Space,
+    Switch,
     Table,
     Tag,
     Tooltip,
@@ -85,9 +86,13 @@ const tooltipStyles = {
         overflowWrap: 'anywhere',
     },
 } as const;
+type LinkTargetForm = Omit<Link.Target, 'mqtt'> & {
+    mqtt?: NonNullable<Link.Target['mqtt']> & { clearPassword?: boolean };
+};
 type LinkFormValues = Omit<Link.SaveDto, 'endpoint'> &
-    Link.Endpoint & {
+    Omit<Link.Endpoint, 'targets'> & {
         id?: string;
+        targets: LinkTargetForm[];
     };
 const connectionLabels: Record<
     Link.Connection,
@@ -180,7 +185,16 @@ export function IotLinkPage() {
             protocol: record.protocol,
             ip: record.endpoint.ip,
             port: record.endpoint.port,
-            targets: record.endpoint.targets.map((target) => ({ ...target })),
+            targets: record.endpoint.targets.map((target) => ({
+                ...target,
+                mqtt: target.mqtt
+                    ? {
+                          ...target.mqtt,
+                          password: '',
+                          clearPassword: false,
+                      }
+                    : undefined,
+            })),
             status: record.status,
         });
         setModalVisible(true);
@@ -194,6 +208,17 @@ export function IotLinkPage() {
             onOk: () => remove.mutate(record.id),
         });
     const onFinish = (values: LinkFormValues) => {
+        const targets: Link.Target[] = (values.targets ?? []).map((target) => {
+            if (!target.mqtt) return target;
+            const { clearPassword, hasPassword: _hasPassword, password, ...restMqtt } = target.mqtt;
+            return {
+                ...target,
+                mqtt: {
+                    ...restMqtt,
+                    password: clearPassword ? null : password || undefined,
+                },
+            };
+        });
         const payload: Link.SaveDto = {
             execution: 'collector',
             name: values.name,
@@ -204,7 +229,7 @@ export function IotLinkPage() {
                 mode: values.mode,
                 ip: values.mode === 'TCP Server' ? '0.0.0.0' : '',
                 port: values.mode === 'TCP Server' ? values.port : 0,
-                targets: values.mode === 'TCP Client' ? values.targets : [],
+                targets: values.mode === 'TCP Client' ? targets : [],
             },
         };
         const validated = validateForm(form, saveLinkSchema, payload);
@@ -743,15 +768,63 @@ export function IotLinkPage() {
                                                                     <Input autoComplete="off" />
                                                                 </Form.Item>
                                                                 <Form.Item
-                                                                    label="密码"
-                                                                    name={[
-                                                                        field.name,
-                                                                        'mqtt',
-                                                                        'password',
-                                                                    ]}
-                                                                    className="!mb-0"
+                                                                    noStyle
+                                                                    shouldUpdate={(prev, next) =>
+                                                                        prev.targets?.[field.name]
+                                                                            ?.mqtt?.hasPassword !==
+                                                                        next.targets?.[field.name]
+                                                                            ?.mqtt?.hasPassword
+                                                                    }
                                                                 >
-                                                                    <Input.Password autoComplete="new-password" />
+                                                                    {({ getFieldValue }) => {
+                                                                        const hasSavedPassword =
+                                                                            Boolean(
+                                                                                getFieldValue([
+                                                                                    'targets',
+                                                                                    field.name,
+                                                                                    'mqtt',
+                                                                                    'hasPassword',
+                                                                                ])
+                                                                            );
+                                                                        return (
+                                                                            <>
+                                                                                <Form.Item
+                                                                                    label="密码"
+                                                                                    name={[
+                                                                                        field.name,
+                                                                                        'mqtt',
+                                                                                        'password',
+                                                                                    ]}
+                                                                                    tooltip={
+                                                                                        hasSavedPassword
+                                                                                            ? '已保存密码；留空保留原值'
+                                                                                            : '可选'
+                                                                                    }
+                                                                                    className={
+                                                                                        hasSavedPassword
+                                                                                            ? '!mb-3 sm:!mb-0'
+                                                                                            : '!mb-0'
+                                                                                    }
+                                                                                >
+                                                                                    <Input.Password autoComplete="new-password" />
+                                                                                </Form.Item>
+                                                                                {hasSavedPassword && (
+                                                                                    <Form.Item
+                                                                                        label="清除已保存密码"
+                                                                                        name={[
+                                                                                            field.name,
+                                                                                            'mqtt',
+                                                                                            'clearPassword',
+                                                                                        ]}
+                                                                                        valuePropName="checked"
+                                                                                        className="!mb-0"
+                                                                                    >
+                                                                                        <Switch />
+                                                                                    </Form.Item>
+                                                                                )}
+                                                                            </>
+                                                                        );
+                                                                    }}
                                                                 </Form.Item>
                                                             </div>
                                                         )}

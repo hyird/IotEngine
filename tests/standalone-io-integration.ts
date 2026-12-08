@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const platform = '00000000-0000-7000-8000-000000000001';
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
 function integer(input: bigint | number) {
@@ -176,7 +172,7 @@ try {
             ).length > 0,
         'IO capability missing'
     );
-    await request('/v1/protocol/configs', {
+    await request('/v1/protocols', {
         name,
         protocol: 'ExternalIO',
         config: {
@@ -217,12 +213,12 @@ try {
         protocol_config_id: model,
         edge_connection: connection,
     };
-    const legacyDetail = await request(`/v1/edge/${node}`);
+    const legacyDetail = await request(`/v1/edge-nodes/${node}`);
     assert.deepEqual(
         [...legacyDetail.data.capability.protocols].sort(),
         ['Modbus', 'S7', 'SL651', 'MC', 'FINS', 'DLT645'].sort()
     );
-    await request('/v1/device', body, 'POST', 400);
+    await request('/v1/devices', body, 'POST', 400);
     socket.send(envelope(26, capability(true)));
     await until(
         async () =>
@@ -259,7 +255,7 @@ try {
         )
     );
     await until(async () => {
-        const io = await request(`/v1/edge/${node}/io`);
+        const io = await request(`/v1/edge-nodes/${node}/io`);
         return (
             io.data.channels.some(
                 (row: any) => row.state.channel === 'AI0' && row.state.value === '12.345'
@@ -269,16 +265,16 @@ try {
             )
         );
     }, 'node IO state did not preserve mA current and off output');
-    const detail = await request(`/v1/edge/${node}`);
+    const detail = await request(`/v1/edge-nodes/${node}`);
     assert(detail.data.capability.protocols.includes('ExternalIO'));
-    const inventory = await request('/v1/edge');
+    const inventory = await request('/v1/edge-nodes');
     assert(
         inventory.data.list
             .find((item: any) => item.id === node)
             .capability.protocols.includes('ExternalIO')
     );
     await request(
-        '/v1/device',
+        '/v1/devices',
         {
             ...body,
             edge_connection: { ...connection, endpoint: { transport: 'io', ip: '127.0.0.1' } },
@@ -286,7 +282,7 @@ try {
         'POST',
         400
     );
-    await request('/v1/device', body);
+    await request('/v1/devices', body);
     ({ id: device, link_id: link } = (
         await db`SELECT id,link_id FROM device WHERE name=${name} AND deleted_at IS NULL`
     )[0]);
@@ -298,24 +294,24 @@ try {
         ),
         2
     );
-    const deviceDetail = await request(`/v1/device/${device}`);
+    const deviceDetail = await request(`/v1/devices/${device}`);
     assert.equal(deviceDetail.data.protocol_type, 'ExternalIO');
     assert.equal(deviceDetail.data.edge_transport, 'io');
     assert.equal(deviceDetail.data.externalIo.protocolConfigId, model);
     await request(
-        '/v1/device',
+        '/v1/devices',
         { ...body, name: crypto.randomUUID(), device_code: crypto.randomUUID() },
         'POST',
         409
     );
-    await request(`/v1/device/${device}`, { ...body, name: name + ' edited' }, 'PUT');
+    await request(`/v1/devices/${device}`, { ...body, name: name + ' edited' }, 'PUT');
     assert.equal(
         (await db`SELECT link_id FROM device WHERE id=${device}`)[0].link_id,
         link,
         'editing duplicated the logical endpoint'
     );
     await request(
-        `/v1/protocol/configs/${model}`,
+        `/v1/protocols/${model}`,
         {
             config: {
                 points: [
@@ -326,7 +322,7 @@ try {
         },
         'PUT'
     );
-    await request(`/v1/edge/${node}/sync`, {});
+    await request(`/v1/edge-nodes/${node}/sync`, {});
     const revision = BigInt(
         (
             await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`
@@ -405,7 +401,7 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND data->'values'->${derived}->>'value'='10'`
+                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='10'`
             ).length > 0,
         'standalone derived history missing'
     );
@@ -418,7 +414,7 @@ try {
             ).value === '10',
         'standalone derived latest missing'
     );
-    const accepted = await request(`/v1/device/${device}/commands`, {
+    const accepted = await request(`/v1/devices/${device}/commands`, {
         idempotency_key: crypto.randomUUID(),
         elements: [{ elementId: output, value: '1' }],
     });
@@ -455,8 +451,8 @@ try {
         'standalone IO command result missing'
     );
     for (const enabled of [false, true]) {
-        await request(`/v1/device/${device}`, { status: enabled ? 'enabled' : 'disabled' }, 'PUT');
-        await request(`/v1/edge/${node}/sync`, {});
+        await request(`/v1/devices/${device}`, { status: enabled ? 'enabled' : 'disabled' }, 'PUT');
+        await request(`/v1/edge-nodes/${node}/sync`, {});
         const version = BigInt(
             (
                 await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`
@@ -507,7 +503,7 @@ try {
             ).length > 0,
         'standalone capability revocation missing'
     );
-    await request(`/v1/edge/${node}/sync`, {}, 'POST', 409);
+    await request(`/v1/edge-nodes/${node}/sync`, {}, 'POST', 409);
     const rejectedRevision = BigInt(
         (
             await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`
@@ -524,7 +520,7 @@ try {
         (received.get(31) ?? []).every((item) => decode(item).get(1) !== rejectedRevision),
         'node without protocol support received an IO endpoint'
     );
-    await request(`/v1/device/${device}`, undefined, 'DELETE');
+    await request(`/v1/devices/${device}`, undefined, 'DELETE');
     assert.equal(
         (await db`SELECT 1 FROM device_external_io_binding WHERE device_id=${device}`).length,
         0

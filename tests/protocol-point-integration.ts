@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { apiBase } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { apiBase, databaseUrl } from './architecture-fixture';
+import { ADMIN_USER_ID, ensureAdminSession, signAccessToken } from './integration-helpers-fixture';
 
 const admin = ADMIN_USER_ID;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const token = (userId = admin) => signAccessToken(userId, { ttlSeconds: 600, username: 'admin' });
 async function request(
     path: string,
@@ -35,7 +34,8 @@ const point = {
     writable: false,
 };
 try {
-    const created = await request('/v1/protocol/configs', {
+    await ensureAdminSession(databaseUrl);
+    const created = await request('/v1/protocols', {
         protocol: 'DLT645',
         name: `point-qa-${run}`,
         config: {
@@ -56,21 +56,18 @@ try {
         },
     });
     assert.equal(created.status, 200, JSON.stringify(created.body));
-    const listed = await request('/v1/protocol/configs?page=1&pageSize=1000');
+    const listed = await request('/v1/protocols?page=1&pageSize=1000');
     const configuration = listed.body.data.list.find(
         (item: any) => item.name === `point-qa-${run}`
     );
     assert(configuration);
     const id = configuration.id;
     configurations.push(id);
-    const path = `/v1/protocol/configs/${id}/points`;
+    const path = `/v1/protocols/${id}/points`;
     assert.equal((await request(path, {}, 'POST', null)).status, 401);
     const denied = await request(path, {}, 'POST', token(crypto.randomUUID()));
     assert([401, 403].includes(denied.status), JSON.stringify(denied.body));
-    assert.equal(
-        (await request(`/v1/protocol/configs/${crypto.randomUUID()}/points`, point)).status,
-        404
-    );
+    assert.equal((await request(`/v1/protocols/${crypto.randomUUID()}/points`, point)).status, 404);
     const additions = await Promise.all([
         request(path, { ...point, visible: false, id: baselineId }),
         request(path, {
@@ -84,7 +81,7 @@ try {
     ]);
     for (const addition of additions)
         assert.equal(addition.status, 200, JSON.stringify(addition.body));
-    let detail = (await request(`/v1/protocol/configs/${id}`)).body.data;
+    let detail = (await request(`/v1/protocols/${id}`)).body.data;
     assert.equal(detail.config.points.length, 3, 'concurrent additions lost a point');
     assert.equal(detail.config.points[0].id, baselineId, 'existing point identity changed');
     const voltage = detail.config.points.find((value: any) => value.name === '电压');
@@ -115,7 +112,7 @@ try {
         assert.equal(result.status, 400, JSON.stringify(result.body));
         assert.equal(result.body.code, 16004);
     }
-    detail = (await request(`/v1/protocol/configs/${id}`)).body.data;
+    detail = (await request(`/v1/protocols/${id}`)).body.data;
     assert.equal(
         JSON.stringify(detail.config),
         beforeInvalid,
@@ -128,10 +125,10 @@ try {
         ),
     };
     assert.equal(
-        (await request(`/v1/protocol/configs/${id}`, { config: editedConfig }, 'PUT')).status,
+        (await request(`/v1/protocols/${id}`, { config: editedConfig }, 'PUT')).status,
         200
     );
-    const edited = (await request(`/v1/protocol/configs/${id}`)).body.data;
+    const edited = (await request(`/v1/protocols/${id}`)).body.data;
     assert.equal(
         edited.config.points.find((value: any) => value.name === '电压编辑').id,
         voltage.id
@@ -148,7 +145,7 @@ try {
     );
 } finally {
     for (const id of configurations) {
-        const deleted = await request(`/v1/protocol/configs/${id}`, undefined, 'DELETE');
+        const deleted = await request(`/v1/protocols/${id}`, undefined, 'DELETE');
         assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
     }
 }

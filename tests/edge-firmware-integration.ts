@@ -1,19 +1,16 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { access, readdir, unlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiBase, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 const authorization = { Authorization: `Bearer ${token}` };
 const node = crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -105,7 +102,7 @@ const envelope = (tag: number, payload: Buffer) =>
         field(tag, payload),
     ]);
 async function reuse(buffer: Buffer, keepSettings = true) {
-    return fetch(`${apiBase}/v1/edge/${node}/firmware/reuse`, {
+    return fetch(`${apiBase}/v1/edge-nodes/${node}/firmware/reuse`, {
         method: 'POST',
         headers: { ...authorization, 'Content-Type': 'application/json' },
         body: JSON.stringify({ sha256: hash(buffer), sizeBytes: buffer.length, keepSettings }),
@@ -117,7 +114,7 @@ async function upload(buffer: Buffer, name: string) {
         sizeBytes: String(buffer.length),
         keepSettings: 'true',
     });
-    const response = await fetch(`${apiBase}/v1/edge/${node}/firmware?${query}`, {
+    const response = await fetch(`${apiBase}/v1/edge-nodes/${node}/firmware?${query}`, {
         method: 'POST',
         headers: { ...authorization, 'Content-Type': 'application/octet-stream' },
         body: buffer,
@@ -174,7 +171,7 @@ try {
     assert.equal((await miss.json()).reused, false);
     assert.equal(
         (
-            await fetch(`${apiBase}/v1/edge/${node}/firmware/reuse`, {
+            await fetch(`${apiBase}/v1/edge-nodes/${node}/firmware/reuse`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ sha256: hash(content), sizeBytes: content.length }),

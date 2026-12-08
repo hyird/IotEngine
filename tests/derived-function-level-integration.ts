@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 // 边缘派生点的公式函数级别门控：旧固件（不上报级别）只能计算基础函数，保存使用扩展函数的
 // 边缘派生点被拒绝；上报级别 2 的节点可保存且配置下发包含该派生点；固件降级时拒绝下发。
@@ -10,10 +9,7 @@ const db = new Bun.SQL(databaseUrl),
 const platform = '00000000-0000-7000-8000-000000000001',
     admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 
 function integer(input: bigint | number) {
     let n = BigInt(input);
@@ -286,22 +282,22 @@ try {
         true
     );
     assert.equal(
-        (await request('GET', `/v1/edge/${legacy.id}`, undefined)).data.capability
+        (await request('GET', `/v1/edge-nodes/${legacy.id}`, undefined)).data.capability
             .derivedOutputTypes,
         false
     );
     assert.equal(
-        (await request('GET', `/v1/edge/${current.id}`, undefined)).data.capability
+        (await request('GET', `/v1/edge-nodes/${current.id}`, undefined)).data.capability
             .derivedOutputTypes,
         true
     );
 
-    await request('POST', '/v1/protocol/configs', {
+    await request('POST', '/v1/protocols', {
         name: `${tag}_basic`,
         protocol: 'Modbus',
         config: modelConfig('p * 2'),
     });
-    await request('POST', '/v1/protocol/configs', {
+    await request('POST', '/v1/protocols', {
         name: `${tag}_extended`,
         protocol: 'Modbus',
         config: modelConfig(extendedFormula),
@@ -315,7 +311,7 @@ try {
         .n;
     const rejected = await request(
         'POST',
-        '/v1/device',
+        '/v1/devices',
         device(`${tag}_legacy_extended`, extended, legacy, '1'),
         18002
     );
@@ -342,7 +338,7 @@ try {
     );
 
     // 基础函数仍可下发到旧固件；之后把型号公式改为扩展函数、或把设备换到扩展型号均被拒绝。
-    await request('POST', '/v1/device', device(`${tag}_legacy_basic`, basic, legacy, '1'));
+    await request('POST', '/v1/devices', device(`${tag}_legacy_basic`, basic, legacy, '1'));
     const legacyDevice = (await db`SELECT id FROM device WHERE name=${`${tag}_legacy_basic`}`)[0]
         .id;
     await until(
@@ -351,7 +347,7 @@ try {
     );
     const modelRejection = await request(
         'PUT',
-        `/v1/protocol/configs/${basic}`,
+        `/v1/protocols/${basic}`,
         { config: { derivedPoints: [derived(extendedFormula)] } },
         16004
     );
@@ -368,7 +364,7 @@ try {
     );
     await request(
         'PUT',
-        `/v1/device/${legacyDevice}`,
+        `/v1/devices/${legacyDevice}`,
         device(`${tag}_legacy_basic`, extended, legacy, '1'),
         18002
     );
@@ -381,7 +377,7 @@ try {
         const point = { ...derived('p'), dataType, rounding: 'round' };
         const invalid = await request(
             'POST',
-            '/v1/protocol/configs',
+            '/v1/protocols',
             {
                 name: `${tag}_invalid_${dataType}`,
                 protocol: 'Modbus',
@@ -396,7 +392,7 @@ try {
     }
     const typedRejection = await request(
         'PUT',
-        `/v1/protocol/configs/${basic}`,
+        `/v1/protocols/${basic}`,
         {
             config: {
                 derivedPoints: [{ ...derived('p'), dataType: 'INT16', rounding: 'truncate' }],
@@ -417,7 +413,7 @@ try {
     );
 
     // 上报级别 2 的节点：可保存，配置下发包含扩展公式原文。
-    await request('POST', '/v1/device', device(`${tag}_current_extended`, extended, current, '2'));
+    await request('POST', '/v1/devices', device(`${tag}_current_extended`, extended, current, '2'));
     const currentDevice = (
         await db`SELECT id FROM device WHERE name=${`${tag}_current_extended`}`
     )[0].id;
@@ -428,7 +424,7 @@ try {
     // 设备迁移到旧固件节点同样被拒绝。
     await request(
         'PUT',
-        `/v1/device/${currentDevice}`,
+        `/v1/devices/${currentDevice}`,
         device(`${tag}_current_extended`, extended, legacy, '2'),
         18002
     );
@@ -439,7 +435,7 @@ try {
         current.id
     );
     const typed = { ...derived(extendedFormula), dataType: 'INT16', rounding: 'truncate' };
-    await request('PUT', `/v1/protocol/configs/${extended}`, {
+    await request('PUT', `/v1/protocols/${extended}`, {
         config: { derivedPoints: [typed] },
     });
     await until(
@@ -458,7 +454,7 @@ try {
         'typed output fields were not delivered'
     );
     await db`UPDATE edge_node SET capability=jsonb_set(capability,'{derivedOutputTypes}','false'::jsonb) WHERE id=${current.id}`;
-    await request('POST', `/v1/edge/${current.id}/sync`, {}, null);
+    await request('POST', `/v1/edge-nodes/${current.id}/sync`, {}, null);
     const [typedState] =
         await db`SELECT status->'config'->>'message' AS message FROM edge_node WHERE id=${current.id}`;
     assert(
@@ -476,7 +472,7 @@ try {
             ).length > 0,
         'downgraded capability not projected'
     );
-    await request('POST', `/v1/edge/${current.id}/sync`, {}, null);
+    await request('POST', `/v1/edge-nodes/${current.id}/sync`, {}, null);
     const [state] =
         await db`SELECT status->'config'->>'message' AS message FROM edge_node WHERE id=${current.id}`;
     assert(

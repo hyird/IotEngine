@@ -1,17 +1,14 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { databaseUrl, redisUrl, apiBase } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const uuid = () => crypto.randomUUID();
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'debug-test', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin, { username: 'debug-test' });
 async function toggle(scope: string, id: string, enabled: boolean) {
-    const response = await fetch(`${apiBase}/v1/${scope}/${id}/debug`, {
+    const plural = scope === 'device' ? 'devices' : scope === 'link' ? 'links' : scope;
+    const response = await fetch(`${apiBase}/v1/${plural}/${id}/debug`, {
         method: 'PUT',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -212,13 +209,16 @@ try {
     );
     await until(
         async () =>
-            (await db`SELECT id FROM device_data WHERE id=${parsed.acquisition_id}`).length === 1,
+            (await db`SELECT id FROM device_data_acquisition WHERE id=${parsed.acquisition_id}`)
+                .length === 1,
         'history missing'
     );
     const history =
-        await db`SELECT data,raw_payload_hex FROM device_data WHERE id=${parsed.acquisition_id}`;
+        await db`SELECT raw_payload_hex FROM device_data_acquisition WHERE id=${parsed.acquisition_id}`;
+    const historyPoints =
+        await db`SELECT point_id FROM device_data WHERE acquisition_id=${parsed.acquisition_id}`;
     assert.equal(history[0].raw_payload_hex.length, 2);
-    assert.equal(Object.keys(history[0].data.values).length, 2);
+    assert.equal(historyPoints.length, 2);
     const responses = parsedEvents.filter(
         (row) => row.direction === 'RX' && row.acquisition_id === parsed.acquisition_id
     );
@@ -237,7 +237,7 @@ try {
         assert.equal(response.storage_status, undefined);
         assert.equal(response.history_id, undefined);
     }
-    const packets = await snapshot(`/v1/device/events?debugDeviceId=${device1}`, 'packets');
+    const packets = await snapshot(`/v1/devices/events?debugDeviceId=${device1}`, 'packets');
     const round = packets.find((entry: { id: string }) => entry.id === parsed.acquisition_id);
     assert(round);
     assert.equal(round.state, 'success');
@@ -252,7 +252,7 @@ try {
         startTime: new Date(Date.now() - 3600000).toISOString(),
         endTime: new Date(Date.now() + 60000).toISOString(),
     });
-    const historyResponse = await fetch(`${apiBase}/v1/device/${device1}/history?${range}`, {
+    const historyResponse = await fetch(`${apiBase}/v1/devices/${device1}/history?${range}`, {
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(15000),
     });
@@ -334,10 +334,10 @@ try {
         'packets continued after both switches closed'
     );
     assert(
-        (await db`SELECT 1 FROM device_data WHERE device_id=${device1} LIMIT 1`).length,
+        (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device1} LIMIT 1`).length,
         'debug switch broke history persistence'
     );
-    const denied = await fetch(`${apiBase}/v1/device/events?debugDeviceId=${device1}`, {
+    const denied = await fetch(`${apiBase}/v1/devices/events?debugDeviceId=${device1}`, {
         headers: { Accept: 'text/event-stream' },
     });
     assert.equal(denied.status, 401);

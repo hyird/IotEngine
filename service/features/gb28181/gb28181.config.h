@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -98,6 +100,55 @@ struct Config {
         assign(config.media.recordRoot, env.get("GB28181_RECORD_ROOT"));
         assign(config.media.recordMaxSegmentSeconds, env.get<std::uint32_t>("GB28181_RECORD_MAX_SEGMENT_SECONDS"));
         return config;
+    }
+
+    void validate() const {
+        if (!enabled) {
+            return;
+        }
+        if (sip.domain.empty() || sip.id.empty() || sip.publicIp.empty() || sip.password.empty() ||
+            media.rtpPublicIp.empty() || media.playTokenSecret.size() < 16) {
+            throw std::runtime_error(
+                "GB28181 configuration requires domain, id, public IP, password, "
+                "RTP IP and a media token secret of at least 16 characters"
+            );
+        }
+        if (media.playTokenTtlSeconds <= 0) {
+            throw std::runtime_error("GB28181 media token TTL must be positive");
+        }
+        std::string transport(sip.transport);
+        std::ranges::transform(transport, transport.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (transport != "udp" && transport != "tcp" && transport != "both") {
+            throw std::runtime_error("GB28181 SIP transport must be udp, tcp or both");
+        }
+        if (sip.registrationTimeoutSeconds <= 0 || sip.inviteTimeoutSeconds <= 0 ||
+            sip.viewerLeaseTimeoutSeconds <= 0 || sip.nonceTtlSeconds <= 0) {
+            throw std::runtime_error("GB28181 SIP timeouts must be positive");
+        }
+        if (media.workerThreads <= 0) {
+            throw std::runtime_error("ZLM worker thread count must be positive");
+        }
+        if (media.logLevel < 0 || media.logLevel > 4) {
+            throw std::runtime_error("ZLM log level must be between 0 and 4");
+        }
+        const auto randomRtpPort = media.rtpPortRangeStart == 0 && media.rtpPortRangeEnd == 0;
+        if (!randomRtpPort) {
+            if (media.rtpPortRangeStart == 0 || media.rtpPortRangeEnd == 0 ||
+                media.rtpPortRangeStart > media.rtpPortRangeEnd) {
+                throw std::runtime_error("GB28181 RTP port range is invalid");
+            }
+            const auto firstEven = static_cast<unsigned int>(media.rtpPortRangeStart) + (media.rtpPortRangeStart % 2U);
+            const auto lastEven = static_cast<unsigned int>(media.rtpPortRangeEnd) - (media.rtpPortRangeEnd % 2U);
+            if (firstEven > lastEven || lastEven >= 65535U) {
+                throw std::runtime_error("GB28181 RTP port range must contain an even RTP/RTCP port pair");
+            }
+        }
+        if (media.tlsEnabled &&
+            (media.tlsPemPath.empty() || !std::filesystem::is_regular_file(media.tlsPemPath))) {
+            throw std::runtime_error("ZLM TLS is enabled but the PEM certificate path is invalid");
+        }
     }
 
   private:

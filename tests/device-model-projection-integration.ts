@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import net from 'node:net';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 // Run through the disposable CTest fixture, just like industrial-edge-integration.
 // Local TCP peers and a captured edge WebSocket exercise the real HTTP model
@@ -27,10 +27,7 @@ const protocolNumber: Partial<Record<Protocol, number>> = {
     FINS: 5,
     DLT645: 6,
 };
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin, { username: 'admin' });
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const sha = (value: Buffer) => createHash('sha256').update(value).digest();
 const text = (value: Wire, key: number) => (value.get(key) as Buffer | undefined)?.toString() ?? '';
@@ -840,7 +837,7 @@ async function captured(revision: bigint) {
     return snapshot;
 }
 async function sync() {
-    await http('POST', `/v1/edge/${node}/sync`);
+    await http('POST', `/v1/edge-nodes/${node}/sync`);
     const [row] =
         await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`;
     return captured(BigInt(row.revision));
@@ -1013,7 +1010,7 @@ function assertEdge(
 }
 async function assertHttp() {
     for (const fixture of fixtures) {
-        const dto = await http('GET', `/v1/protocol/configs/${fixture.model}`);
+        const dto = await http('GET', `/v1/protocols/${fixture.model}`);
         assert.equal(dto.protocol, fixture.protocol);
         assert.deepEqual(
             dto.config,
@@ -1155,13 +1152,16 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             await until(
                 async () => {
                     const rows =
-                        await db`SELECT id,data,extract(epoch FROM report_time)*1000 AS sample_time
-                    FROM device_data WHERE device_id=${fixture.collector}`;
+                        await db`SELECT a.id,COALESCE(d.function_code,a.function_code) AS function_code,d.value_int,d.value_double,d.value_text,extract(epoch FROM a.report_time)*1000 AS sample_time
+                    FROM device_data_acquisition a
+                    LEFT JOIN device_data d ON d.device_id=a.device_id AND d.report_time=a.report_time AND d.acquisition_id=a.id AND d.point_id=${shared.id}
+                    WHERE a.device_id=${fixture.collector}`;
                     const row = rows.find(
                         (row: Json) =>
-                            row.data.function_code === sample.code.toString(16).toUpperCase() &&
+                            row.function_code === sample.code.toString(16).toUpperCase() &&
                             Number(row.sample_time) === sample.time &&
-                            Number(row.data.values?.[shared.id]?.value) === Number(sample.value)
+                            Number(row.value_double ?? row.value_int ?? row.value_text) ===
+                                Number(sample.value)
                     );
                     acquisition = row?.id ?? '';
                     return !!acquisition;
@@ -1212,7 +1212,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             elementId: point.id,
             value: index ? '56.78' : '12.34',
         }));
-        const rejected = await fetch(`${apiBase}/v1/device/${fixture.collector}/commands`, {
+        const rejected = await fetch(`${apiBase}/v1/devices/${fixture.collector}/commands`, {
             method: 'POST',
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1223,7 +1223,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
         });
         assert.equal(rejected.status, 400, await rejected.text());
         received = Buffer.alloc(0);
-        const prepared = await http('POST', `/v1/device/${fixture.collector}/commands`, {
+        const prepared = await http('POST', `/v1/devices/${fixture.collector}/commands`, {
             idempotency_key: crypto.randomUUID(),
             elements: requested,
         });
@@ -1298,7 +1298,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
         const meter = fixtures.find((value) => value.protocol === 'DLT645' && value.explicit)!;
         const meterPoint = meter.config.points[0];
         for (const device of [meter.collector, meter.edge!]) {
-            const overflow = await fetch(`${apiBase}/v1/device/${device}/commands`, {
+            const overflow = await fetch(`${apiBase}/v1/devices/${device}/commands`, {
                 method: 'POST',
                 headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1316,7 +1316,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                 // This fixture deliberately refuses industrial TCP peers. A
                 // representable value must pass preparation and reach routing,
                 // not be rejected as invalid or admitted via a fake route.
-                const offline = await fetch(`${apiBase}/v1/device/${device}/commands`, {
+                const offline = await fetch(`${apiBase}/v1/devices/${device}/commands`, {
                     method: 'POST',
                     headers: {
                         Authorization: `Bearer ${token}`,
@@ -1335,7 +1335,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                     'valid BCD must reach the offline-route check after codec validation'
                 );
             } else {
-                const accepted = await http('POST', `/v1/device/${device}/commands`, {
+                const accepted = await http('POST', `/v1/devices/${device}/commands`, {
                     idempotency_key: crypto.randomUUID(),
                     elements: [{ elementId: meterPoint.id, value: '99' }],
                 });
@@ -1346,7 +1346,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                 );
             }
         }
-        const edgePrepared = await http('POST', `/v1/device/${fixture.edge}/commands`, {
+        const edgePrepared = await http('POST', `/v1/devices/${fixture.edge}/commands`, {
             idempotency_key: crypto.randomUUID(),
             elements: requested,
         });
@@ -1408,7 +1408,7 @@ try {
         for (const explicit of [false, true]) {
             const { config, valid } = configuration(protocol, explicit),
                 name = `${tag}-${protocol}-${explicit ? 'explicit' : 'default'}`;
-            await http('POST', '/v1/protocol/configs', {
+            await http('POST', '/v1/protocols', {
                 protocol,
                 name,
                 enabled: true,
@@ -1519,7 +1519,7 @@ try {
     // A real model write publishes the SQL-seeded historical shapes through the
     // same outbox/wake and edge sync routes as a user's subsequent edit.
     for (const fixture of fixtures)
-        await http('PUT', `/v1/protocol/configs/${fixture.model}`, { remark: 'projection ready' });
+        await http('PUT', `/v1/protocols/${fixture.model}`, { remark: 'projection ready' });
     const initialVersion = await waitForCollector(() => true);
     await assertCollector(initialVersion, () => true);
     await assertHttp();
@@ -1559,7 +1559,7 @@ try {
         }),
     ]);
     await redis.send('HSET', [runtimeKey, 'online_until_ms', onlineDeadline, 'state', 'online']);
-    stream = await openSnapshotSubscription('/v1/device/events', token);
+    stream = await openSnapshotSubscription('/v1/devices/events', token);
     await receiveRealtime(() => fixtures.every((fixture) => realtime.has(fixture.collector)));
     for (const fixture of fixtures.filter((fixture) => !fixture.explicit)) {
         const changed = structuredClone(fixture.validConfig);
@@ -1581,7 +1581,7 @@ try {
             changed[key].reverse();
             changed[key][0].name = `${fixture.protocol} changed first`;
         }
-        await http('PUT', `/v1/protocol/configs/${fixture.model}`, { config: changed });
+        await http('PUT', `/v1/protocols/${fixture.model}`, { config: changed });
         fixture.config = changed;
     }
     await receiveRealtime(() =>
@@ -1614,7 +1614,7 @@ try {
     await stream.close();
     stream = undefined;
     await redis.send('HSET', [runtimeKey, 'online_until_ms', 'not-a-number']);
-    await http('PUT', `/v1/protocol/configs/${preservedFixture.model}`, {
+    await http('PUT', `/v1/protocols/${preservedFixture.model}`, {
         remark: 'repair corrupted online deadline',
     });
     await until(async () => {
@@ -1663,7 +1663,7 @@ try {
     const corrupted = structuredClone(invalidSl651.config);
     corrupted.funcs[0].responseElements[0].position = 'not-an-offset';
     await db`UPDATE protocol_config SET config=${corrupted}::jsonb WHERE id=${invalidSl651.model}`;
-    await http('PUT', `/v1/protocol/configs/${invalidSl651.model}`, {
+    await http('PUT', `/v1/protocols/${invalidSl651.model}`, {
         remark: 'invalid historical position',
     });
     const quarantined = await sync();
@@ -1682,7 +1682,7 @@ try {
     );
     const healthy = (fixture: Fixture) => fixture !== invalidSl651;
     await assertCollector(await waitForCollector(healthy), healthy);
-    await http('PUT', `/v1/protocol/configs/${invalidSl651.model}`, {
+    await http('PUT', `/v1/protocols/${invalidSl651.model}`, {
         config: invalidSl651.config,
     });
     await assertCollector(await waitForCollector(() => true), () => true);
@@ -1697,7 +1697,7 @@ try {
             }
             await http(
                 'PUT',
-                `/v1/protocol/configs/${fixture.model}`,
+                `/v1/protocols/${fixture.model}`,
                 scope === 'model' ? { enabled: false } : { remark: `${scope} disabled` }
             );
         }
@@ -1711,7 +1711,7 @@ try {
                 await db`UPDATE link SET status='enabled',updated_at=NOW() WHERE id=${fixture.collectorLink} OR id=${fixture.edgeLink ?? fixture.collectorLink}`;
             await http(
                 'PUT',
-                `/v1/protocol/configs/${fixture.model}`,
+                `/v1/protocols/${fixture.model}`,
                 scope === 'model' ? { enabled: true } : { remark: `${scope} restored` }
             );
         }
@@ -1736,7 +1736,7 @@ try {
                 for (const id of linkIds)
                     await db`UPDATE link SET deleted_at=NOW(),status='disabled',updated_at=NOW() WHERE id=${id}`;
                 if (modelIds.length) {
-                    await http('PUT', `/v1/protocol/configs/${modelIds[0]}`, {
+                    await http('PUT', `/v1/protocols/${modelIds[0]}`, {
                         remark: 'projection fixture cleanup',
                     });
                     await waitForCollector(() => false);

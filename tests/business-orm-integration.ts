@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 // This test intentionally uses only the disposable architecture fixture.  The
 // fixture module rejects non-local database, Redis, and API endpoints.
@@ -25,21 +24,7 @@ const deviceOneCode = `D${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`
 const deviceTwoCode = `D${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const linkPort = 59000 + Math.floor(Math.random() * 500);
 
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-    iss: 'iot-engine',
-    aud: 'iot-engine-web',
-    sub: admin,
-    user_id: admin,
-    username: 'business-orm-test',
-    token_type: 'access',
-    iat: now,
-    exp: now + 3600,
-})}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET)
-    .update(unsigned)
-    .digest('base64url')}`;
+const token = await issueAccessToken(db, admin, { username: 'business-orm-test' });
 const adminHeaders = {
     Authorization: `Bearer ${token}`,
     'Content-Type': 'application/json',
@@ -187,7 +172,7 @@ try {
             },
         ],
     };
-    await jsonRequest('POST', '/v1/protocol/configs', {
+    await jsonRequest('POST', '/v1/protocols', {
         protocol: 'Modbus',
         name: protocolName,
         enabled: true,
@@ -198,26 +183,26 @@ try {
         protocol = await protocolId();
         return protocol !== undefined;
     }, 'protocol create did not become visible');
-    const protocolList = await query('/v1/protocol/configs?page=1&pageSize=20&protocol=Modbus');
+    const protocolList = await query('/v1/protocols?page=1&pageSize=20&protocol=Modbus');
     assert(protocolList.list.some((item: { id: string }) => item.id === protocol));
-    const protocolDetail = await query(`/v1/protocol/configs/${protocol}`);
+    const protocolDetail = await query(`/v1/protocols/${protocol}`);
     assert.equal(protocolDetail.id, protocol);
     assert.equal(protocolDetail.name, protocolName);
     assert.equal(protocolDetail.enabled, true);
     assert.equal(typeof protocolDetail.config.readInterval, 'number');
     assert.equal(protocolDetail.config.registers[0].writable, true);
 
-    const scientific = await fetch(`${apiBase}/v1/protocol/configs/${protocol}`, {
+    const scientific = await fetch(`${apiBase}/v1/protocols/${protocol}`, {
         method: 'PUT',
         headers: adminHeaders,
         body: '{"config":{"readInterval":1e3}}',
         signal: AbortSignal.timeout(15000),
     });
     assert.equal(scientific.status, 200, await scientific.text());
-    assert.equal((await query(`/v1/protocol/configs/${protocol}`)).config.readInterval, 1000);
+    assert.equal((await query(`/v1/protocols/${protocol}`)).config.readInterval, 1000);
     await jsonRequest(
         'PUT',
-        `/v1/protocol/configs/${protocol}`,
+        `/v1/protocols/${protocol}`,
         {
             config: {
                 registers: [{ ...protocolConfig.registers[0], scale: '1000000000.000000000001' }],
@@ -226,12 +211,12 @@ try {
         400
     );
 
-    await jsonRequest('PUT', `/v1/protocol/configs/${protocol}`, {
+    await jsonRequest('PUT', `/v1/protocols/${protocol}`, {
         enabled: false,
         config: { readInterval: 20, ormBooleanProbe: true },
         remark: `${tag}-updated-remark`,
     });
-    const updatedProtocol = await query(`/v1/protocol/configs/${protocol}`);
+    const updatedProtocol = await query(`/v1/protocols/${protocol}`);
     assert.equal(updatedProtocol.enabled, false);
     assert.equal(updatedProtocol.config.readInterval, 20);
     assert.equal(updatedProtocol.config.ormBooleanProbe, true);
@@ -247,7 +232,7 @@ try {
         port: linkPort,
         targets: [],
     };
-    await jsonRequest('POST', '/v1/link', {
+    await jsonRequest('POST', '/v1/links', {
         execution: 'collector',
         name: linkName,
         protocol: 'Modbus',
@@ -258,7 +243,7 @@ try {
         link = await linkId();
         return link !== undefined;
     }, 'link create did not become visible');
-    const linkList = await query(`/v1/link?page=1&pageSize=20&keyword=${encodeURIComponent(tag)}`);
+    const linkList = await query(`/v1/links?page=1&pageSize=20&keyword=${encodeURIComponent(tag)}`);
     assert(linkList.list.some((item: { id: string }) => item.id === link));
     const linkDetail = linkList.list.find((item: { id: string }) => item.id === link);
     assert.equal(linkDetail.id, link);
@@ -267,7 +252,7 @@ try {
     assert.equal(typeof linkDetail.endpoint.port, 'number');
     assert.deepEqual(linkDetail.endpoint.targets, []);
 
-    await jsonRequest('PUT', `/v1/link/${link}`, {
+    await jsonRequest('PUT', `/v1/links/${link}`, {
         execution: 'collector',
         name: updatedLinkName,
         protocol: 'Modbus',
@@ -275,7 +260,7 @@ try {
         status: 'disabled',
     });
     const updatedLink = (
-        await query(`/v1/link?page=1&pageSize=20&keyword=${encodeURIComponent(tag)}`)
+        await query(`/v1/links?page=1&pageSize=20&keyword=${encodeURIComponent(tag)}`)
     ).list.find((item: { id: string }) => item.id === link);
     assert.equal(updatedLink.name, updatedLinkName);
     assert.equal(updatedLink.endpoint.port, linkPort);
@@ -381,7 +366,7 @@ try {
     for (const [body, code, message] of invalidLinks) {
         const result = await jsonRequest(
             'POST',
-            '/v1/link',
+            '/v1/links',
             { ...body, name: `${tag}-invalid` },
             code === 15004 ? 409 : 400
         );
@@ -396,7 +381,7 @@ try {
     );
     const duplicatePort = await jsonRequest(
         'POST',
-        '/v1/link',
+        '/v1/links',
         {
             name: `${tag}-duplicate`,
             protocol: 'Modbus',
@@ -408,7 +393,7 @@ try {
     assert.equal(duplicatePort.code, 15005);
     const protocolChange = await jsonRequest(
         'PUT',
-        `/v1/link/${link}`,
+        `/v1/links/${link}`,
         {
             name: updatedLinkName,
             protocol: 'S7',
@@ -420,7 +405,7 @@ try {
     assert.equal(protocolChange.code, 15006);
     const escapedName = 'A "q" \\ \n\u0001';
     const escapedLinkName = `${tag}-escaped-client`;
-    await jsonRequest('POST', '/v1/link', {
+    await jsonRequest('POST', '/v1/links', {
         name: escapedLinkName,
         protocol: 'Modbus',
         status: 'disabled',
@@ -435,7 +420,7 @@ try {
     assert.equal(escapedLink.endpoint.targets[0].status, 'enabled');
     assert.equal(escapedLink.execution, 'collector');
     assert.equal(escapedLink.created_by, admin);
-    await closeSseDeletes('/v1/link', [escapedLink.id]);
+    await closeSseDeletes('/v1/links', [escapedLink.id]);
     console.log(
         'PASS link validation, immutable protocol, listen address conflict and escaped endpoint persistence'
     );
@@ -444,7 +429,7 @@ try {
     for (const method of ['POST', 'PUT']) {
         const result = await jsonRequest(
             method,
-            method === 'POST' ? '/v1/link' : `/v1/link/${link}`,
+            method === 'POST' ? '/v1/links' : `/v1/links/${link}`,
             {
                 execution: 'edge',
                 name: `${tag}-edge-rejected`,
@@ -467,7 +452,7 @@ try {
     console.log('PASS direct Edge link creation and update reject without writes');
 
     const createDevice = async (name: string, code: string, registrationContent: string) => {
-        await jsonRequest('POST', '/v1/device', {
+        await jsonRequest('POST', '/v1/devices', {
             name,
             device_code: code,
             link_id: link,
@@ -489,10 +474,10 @@ try {
     };
     const deviceOne = await createDevice(deviceOneName, deviceOneCode, 'A');
     const deviceTwo = await createDevice(deviceTwoName, deviceTwoCode, 'B');
-    const deviceList = await query(`/v1/device?keyword=${encodeURIComponent(tag)}`);
+    const deviceList = await query(`/v1/devices?keyword=${encodeURIComponent(tag)}`);
     assert(deviceList.list.some((item: { id: string }) => item.id === deviceOne));
     assert(deviceList.list.some((item: { id: string }) => item.id === deviceTwo));
-    const deviceDetail = await query(`/v1/device/${deviceOne}`);
+    const deviceDetail = await query(`/v1/devices/${deviceOne}`);
     assert.equal(deviceDetail.id, deviceOne);
     assert.equal(deviceDetail.device_code, deviceOneCode);
     assert.equal(deviceDetail.protocol_config_id, protocol);
@@ -500,25 +485,25 @@ try {
     assert.equal(typeof deviceDetail.remote_control, 'boolean');
     assert.equal(deviceDetail.remote_control, true);
     const deviceHistory = await query(
-        `/v1/device/${deviceOne}/history?startTime=2026-01-01T00:00:00Z&endTime=2026-01-02T00:00:00Z&page=1&pageSize=10`
+        `/v1/devices/${deviceOne}/history?startTime=2026-01-01T00:00:00Z&endTime=2026-01-02T00:00:00Z&page=1&pageSize=10`
     );
     assert(Array.isArray(deviceHistory.list));
     assert.equal(typeof deviceHistory.total, 'number');
 
-    await jsonRequest('PUT', `/v1/device/${deviceOne}`, {
+    await jsonRequest('PUT', `/v1/devices/${deviceOne}`, {
         name: updatedDeviceOneName,
         status: 'disabled',
         remote_control: false,
         remark: `${tag}-device-updated`,
     });
-    const updatedDevice = await query(`/v1/device/${deviceOne}`);
+    const updatedDevice = await query(`/v1/devices/${deviceOne}`);
     assert.equal(updatedDevice.name, updatedDeviceOneName);
     assert.equal(updatedDevice.remote_control, false);
     assert.equal(updatedDevice.status, 'disabled');
     console.log('PASS device ORM create, scoped list, detail, update and boolean JSON');
 
     const alternateLinkName = `${tag}-alternate-channel`;
-    await jsonRequest('POST', '/v1/link', {
+    await jsonRequest('POST', '/v1/links', {
         execution: 'collector',
         name: alternateLinkName,
         protocol: 'Modbus',
@@ -531,16 +516,16 @@ try {
     const channelsBefore = (
         await db`SELECT count(*) AS count FROM link WHERE deleted_at IS NULL`
     )[0].count;
-    await jsonRequest('PUT', `/v1/device/${deviceOne}`, { link_id: alternateLink });
-    assert.equal((await query(`/v1/device/${deviceOne}`)).link_id, alternateLink);
-    assert.equal((await query(`/v1/device/${deviceTwo}`)).link_id, link);
+    await jsonRequest('PUT', `/v1/devices/${deviceOne}`, { link_id: alternateLink });
+    assert.equal((await query(`/v1/devices/${deviceOne}`)).link_id, alternateLink);
+    assert.equal((await query(`/v1/devices/${deviceTwo}`)).link_id, link);
     assert.equal((await db`SELECT id FROM link WHERE id=${link} AND deleted_at IS NULL`).length, 1);
     assert.equal(
         (await db`SELECT count(*) AS count FROM link WHERE deleted_at IS NULL`)[0].count,
         channelsBefore
     );
-    await jsonRequest('PUT', `/v1/device/${deviceOne}`, { link_id: link });
-    assert.equal((await query(`/v1/device/${deviceOne}`)).link_id, link);
+    await jsonRequest('PUT', `/v1/devices/${deviceOne}`, { link_id: link });
+    assert.equal((await query(`/v1/devices/${deviceOne}`)).link_id, link);
     assert.equal(
         (await db`SELECT id FROM link WHERE id=${alternateLink} AND deleted_at IS NULL`).length,
         1
@@ -549,14 +534,14 @@ try {
         'PASS device connection edits preserve both shared physical channels and other devices'
     );
 
-    const keyOneResult = await jsonRequest('POST', '/api/open-access-key', {
+    const keyOneResult = await jsonRequest('POST', '/v1/open-access/keys', {
         name: keyOneName,
         status: 'enabled',
         scopes: ['device:realtime'],
         deviceIds: [deviceOne],
         remark: `${tag}-key-remark`,
     });
-    const keyTwoResult = await jsonRequest('POST', '/api/open-access-key', {
+    const keyTwoResult = await jsonRequest('POST', '/v1/open-access/keys', {
         name: keyTwoName,
         status: 'enabled',
         scopes: ['device:history'],
@@ -568,7 +553,7 @@ try {
     assert.match(keyOne.accessKey, /^ak_[0-9a-f]+$/);
     assert.match(keyTwo.accessKey, /^ak_[0-9a-f]+$/);
 
-    const webhookOneResult = await jsonRequest('POST', '/api/open-webhook', {
+    const webhookOneResult = await jsonRequest('POST', '/v1/open-access/webhooks', {
         accessKeyId: keyOne.id,
         name: webhookOneName,
         url: `https://example.test/${tag}/one`,
@@ -579,7 +564,7 @@ try {
         eventTypes: ['device.data.reported', 'device.alert.triggered'],
         secret: `${tag}-secret`,
     });
-    const webhookTwoResult = await jsonRequest('POST', '/api/open-webhook', {
+    const webhookTwoResult = await jsonRequest('POST', '/v1/open-access/webhooks', {
         accessKeyId: keyTwo.id,
         name: webhookTwoName,
         url: `https://example.test/${tag}/two`,
@@ -602,7 +587,12 @@ try {
         { headers: [] },
         { accessKeyId: 'invalid' },
     ]) {
-        const rejected = await jsonRequest('PUT', `/api/open-webhook/${webhookOne.id}`, patch, 400);
+        const rejected = await jsonRequest(
+            'PUT',
+            `/v1/open-access/webhooks/${webhookOne.id}`,
+            patch,
+            400
+        );
         assert.equal(rejected.code, 19002);
     }
     console.log('PASS webhook schema rejects invalid partial updates before persistence');
@@ -664,7 +654,7 @@ try {
         const expectedValid = oracle[0].valid && !invalidDuplicateHeaders.has(headersJson);
         const before = (await db`SELECT headers FROM open_webhook WHERE id=${webhookOne.id}`)[0]
             .headers;
-        const response = await fetch(`${apiBase}/api/open-webhook/${webhookOne.id}`, {
+        const response = await fetch(`${apiBase}/v1/open-access/webhooks/${webhookOne.id}`, {
             method: 'PUT',
             headers: adminHeaders,
             body: `{"headers":${headersJson}}`,
@@ -677,7 +667,7 @@ try {
             .headers;
         assert.deepEqual(stored, expectedValid ? JSON.parse(headersJson) : before, headersJson);
     }
-    await jsonRequest('PUT', `/api/open-webhook/${webhookOne.id}`, {
+    await jsonRequest('PUT', `/v1/open-access/webhooks/${webhookOne.id}`, {
         headers: { 'X-Trace-Id': tag },
     });
     console.log(
@@ -686,7 +676,7 @@ try {
 
     await jsonRequest(
         'POST',
-        '/api/open-webhook',
+        '/v1/open-access/webhooks',
         {
             accessKeyId: keyOne.id,
             name: `${tag}-webhook-crlf`,
@@ -697,7 +687,7 @@ try {
         400
     );
 
-    const keyList = await query('/api/open-access-key');
+    const keyList = await query('/v1/open-access/keys');
     const listedKeyOne = keyList.find((item: { id: string }) => item.id === keyOne.id);
     const listedKeyTwo = keyList.find((item: { id: string }) => item.id === keyTwo.id);
     assert(listedKeyOne && listedKeyTwo);
@@ -706,7 +696,7 @@ try {
     assert(Array.isArray(listedKeyOne.scopes));
     assert.equal(typeof listedKeyOne.webhookCount, 'number');
 
-    const webhookList = await query('/api/open-webhook');
+    const webhookList = await query('/v1/open-access/webhooks');
     const listedWebhookOne = webhookList.find((item: { id: string }) => item.id === webhookOne.id);
     const listedWebhookTwo = webhookList.find((item: { id: string }) => item.id === webhookTwo.id);
     assert(listedWebhookOne && listedWebhookTwo);
@@ -728,7 +718,7 @@ try {
     assert.equal(listedKeyOne.webhookCount, 1);
     assert.equal(listedKeyTwo.webhookCount, 1);
 
-    const filteredWebhooks = await query(`/api/open-webhook?accessKeyId=${keyOne.id}`);
+    const filteredWebhooks = await query(`/v1/open-access/webhooks?accessKeyId=${keyOne.id}`);
     assert.equal(filteredWebhooks.length, 1);
     assert.equal(filteredWebhooks[0].id, webhookOne.id);
     console.log(
@@ -765,9 +755,12 @@ try {
     );
     console.log('PASS open-access device scope filtering and denied history scope');
     const sampleTime = new Date();
-    const historicalValue = { values: { [pointId]: { name: 'boolean-point', value: true } } };
-    await db`INSERT INTO device_data(id,device_id,link_id,protocol,data,report_time,connection_id,source,occurred_at)
-        VALUES(${crypto.randomUUID()},${deviceTwo},${link},'Modbus',${historicalValue}::jsonb,${sampleTime},${crypto.randomUUID()},'collector',${sampleTime})`;
+    const acqId = crypto.randomUUID();
+    const connId = crypto.randomUUID();
+    await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
+        VALUES(${acqId},${deviceTwo},${link},'Modbus',${sampleTime},${connId},'collector',${sampleTime})`;
+    await db`INSERT INTO device_data(report_time,acquisition_id,device_id,point_id,link_id,connection_id,protocol,source,occurred_at,point_name,value_type,quality,value_bool)
+        VALUES(${sampleTime},${acqId},${deviceTwo},${pointId},${link},${connId},'Modbus','collector',${sampleTime},'boolean-point','boolean','good',true)`;
     const historyStart = new Date(sampleTime.getTime() - 1000).toISOString();
     const historyEnd = new Date(sampleTime.getTime() + 1000).toISOString();
     const publicHistory = await publicSnapshot(
@@ -782,7 +775,7 @@ try {
     const groups: string[] = [];
     for (const suffix of ['a', 'b', 'c']) {
         const name = `${tag}-group-${suffix}`;
-        await jsonRequest('POST', '/v1/edge/groups', {
+        await jsonRequest('POST', '/v1/edge-nodes/groups', {
             name,
             parentId: groups.at(-1),
             status: 'enabled',
@@ -791,7 +784,7 @@ try {
     }
     await jsonRequest(
         'PUT',
-        `/v1/edge/groups/${groups[0]}`,
+        `/v1/edge-nodes/groups/${groups[0]}`,
         {
             name: `${tag}-group-a`,
             parentId: groups[2],
@@ -799,7 +792,7 @@ try {
         },
         409
     );
-    await jsonRequest('PUT', `/v1/edge/groups/${groups[1]}`, {
+    await jsonRequest('PUT', `/v1/edge-nodes/groups/${groups[1]}`, {
         name: `${tag}-group-b`,
         parentId: groups[0],
         status: 'enabled',
@@ -808,15 +801,16 @@ try {
         (await db`SELECT parent_id FROM edge_node_group WHERE id=${groups[1]}`)[0].parent_id,
         groups[0]
     );
-    for (const group of groups.reverse()) await jsonRequest('DELETE', `/v1/edge/groups/${group}`);
+    for (const group of groups.reverse())
+        await jsonRequest('DELETE', `/v1/edge-nodes/groups/${group}`);
     console.log('PASS Edge group recursion rejects descendants and accepts existing ancestors');
 } finally {
-    await closeSseDeletes('/api/open-webhook', webhooks);
-    await closeSseDeletes('/api/open-access-key', keys);
-    await closeSseDeletes('/v1/device', devices);
-    if (alternateLink) await closeSseDeletes('/v1/link', [alternateLink]);
-    if (link) await closeSseDeletes('/v1/link', [link]);
-    if (protocol) await closeSseDeletes('/v1/protocol/configs', [protocol]);
+    await closeSseDeletes('/v1/open-access/webhooks', webhooks);
+    await closeSseDeletes('/v1/open-access/keys', keys);
+    await closeSseDeletes('/v1/devices', devices);
+    if (alternateLink) await closeSseDeletes('/v1/links', [alternateLink]);
+    if (link) await closeSseDeletes('/v1/links', [link]);
+    if (protocol) await closeSseDeletes('/v1/protocols', [protocol]);
 
     // Keep cleanup scoped to this run's random prefix.  Soft deletion mirrors
     // the application lifecycle and leaves no cross-test visible rows if an

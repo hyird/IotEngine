@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { databaseUrl, redisUrl, apiBase } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 
 // 只使用隔离数据库、Redis 和 API；覆盖真实 WebSocket、投影、历史写入。
 const db = new Bun.SQL(databaseUrl);
@@ -55,15 +54,13 @@ function decode(data: Buffer) {
 const node = uuid(),
     platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'debug-test', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin, { username: 'debug-test' });
 // Device switches always queue a configuration; link switches only when the value changes.
 async function debugSwitch(scope: string, id: string, enabled: boolean, queues = true) {
     const [before] =
         await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`;
-    const response = await fetch(`${apiBase}/v1/${scope}/${id}/debug`, {
+    const plural = scope === 'device' ? 'devices' : scope === 'link' ? 'links' : scope;
+    const response = await fetch(`${apiBase}/v1/${plural}/${id}/debug`, {
         method: 'PUT',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -274,12 +271,12 @@ try {
             await debugSwitch('link', link, linkOn, linkOn !== linkDebug);
             linkDebug = linkOn;
             await debugSwitch('device', device, deviceOn);
-            const view = await queryDetails(`/v1/device/${device}`);
+            const view = await queryDetails(`/v1/devices/${device}`);
             assert.equal(view.debug_enabled, deviceOn);
             assert.equal(view.link_debug_enabled, linkOn);
             // Edge links are listed by their derived "<node name> · <protocol>" name.
             const links = await liveSnapshot<{ list: { id: string; debug_enabled: boolean }[] }>(
-                `/v1/link/events?keyword=${encodeURIComponent(nodeName)}&protocol=${protocol}`,
+                `/v1/links/events?keyword=${encodeURIComponent(nodeName)}&protocol=${protocol}`,
                 'links'
             );
             const linkView = links.list.find((item) => item.id === link);
@@ -324,7 +321,7 @@ try {
                 'device switch must not enable link capture'
             );
             const packets = await liveSnapshot<DebugRound[]>(
-                `/v1/device/events?debugDeviceId=${device}`,
+                `/v1/devices/events?debugDeviceId=${device}`,
                 'packets'
             );
             assert.equal(packets.length, deviceOn ? before + 1 : before);
@@ -414,8 +411,9 @@ try {
         }
         assert.equal(
             Number(
-                (await db`SELECT count(*)::int AS n FROM device_data WHERE device_id=${device}`)[0]
-                    .n
+                (
+                    await db`SELECT count(*)::int AS n FROM device_data_acquisition WHERE device_id=${device}`
+                )[0].n
             ),
             0,
             'debug event wrote history'
@@ -454,7 +452,7 @@ try {
                 'parts were not staged'
             );
             assert.equal(
-                (await db`SELECT 1 FROM device_data WHERE device_id=${device}`).length,
+                (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`).length,
                 0,
                 'partial upload became history'
             );
@@ -462,7 +460,8 @@ try {
             send(parts[1]);
             await until(
                 async () =>
-                    (await db`SELECT 1 FROM device_data WHERE device_id=${device}`).length === 1,
+                    (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`)
+                        .length === 1,
                 'assembled history missing'
             );
             for (const part of parts) send(part);
@@ -488,23 +487,27 @@ try {
         await until(
             async () =>
                 (
-                    await db`SELECT 1 FROM device_data WHERE device_id=${device}
+                    await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}
             AND report_time=to_timestamp(${observed + 1}/1000.0)`
                 ).length === 1,
             'history replay barrier missing'
         );
-        const rows = await db`SELECT raw_payload_hex,data,protocol,source,model_id FROM device_data
+        const acquisitions =
+            await db`SELECT id,raw_payload_hex,protocol,source,model_id FROM device_data_acquisition
             WHERE device_id=${device} AND report_time=to_timestamp(${observed}/1000.0)`;
-        assert.equal(rows.length, 1);
+        assert.equal(acquisitions.length, 1);
         assert.deepEqual(
-            rows[0].raw_payload_hex,
+            acquisitions[0].raw_payload_hex,
             raw.map((value) => value.toString('hex').toUpperCase())
         );
-        assert.equal(rows[0].data.values[point].value, 42);
-        assert.equal(rows[0].data.values[point].value_type, 'number');
-        assert.equal(rows[0].model_id, model);
-        assert.equal(rows[0].protocol, protocol);
-        assert.equal(rows[0].source, 'edge');
+        assert.equal(acquisitions[0].model_id, model);
+        assert.equal(acquisitions[0].protocol, protocol);
+        assert.equal(acquisitions[0].source, 'edge');
+        const pointRows = await db`SELECT value_int,value_double,value_type FROM device_data
+            WHERE device_id=${device} AND report_time=to_timestamp(${observed}/1000.0) AND acquisition_id=${acquisitions[0].id} AND point_id=${point}`;
+        assert.equal(pointRows.length, 1);
+        assert.equal(Number(pointRows[0].value_int ?? pointRows[0].value_double), 42);
+        assert.equal(pointRows[0].value_type, 'number');
         for (const packetId of packetIds) {
             const key = `iot:debug:v4:packet:${node}:${packetId}`;
             assert.equal(await redis.send('HGET', [key, 'storage_status']), null);
@@ -521,7 +524,7 @@ try {
             assert.equal(await redis.send('HGET', [key, 'history_id']), null);
         }
         const rounds = await liveSnapshot<DebugRound[]>(
-            `/v1/device/events?debugDeviceId=${device}`,
+            `/v1/devices/events?debugDeviceId=${device}`,
             'packets'
         );
         const round = rounds.find((entry) => entry.id === report);
@@ -532,7 +535,7 @@ try {
             assert.equal(packet.edge_node_name, nodeName);
         }
         const linkRounds = await liveSnapshot<DebugRound[]>(
-            `/v1/link/events?keyword=${encodeURIComponent(nodeName)}&protocol=${protocol}&debugLinkId=${link}`,
+            `/v1/links/events?keyword=${encodeURIComponent(nodeName)}&protocol=${protocol}&debugLinkId=${link}`,
             'packets'
         );
         const linkRound = linkRounds.find((entry) => entry.id === report);

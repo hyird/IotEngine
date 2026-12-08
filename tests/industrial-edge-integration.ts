@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription, type SnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
     admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: admin, user_id: admin, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(db, admin);
 function integer(input: bigint | number) {
     let n = BigInt(input);
     const output: number[] = [];
@@ -259,7 +255,7 @@ try {
                 },
             ],
         };
-        await request('/v1/protocol/configs', { name, protocol, config });
+        await request('/v1/protocols', { name, protocol, config });
         const [model] = await db`SELECT id FROM protocol_config WHERE name=${name}`;
         const endpoint = {
             transport: 'tcp',
@@ -272,8 +268,8 @@ try {
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${name},${link},${model.id},${{ device_code: '000000123456', remote_control: true }}::jsonb,${admin})`;
         // SQL fixtures bypass device APIs; a protocol save is the real latest-projection trigger
         // for the device whose realtime SSE is asserted below.
-        if (protocol === 'MC') await request(`/v1/protocol/configs/${model.id}`, { config }, 'PUT');
-        await request(`/v1/device/${device}/debug`, { enabled: true }, 'PUT');
+        if (protocol === 'MC') await request(`/v1/protocols/${model.id}`, { config }, 'PUT');
+        await request(`/v1/devices/${device}/debug`, { enabled: true }, 'PUT');
         let deviceConfig: Map<number, bigint | Buffer> | undefined,
             pointConfig: Map<number, bigint | Buffer> | undefined;
         let deviceRevision: bigint | undefined,
@@ -362,13 +358,15 @@ try {
         ]);
         socket.send(envelope(40, field(1, record)));
         await until(
-            async () => (await db`SELECT 1 FROM device_data WHERE device_id=${device}`).length > 0,
+            async () =>
+                (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`).length >
+                0,
             `${protocol} edge telemetry not persisted`
         );
         const [persisted] =
-            await db`SELECT data->'values'->${point}->>'value' AS value FROM device_data WHERE device_id=${device}`;
+            await db`SELECT COALESCE(value_text, value_int::text, value_double::text) AS value FROM device_data WHERE device_id=${device} AND point_id=${point}`;
         assert.equal(persisted.value, protocol === 'DLT645' ? '12345678901234.56' : '42');
-        const accepted = await request(`/v1/device/${device}/commands`, {
+        const accepted = await request(`/v1/devices/${device}/commands`, {
             idempotency_key: crypto.randomUUID(),
             elements: [{ elementId: point, value: protocol === 'DLT645' ? '13.25' : '13' }],
         });
@@ -392,7 +390,7 @@ try {
         );
         if (protocol === 'MC') {
             const stream = await openSnapshotSubscription(
-                `/v1/device/events?commandIds=${operationId}`,
+                `/v1/devices/events?commandIds=${operationId}`,
                 token
             );
             subscriptions.push(stream);
@@ -461,7 +459,7 @@ try {
             await until(
                 async () =>
                     (
-                        await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${point}->>'value'='13'`
+                        await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${point} AND COALESCE(value_text, value_int::text, value_double::text)='13'`
                     ).length > 0,
                 'successful actual readback was not persisted as telemetry'
             );
@@ -483,7 +481,7 @@ try {
                 [4, 'READBACK_MISMATCH', 7],
                 [8, 'FAILED', 9],
             ] as const) {
-                const response = await request(`/v1/device/${device}/commands`, {
+                const response = await request(`/v1/devices/${device}/commands`, {
                     idempotency_key: crypto.randomUUID(),
                     elements: [{ elementId: point, value: '13' }],
                 });
@@ -511,7 +509,7 @@ try {
                 await until(
                     async () =>
                         (
-                            await db`SELECT 1 FROM device_data WHERE device_id=${device} AND data->'values'->${point}->>'value'=${String(actual)}`
+                            await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${point} AND COALESCE(value_text, value_int::text, value_double::text)=${String(actual)}`
                         ).length > 0,
                     `${expectedStatus} actual readback did not reach history`
                 );
@@ -528,8 +526,9 @@ try {
             socket.send(envelope(52, oldResult, oldId));
             await until(
                 async () =>
-                    (await db`SELECT 1 FROM device_data WHERE device_id=${device} AND id=${oldId}`)
-                        .length > 0,
+                    (
+                        await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device} AND id=${oldId}`
+                    ).length > 0,
                 'late actual readback was not retained in history'
             );
             await until(
@@ -547,7 +546,7 @@ try {
             await Bun.sleep(100);
             assert.equal(
                 (
-                    await db`SELECT count(*)::int AS count FROM device_data WHERE device_id=${device} AND id=${oldId}`
+                    await db`SELECT count(*)::int AS count FROM device_data_acquisition WHERE device_id=${device} AND id=${oldId}`
                 )[0].count,
                 1,
                 'replayed command envelope duplicated readback history'
@@ -572,12 +571,14 @@ try {
             );
             await nextRealtime('11');
             await until(
-                async () => (await db`SELECT 1 FROM device_data WHERE id=${filteredId}`).length > 0,
+                async () =>
+                    (await db`SELECT 1 FROM device_data_acquisition WHERE id=${filteredId}`)
+                        .length > 0,
                 'filtered readback did not reach history'
             );
             assert.equal(
                 (
-                    await db`SELECT data->'values' ? ${unrelated} AS polluted FROM device_data WHERE id=${filteredId}`
+                    await db`SELECT EXISTS(SELECT 1 FROM device_data WHERE acquisition_id=${filteredId} AND point_id=${unrelated}) AS polluted`
                 )[0].polluted,
                 false,
                 'unrelated actual point polluted command readback history'

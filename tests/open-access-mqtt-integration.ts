@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, publishFixtureEvent, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -141,12 +145,7 @@ const gate = Bun.listen<{ pending: Buffer; connecting: boolean; upstream?: Bun.S
         },
     },
 });
-function token(id: string) {
-    const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const raw = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ iss: 'iot-engine', aud: 'iot-engine-web', sub: id, user_id: id, username: id, token_type: 'access', iat: now, exp: now + 3600 })}`;
-    return `${raw}.${createHmac('sha256', TEST_ACCESS_SECRET).update(raw).digest('base64url')}`;
-}
+const token = (id: string) => signAccessToken(id);
 async function request(
     method: string,
     path: string,
@@ -281,7 +280,8 @@ try {
             },
         ],
     };
-    await request('PUT', `/v1/protocol/configs/${model}`, { config: modelConfig });
+    await ensureAuthSession(db, admin);
+    await request('PUT', `/v1/protocols/${model}`, { config: modelConfig });
     await until(async () => {
         const raw = await redis.send('HGET', [`iot:v2:device:${device}:latest`, writePoint]);
         return !!raw && JSON.parse(String(raw)).access === 'rw';
@@ -298,11 +298,12 @@ try {
             JSON.stringify({ ...metadata, value, observedAt: Date.now() }),
         ]);
     }
-    await request('GET', '/api/open-mqtt', undefined, 401, null);
+    await request('GET', '/v1/open-access/mqtt-configs', undefined, 401, null);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'test-unused')`;
-    await request('POST', '/api/open-mqtt', {}, 403, user);
+    await ensureAuthSession(db, user);
+    await request('POST', '/v1/open-access/mqtt-configs', {}, 403, user);
     key = (
-        await request('POST', '/api/open-access-key', {
+        await request('POST', '/v1/open-access/keys', {
             name,
             scopes: ['device:realtime', 'device:command', 'alert:read'],
             deviceIds: [device],
@@ -318,23 +319,28 @@ try {
         password: 'mqtt-fixture-password',
         eventTypes: ['device.data.reported', 'device.alert.triggered', 'device.command.updated'],
     };
-    await request('POST', '/api/open-mqtt', { ...config, brokerUrl: 'http://example.com' }, 400);
-    await request('POST', '/api/open-mqtt', config);
+    await request(
+        'POST',
+        '/v1/open-access/mqtt-configs',
+        { ...config, brokerUrl: 'http://example.com' },
+        400
+    );
+    await request('POST', '/v1/open-access/mqtt-configs', config);
     webhook = (
-        await request('POST', '/api/open-webhook', {
+        await request('POST', '/v1/open-access/webhooks', {
             accessKeyId: key,
             name,
             url: `http://127.0.0.1:${receiver.port}/events`,
             eventTypes: config.eventTypes,
         })
     ).id;
-    const listed = await request('GET', '/api/open-mqtt');
+    const listed = await request('GET', '/v1/open-access/mqtt-configs');
     const item = listed.find((row: { name: string }) => row.name === name);
     assert(item && item.hasPassword);
     assert(!Object.hasOwn(item, 'topic'), 'MQTT configuration must not expose a custom Topic');
     assert(!JSON.stringify(item).includes('mqtt-fixture-password'));
     destination = item.id;
-    await request('POST', '/api/open-mqtt', config, 409);
+    await request('POST', '/v1/open-access/mqtt-configs', config, 409);
     const event = await publish('device.data.reported');
     await until(
         () => messages.some((row) => row.body.deliveryId === event),
@@ -383,7 +389,7 @@ try {
         messages.find((row) => row.body.deliveryId === command)!.body.data.command.status,
         'SUCCEEDED'
     );
-    await request('PUT', `/api/open-mqtt/${destination}`, {
+    await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, {
         ...config,
         password: 'wrong-password',
     });
@@ -398,7 +404,7 @@ try {
     assert(!messages.some((row) => row.body.deliveryId === retry));
     if (gated)
         assert(rejectedConnects > 0, 'wrong credentials did not reach the authenticating gate');
-    await request('PUT', `/api/open-mqtt/${destination}`, config);
+    await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config);
     await until(
         () => messages.some((row) => row.body.deliveryId === retry),
         'pending delivery did not recover after credentials were fixed'
@@ -409,7 +415,7 @@ try {
         )[0].n;
         const wrongHost = new URL(config.brokerUrl);
         wrongHost.hostname = '127.0.0.1';
-        await request('PUT', `/api/open-mqtt/${destination}`, {
+        await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, {
             ...config,
             brokerUrl: wrongHost.href,
         });
@@ -422,13 +428,13 @@ try {
             'TLS hostname mismatch was not rejected'
         );
         assert(!messages.some((row) => row.body.deliveryId === rejected));
-        await request('PUT', `/api/open-mqtt/${destination}`, config);
+        await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config);
         await until(
             () => messages.some((row) => row.body.deliveryId === rejected),
             'TLS delivery did not recover with the correct hostname'
         );
     }
-    const logs = await request('GET', `/api/open-access-log?mqttId=${destination}`);
+    const logs = await request('GET', `/v1/open-access/logs?mqttId=${destination}`);
     assert(
         logs.list.every(
             (row: { action: string; mqttId: string }) =>
@@ -436,13 +442,20 @@ try {
         )
     );
     assert(!JSON.stringify(logs).includes('mqtt-fixture-password'));
-    await request('PUT', `/api/open-mqtt/${destination}`, { ...config, password: undefined });
+    const storedCiphertext = (await db`SELECT password FROM open_mqtt WHERE id=${destination}`)[0]
+        .password;
+    assert(typeof storedCiphertext === 'string' && storedCiphertext.startsWith('v1:'));
+    assert(!storedCiphertext.includes(config.password));
+    await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, {
+        ...config,
+        password: undefined,
+    });
     assert.equal(
         (await db`SELECT password FROM open_mqtt WHERE id=${destination}`)[0].password,
-        config.password
+        storedCiphertext
     );
-    await request('PUT', `/api/open-access-key/${key}`, { scopes: ['device:realtime'] });
-    await request('PUT', `/api/open-mqtt/${destination}`, config, 403);
+    await request('PUT', `/v1/open-access/keys/${key}`, { scopes: ['device:realtime'] });
+    await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config, 403);
     const denied = await publish('device.alert.triggered');
     await until(
         async () =>
@@ -457,9 +470,9 @@ try {
         'revoked event was not drained'
     );
     assert(!messages.some((row) => row.body.deliveryId === denied));
-    await request('DELETE', `/api/open-access-key/${key}`);
+    await request('DELETE', `/v1/open-access/keys/${key}`);
     assert(
-        !(await request('GET', '/api/open-mqtt')).some(
+        !(await request('GET', '/v1/open-access/mqtt-configs')).some(
             (row: { id: string }) => row.id === destination
         )
     );

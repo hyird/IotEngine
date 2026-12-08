@@ -43,7 +43,7 @@ describe('HTTP business requests', () => {
         expect(received[0].url).toBe('/v1/roles?keyword=A%26B&page=2');
         expect(received.every((item) => item.authorization === 'Bearer test-token')).toBe(true);
         expect(received[1].body).toBe('{"name":"test"}');
-        await client.delete('/v1/alert/rules', { data: { ids: ['rule-a', 'rule-b'] } });
+        await client.delete('/v1/alerts/rules', { data: { ids: ['rule-a', 'rule-b'] } });
         expect(received[5].method).toBe('DELETE');
         expect(received[5].body).toBe('{"ids":["rule-a","rule-b"]}');
         await client.post('/v1/gb28181/previews/session/stop', undefined, { keepalive: true });
@@ -111,13 +111,13 @@ describe('HTTP business requests', () => {
             reportError: (error) => notices.push(error),
         });
         const failure = await client
-            .get('/v1/edge/node/modbus-gateway', { _silent: true })
+            .get('/v1/edge-nodes/node/modbus-gateway', { _silent: true })
             .catch((error: unknown) => error);
         expect(failure).toBeInstanceOf(HttpRequestError);
         expect((failure as HttpRequestError).code).toBe(17004);
         expect((failure as HttpRequestError).status).toBe(409);
         expect(notices).toEqual([]);
-        await expect(client.get('/v1/edge/node/modbus-gateway')).rejects.toBeInstanceOf(
+        await expect(client.get('/v1/edge-nodes/node/modbus-gateway')).rejects.toBeInstanceOf(
             HttpRequestError
         );
         expect(notices).toHaveLength(1);
@@ -163,7 +163,7 @@ describe('HTTP upload transport', () => {
             body = new Blob([new Uint8Array([0, 255, 13, 10])]);
         const progress: number[][] = [];
         const response = uploadWithProgress(
-            '/v1/edge/node/firmware',
+            '/v1/edge-nodes/node/firmware',
             { method: 'POST', body, headers: { Authorization: 'Bearer fixture' } },
             (loaded, total) => progress.push([loaded, total]),
             f.create

@@ -19,7 +19,7 @@
 namespace service::alert {
 class AlertController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/v1/alert", service::middleware::AuthMiddleware)
+    RUVIA_CONTROLLER_GROUP("/v1/alerts", service::middleware::AuthMiddleware)
     RUVIA_ROUTES_BEGIN(AlertController)
     RUVIA_GET("/rules", rules, service::middleware::PermissionMiddleware<"iot:alert:query">, ruvia::query_model<AlertListQuery>);
     RUVIA_GET("/templates", templates, service::middleware::PermissionMiddleware<"iot:alert:query">, ruvia::query_model<AlertListQuery>);

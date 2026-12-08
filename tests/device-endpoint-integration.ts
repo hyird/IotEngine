@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 let actor: string | null = ADMIN_USER_ID;
@@ -53,41 +53,42 @@ const body = {
     edge_connection: connection,
 };
 try {
-    await request('POST', '/v1/device', body);
+    await ensureAuthSession(db, admin);
+    await request('POST', '/v1/devices', body);
     let device = (await db`SELECT id,link_id FROM device WHERE name=${tag}`)[0];
     const deviceId = device.id,
         firstLink = device.link_id;
-    const detail = await request('GET', `/v1/device/${deviceId}`);
+    const detail = await request('GET', `/v1/devices/${deviceId}`);
     assert.equal(detail.edge_node_id, node);
     assert.equal(detail.edge_interface, '/dev/ttyS1');
     assert.equal(detail.serial_baud_rate, 9600);
-    const page = await request('GET', '/v1/link?page=1&pageSize=100');
+    const page = await request('GET', '/v1/links?page=1&pageSize=100');
     assert(page.list.some((item: any) => item.id === firstLink));
-    await request('POST', '/v1/link', { ...connection, execution: 'edge' }, 15002);
-    await request('PUT', `/v1/link/${firstLink}`, { ...connection, execution: 'edge' }, 15002);
-    await request('DELETE', `/v1/link/${firstLink}`, undefined, 15002);
+    await request('POST', '/v1/links', { ...connection, execution: 'edge' }, 15002);
+    await request('PUT', `/v1/links/${firstLink}`, { ...connection, execution: 'edge' }, 15002);
+    await request('DELETE', `/v1/links/${firstLink}`, undefined, 15002);
     // Packet debugging stays available on device-managed edge links of an approved node.
-    await request('PUT', `/v1/link/${firstLink}/debug`, { enabled: true });
+    await request('PUT', `/v1/links/${firstLink}/debug`, { enabled: true });
     assert.equal(
         (await db`SELECT debug_enabled FROM link WHERE id=${firstLink}`)[0].debug_enabled,
         true
     );
-    await request('PUT', `/v1/link/${firstLink}/debug`, { enabled: false });
+    await request('PUT', `/v1/links/${firstLink}/debug`, { enabled: false });
     assert.equal(
         (await db`SELECT debug_enabled FROM link WHERE id=${firstLink}`)[0].debug_enabled,
         false
     );
     // Repeated saving must reuse the endpoint rather than generating a new row.
-    await request('PUT', `/v1/device/${deviceId}`, body);
+    await request('PUT', `/v1/devices/${deviceId}`, body);
     assert.equal((await db`SELECT link_id FROM device WHERE id=${deviceId}`)[0].link_id, firstLink);
-    await request('PUT', `/v1/device/${deviceId}`, {
+    await request('PUT', `/v1/devices/${deviceId}`, {
         ...body,
         edge_connection: { ...connection, endpoint: { ...endpoint, baud_rate: 19200 } },
     });
-    assert.equal((await request('GET', `/v1/device/${deviceId}`)).serial_baud_rate, 19200);
+    assert.equal((await request('GET', `/v1/devices/${deviceId}`)).serial_baud_rate, 19200);
     await request(
         'POST',
-        '/v1/device',
+        '/v1/devices',
         { ...body, name: tag + 'conflict', device_code: '2', slave_id: 2 },
         15009
     );
@@ -95,7 +96,7 @@ try {
     // Failure after endpoint resolution must roll back its insertion.
     await request(
         'POST',
-        '/v1/device',
+        '/v1/devices',
         {
             ...body,
             edge_connection: {
@@ -115,7 +116,7 @@ try {
         (await db`SELECT count(*)::int n FROM link WHERE edge_node_id=${node}`)[0].n,
         count
     );
-    await request('POST', '/v1/device', {
+    await request('POST', '/v1/devices', {
         ...body,
         name: tag + 'shared',
         device_code: '2',
@@ -131,26 +132,26 @@ try {
         ip: '192.168.1.50',
         port: 502,
     };
-    await request('PUT', `/v1/device/${deviceId}`, {
+    await request('PUT', `/v1/devices/${deviceId}`, {
         ...body,
         modbus_mode: 'TCP',
         edge_connection: { ...connection, endpoint: tcp },
     });
-    const changed = await request('GET', `/v1/device/${deviceId}`);
+    const changed = await request('GET', `/v1/devices/${deviceId}`);
     assert.equal(changed.edge_ip, '192.168.1.50');
     assert.equal(changed.edge_port, 502);
-    const nextPage = await request('GET', '/v1/link?page=1&pageSize=100');
+    const nextPage = await request('GET', '/v1/links?page=1&pageSize=100');
     assert(nextPage.list.some((item: any) => item.id === firstLink));
-    await request('DELETE', `/v1/device/${sibling.id}`);
+    await request('DELETE', `/v1/devices/${sibling.id}`);
     assert(
-        !(await request('GET', '/v1/link?page=1&pageSize=100')).list.some(
+        !(await request('GET', '/v1/links?page=1&pageSize=100')).list.some(
             (item: any) => item.id === firstLink
         )
     );
     assert(nextPage.list.some((item: any) => item.id === changed.link_id));
-    await request('DELETE', `/v1/device/${deviceId}`);
+    await request('DELETE', `/v1/devices/${deviceId}`);
     assert(
-        !(await request('GET', '/v1/link?page=1&pageSize=100')).list.some(
+        !(await request('GET', '/v1/links?page=1&pageSize=100')).list.some(
             (item: any) => item.id === changed.link_id
         )
     );

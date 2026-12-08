@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/model_value.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -15,12 +14,14 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/model_value.h>
+
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
 #include "service/common/message_rpc.h"
-#include "service/common/timestamp.h"
 #include "service/common/redis_scope.h"
+#include "service/common/timestamp.h"
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"
 #include "service/features/gb28181/sip/sip.types.h"
@@ -104,6 +105,8 @@ inline std::string cancel(std::string_view requestId) {
 
 inline constexpr std::string_view kOwnerPrefix = service::message::gb28181::kOwnerPrefix;
 inline constexpr std::string_view kSessionOwnerPrefix = service::message::gb28181::kSessionOwnerPrefix;
+inline constexpr std::string_view kSessionDevicePrefix = service::message::gb28181::kSessionDevicePrefix;
+inline constexpr std::string_view kStreamDevicePrefix = service::message::gb28181::kStreamDevicePrefix;
 
 inline std::string owner(std::string_view deviceId) {
     return service::message::gb28181::ownerKey(deviceId);
@@ -111,6 +114,14 @@ inline std::string owner(std::string_view deviceId) {
 
 inline std::string sessionOwner(std::string_view sessionId) {
     return service::message::gb28181::sessionOwnerKey(sessionId);
+}
+
+inline std::string sessionDevice(std::string_view sessionId) {
+    return service::message::gb28181::sessionDeviceKey(sessionId);
+}
+
+inline std::string streamDevice(std::string_view streamId) {
+    return service::message::gb28181::streamDeviceKey(streamId);
 }
 
 inline std::string projectionDone(std::string_view projectionId) {
@@ -214,6 +225,7 @@ inline constexpr std::string_view kPtzPositionOperation{ "ptz.position" };
 inline constexpr std::string_view kRecordingOperation{ "recording" };
 inline constexpr std::string_view kRecordingStartOperation{ "recording.start" };
 inline constexpr std::string_view kRecordingStopOperation{ "recording.stop" };
+inline constexpr std::string_view kStreamResolveOperation{ "stream.resolve" };
 
 } // namespace service::gb28181::control_protocol
 

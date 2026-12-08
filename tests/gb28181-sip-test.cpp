@@ -229,8 +229,7 @@ std::string receiveUntil(Receive receive, std::chrono::milliseconds timeout = st
             if (response.find("\r\n\r\n") != std::string::npos) {
                 return response;
             }
-        } else if (error != asio::error::would_block &&
-                   error != asio::error::try_again) {
+        } else if (error != asio::error::would_block && error != asio::error::try_again) {
             throw std::runtime_error("SIP client receive failed: " + error.message());
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1441,6 +1440,74 @@ int main() {
 
         verifyDualUdpWorkerOwnership(sip, media, zlm);
         verifyKeepaliveExpiry(uuidState, server, sip, media, *devices, zlm, loop, clientContext);
+
+        // Verify XML escaping on outgoing Catalog/PTZ requests.
+        {
+            DeviceRegistry escapeDevices;
+            SipConfig escapeSip = sip;
+            escapeSip.port = reserveLocalPort();
+            auto escapeServer = std::make_shared<SipServer>(uuidState, escapeSip, media, escapeDevices, zlm, loop);
+            escapeServer->start();
+
+            const std::string specialDevice = "3402&\"'device";
+            escapeDevices.upsertRegistration(specialDevice, "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
+            require(escapeServer->queryCatalog(specialDevice), "GB28181 queryCatalog failed for special-char device");
+            const auto escapedCatalog = receiveSipMatching(
+                [&udp, &udpRemote](auto& buffer, std::error_code& error) {
+                    return udp.receive_from(asio::buffer(buffer), udpRemote, 0, error);
+                },
+                [](const SipMessage& message) {
+                    return message.method == "MESSAGE" && xmlValue(message.body, "CmdType") == "Catalog";
+                },
+                std::chrono::seconds(3)
+            );
+            require(escapedCatalog.has_value(), "GB28181 escaped Catalog packet not received");
+            require(xmlValue(escapedCatalog->body, "DeviceID") == "3402&amp;&quot;&apos;device", "GB28181 outgoing Catalog XML did not escape DeviceID");
+
+            const std::string normalDevice = "34020000001320000099";
+            escapeDevices.upsertRegistration(normalDevice, "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
+            require(escapeServer->sendPtzControl(normalDevice, "3402<ch>&\"'", "left", 60), "GB28181 sendPtzControl failed for special-char channel");
+            const auto escapedPtz = receiveSipMatching(
+                [&udp, &udpRemote](auto& buffer, std::error_code& error) {
+                    return udp.receive_from(asio::buffer(buffer), udpRemote, 0, error);
+                },
+                [](const SipMessage& message) {
+                    return message.method == "MESSAGE" && xmlValue(message.body, "CmdType") == "DeviceControl";
+                },
+                std::chrono::seconds(3)
+            );
+            require(escapedPtz.has_value(), "GB28181 escaped PTZ packet not received");
+            require(xmlValue(escapedPtz->body, "DeviceID") == "3402&lt;ch&gt;&amp;&quot;&apos;", "GB28181 outgoing PTZ XML did not escape channel DeviceID");
+            escapeServer->stop();
+        }
+
+        // Verify reused shared previews refresh PlayUrls token/expiry.
+        {
+            DeviceRegistry sharedDevices;
+            SipConfig longLeaseSip = sip;
+            longLeaseSip.port = reserveLocalPort();
+            longLeaseSip.viewerLeaseTimeoutSeconds = 10;
+            auto sharedServer = std::make_shared<SipServer>(uuidState, longLeaseSip, media, sharedDevices, zlm, loop);
+            sharedServer->start();
+            sharedDevices.upsertRegistration("34020000001320000002", "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
+            const auto viewer1 = sharedServer->startPreview("34020000001320000002", "34020000001320000002");
+            require(viewer1.has_value(), "GB28181 first shared viewer failed to start");
+            (void)receiveSipMatching(
+                [&udp, &udpRemote](auto& buffer, std::error_code& error) {
+                    return udp.receive_from(asio::buffer(buffer), udpRemote, 0, error);
+                },
+                [](const SipMessage& message) {
+                    return message.method == "INVITE";
+                },
+                std::chrono::seconds(3)
+            );
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            const auto viewer2 = sharedServer->startPreview("34020000001320000002", "34020000001320000002");
+            require(viewer2.has_value(), "GB28181 second shared viewer failed to join");
+            require(viewer2->streamId == viewer1->streamId, "GB28181 second viewer did not share stream");
+            require(viewer2->playUrls.httpFlv != viewer1->playUrls.httpFlv, "GB28181 reused preview did not refresh play token expiry");
+            sharedServer->stop();
+        }
         zlm->stop();
         require(service::common::canonicalUtcTimestamp("2026-07-29 08:40:45+00") == "2026-07-29T08:40:45Z", "offset timestamp was not normalized");
         require(service::common::canonicalUtcTimestamp("2026-07-29T08:40:45", 480) == "2026-07-29T00:40:45Z", "GB28181 local timestamp was not normalized with device timezone");

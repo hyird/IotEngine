@@ -2,7 +2,12 @@ import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -130,14 +135,14 @@ const envelope = (tag: number, payload: Buffer) =>
         field(8, sequence++),
         field(tag, payload),
     ]);
-const ioPath = `/v1/edge/${node}/io`;
+const ioPath = `/v1/edge-nodes/${node}/io`;
 const doControl = (channel = 'do1', idempotencyKey = crypto.randomUUID()) => ({
     channel,
     value: true,
     idempotencyKey,
 });
 try {
-    const models = await request('GET', '/v1/protocol/configs/external-io-models');
+    const models = await request('GET', '/v1/protocols/external-io-models');
     assert(
         models.some(
             (value: any) => value.model === 'Ebyte T113-I ECM30' && value.channels.length === 15
@@ -152,10 +157,10 @@ try {
             points: [{ id: point, name: 'DO', kind: 'DO', channel: 'do0' }],
         },
     };
-    await request('POST', '/v1/protocol/configs', invalidScheme, 16004);
+    await request('POST', '/v1/protocols', invalidScheme, 16004);
     await request(
         'POST',
-        '/v1/protocol/configs',
+        '/v1/protocols',
         {
             ...invalidScheme,
             config: {
@@ -247,7 +252,8 @@ try {
         async () => (await request('GET', ioPath)).current,
         'initial node IO status missing'
     );
-    const io = await subscribe(`/v1/edge/events?nodeId=${node}&io=true`, 'io');
+    await ensureAuthSession(db, admin);
+    const io = await subscribe(`/v1/edge-nodes/events?nodeId=${node}&io=true`, 'io');
     assert.equal((await io.next()).data.channels.length, 3);
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${primary},${primary},'Modbus',${{ storagePolicy: 'change', registers: [] }}::jsonb,${admin}),(${scheme},${scheme},'ExternalIO',${{ storagePolicy: 'report', edgeNodeModel: 'Ebyte T113-I ECM30', points: [{ id: point, name: 'owned output', kind: 'DO', channel: 'do0' }] }}::jsonb,${admin})`;
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by) VALUES(${link},${link},'Modbus',${{ transport: 'tcp', interface: 'lo', mode: 'TCP Client', ip: '127.0.0.1', port: 502 }}::jsonb,'enabled','edge',${node},${admin})`;
@@ -262,6 +268,7 @@ try {
     await request('POST', ioPath, doControl('di0'), 17004);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:query"]'::jsonb)`;
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused')`;
+    await ensureAuthSession(db, user);
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await request('GET', ioPath, undefined, 0, user);
     await request('POST', ioPath, doControl(), 11007, user);

@@ -30,7 +30,7 @@ namespace service::device {
 
 class DeviceController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/v1/device", service::middleware::AuthMiddleware)
+    RUVIA_CONTROLLER_GROUP("/v1/devices", service::middleware::AuthMiddleware)
     RUVIA_ROUTES_BEGIN(DeviceController)
     // 共享流按频道独立鉴权，不能把设备、分组及用户频道改成整体 AND 权限。
     RUVIA_GET("/events", deviceEvents, ruvia::query_model<DeviceEventsQuery>);
@@ -38,7 +38,7 @@ class DeviceController final {
     RUVIA_PUT("/:id/debug", setDebug, service::middleware::PermissionMiddleware<"iot:device:edit">, ruvia::path_model<DeviceIdParams>, ruvia::json_body<DeviceDebugBody>);
     // 设备
     RUVIA_GET("/options", options, service::middleware::PermissionMiddleware<"iot:device:query">);
-    // 设备分组（统一收编到 /v1/device/groups）
+    // 设备分组（统一收编到 /v1/devices/groups）
     RUVIA_GET("/groups/:id/shares", groupShares, service::middleware::PermissionMiddleware<"iot:device-group:share">, ruvia::path_model<DeviceIdParams>);
     RUVIA_GET("/groups/:id/share-targets", groupShareTargets, service::middleware::PermissionMiddleware<"iot:device-group:share">, ruvia::path_model<DeviceIdParams>);
     RUVIA_PUT("/groups/:id/shares", replaceGroupShares, service::middleware::PermissionMiddleware<"iot:device-group:share">, ruvia::path_model<DeviceIdParams>, ruvia::json_body<ReplaceDeviceSharesBody>);

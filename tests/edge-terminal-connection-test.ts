@@ -25,7 +25,7 @@ test('terminal control and output use the dedicated debug connection', async () 
         port: 0,
         fetch(request, server) {
             const url = new URL(request.url);
-            expect(url.pathname).toBe('/v1/edge/debug');
+            expect(url.pathname).toBe('/v1/edge-nodes/debug');
             if (server.upgrade(request)) return;
             return new Response('upgrade required', { status: 400 });
         },

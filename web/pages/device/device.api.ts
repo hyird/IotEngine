@@ -17,7 +17,7 @@ import type { Device, DeviceGroup } from './device.types';
 
 export const setDebug = (id: string, enabled: boolean) =>
     request.put<void>(
-        `/v1/device/${deviceIdSchema.parse(id)}/debug`,
+        `/v1/devices/${deviceIdSchema.parse(id)}/debug`,
         deviceDebugSchema.parse({ enabled })
     );
 const commandIdsParam = (commandIds: readonly string[]) => {
@@ -27,35 +27,35 @@ const commandIdsParam = (commandIds: readonly string[]) => {
 };
 export const getDebugPackets = (id: string) =>
     createScopedSseSnapshotStream<DebugAcquisition[]>(
-        '/v1/device/events',
+        '/v1/devices/events',
         { debugDeviceId: deviceIdSchema.parse(id) },
         'packets'
     );
 export const getDeviceList = () =>
     createScopedSseSnapshotStream<PaginatedResult<Device.Overview>>(
-        '/v1/device/events',
+        '/v1/devices/events',
         undefined,
         'devices'
     );
 export const queryDeviceList = (signal?: AbortSignal) =>
-    request.get<PaginatedResult<Device.Overview>>('/v1/device', { signal });
+    request.get<PaginatedResult<Device.Overview>>('/v1/devices', { signal });
 export const getDeviceRealtimeSnapshot = () =>
     createScopedSseSnapshotStream<PaginatedResult<Device.RealtimeSnapshot>>(
-        '/v1/device/events',
+        '/v1/devices/events',
         undefined,
         'realtime'
     );
 export const getDeviceOptions = (signal?: AbortSignal) =>
-    request.get<Device.Option[]>('/v1/device/options', { signal });
+    request.get<Device.Option[]>('/v1/devices/options', { signal });
 export const getDeviceDetail = (id: string, signal?: AbortSignal) =>
-    request.get<Device.Overview>(`/v1/device/${deviceIdSchema.parse(id)}`, { signal });
+    request.get<Device.Overview>(`/v1/devices/${deviceIdSchema.parse(id)}`, { signal });
 export const getDeviceHistory = (
     id: string,
     query: Device.HistoryRecordQuery,
     signal?: AbortSignal
 ) =>
     request.get<PaginatedResult<Device.HistoryRecord>>(
-        `/v1/device/${deviceIdSchema.parse(id)}/history`,
+        `/v1/devices/${deviceIdSchema.parse(id)}/history`,
         { params: { ...query }, signal }
     );
 /** 不分页：按上报时间升序返回范围内全部记录；超出服务端上限时以 400 拒绝，错误由曲线视图就地展示。 */
@@ -65,20 +65,20 @@ export const getDeviceHistoryRange = (
     signal?: AbortSignal
 ) =>
     request.get<PaginatedResult<Device.HistoryRecord>>(
-        `/v1/device/${deviceIdSchema.parse(id)}/history`,
+        `/v1/devices/${deviceIdSchema.parse(id)}/history`,
         { params: { startTime: range.startTime, endTime: range.endTime }, signal, _silent: true }
     );
 export const createDevice = (data: Device.CreateDto) =>
-    request.post<void>('/v1/device', saveDeviceSchema.parse(data));
+    request.post<void>('/v1/devices', saveDeviceSchema.parse(data));
 export const updateDevice = (id: string, data: Device.UpdateDto) =>
-    request.put<void>(`/v1/device/${deviceIdSchema.parse(id)}`, saveDeviceSchema.parse(data));
+    request.put<void>(`/v1/devices/${deviceIdSchema.parse(id)}`, saveDeviceSchema.parse(data));
 export const removeDevice = (id: string) =>
-    request.delete<void>(`/v1/device/${deviceIdSchema.parse(id)}`);
+    request.delete<void>(`/v1/devices/${deviceIdSchema.parse(id)}`);
 export const reorderDevices = (data: Device.ReorderDto) =>
-    request.put<void>('/v1/device/order', reorderDevicesSchema.parse(data));
+    request.put<void>('/v1/devices/order', reorderDevicesSchema.parse(data));
 export const createDeviceCommand = (id: string, data: Device.Command) =>
     request.post<Device.CommandCreateResult>(
-        `/v1/device/${deviceIdSchema.parse(id)}/commands`,
+        `/v1/devices/${deviceIdSchema.parse(id)}/commands`,
         {
             ...deviceCommandSchema.parse(data),
             idempotency_key: data.idempotency_key ?? createUuid(),
@@ -89,44 +89,48 @@ export const getDeviceCommandStatuses = (commandIds: string[]) => {
     if (!commandIds.length)
         return SnapshotStream.value<Device.CommandStatusesResult>({ complete: true, statuses: [] });
     return createScopedSseSnapshotStream<Device.CommandStatusesResult>(
-        '/v1/device/events',
+        '/v1/devices/events',
         { commandIds: commandIdsParam(commandIds) },
         'commands'
     );
 };
 export const getDeviceShares = (id: string, signal?: AbortSignal) =>
-    request.get<Device.ShareItem[]>(`/v1/device/${deviceIdSchema.parse(id)}/shares`, { signal });
+    request.get<Device.ShareItem[]>(`/v1/devices/${deviceIdSchema.parse(id)}/shares`, { signal });
 export const getDeviceShareTargets = (id: string, signal?: AbortSignal) =>
-    request.get<Device.ShareTarget[]>(`/v1/device/${deviceIdSchema.parse(id)}/share-targets`, {
+    request.get<Device.ShareTarget[]>(`/v1/devices/${deviceIdSchema.parse(id)}/share-targets`, {
         signal,
     });
 export const replaceDeviceShares = (id: string, data: Device.ReplaceSharesDto) =>
     request.put<void>(
-        `/v1/device/${deviceIdSchema.parse(id)}/shares`,
+        `/v1/devices/${deviceIdSchema.parse(id)}/shares`,
         replaceDeviceSharesSchema.parse(data)
     );
 export const getDeviceGroupsWithCount = () =>
-    createScopedSseSnapshotStream<DeviceGroup.TreeItem[]>('/v1/device/events', undefined, 'groups');
+    createScopedSseSnapshotStream<DeviceGroup.TreeItem[]>(
+        '/v1/devices/events',
+        undefined,
+        'groups'
+    );
 export const createDeviceGroup = (data: DeviceGroup.CreateDto) =>
-    request.post<void>('/v1/device/groups', saveDeviceGroupSchema.parse(data));
+    request.post<void>('/v1/devices/groups', saveDeviceGroupSchema.parse(data));
 export const updateDeviceGroup = (id: string, data: DeviceGroup.UpdateDto) =>
     request.put<void>(
-        `/v1/device/groups/${deviceIdSchema.parse(id)}`,
+        `/v1/devices/groups/${deviceIdSchema.parse(id)}`,
         saveDeviceGroupSchema.parse(data)
     );
 export const removeDeviceGroup = (id: string) =>
-    request.delete<void>(`/v1/device/groups/${deviceIdSchema.parse(id)}`);
+    request.delete<void>(`/v1/devices/groups/${deviceIdSchema.parse(id)}`);
 export const getDeviceGroupShares = (id: string, signal?: AbortSignal) =>
-    request.get<Device.ShareItem[]>(`/v1/device/groups/${deviceIdSchema.parse(id)}/shares`, {
+    request.get<Device.ShareItem[]>(`/v1/devices/groups/${deviceIdSchema.parse(id)}/shares`, {
         signal,
     });
 export const getDeviceGroupShareTargets = (id: string, signal?: AbortSignal) =>
     request.get<Device.ShareTarget[]>(
-        `/v1/device/groups/${deviceIdSchema.parse(id)}/share-targets`,
+        `/v1/devices/groups/${deviceIdSchema.parse(id)}/share-targets`,
         { signal }
     );
 export const replaceDeviceGroupShares = (id: string, data: Device.ReplaceSharesDto) =>
     request.put<void>(
-        `/v1/device/groups/${deviceIdSchema.parse(id)}/shares`,
+        `/v1/devices/groups/${deviceIdSchema.parse(id)}/shares`,
         replaceDeviceSharesSchema.parse(data)
     );

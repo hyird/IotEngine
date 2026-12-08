@@ -1,13 +1,14 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
 #include <chrono>
-#include <ruvia/controller.h>
 #include <memory>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/http.h"
 #include "service/common/message_live.h"
@@ -23,7 +24,7 @@ namespace service::link {
 
 class LinkController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/v1/link", service::middleware::AuthMiddleware)
+    RUVIA_CONTROLLER_GROUP("/v1/links", service::middleware::AuthMiddleware)
     RUVIA_ROUTES_BEGIN(LinkController)
     RUVIA_GET("/events", linkEvents, service::middleware::PermissionMiddleware<"iot:link:query">, ruvia::query_model<LinkListQuery>, ruvia::query_model<LinkEventsQuery>);
     RUVIA_PUT("/events/:sessionId", updateEventsScope, service::middleware::PermissionMiddleware<"iot:link:query">, ruvia::path_model<LinkSessionParams>, ruvia::json_body<LinkEventsScopeBody>);

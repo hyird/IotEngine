@@ -1,23 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET } from './integration-helpers-fixture';
+import { issueAccessToken } from './integration-helpers-fixture';
 
 const sql = new Bun.SQL(databaseUrl);
 const tag = `offset_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-    iss: 'iot-engine',
-    aud: 'iot-engine-web',
-    sub: ADMIN_USER_ID,
-    user_id: ADMIN_USER_ID,
-    username: 'admin',
-    token_type: 'access',
-    iat: now,
-    exp: now + 3600,
-})}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(sql);
 
 // Raw JSON preserves exponent notation and rejects numeric strings at the API boundary.
 function payload(name: string, offset: string | undefined, length: string, field: string) {
@@ -58,7 +45,7 @@ const cases: [string | undefined, string, boolean][] = [
 ];
 try {
     const baseName = `${tag}_base`;
-    await write('POST', '/v1/protocol/configs', payload(baseName, '0', '1', 'elements'), true);
+    await write('POST', '/v1/protocols', payload(baseName, '0', '1', 'elements'), true);
     const [base] = await sql`SELECT id FROM protocol_config WHERE name=${baseName}`;
     assert(base);
     let index = 0;
@@ -66,11 +53,11 @@ try {
         for (const [offset, length, valid] of cases) {
             const name = `${tag}_${index++}`;
             const body = payload(name, offset, length, field);
-            await write('POST', '/v1/protocol/configs', body, valid);
+            await write('POST', '/v1/protocols', body, valid);
             const [before] = await sql`SELECT config FROM protocol_config WHERE id=${base.id}`;
             await write(
                 'PUT',
-                `/v1/protocol/configs/${base.id}`,
+                `/v1/protocols/${base.id}`,
                 payload(baseName, offset, length, field),
                 valid
             );

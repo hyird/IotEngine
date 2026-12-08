@@ -18,7 +18,13 @@ interface LinkTarget {
     port: number;
     status: LinkStatus;
     runtime?: RuntimeStatus;
-    mqtt?: { clientId: string; username?: string; password?: string; keepAliveSeconds?: number };
+    mqtt?: {
+        clientId: string;
+        username?: string;
+        password?: string | null;
+        hasPassword?: boolean;
+        keepAliveSeconds?: number;
+    };
 }
 interface RuntimeStatus {
     state?: ConnectionStatus;

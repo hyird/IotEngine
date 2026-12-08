@@ -1240,6 +1240,51 @@ class GbControlService final {
             );
         }
 
+        if (operation == control_protocol::kStreamResolveOperation) {
+            GbControlService::requireEnabled(enabled);
+            const auto streamId = control_protocol::requiredText(input.get<"streamId">(), "流编号不能为空");
+            using Stream = service::gb28181::persistence::Gb28181StreamEntity;
+            auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
+            streamQuery.select({ { "app", Stream::column<"app">().to_expr() }, { "schema", Stream::column<"schema">().to_expr() } })
+                .where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true())
+                .order_by(Stream::column<"updated_at">().to_expr(), ruvia::order_direction::desc)
+                .limit(1);
+            const auto rows = co_await streamQuery.get_raw_many();
+            bool activeExists = !rows.empty();
+            if (!activeExists) {
+                for (const std::string_view candidate : { std::string_view{ "rtsp" }, std::string_view{ "rtmp" }, std::string_view{ "hls" }, std::string_view{ "ts" }, std::string_view{ "fmp4" } }) {
+                    if (co_await ruvia::redis(context).get(control_protocol::stream::owner(media::StreamStatus::identity("rtp", streamId, std::string(candidate))))) {
+                        activeExists = true;
+                        break;
+                    }
+                }
+                if (!activeExists && co_await ruvia::redis(context).get(control_protocol::stream::owner(streamId))) {
+                    activeExists = true;
+                }
+            }
+            service::message::gb28181::Action action;
+            action.template set<"sent">(activeExists);
+            if (activeExists && streamId.starts_with("gb_")) {
+                using Device = service::gb28181::persistence::Gb28181DeviceEntity;
+                auto deviceQuery = ruvia::db(context).template repository<Device>().query_builder();
+                deviceQuery.select({ { "id", Device::column<"id">().to_expr() } });
+                std::string matchedDevice;
+                const auto streamSuffix = std::string_view(streamId).substr(3);
+                for (const auto& row : co_await deviceQuery.get_raw_many()) {
+                    const auto candidate = row[0].value().value_or(std::string_view{});
+                    if (!candidate.empty() && streamSuffix.size() > candidate.size() + 1 &&
+                        streamSuffix.starts_with(candidate) && streamSuffix[candidate.size()] == '_' &&
+                        candidate.size() > matchedDevice.size()) {
+                        matchedDevice = std::string(candidate);
+                    }
+                }
+                if (!matchedDevice.empty()) {
+                    action.template set<"deviceId">(matchedDevice);
+                }
+            }
+            co_return control_protocol::successJson<service::message::gb28181::ActionResponse>(std::move(action));
+        }
+
         if (operation == control_protocol::kRecordingOperation ||
             operation == control_protocol::kRecordingStartOperation ||
             operation == control_protocol::kRecordingStopOperation) {

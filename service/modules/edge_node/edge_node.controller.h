@@ -29,7 +29,7 @@ namespace service::edge_node {
 
 class EdgeController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/v1/edge")
+    RUVIA_CONTROLLER_GROUP("/v1/edge-nodes")
     RUVIA_ROUTES_BEGIN(EdgeController)
     const auto options = ruvia::websocket_route_config{ .lifecycle_ = {
                                                             .heartbeat_ = { .ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(15) },
@@ -68,7 +68,7 @@ class EdgeController final {
 
 class EdgeManagementController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/v1/edge", service::middleware::AuthMiddleware)
+    RUVIA_CONTROLLER_GROUP("/v1/edge-nodes", service::middleware::AuthMiddleware)
     RUVIA_ROUTES_BEGIN(EdgeManagementController)
     RUVIA_GET("/events", pageEvents, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::query_model<EdgeEventsQuery>, ruvia::query_model<LogsQuery>);
     RUVIA_PUT("/events/:sessionId", updateEventsScope, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::path_model<EdgeSessionParams>, ruvia::json_body<EdgeEventsScopeBody>);

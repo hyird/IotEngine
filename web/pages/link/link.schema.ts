@@ -16,7 +16,7 @@ const targetSchema = z.object({
         .object({
             clientId: z.string().min(1, '请输入 MQTT Client ID').max(128),
             username: z.string().max(1024).optional(),
-            password: z.string().max(1024).optional(),
+            password: z.string().max(1024).nullable().optional(),
             keepAliveSeconds: z.number().int().min(1).max(65535).optional(),
         })
         .optional(),

@@ -1,25 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken } from './integration-helpers-fixture';
 
 // Run only against the local disposable fixture guarded by architecture-fixture.
 const sql = new Bun.SQL(databaseUrl);
 const admin = ADMIN_USER_ID;
 const tag = `orm_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
-    iss: 'iot-engine',
-    aud: 'iot-engine-web',
-    sub: admin,
-    user_id: admin,
-    username: 'admin',
-    token_type: 'access',
-    iat: now,
-    exp: now + 3600,
-})}`;
-const token = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const token = await issueAccessToken(sql, admin, { username: 'admin' });
 let activeToken = token;
 async function write(method: string, path: string, body?: unknown, code = 0) {
     const response = await fetch(apiBase + path, {
@@ -169,6 +156,7 @@ try {
     const refreshed = await write('POST', '/v1/auth/refresh', {
         refresh_token: login.refresh_token,
     });
+    activeToken = refreshed.token;
     assert.equal(refreshed.user.id, user.id);
     assert.equal(refreshed.user.username, tag);
     assert.equal((await query('/v1/auth/me')).nickname ?? '', '');
@@ -182,6 +170,10 @@ try {
     await write('PUT', `/v1/users/${user.id}`, { role_ids: [roles[0], roles[0]] }, 12005);
     assert.equal((await listed('/v1/users', user.id)).roles.length, 2);
     assert.equal((await listed('/v1/users', user.id)).status, 'enabled');
+    const secondLogin = await write('POST', '/v1/auth/login', {
+        username: tag,
+        password: 'orm-test-only-password',
+    });
     await write('PUT', `/v1/users/${user.id}`, {
         role_ids: [roles[1]],
         department_id: '',
@@ -203,7 +195,7 @@ try {
         { username: tag, password: 'orm-test-only-password' },
         11002
     );
-    await write('POST', '/v1/auth/refresh', { refresh_token: login.refresh_token }, 11002);
+    await write('POST', '/v1/auth/refresh', { refresh_token: refreshed.refresh_token }, 11006);
 
     // Force a database failure after the user update / membership deletion to
     // verify that all three writes share the original transaction.
@@ -255,7 +247,7 @@ try {
         { username: tag, password: 'orm-test-only-password' },
         11001
     );
-    await write('POST', '/v1/auth/refresh', { refresh_token: login.refresh_token }, 11008);
+    await write('POST', '/v1/auth/refresh', { refresh_token: secondLogin.refresh_token }, 11006);
     assert.equal((await query('/v1/users', { keyword: tag })).total, 0);
     await write('DELETE', `/v1/roles/${roles[1]}`, undefined);
     await write('POST', '/v1/roles', { name: 'duplicate deleted code', code: `${tag}_b` }, 13002);

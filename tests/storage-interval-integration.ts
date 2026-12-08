@@ -116,7 +116,7 @@ async function processed(device: string, id: string, historyOnly = false) {
     await until(
         async () =>
             historyOnly
-                ? (await db`SELECT 1 FROM device_data WHERE id=${id}`).length === 1
+                ? (await db`SELECT 1 FROM device_data_acquisition WHERE id=${id}`).length === 1
                 : (
                       await db`SELECT 1 FROM device_data_ingest_state WHERE device_id=${device} AND last_observed_id=${id}`
                   ).length === 1,
@@ -129,7 +129,7 @@ async function send(device: string, samples: Sample[]) {
 }
 const stored = async (device: string, model?: string) =>
     (
-        await db`SELECT ((extract(epoch FROM report_time) * 1000)::bigint - ${base}::bigint) / 1000 AS at FROM device_data
+        await db`SELECT ((extract(epoch FROM report_time) * 1000)::bigint - ${base}::bigint) / 1000 AS at FROM device_data_acquisition
         WHERE device_id=${device} AND (${model ?? null}::uuid IS NULL OR model_id=${model ?? null}::uuid) ORDER BY report_time`
     ).map((row) => Number(row.at));
 try {

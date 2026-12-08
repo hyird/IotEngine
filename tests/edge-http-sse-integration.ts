@@ -2,7 +2,12 @@ import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -116,14 +121,15 @@ function decode(data: Buffer) {
     return result;
 }
 try {
-    await request('GET', '/v1/edge/groups', undefined, 11004, '');
+    await ensureAuthSession(db, admin);
+    await request('GET', '/v1/edge-nodes/groups', undefined, 11004, '');
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${node},${platform},${identity},${tag},'approved','{"logs":true}'::jsonb),(${pending},${platform},${pendingIdentity},${tag + '_pending'},'pending','{}'::jsonb)`;
     await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
 
-    assert(Array.isArray(await request('GET', '/v1/edge/groups')));
+    assert(Array.isArray(await request('GET', '/v1/edge-nodes/groups')));
     for (const suffix of ['a', 'b', 'c']) {
         const name = `${tag}_${suffix}`;
-        await request('POST', '/v1/edge/groups', {
+        await request('POST', '/v1/edge-nodes/groups', {
             name,
             parentId: groups.at(-1),
             status: 'enabled',
@@ -133,38 +139,38 @@ try {
         groups.push(group.id);
         assert.equal(group.created_by, admin);
         assert(
-            (await request('GET', '/v1/edge/groups')).some(
+            (await request('GET', '/v1/edge-nodes/groups')).some(
                 (row: { id: string }) => row.id === group.id
             )
         );
     }
     await request(
         'PUT',
-        `/v1/edge/groups/${groups[0]}`,
+        `/v1/edge-nodes/groups/${groups[0]}`,
         { name: `${tag}_a`, parentId: groups[2], status: 'enabled' },
         17006
     );
-    await request('PUT', `/v1/edge/groups/${groups[1]}`, {
+    await request('PUT', `/v1/edge-nodes/groups/${groups[1]}`, {
         name: `${tag}_b`,
         parentId: groups[0],
         status: 'enabled',
     });
-    await request('DELETE', `/v1/edge/groups/${groups[0]}`, undefined, 17004);
-    await request('POST', '/v1/edge/groups', { name: `${tag}_a` }, 17002);
+    await request('DELETE', `/v1/edge-nodes/groups/${groups[0]}`, undefined, 17004);
+    await request('POST', '/v1/edge-nodes/groups', { name: `${tag}_a` }, 17002);
     console.log(
         'PASS Edge group HTTP reads after writes, actor, duplicate, cycle and child constraints'
     );
 
-    const detailSubscription = await subscribe(`/v1/edge/events?nodeId=${node}`, 'detail');
+    const detailSubscription = await subscribe(`/v1/edge-nodes/events?nodeId=${node}`, 'detail');
     assert.equal((await detailSubscription.next()).data.id, node);
     const renamed = detailSubscription.next();
-    await request('PUT', `/v1/edge/${node}/name`, { name: `${tag}_renamed` });
+    await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).data.name, `${tag}_renamed`);
     await detailSubscription.close();
-    await request('PUT', `/v1/edge/${node}/group`, { groupId: groups[2] });
+    await request('PUT', `/v1/edge-nodes/${node}/group`, { groupId: groups[2] });
     const filtered = await request(
         'GET',
-        `/v1/edge?page=1&pageSize=10&groupId=${groups[2]}&keyword=${tag}&status=approved`
+        `/v1/edge-nodes?page=1&pageSize=10&groupId=${groups[2]}&keyword=${tag}&status=approved`
     );
     assert.equal(filtered.total, 1);
     assert.equal(filtered.list[0].id, node);
@@ -174,15 +180,15 @@ try {
         0,
         'new nodes expose the persisted default card order'
     );
-    await request('DELETE', `/v1/edge/groups/${groups[2]}`, undefined, 17004);
-    await request('PUT', `/v1/edge/${node}/group`, { groupId: '' });
+    await request('DELETE', `/v1/edge-nodes/groups/${groups[2]}`, undefined, 17004);
+    await request('PUT', `/v1/edge-nodes/${node}/group`, { groupId: '' });
     assert(
-        (await request('GET', `/v1/edge?groupId=ungrouped&keyword=${tag}`)).list.some(
+        (await request('GET', `/v1/edge-nodes?groupId=ungrouped&keyword=${tag}`)).list.some(
             (row: { id: string }) => row.id === node
         )
     );
-    await request('DELETE', `/v1/edge/${node}`, undefined, 17008);
-    await request('DELETE', `/v1/edge/${pending}`, undefined);
+    await request('DELETE', `/v1/edge-nodes/${node}`, undefined, 17008);
+    await request('DELETE', `/v1/edge-nodes/${pending}`, undefined);
     assert.equal((await db`SELECT id FROM edge_node WHERE id=${pending}`).length, 0);
     console.log('PASS Edge rename push, group filtering/assignment and enrollment guards');
     const inventoryNodes = Array.from({ length: 201 }, () => ({
@@ -192,7 +198,7 @@ try {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability)
         SELECT x.id,${platform}::uuid,x.imei,${tag + '_inventory'},'approved','{}'::jsonb
         FROM jsonb_to_recordset(${JSON.stringify(inventoryNodes)}::text::jsonb) AS x(id uuid,imei text)`;
-    const inventory = await openSnapshotSubscription('/v1/edge/events', token(admin));
+    const inventory = await openSnapshotSubscription('/v1/edge-nodes/events', token(admin));
     streams.push(inventory);
     const inventoryEvent = await inventory.next();
     assert.equal(inventoryEvent.event, 'nodes');
@@ -220,7 +226,9 @@ try {
         'unchanged notification must not send a heartbeat'
     );
     const [renamedNode, removedNode] = inventoryNodes;
-    await request('PUT', `/v1/edge/${renamedNode.id}/name`, { name: `${tag}_inventory_renamed` });
+    await request('PUT', `/v1/edge-nodes/${renamedNode.id}/name`, {
+        name: `${tag}_inventory_renamed`,
+    });
     const renamedDelta = await nextNodes();
     assert.equal(renamedDelta.data, undefined, 'entity change must not resend the inventory');
     assert.deepEqual(renamedDelta.delta.remove, []);
@@ -257,30 +265,31 @@ try {
     );
 
     for (const [method, path, data] of [
-        ['GET', '/v1/edge?page=0', undefined],
-        ['GET', '/v1/edge?pageSize=101', undefined],
-        ['GET', '/v1/edge/invalid', undefined],
-        ['PUT', `/v1/edge/${node}/name`, { name: 42 }],
-        ['PUT', `/v1/edge/groups/${groups[0]}`, { name: `${tag}_a`, sortOrder: -1 }],
-        ['POST', `/v1/edge/${node}/network`, { switchMode: true }],
-        ['GET', `/v1/edge/events?nodeId=${node}&logs=true&limit=49`, undefined],
-        ['PUT', `/v1/edge/${node}/logs/level`, { level: 'trace' }],
+        ['GET', '/v1/edge-nodes?page=0', undefined],
+        ['GET', '/v1/edge-nodes?pageSize=101', undefined],
+        ['GET', '/v1/edge-nodes/invalid', undefined],
+        ['PUT', `/v1/edge-nodes/${node}/name`, { name: 42 }],
+        ['PUT', `/v1/edge-nodes/groups/${groups[0]}`, { name: `${tag}_a`, sortOrder: -1 }],
+        ['POST', `/v1/edge-nodes/${node}/network`, { switchMode: true }],
+        ['GET', `/v1/edge-nodes/events?nodeId=${node}&logs=true&limit=49`, undefined],
+        ['PUT', `/v1/edge-nodes/${node}/logs/level`, { level: 'trace' }],
         [
             'PUT',
-            `/v1/edge/${node}/modbus-gateway`,
+            `/v1/edge-nodes/${node}/modbus-gateway`,
             { enabled: true, port: 0, interfaceName: 'lan' },
         ],
     ] as const)
         await request(method, path, data, 10001);
-    await request('POST', `/v1/edge/${node}/network`, { interfaces: [] }, 17003);
-    await request('PUT', `/v1/edge/groups/${groups[0]}`, null, 10002);
-    await request('GET', '/v1/edge?page=9223372036854775000&pageSize=100', undefined, 17003);
+    await request('POST', `/v1/edge-nodes/${node}/network`, { interfaces: [] }, 17003);
+    await request('PUT', `/v1/edge-nodes/groups/${groups[0]}`, null, 10002);
+    await request('GET', '/v1/edge-nodes?page=9223372036854775000&pageSize=100', undefined, 17003);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
+    await ensureAuthSession(db, user);
     await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:edge:query"]'::jsonb)`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
-    await request('GET', '/v1/edge', undefined, 0, user);
-    await request('PUT', '/v1/edge/order', { nodeIds: [node] }, 11007, user, 403);
-    await request('PUT', '/v1/edge/order', { nodeIds: [node] }, 11004, '', 401);
+    await request('GET', '/v1/edge-nodes', undefined, 0, user);
+    await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node] }, 11007, user, 403);
+    await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node] }, 11004, '', 401);
     const orderedNodes = Array.from({ length: 4 }, () => ({
         id: crypto.randomUUID(),
         imei: imei(),
@@ -301,18 +310,18 @@ try {
         { nodeIds: [null] },
         { nodeIds: Array(1001).fill(node) },
     ]) {
-        await request('PUT', '/v1/edge/order', body, 10001);
+        await request('PUT', '/v1/edge-nodes/order', body, 10001);
     }
     for (const nodeIds of [
         [node, node],
         [node, node.toUpperCase()],
         [node, 'invalid'],
     ]) {
-        await request('PUT', '/v1/edge/order', { nodeIds }, 17003);
+        await request('PUT', '/v1/edge-nodes/order', { nodeIds }, 17003);
     }
     await request(
         'PUT',
-        '/v1/edge/order',
+        '/v1/edge-nodes/order',
         { nodeIds: [orderedNodes[0].id, crypto.randomUUID()] },
         17001
     );
@@ -321,7 +330,7 @@ try {
         beforeSort,
         'invalid lists must not partially write'
     );
-    const sorting = await subscribe('/v1/edge/events', 'nodes');
+    const sorting = await subscribe('/v1/edge-nodes/events', 'nodes');
     const snapshot = (await sorting.next()).data as {
         id: string;
         sortOrder: number;
@@ -330,7 +339,7 @@ try {
     const sortingView = new Map(snapshot.map((row) => [row.id, row]));
     await db`UPDATE sys_role SET permissions='["iot:edge:query","iot:edge:edit"]'::jsonb WHERE id=${role}`;
     const selectedOrder = [orderedNodes[3].id, orderedNodes[0].id, foreignNode.id];
-    await request('PUT', '/v1/edge/order', { nodeIds: selectedOrder }, 0, user);
+    await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder }, 0, user);
     const afterSort =
         await db`SELECT id,sort_order,group_id,updated_at FROM edge_node ORDER BY sort_order,created_at DESC,id`;
     const expectedInventory = beforeSort.map((row: { id: string }) => row.id);
@@ -380,14 +389,14 @@ try {
         orderedNodes.some((row) => row.id === id)
     );
     for (let refresh = 0; refresh < 2; refresh++) {
-        const page = await request('GET', `/v1/edge?keyword=${tag}_sort`);
+        const page = await request('GET', `/v1/edge-nodes?keyword=${tag}_sort`);
         assert.deepEqual(
             page.list.map((row: { id: string }) => row.id),
             expectedSubset
         );
         for (const row of page.list) assert.equal(row.sortOrder, persistedRanks.get(row.id));
     }
-    const refreshedSorting = await subscribe('/v1/edge/events', 'nodes');
+    const refreshedSorting = await subscribe('/v1/edge-nodes/events', 'nodes');
     const refreshedNodes = (await refreshedSorting.next()).data as { id: string }[];
     assert.deepEqual(
         refreshedNodes.map((row) => row.id),
@@ -401,33 +410,33 @@ try {
         expectedSubset
     );
     await refreshedSorting.close();
-    await request('PUT', '/v1/edge/order', { nodeIds: selectedOrder });
+    await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder });
     await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${role}`;
     await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${reconnectPeer},${platform},${imei()},${tag + '_reconnect_peer'},'approved')`;
-    await request('PUT', '/v1/edge/order', { nodeIds: [node, reconnectPeer] });
-    await request('PUT', '/v1/edge/order', { nodeIds: [reconnectPeer, node] });
-    const persistedCardRank = (await request('GET', `/v1/edge/${node}`)).sortOrder;
+    await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node, reconnectPeer] });
+    await request('PUT', '/v1/edge-nodes/order', { nodeIds: [reconnectPeer, node] });
+    const persistedCardRank = (await request('GET', `/v1/edge-nodes/${node}`)).sortOrder;
     assert(persistedCardRank > 0, 'reconnect fixture must exercise a non-default persisted rank');
     console.log(
         'PASS persistent global Edge card subset ordering across platforms, refresh/SSE, edit authorization, validation and unchanged groups'
     );
-    await request('PUT', `/v1/edge/${node}/name`, { name: 'forbidden' }, 11007, user);
-    await request('PUT', `/v1/edge/${node}/logs/level`, { level: 'warn' }, 11007, user);
-    await request('GET', `/v1/edge/${node}/modbus-gateway`, undefined, 11004, '');
+    await request('PUT', `/v1/edge-nodes/${node}/name`, { name: 'forbidden' }, 11007, user);
+    await request('PUT', `/v1/edge-nodes/${node}/logs/level`, { level: 'warn' }, 11007, user);
+    await request('GET', `/v1/edge-nodes/${node}/modbus-gateway`, undefined, 11004, '');
     await request(
         'PUT',
-        `/v1/edge/${node}/modbus-gateway`,
+        `/v1/edge-nodes/${node}/modbus-gateway`,
         { enabled: true, port: 502, interfaceName: 'lan' },
         11007,
         user
     );
-    await request('GET', `/v1/edge/${node}/modbus-gateway`, undefined, 17004);
+    await request('GET', `/v1/edge-nodes/${node}/modbus-gateway`, undefined, 17004);
     console.log(
         'PASS Edge typed arguments, paging overflow and distinct query/edit/config permissions'
     );
     const scoped = await openSnapshotSubscription(
-        `/v1/edge/events?nodeId=${node}&logs=true&vpn=true`,
+        `/v1/edge-nodes/events?nodeId=${node}&logs=true&vpn=true`,
         token(user)
     );
     streams.push(scoped);
@@ -689,7 +698,7 @@ try {
         await closed.promise;
         await waitForSessionRelease();
     };
-    const detailPath = `/v1/edge/${node}`;
+    const detailPath = `/v1/edge-nodes/${node}`;
     const networkPath = `${detailPath}/network`;
     const lanNetwork = (detail: { networks: { name: string; dhcpServer?: boolean }[] }) =>
         detail.networks.find((network) => network.name === 'lan');
@@ -743,12 +752,15 @@ try {
         admin
     );
     assert.equal(
-        (await request('GET', `/v1/edge/${node}`)).sortOrder,
+        (await request('GET', `/v1/edge-nodes/${node}`)).sortOrder,
         persistedCardRank,
         'Hello must not reset the saved card order'
     );
-    const gatewayPath = `/v1/edge/${node}/modbus-gateway`;
-    assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, false);
+    const gatewayPath = `/v1/edge-nodes/${node}/modbus-gateway`;
+    assert.equal(
+        (await request('GET', `/v1/edge-nodes/${node}`)).capability.modbusGatewayConfig,
+        false
+    );
     assert.deepEqual(await request('GET', gatewayPath), {
         enabled: false,
         port: 502,
@@ -780,7 +792,7 @@ try {
         'Reported DHCP server enable not exposed'
     );
     await request('POST', networkPath, { interfaces: [], switchMode: true }, 17004);
-    const dhcpEvents = await subscribe(`/v1/edge/events?nodeId=${node}`, 'detail');
+    const dhcpEvents = await subscribe(`/v1/edge-nodes/events?nodeId=${node}`, 'detail');
     assert.equal(lanNetwork((await dhcpEvents.next()).data)?.dhcpServer, true);
     reportNetwork(false);
     for (;;) {
@@ -829,11 +841,14 @@ try {
         [{ interfaceCount: 1 }]
     );
     assert.equal(
-        (await request('GET', `/v1/edge/${node}`)).sortOrder,
+        (await request('GET', `/v1/edge-nodes/${node}`)).sortOrder,
         persistedCardRank,
         'reconnect and interface reports must retain the saved card order'
     );
-    assert.equal((await request('GET', `/v1/edge/${node}`)).capability.modbusGatewayConfig, true);
+    assert.equal(
+        (await request('GET', `/v1/edge-nodes/${node}`)).capability.modbusGatewayConfig,
+        true
+    );
     await request('GET', gatewayPath, undefined, 17026);
     for (const unitId of [0, 248, 4294967295]) {
         gatewaySettings = Buffer.concat([
@@ -875,13 +890,13 @@ try {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${pending},${platform},${pendingIdentity},${tag + '_pending'},'pending')`;
     await request(
         'PUT',
-        `/v1/edge/${pending}/modbus-gateway`,
+        `/v1/edge-nodes/${pending}/modbus-gateway`,
         { enabled: true, port: 502, interfaceName: 'lan', unitId: 17 },
         17002
     );
     await request(
         'PUT',
-        `/v1/edge/${crypto.randomUUID()}/modbus-gateway`,
+        `/v1/edge-nodes/${crypto.randomUUID()}/modbus-gateway`,
         { enabled: true, port: 502, interfaceName: 'lan', unitId: 17 },
         17001
     );
@@ -967,7 +982,7 @@ try {
     console.log(
         'PASS Modbus gateway HTTP/WS logical interfaces, Unit ID validation/default/wire reply, legacy capability reads, permissions and node rejection'
     );
-    await request('PUT', `/v1/edge/${node}/enrollment`, {
+    await request('PUT', `/v1/edge-nodes/${node}/enrollment`, {
         status: 'approved',
         name: `${tag}_approved`,
     });
@@ -976,23 +991,23 @@ try {
         admin
     );
     assert.equal(await redis.send('GET', [`iot:edge:auth:${identity}`]), `${node}|approved`);
-    await request('POST', `/v1/edge/${node}/sync`, undefined);
+    await request('POST', `/v1/edge-nodes/${node}/sync`, undefined);
     console.log(
         'PASS Edge typed network command reaches its device; approval and snapshot RPC retain actor'
     );
     const logSubscription = await subscribe(
-        `/v1/edge/events?nodeId=${node}&logs=true&level=warn&source=fixture`,
+        `/v1/edge-nodes/events?nodeId=${node}&logs=true&level=warn&source=fixture`,
         'logs'
     );
     await logSubscription.next();
     const logChanged = logSubscription.next();
-    await request('POST', `/v1/edge/${node}/logs/capture`, undefined);
+    await request('POST', `/v1/edge-nodes/${node}/logs/capture`, undefined);
     const lines = (await logChanged).data.lines;
     assert.equal(lines.length, 1);
     assert.equal(lines[0].message, 'capture-1');
     assert.equal(lines[0].time, '2026-09-16T00:00:00Z');
     assert.equal(captures, 1);
-    await request('PUT', `/v1/edge/${node}/logs/level`, { level: 'warn' });
+    await request('PUT', `/v1/edge-nodes/${node}/logs/level`, { level: 'warn' });
     assert.equal(levelChanges, 1);
     assert.equal(
         (await db`SELECT status->'log'->>'level' AS level FROM edge_node WHERE id=${node}`)[0]
@@ -1001,13 +1016,13 @@ try {
     );
     await logSubscription.close();
     const errorLogs = await subscribe(
-        `/v1/edge/events?nodeId=${node}&logs=true&level=error`,
+        `/v1/edge-nodes/events?nodeId=${node}&logs=true&level=error`,
         'logs'
     );
     assert.deepEqual((await errorLogs.next()).data.lines, []);
     await errorLogs.close();
     const idleLogs = await openSnapshotSubscription(
-        `/v1/edge/events?nodeId=${node}&logs=true`,
+        `/v1/edge-nodes/events?nodeId=${node}&logs=true`,
         token(admin)
     );
     streams.push(idleLogs);
@@ -1026,7 +1041,7 @@ try {
     console.log(
         'PASS Edge log initial snapshot, explicit capture, protobuf response push and log-level notification'
     );
-    for (const path of ['/v1/edge', '/v1/edge/groups', `/v1/edge/${node}`]) {
+    for (const path of ['/v1/edge-nodes', '/v1/edge-nodes/groups', `/v1/edge-nodes/${node}`]) {
         const response = await fetch(apiBase + path, {
             headers: { Authorization: `Bearer ${token(admin)}` },
         });
@@ -1061,7 +1076,7 @@ try {
         async () => (await getManaged())?.uplinkPreference === '4g_first',
         'v5 managed capability not projected'
     );
-    const managedEvents = await subscribe(`/v1/edge/events?nodeId=${node}`, 'detail');
+    const managedEvents = await subscribe(`/v1/edge-nodes/events?nodeId=${node}`, 'detail');
     assert.deepEqual((await managedEvents.next()).data.capability.managedNetwork, previousManaged);
     await request('POST', networkPath, managedBody, 11004, '', 401);
     await request('POST', networkPath, managedBody, 11007, user, 403);
@@ -1245,7 +1260,7 @@ try {
         'PASS Edge v5 network authorization, wire fields, device reconfirmation, HTTP and SSE capability replacement'
     );
 
-    const restricted = await openSnapshotSubscription('/v1/edge/events', token(user));
+    const restricted = await openSnapshotSubscription('/v1/edge-nodes/events', token(user));
     streams.push(restricted);
     assert.equal((await restricted.next()).event, 'nodes');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;

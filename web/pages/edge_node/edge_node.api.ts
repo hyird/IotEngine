@@ -39,36 +39,39 @@ export async function getPlmnNames(signal?: AbortSignal): Promise<Record<string,
 export const reorderEdgeNodes = async (nodeIds: string[]) => {
     const ids = nodeIds.map((id) => edgeIdSchema.parse(id));
     if (ids.length < 2 || new Set(ids).size !== ids.length) throw new Error('节点排序无效');
-    await request.put<void>('/v1/edge/order', { nodeIds: ids }, { _silent: true });
+    await request.put<void>('/v1/edge-nodes/order', { nodeIds: ids }, { _silent: true });
 };
 
-const edgePath = (id: string) => `/v1/edge/${edgeIdSchema.parse(id)}`;
+const edgePath = (id: string) => `/v1/edge-nodes/${edgeIdSchema.parse(id)}`;
 export const getEdgeInventory = () =>
-    createScopedSseSnapshotStream<Edge.Node[]>('/v1/edge/events', undefined, 'nodes');
+    createScopedSseSnapshotStream<Edge.Node[]>('/v1/edge-nodes/events', undefined, 'nodes');
 export const observeEdgeDetail = (nodeId: string) =>
     createScopedSseSnapshotStream<Edge.Node>(
-        '/v1/edge/events',
+        '/v1/edge-nodes/events',
         { nodeId: edgeIdSchema.parse(nodeId) },
         'detail'
     );
 export const queryEdgeList = (query?: Edge.Query, signal?: AbortSignal) =>
-    request.get<PaginatedResult<Edge.Node>>('/v1/edge', {
+    request.get<PaginatedResult<Edge.Node>>('/v1/edge-nodes', {
         params: edgeListQuerySchema.parse(query ?? {}),
         signal,
     });
 export const getEdgeDetail = (id: string, signal?: AbortSignal) =>
     request.get<Edge.Node>(edgePath(id), { signal });
 export const getEdgeGroups = (signal?: AbortSignal) =>
-    request.get<Edge.GroupItem[]>('/v1/edge/groups', { signal });
+    request.get<Edge.GroupItem[]>('/v1/edge-nodes/groups', { signal });
 export const createEdgeGroup = (data: Edge.GroupSaveDto) =>
-    request.post<void>('/v1/edge/groups', edgeGroupSchema.parse(data));
+    request.post<void>('/v1/edge-nodes/groups', edgeGroupSchema.parse(data));
 export const updateEdgeGroup = (id: string, data: Edge.GroupSaveDto) =>
-    request.put<void>(`/v1/edge/groups/${edgeIdSchema.parse(id)}`, edgeGroupSchema.parse(data));
+    request.put<void>(
+        `/v1/edge-nodes/groups/${edgeIdSchema.parse(id)}`,
+        edgeGroupSchema.parse(data)
+    );
 export const deleteEdgeGroup = (id: string) =>
-    request.delete<void>(`/v1/edge/groups/${edgeIdSchema.parse(id)}`);
+    request.delete<void>(`/v1/edge-nodes/groups/${edgeIdSchema.parse(id)}`);
 export const getLogs = (nodeId: string, logs?: Edge.LogsQuery) =>
     createScopedSseSnapshotStream<Edge.Logs>(
-        '/v1/edge/events',
+        '/v1/edge-nodes/events',
         {
             nodeId: edgeIdSchema.parse(nodeId),
             logs: true,
@@ -211,7 +214,7 @@ export const getVpnNetworks = (signal?: AbortSignal) =>
     });
 export const getEdgeVpnState = (nodeId: string) =>
     createScopedSseSnapshotStream<Pick<EdgeVpn.Overview, 'peers' | 'routes'>>(
-        '/v1/edge/events',
+        '/v1/edge-nodes/events',
         { nodeId: edgeIdSchema.parse(nodeId), vpn: true },
         'vpn'
     );
@@ -254,7 +257,7 @@ async function requestDebugOperation<T = unknown>(
 
 export const edgeDebugConnection = new EdgeDebugConnection(() => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return new WebSocket(`${protocol}//${window.location.host}/v1/edge/debug`);
+    return new WebSocket(`${protocol}//${window.location.host}/v1/edge-nodes/debug`);
 });
 const debugSubscriptions = createAuthLiveSubscriptions(new DebugTransport(edgeDebugConnection));
 
@@ -264,7 +267,7 @@ function createDebugSnapshotStream<T>(event: string, data: unknown = {}) {
 
 export const observeDtuChannels = (nodeId: string) =>
     createScopedSseSnapshotStream<Edge.DtuChannels>(
-        '/v1/edge/events',
+        '/v1/edge-nodes/events',
         { nodeId: edgeIdSchema.parse(nodeId), dtu: true },
         'dtu'
     );
@@ -275,7 +278,7 @@ export const deleteDtuChannel = (id: string, channelId: string) =>
 
 export const observeIoState = (nodeId: string) =>
     createScopedSseSnapshotStream<Edge.IoState>(
-        '/v1/edge/events',
+        '/v1/edge-nodes/events',
         { nodeId: edgeIdSchema.parse(nodeId), io: true },
         'io'
     );

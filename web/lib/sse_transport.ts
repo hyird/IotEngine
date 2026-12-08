@@ -54,7 +54,7 @@ export class SseTransport implements LiveTransport<SseTarget> {
 
     key(target: SseTarget) {
         const path = targetPath(target);
-        return path.startsWith('/v1/') || path.startsWith('/api/') ? path : undefined;
+        return path.startsWith('/v1/') ? path : undefined;
     }
 
     scopeKey(target: SseTarget) {

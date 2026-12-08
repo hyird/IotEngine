@@ -149,6 +149,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<GbPreviewStopDto> stopPreview(Context& c, std::string_view sessionId) const {
+        co_await requireSessionAccess(c, sessionId);
         service::message::gb28181::ControlRequest payload;
         payload.template set<"sessionId">(sessionId);
         const auto raw = co_await call(c, "preview.stop", service::message::rpc::encode(payload));
@@ -158,6 +159,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> renewPreview(Context& c, std::string_view sessionId) const {
+        co_await requireSessionAccess(c, sessionId);
         service::message::gb28181::ControlRequest payload;
         payload.template set<"sessionId">(sessionId);
         co_await callVoid(c, "preview.heartbeat", service::message::rpc::encode(payload));
@@ -165,6 +167,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<bool> recording(Context& c, std::string_view streamId) const {
+        co_await requireStreamAccess(c, streamId, "read");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
         const auto raw = co_await call(c, "recording", service::message::rpc::encode(payload));
@@ -175,6 +178,7 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> startRecording(Context& c, std::string_view streamId) const {
+        co_await requireStreamAccess(c, streamId, "control");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
         co_await callVoid(c, "recording.start", service::message::rpc::encode(payload));
@@ -182,12 +186,56 @@ class Gb28181Service final {
 
     template <typename Context>
     ruvia::task<void> stopRecording(Context& c, std::string_view streamId) const {
+        co_await requireStreamAccess(c, streamId, "control");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
         co_await callVoid(c, "recording.stop", service::message::rpc::encode(payload));
     }
 
   private:
+    template <typename Context>
+    static ruvia::task<void> requireSessionAccess(Context& c, std::string_view sessionId) {
+        using ruvia::redis;
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (actor.superadmin) {
+            co_return;
+        }
+        const auto deviceId = co_await redis(c).get(service::message::gb28181::sessionDeviceKey(sessionId));
+        if (deviceId && !deviceId->empty()) {
+            co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", *deviceId, "read");
+            co_return;
+        }
+        if (co_await redis(c).get(service::message::gb28181::sessionOwnerKey(sessionId))) {
+            service::common::fail(service::common::kPermissionDeniedErrorCode, "无权限", 403);
+        }
+    }
+
+    template <typename Context>
+    static ruvia::task<void> requireStreamAccess(Context& c, std::string_view streamId, std::string_view action) {
+        using ruvia::redis;
+        const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+        if (actor.superadmin) {
+            co_return;
+        }
+        const auto deviceId = co_await redis(c).get(service::message::gb28181::streamDeviceKey(streamId));
+        if (deviceId && !deviceId->empty()) {
+            co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", *deviceId, action);
+            co_return;
+        }
+        service::message::gb28181::ControlRequest payload;
+        payload.template set<"streamId">(streamId);
+        const auto raw = co_await call(c, "stream.resolve", service::message::rpc::encode(payload));
+        const auto response = detail::parseResponse<service::message::gb28181::ActionResponse>(raw);
+        const auto& data = response.template get<"data">();
+        if (const auto& resolvedDevice = data->template get<"deviceId">(); resolvedDevice && !resolvedDevice->empty()) {
+            co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", resolvedDevice->view(), action);
+            co_return;
+        }
+        if (data->template get<"sent">() && static_cast<bool>(*data->template get<"sent">())) {
+            service::common::fail(service::common::kPermissionDeniedErrorCode, "无权限", 403);
+        }
+    }
+
     template <typename Context>
     static ruvia::task<std::string> call(Context& c, std::string_view operation, std::string payload) {
         co_return co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")

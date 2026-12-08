@@ -342,6 +342,34 @@ bool statusOnline(const std::string& status) {
     return status == "ON" || status == "ONLINE" || status == "OK";
 }
 
+std::string escapeXmlText(std::string_view value) {
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (const char ch : value) {
+        switch (ch) {
+            case '&':
+                escaped += "&amp;";
+                break;
+            case '<':
+                escaped += "&lt;";
+                break;
+            case '>':
+                escaped += "&gt;";
+                break;
+            case '"':
+                escaped += "&quot;";
+                break;
+            case '\'':
+                escaped += "&apos;";
+                break;
+            default:
+                escaped.push_back(ch);
+                break;
+        }
+    }
+    return escaped;
+}
+
 std::string makeToken(const char* prefix) {
     static thread_local std::mt19937_64 rng{ std::random_device{}() };
     std::ostringstream output;
@@ -1442,7 +1470,7 @@ bool SipServer::queryCatalog(const std::string& deviceId) {
          << "<Query>\r\n"
          << "<CmdType>Catalog</CmdType>\r\n"
          << "<SN>" << sn << "</SN>\r\n"
-         << "<DeviceID>" << deviceId << "</DeviceID>\r\n"
+         << "<DeviceID>" << escapeXmlText(deviceId) << "</DeviceID>\r\n"
          << "</Query>\r\n";
 
     const auto bodyText = body.str();
@@ -1521,7 +1549,7 @@ bool SipServer::sendPtzControl(const std::string& deviceId, const std::string& c
          << "<Control>\r\n"
          << "<CmdType>DeviceControl</CmdType>\r\n"
          << "<SN>" << sn << "</SN>\r\n"
-         << "<DeviceID>" << channelId << "</DeviceID>\r\n"
+         << "<DeviceID>" << escapeXmlText(channelId) << "</DeviceID>\r\n"
          << "<PTZCmd>" << command << "</PTZCmd>\r\n"
          << "<Info>\r\n"
          << "<ControlPriority>5</ControlPriority>\r\n"
@@ -1613,7 +1641,7 @@ bool SipServer::sendPtzPreciseControl(
          << "<Control>\r\n"
          << "<CmdType>DeviceControl</CmdType>\r\n"
          << "<SN>" << sn << "</SN>\r\n"
-         << "<DeviceID>" << channelId << "</DeviceID>\r\n"
+         << "<DeviceID>" << escapeXmlText(channelId) << "</DeviceID>\r\n"
          << "<PTZPreciseCtrl>\r\n"
          << "<Pan>" << pan << "</Pan>\r\n"
          << "<Tilt>" << tilt << "</Tilt>\r\n"
@@ -1712,6 +1740,9 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
             const auto viewerId = makeToken("viewer");
             ++session.viewerCount;
             previewViewers_[viewerId] = session.sessionId;
+            if (zlmSdk_) {
+                session.playUrls = zlmSdk_->buildPlayUrls(session.streamId);
+            }
             scheduleDeadline(
                 DeadlineKind::ViewerLease,
                 viewerId,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, signAccessToken, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const uuid = () => crypto.randomUUID(),
@@ -28,7 +28,7 @@ const rounded = uuid(),
     unsigned64 = uuid(),
     overflow = uuid(),
     chained = uuid();
-const token = signAccessToken(admin, { username: 'derived-test' });
+const token = await issueAccessToken(db, admin, { username: 'derived-test' });
 async function http(method: string, path: string, body?: unknown) {
     const response = await fetch(apiBase + path, {
         method,
@@ -73,9 +73,28 @@ const server = Bun.listen<{ buffer: Buffer }>({
     },
 });
 const latest = async () => {
+    const latestAcquisition =
+        await db`SELECT acquisition_id FROM device_data WHERE device_id=${device} AND point_id=${derived} ORDER BY report_time DESC,acquisition_id DESC LIMIT 1`;
+    if (!latestAcquisition.length) return {};
     const rows =
-        await db`SELECT data FROM device_data WHERE device_id=${device} AND (data->'values') ? ${derived} ORDER BY report_time DESC,id DESC LIMIT 1`;
-    return rows[0]?.data?.values ?? {};
+        await db`SELECT point_id,unit,quality,value_int,value_double,value_bool,value_text FROM device_data WHERE device_id=${device} AND acquisition_id=${latestAcquisition[0].acquisition_id}`;
+    return Object.fromEntries(
+        rows.map((row: any) => [
+            row.point_id,
+            {
+                unit: row.unit,
+                quality: row.quality,
+                value:
+                    row.value_bool ??
+                    row.value_double ??
+                    (row.value_int !== null && row.value_int !== undefined
+                        ? Number(row.value_int)
+                        : row.value_text !== null && row.value_text !== undefined
+                          ? Number(row.value_text)
+                          : null),
+            },
+        ])
+    );
 };
 try {
     const registers = [
@@ -172,7 +191,7 @@ try {
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${link},${link},'Modbus',${endpoint}::jsonb,'enabled','collector',${admin})`;
     const params = { device_code: '1', target_id: target, modbus_mode: 'TCP', slave_id: 1 };
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${device},${link},${model},${params}::jsonb,${admin})`;
-    await http('PUT', `/v1/device/${device}/debug`, { enabled: true });
+    await http('PUT', `/v1/devices/${device}/debug`, { enabled: true });
     await until(async () => {
         const points = await latest();
         return (
@@ -194,10 +213,10 @@ try {
         );
     }, 'typed outputs were not used by storage/downstream calculations');
     const exact =
-        await db`SELECT data->'values'->${signed64}->>'value' AS signed,data->'values'->${unsigned64}->>'value' AS unsigned FROM device_data WHERE device_id=${device} AND (data->'values') ? ${unsigned64} ORDER BY report_time DESC,id DESC LIMIT 1`;
+        await db`SELECT (SELECT value_int::text FROM device_data WHERE device_id=${device} AND point_id=${signed64} ORDER BY report_time DESC,acquisition_id DESC LIMIT 1) AS signed,(SELECT value_text FROM device_data WHERE device_id=${device} AND point_id=${unsigned64} ORDER BY report_time DESC,acquisition_id DESC LIMIT 1) AS unsigned`;
     assert.equal(exact[0].signed, '-9223372036854775808');
     assert.equal(exact[0].unsigned, '18446744073709549568');
-    await http('PUT', `/v1/protocol/configs/${model}`, { config });
+    await http('PUT', `/v1/protocols/${model}`, { config });
     await until(async () => {
         const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, rounded]);
         return value !== null && JSON.parse(String(value)).dataType === 'INT16';
@@ -207,10 +226,10 @@ try {
         const points = await latest();
         return points[derived]?.value === 2.5 && points[derived]?.unit === 'MPa';
     }, 'value/unit snapshot did not change together');
-    const histories = await db`SELECT data FROM device_data WHERE device_id=${device}`;
+    const histories =
+        await db`SELECT DISTINCT unit FROM device_data WHERE device_id=${device} AND point_id=${derived}`;
     assert(
-        histories.some((row) => row.data.values[derived]?.unit === 'kPa') &&
-            histories.some((row) => row.data.values[derived]?.unit === 'MPa'),
+        histories.some((row) => row.unit === 'kPa') && histories.some((row) => row.unit === 'MPa'),
         'history lost per-sample units'
     );
     const stateKeys = (await redis.send('KEYS', [`iot:derived:state:${device}:*`])) as string[];
@@ -227,7 +246,7 @@ try {
         pointOrder: [average, mode, derived],
         derivedPoints: config.derivedPoints.map((point) => ({ ...point, group: '运行统计' })),
     };
-    await http('PUT', `/v1/protocol/configs/${model}`, { config: movedConfig });
+    await http('PUT', `/v1/protocols/${model}`, { config: movedConfig });
     await until(async () => {
         const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]);
         return value !== null && JSON.parse(String(value)).group === '运行统计';
@@ -288,7 +307,7 @@ try {
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${slLink},${slLink},'SL651',${endpoint}::jsonb,'disabled','collector',${admin})`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${slDevice},${slDevice},${slLink},${slModel},${{ device_code: '0000001234', target_id: target }}::jsonb,${admin})`;
     // SQL fixtures bypass device APIs; a protocol save is the real projection trigger.
-    await http('PUT', `/v1/protocol/configs/${slModel}`, { config: slConfig });
+    await http('PUT', `/v1/protocols/${slModel}`, { config: slConfig });
     await until(async () => {
         const values = await Promise.all(
             [slFirst, slSecond, slDerived].map(
@@ -299,7 +318,7 @@ try {
             (value, index) => value !== null && JSON.parse(String(value)).sort === index
         );
     }, 'legacy SL651 metadata did not preserve function element order');
-    await http('PUT', `/v1/protocol/configs/${slModel}`, {
+    await http('PUT', `/v1/protocols/${slModel}`, {
         config: { ...slConfig, pointOrder: [slDerived, slFunc] },
     });
     await until(async () => {
@@ -323,7 +342,7 @@ try {
             {
                 latest: await latest(),
                 history:
-                    await db`SELECT source, data->'values' AS points FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 5`,
+                    await db`SELECT source,point_id,value_int,value_double,value_bool,value_text FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 10`,
                 states: await Promise.all(
                     keys.map(async (key) => JSON.parse((await redis.get(key)) ?? '{}').latest)
                 ),

@@ -58,7 +58,12 @@ export default defineConfig(({ mode }) => {
                     ws: true,
                     configure: configureSseProxy,
                 },
-                '/api': {
+                '/open-api': {
+                    target: backendUrl,
+                    changeOrigin: true,
+                    configure: configureSseProxy,
+                },
+                '/media': {
                     target: backendUrl,
                     changeOrigin: true,
                     configure: configureSseProxy,

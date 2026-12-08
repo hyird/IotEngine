@@ -1,10 +1,10 @@
 import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, TEST_ACCESS_SECRET } from './integration-helpers-fixture';
+import { issueAccessToken } from './integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -74,10 +74,7 @@ async function register() {
     const authorization = `Authorization: Digest username="${device}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${response}", algorithm=MD5, qop=auth, nc=00000001, cnonce="fixture"\r\n`;
     assert.match(await exchange('REGISTER', '', authorization), /^SIP\/2\.0 200 /);
 }
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const now = Math.floor(Date.now() / 1000);
-const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ iss: 'iot-engine', aud: 'iot-engine-web', sub: ADMIN_USER_ID, user_id: ADMIN_USER_ID, username: 'admin', token_type: 'access', iat: now, exp: now + 3600 })}`;
-const jwt = `${unsigned}.${createHmac('sha256', TEST_ACCESS_SECRET).update(unsigned).digest('base64url')}`;
+const jwt = await issueAccessToken(db);
 async function request(method: string, path: string, data?: unknown, code = 0) {
     const response = await fetch(apiBase + path, {
         method,

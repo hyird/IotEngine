@@ -37,8 +37,8 @@ test('gateway reads use HTTP and saves return the node settings including explic
     expect(await getModbusGateway(id)).toEqual(settings);
     expect(await configureModbusGateway(id, settings)).toEqual(settings);
     expect(calls.map(({ url, method }) => [url, method])).toEqual([
-        [`/v1/edge/${id}/modbus-gateway`, 'GET'],
-        [`/v1/edge/${id}/modbus-gateway`, 'PUT'],
+        [`/v1/edge-nodes/${id}/modbus-gateway`, 'GET'],
+        [`/v1/edge-nodes/${id}/modbus-gateway`, 'PUT'],
     ]);
     expect(JSON.parse(calls[1].body!)).toEqual(settings);
 });
@@ -238,7 +238,7 @@ test('confirmed drag order posts expected snapshot and rejects invalid addresses
     }) as typeof fetch;
     const order = { expectedDigest: 'a'.repeat(64), addresses: [20, 0, 10] };
     await reorderModbusGateway(id, order);
-    expect(calls).toEqual([{ url: `/v1/edge/${id}/modbus-gateway/order`, body: order }]);
+    expect(calls).toEqual([{ url: `/v1/edge-nodes/${id}/modbus-gateway/order`, body: order }]);
     for (const addresses of [[0, 0], [0, 1], [-10, 0], [0, 65530], [0], []])
         await expect(reorderModbusGateway(id, { ...order, addresses })).rejects.toThrow();
     await expect(reorderModbusGateway(id, { ...order, expectedDigest: '' })).rejects.toThrow();
@@ -470,7 +470,7 @@ test('node card persistence sends every section ID beyond the virtual viewport',
     const unrelated = 'other-group';
     let saved: unknown;
     globalThis.fetch = (async (input, init) => {
-        expect(String(input)).toBe('/v1/edge/order');
+        expect(String(input)).toBe('/v1/edge-nodes/order');
         expect(init?.method).toBe('PUT');
         saved = JSON.parse(init?.body as string);
         return Response.json({ code: 0 });
