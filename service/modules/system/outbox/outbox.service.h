@@ -26,7 +26,7 @@ class OutboxService final {
                 co_return;
             }
             const auto channel = service::message::live::outboxNotifyChannel(identity->channels);
-            (void)co_await redis(context).command("PUBLISH", channel, "1");
+            (void)co_await redis(context).publish(channel, "1");
         } catch (const std::exception& error) {
             LOG_WARN << "outbox notify publish failed: " << error.what();
         }

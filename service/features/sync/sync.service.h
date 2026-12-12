@@ -73,14 +73,11 @@ ruvia::task<void> refresh(Context& context) {
             .and_where((Rule::column<"status">("r").to_expr()).cast(Type::text) == ruvia::db_expr::value("enabled"))
             .and_where(Device::column<"deleted_at">("s").is_null())
             .and_where(Device::column<"deleted_at">("t").is_null());
-        const auto devices = co_await builder.get_raw_many();
-        std::vector<std::string_view> arguments;
-        arguments.reserve(devices.size());
-        for (const auto& row : devices) {
-            arguments.push_back(row[0].template as<std::string_view>().value_or(std::string_view{}));
-        }
+        const auto devices = co_await builder.template get_scalars<std::string>();
+        const std::vector<std::string_view> arguments(devices.begin(), devices.end());
         const std::string_view keys[]{ kSourceDevicesKey, kReadyKey };
-        const auto reply = co_await redis(context).eval(kRefreshScript, keys, arguments);
+        static const ruvia::redis_script script(kRefreshScript);
+        const auto reply = co_await redis(context).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("refresh data sync source devices", reply);
         }
@@ -94,19 +91,17 @@ ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, 
         auto pipeline = redis(context).pipeline();
         pipeline.exists(kReadyKey);
         for (const auto& deviceId : deviceIds) {
-            pipeline.command("SISMEMBER", kSourceDevicesKey, deviceId);
+            pipeline.sis_member(kSourceDevicesKey, deviceId);
         }
-        const auto replies = co_await std::move(pipeline).exec();
-        service::utils::redis::requirePipelineSuccess("read data sync source devices", replies);
-        const bool ready = !replies.empty() && replies.front().kind() == ruvia::redis_value::kind_type::integer && replies.front().integer() != 0;
-        if (!ready) {
+        const auto replies = co_await std::move(pipeline).template exec_each<bool>();
+        if (!replies.front()) {
             co_await refresh(context);
             continue;
         }
         std::set<std::string, std::less<>> active;
         std::size_t index = 1;
         for (const auto& deviceId : deviceIds) {
-            if (index < replies.size() && replies[index].kind() == ruvia::redis_value::kind_type::integer && replies[index].integer() != 0) {
+            if (replies[index]) {
                 active.insert(deviceId);
             }
             ++index;
@@ -220,11 +215,8 @@ class SynchronizationService final {
             .order_by(RuleEntity::column<"created_at">("r").to_expr())
             .add_order_by(RuleEntity::column<"id">("r").to_expr());
         std::map<std::string, std::vector<Rule>, std::less<>> result;
-        for (const auto& row : co_await builder.get_raw_many()) {
-            const auto cell = [&row](std::size_t index) {
-                return row[index].template as<std::string>().value_or(std::string{});
-            };
-            Rule rule{ .id = cell(0), .sourceDeviceId = cell(1), .sourcePointId = cell(2), .targetDeviceId = cell(3), .targetPointId = cell(4) };
+        for (auto& row : co_await builder.get_many()) {
+            Rule rule{ .id = std::move(row).template take<"id">(), .sourceDeviceId = std::move(row).template take<"source_device_id">(), .sourcePointId = std::move(row).template take<"source_point_id">(), .targetDeviceId = std::move(row).template take<"target_device_id">(), .targetPointId = std::move(row).template take<"target_point_id">() };
             result[rule.sourceDeviceId].push_back(std::move(rule));
         }
         co_return result;
@@ -242,6 +234,7 @@ class SynchronizationService final {
         builder.select({ { "expression", RuleEntity::column<"expression">().to_expr() }, { "deadband", RuleEntity::column<"deadband">().to_expr() }, { "revision", revision }, { "active", active }, { "lower_limit", RuleEntity::column<"lower_limit">().to_expr() }, { "upper_limit", RuleEntity::column<"upper_limit">().to_expr() } })
             .where(RuleEntity::column<"id">().to_expr() == (ruvia::db_expr::value(ruleId)).cast(Type::uuid))
             .lock({ .mode_ = ruvia::db_row_lock::share });
+        // 非有限或无法转换的历史数值按字段忽略，严格实体映射会拒绝整行。
         const auto rows = co_await builder.get_raw_many();
         LockedRule result;
         if (rows.empty()) {
@@ -282,14 +275,16 @@ class SynchronizationService final {
         builder.select({ { "observed_at_ms", StateEntity::column<"observed_at_ms">().to_expr() }, { "message_id", ruvia::db_expr::coalesce({ (StateEntity::column<"message_id">().to_expr()).cast(Type::text), ruvia::db_expr::value("") }) }, { "source_value", StateEntity::column<"source_value">().to_expr() } })
             .where(StateEntity::column<"rule_id">().to_expr() == (ruvia::db_expr::value(ruleId)).cast(Type::uuid))
             .lock({ .mode_ = ruvia::db_row_lock::update });
-        const auto rows = co_await builder.get_raw_many();
-        if (rows.empty()) {
+        auto state = co_await builder.get_first();
+        if (!state) {
             throw std::runtime_error("data sync state row is missing");
         }
         LockedState result;
-        result.processed.observedAtMs = rows.front()[0].template as<std::int64_t>().value_or(0);
-        result.processed.messageId = rows.front()[1].template as<std::string>().value_or(std::string{});
-        result.syncedSource = rows.front()[2].template as<std::string>();
+        result.processed.observedAtMs = state->get<"observed_at_ms">();
+        result.processed.messageId = std::move(*state).take<"message_id">();
+        if (state->has_value<"source_value">()) {
+            result.syncedSource = std::move(*state).take<"source_value">();
+        }
         co_return result;
     }
 

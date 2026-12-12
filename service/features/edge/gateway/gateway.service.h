@@ -400,7 +400,8 @@ class GatewayService final {
         const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdgeLogs);
         const std::string_view keys[]{ key, snapshot, channel };
         const std::string_view args[]{ record.protobufBytes, result.success() ? "1" : "0", nodeId };
-        const auto saved = co_await ruvia::redis(c).eval(kSaveLogResultScript, keys, args);
+        static const ruvia::redis_script script{ kSaveLogResultScript };
+        const auto saved = co_await ruvia::redis(c).eval_script(script, keys, args);
         if (saved.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("persist edge log result", saved);
         }
@@ -417,7 +418,8 @@ class GatewayService final {
         }
         const std::string_view keys[]{ key };
         const std::string_view args[]{ record.protobufBytes };
-        const auto saved = co_await ruvia::redis(c).eval(kSaveNodeResultScript, keys, args);
+        static const ruvia::redis_script script{ kSaveNodeResultScript };
+        const auto saved = co_await ruvia::redis(c).eval_script(script, keys, args);
         if (saved.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("persist edge control result", saved);
         }
@@ -425,11 +427,9 @@ class GatewayService final {
 
     template <typename Context>
     static ruvia::task<std::int64_t> databaseTimeMilliseconds(Context& context) {
-        const auto rows = co_await db(context).query("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint");
-        if (rows.empty()) {
-            throw std::runtime_error("PostgreSQL clock sample is unavailable");
-        }
-        const auto milliseconds = rows.front()[0].template as<std::int64_t>();
+        auto clock = db(context).template repository<persistence::EdgeNodeEntity>().query_builder();
+        clock.from_nothing().select(epochMilliseconds(ruvia::pg_expr::clock_timestamp()), "now_ms");
+        const auto milliseconds = co_await clock.template get_scalar<std::int64_t>();
         if (!milliseconds) {
             throw std::runtime_error("PostgreSQL clock sample is unavailable");
         }
@@ -444,21 +444,16 @@ class GatewayService final {
     ) {
         using Attempt = service::command::persistence::CommandAttemptEntity;
         using Operation = service::command::persistence::CommandOperationEntity;
-        using Binary = ruvia::db_binary_operator;
-        const auto deadlineMs = (ruvia::db_expr::call("floor", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::table_column("a", Attempt::column<"deadline">().name()))), Binary::multiply, ruvia::db_expr::value(1000)) })).cast(ruvia::db_data_type::big_int);
+        const auto deadlineMs = epochMilliseconds(Attempt::column<"deadline">("a").to_expr());
         auto claimBuilder = db(context).template repository<Attempt>().update_builder("a");
-        ruvia::pg_write_query_builder(claimBuilder.set(Attempt::column<"sent_at">().set_now())).template update_from<Operation>("o").builder().and_where(ruvia::db_expr::table_column("a", Attempt::column<"operation_id">().name()) == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::table_column("o", Operation::column<"id">().name()) == ruvia::db_expr::table_column("a", Attempt::column<"operation_id">().name())).and_where(ruvia::db_expr::table_column("a", Attempt::column<"node_id">().name()) == ruvia::db_expr::value(nodeId)).and_where(ruvia::db_expr::table_column("a", Attempt::column<"sent_at">().name()).is_null()).and_where(ruvia::db_expr::table_column("a", Attempt::column<"deadline">().name()) > ruvia::db_expr::call("now")).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "operation_id", (ruvia::db_expr::table_column("a", Attempt::column<"operation_id">().name())).cast(ruvia::db_data_type::text) }, { "value1", deadlineMs } });
-        const auto claimed = co_await claimBuilder.get_raw_many();
+        ruvia::pg_write_query_builder(claimBuilder.set(Attempt::column<"sent_at">().set_now())).template update_from<Operation>("o").builder().and_where(Attempt::column<"operation_id">("a").to_expr() == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(Operation::column<"id">("o").to_expr() == Attempt::column<"operation_id">("a").to_expr()).and_where(Attempt::column<"node_id">("a").to_expr() == ruvia::db_expr::value(nodeId)).and_where(Attempt::column<"sent_at">("a").is_null()).and_where(Attempt::column<"deadline">("a").to_expr() > ruvia::db_expr::call("now")).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "deadline_ms", deadlineMs } });
+        // get_scalars rejects a NULL deadline after sent_at commits. Only a
+        // missing row means no claim; the sweep resolves a bad claim to UNKNOWN.
+        const auto claimed = co_await claimBuilder.template get_scalars<std::int64_t>();
         if (claimed.empty()) {
             co_return std::nullopt;
         }
-        // sent_at is already committed. A bad returned value must never reopen the attempt;
-        // the command deadline sweep will conservatively transition it to UNKNOWN.
-        const auto milliseconds = claimed.front()[1].template as<std::int64_t>();
-        if (!milliseconds) {
-            throw std::runtime_error("claimed command attempt has no persisted deadline");
-        }
-        co_return milliseconds;
+        co_return claimed.front();
     }
 
     static void applyCommandDeadline(pb::CommandRequest& request, std::optional<std::int64_t> deadlineMs) {
@@ -486,21 +481,14 @@ class GatewayService final {
             .template join<Firmware>(ruvia::db_join_type::inner, "firmware", Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id"))
             .and_where(Task::column<"id">("task").to_expr() == db_expr::value(requestId).cast(db_data_type::uuid))
             .and_where(Task::column<"node_id">("task").to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
-            .and_where(Task::column<"task_type">("task") == "firmware")
-            .limit(1);
-        const auto rows = co_await firmwareBuilder.get_raw_many();
-        if (rows.empty()) {
-            co_return std::nullopt;
-        }
-
-        const auto path = rows.front()[0].template as<std::string_view>().value_or("");
-        const auto size = rows.front()[1].template as<std::int64_t>().value_or(0);
-        if (path.empty() || size <= 0) {
+            .and_where(Task::column<"task_type">("task") == "firmware");
+        auto row = co_await firmwareBuilder.template get_first<Firmware>();
+        if (!row || row->template get<"storage_path">().empty() || row->template get<"size_bytes">() <= 0) {
             co_return std::nullopt;
         }
         FirmwareSource source;
-        source.storagePath = path;
-        source.sizeBytes = static_cast<std::uint64_t>(size);
+        source.sizeBytes = static_cast<std::uint64_t>(row->template get<"size_bytes">());
+        source.storagePath = std::move(*row).template take<"storage_path">();
         co_return source;
     }
 
@@ -572,14 +560,6 @@ class GatewayService final {
         return removalBuilder;
     }
 
-    template <typename Database>
-    static auto firmwareReferencesQuery(Database&& database) {
-        using Firmware = service::edge::persistence::EdgeFirmwareEntity;
-        auto referencesBuilder = database.template repository<Firmware>().query_builder();
-        referencesBuilder.select({ { "storage_path", ruvia::db_expr::column(Firmware::column<"storage_path">().name()) } });
-        return referencesBuilder;
-    }
-
     // One row per firmware record: storage_path, the number of its firmware tasks
     // that are not succeeded/failed, and the milliseconds (ceil, relative to the
     // database clock) until it becomes collectable: GREATEST(created_at, latest
@@ -602,7 +582,7 @@ class GatewayService final {
         );
         const auto delayMilliseconds = (ruvia::db_expr::call("ceil", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::binary(collectableAt, Op::subtract, ruvia::db_expr::call("now")))), Op::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })) })).cast(Type::big_int);
         auto scheduleBuilder = database.template repository<Firmware>().query_builder("firmware");
-        scheduleBuilder.select({ Firmware::column<"storage_path">("firmware").select(), { "value1", activeTasks }, { "value2", delayMilliseconds } })
+        scheduleBuilder.select({ Firmware::column<"storage_path">("firmware").select(), { "active_tasks", activeTasks }, { "delay_ms", delayMilliseconds } })
             .template join<Task>(ruvia::db_join_type::left, "task", (Task::column<"task_type">("task") == "firmware") && (ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)))
             .group_by({ Firmware::column<"id">("firmware").to_expr(), Firmware::column<"storage_path">("firmware").to_expr(), Firmware::column<"created_at">("firmware").to_expr() });
         return scheduleBuilder;
@@ -619,18 +599,16 @@ class GatewayService final {
             if (!co_await claimFirmwareCleanup<PgTransaction>(transaction)) {
                 co_return false;
             }
-            const auto candidates = expiredFirmwareQuery(transaction);
-            const auto rows = co_await candidates.get_raw_many();
+            const auto rows = co_await expiredFirmwareQuery(transaction).template get_many<persistence::EdgeFirmwareEntity>();
             for (const auto& row : rows) {
                 if (removedPaths.size() == kFirmwareCleanupBatch) {
                     break;
                 }
-                auto path = storedFirmwarePath(row[1].template as<std::string_view>());
+                auto path = storedFirmwarePath(row.template get<"storage_path">());
                 if (!managedFirmwareFile(path, directory)) {
                     continue;
                 }
-                const auto removal = firmwareRemovalQuery(transaction, row[0].template as<std::string_view>().value_or(std::string_view{}));
-                (void)co_await removal.execute();
+                (void)co_await firmwareRemovalQuery(transaction, row.template get<"id">()).execute();
                 removedPaths.push_back(std::move(path));
             }
             co_return true;
@@ -694,10 +672,13 @@ class GatewayService final {
             if (!co_await claimFirmwareCleanup<PgTransaction>(transaction)) {
                 co_return false;
             }
-            const auto references = firmwareReferencesQuery(transaction);
-            const auto referenced = co_await references.get_raw_many();
-            for (const auto& row : referenced) {
-                paths.insert(storedFirmwarePath(row[0].template as<std::string_view>()).string());
+            using Firmware = persistence::EdgeFirmwareEntity;
+            auto references = transaction.template repository<Firmware>().query_builder();
+            references.select({ Firmware::column<"storage_path">().select() });
+            const auto referenced = co_await references.template get_scalars<std::string>();
+            paths.reserve(referenced.size());
+            for (const auto& path : referenced) {
+                paths.insert(storedFirmwarePath(path).string());
             }
             co_return true;
         });
@@ -749,24 +730,16 @@ class GatewayService final {
                 delay = candidate;
             }
         };
-        const auto schedule = firmwareCleanupScheduleQuery(db(context));
-        const auto rows = co_await schedule.get_raw_many();
+        const auto rows = co_await firmwareCleanupScheduleQuery(db(context)).template get_many<persistence::FirmwareCleanupSchedule>();
         std::unordered_set<std::string> referenced;
+        referenced.reserve(rows.size());
         for (const auto& row : rows) {
-            const auto path = storedFirmwarePath(row[0].template as<std::string_view>());
+            const auto path = storedFirmwarePath(row.template get<"storage_path">());
             referenced.insert(path.string());
-            const auto activeTasks = row[1].template as<std::int64_t>();
-            if (!activeTasks) {
-                throw std::runtime_error("firmware cleanup task count is invalid");
-            }
-            if (*activeTasks != 0 || !managedFirmwareFile(path, directory)) {
+            if (row.template get<"active_tasks">() != 0 || !managedFirmwareFile(path, directory)) {
                 continue;
             }
-            const auto milliseconds = row[2].template as<std::int64_t>();
-            if (!milliseconds) {
-                throw std::runtime_error("firmware cleanup deadline is invalid");
-            }
-            consider(std::chrono::milliseconds(*milliseconds));
+            consider(std::chrono::milliseconds(row.template get<"delay_ms">()));
         }
         auto scanDisk = [directory, referenced = std::move(referenced)]() -> std::optional<std::chrono::milliseconds> {
             if (!firmwareDirectoryExists(directory)) {
@@ -840,11 +813,17 @@ class GatewayService final {
         co_return false;
     }
 
+    static ruvia::db_expr epochMilliseconds(const ruvia::db_expr& timestamp) {
+        const auto seconds = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, timestamp);
+        const auto milliseconds = ruvia::db_expr::binary(seconds, ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
+        return ruvia::db_expr::call("floor", { milliseconds }).cast(ruvia::db_data_type::big_int);
+    }
+
     // Stored paths are resolved like the upload path that wrote them; an
     // unresolvable value is treated as unowned and never deleted.
-    static std::filesystem::path storedFirmwarePath(std::optional<std::string_view> value) {
+    static std::filesystem::path storedFirmwarePath(const std::string& value) {
         std::error_code error;
-        auto path = std::filesystem::absolute(std::filesystem::path(std::string(value.value_or(std::string_view{}))), error);
+        auto path = std::filesystem::absolute(std::filesystem::path(value), error);
         if (error) {
             return {};
         }

@@ -142,6 +142,20 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(completed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true })
 );
 
+RUVIA_DB_PROJECTION(EdgeGroupSummary, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(parent_id, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(sort_order, std::int32_t), RUVIA_DB_COLUMN(remark, std::string), RUVIA_DB_COLUMN(node_count, std::int64_t));
+
+RUVIA_DB_PROJECTION(NodeCapability, RUVIA_DB_COLUMN(enrollment_status, std::string), RUVIA_DB_COLUMN(capability, bool));
+
+RUVIA_DB_PROJECTION(GatewayCapability, RUVIA_DB_COLUMN(enrollment_status, std::string), RUVIA_DB_COLUMN(gateway, bool), RUVIA_DB_COLUMN(config, bool));
+
+RUVIA_DB_PROJECTION(NetworkCapability, RUVIA_DB_COLUMN(enrollment_status, std::string), RUVIA_DB_COLUMN(network_config, bool), RUVIA_DB_COLUMN(network_config_version, std::int64_t), RUVIA_DB_COLUMN(managed_network, std::string, ruvia::db_column_options{ .nullable_ = true }));
+
+RUVIA_DB_PROJECTION(IoBindingDetails, RUVIA_DB_COLUMN(channel, std::string), RUVIA_DB_COLUMN(device, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(point, std::string));
+
+RUVIA_DB_PROJECTION(IoTaskDetails, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(channel, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(message, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(uncertain, std::string, ruvia::db_column_options{ .nullable_ = true }));
+
+RUVIA_DB_PROJECTION(EdgeTaskSummary, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(task_type, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(message, std::string), RUVIA_DB_COLUMN(progress_percent, std::int64_t), RUVIA_DB_COLUMN(downloaded_bytes, std::int64_t), RUVIA_DB_COLUMN(total_bytes, std::int64_t), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string));
+
 // 节点控制回执以 Redis String 保存 Protobuf 字节（日志、日志等级及网关配置）。
 // 固定 Hash ORM 无法映射该标量；键由 service::message::edge 定义，读取方不复制键名。
 struct NodeResultRecord final {

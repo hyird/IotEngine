@@ -12,6 +12,10 @@
 
 namespace service::telemetry::latest::persistence {
 
+RUVIA_DB_PROJECTION(DeviceMetadata, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(online_window_ms, std::int64_t));
+
+RUVIA_DB_PROJECTION(PointMetadata, RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(element_id, std::string), RUVIA_DB_COLUMN(observed_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(payload, std::string));
+
 // 连接截止索引只保存设备 ID 与 Redis 时钟截止值；跨键 TTL 检查及
 // 到期认领需要 Lua，ORM 无法原子认领索引并发布一次状态变化。
 struct DeviceConnectionDeadline final {

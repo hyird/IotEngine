@@ -206,7 +206,7 @@ std::vector<std::string> DeviceService::mqttCardPointIds(std::string_view wire, 
     return result;
 }
 
-std::string DeviceService::redisArrayField(const ruvia::redis_value& value, std::size_t index) {
+std::string_view DeviceService::redisArrayField(const ruvia::redis_value& value, std::size_t index) {
     if (value.kind() != ruvia::redis_value::kind_type::array) {
         return {};
     }
@@ -214,7 +214,7 @@ std::string DeviceService::redisArrayField(const ruvia::redis_value& value, std:
     if (index >= entries.size() || !entries[index].is_string()) {
         return {};
     }
-    return std::string(entries[index].string());
+    return entries[index].string();
 }
 
 std::optional<std::string> DeviceService::jsonString(const ruvia::json_value& object, std::string_view field) {
@@ -291,15 +291,6 @@ std::vector<std::string> DeviceService::validIds(const std::vector<std::string>&
     return result;
 }
 
-ruvia::db_expr DeviceService::uuidList(const std::vector<std::string>& ids) {
-    std::vector<ruvia::db_expr> values;
-    values.reserve(ids.size());
-    for (const auto& id : ids) {
-        values.push_back(sql::uuid(id));
-    }
-    return ruvia::db_expr::list(values);
-}
-
 std::vector<DeviceShareService::NormalizedShare> DeviceShareService::normalize(const ReplaceDeviceSharesBody& body) {
     std::vector<NormalizedShare> shares;
     shares.reserve(body.template get<"shares">().size());
@@ -334,17 +325,17 @@ ruvia::task<void> DeviceShareService::validateTargets(ruvia::db_transaction& tra
             if (share.subjectId == ownerId) {
                 service::common::fail(18010, "不能向资源所有者重复授权", 400);
             }
-            auto targetQueryBuilder = transaction.template repository<service::user::entities::UserEntity>().query_builder();
-            targetQueryBuilder.select({ { "value0", sql::integer(1) } }).where((ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"id">()) == sql::uuid(share.subjectId)) && (ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"status">()) == ruvia::db_expr::value("enabled")) && ruvia::db_expr::column(service::user::entities::UserEntity::column_name<"deleted_at">()).is_null()).limit(1);
-            const auto target = co_await targetQueryBuilder.get_raw_many();
-            if (target.empty()) {
+            using User = service::user::entities::UserEntity;
+            auto target = transaction.repository<User>().query_builder();
+            target.where(sql::activeId<User>(share.subjectId) && User::column<"status">() == "enabled");
+            if (!co_await target.get_exists()) {
                 service::common::fail(18010, "包含不存在或已禁用的用户", 400);
             }
         } else {
-            auto targetQueryBuilder = transaction.template repository<service::dept::entities::DeptEntity>().query_builder();
-            targetQueryBuilder.select({ { "value0", sql::integer(1) } }).where((ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"id">()) == sql::uuid(share.subjectId)) && (ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"status">()) == ruvia::db_expr::value("enabled")) && ruvia::db_expr::column(service::dept::entities::DeptEntity::column_name<"deleted_at">()).is_null()).limit(1);
-            const auto target = co_await targetQueryBuilder.get_raw_many();
-            if (target.empty()) {
+            using Dept = service::dept::entities::DeptEntity;
+            auto target = transaction.repository<Dept>().query_builder();
+            target.where(sql::activeId<Dept>(share.subjectId) && Dept::column<"status">() == "enabled");
+            if (!co_await target.get_exists()) {
                 service::common::fail(18010, "包含不存在或已禁用的部门", 400);
             }
         }

@@ -43,7 +43,6 @@ ruvia::task<void> CommandService::fillOperationsForDb(
 
     ruvia::pg_query modbus;
     const auto modbusElement = ruvia::db_expr::table_column("elements", "element");
-    const auto modbusRegisterType = ruvia::pg_expr::json_get_text(modbusElement, "registerType");
     ruvia::pg_query modbusLabelOne;
     const auto modbusLabelOneElement = ruvia::db_expr::table_column("elements", "element");
     const std::array<ruvia::pg_source_column, 1> sourceColumns2{ { { .name_ = "value" } } };
@@ -60,7 +59,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
             "mapping",
             { .columns_ = sourceColumns2 }
         )
-        .where(ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("mapping", "value"), "key") == "1")
+        .where(ruvia::pg_expr::json_text_equals(ruvia::db_expr::table_column("mapping", "value"), "key", "1"))
         .limit(1);
     ruvia::pg_query modbusLabelZero;
     const auto modbusLabelZeroElement = ruvia::db_expr::table_column("elements", "element");
@@ -78,10 +77,10 @@ ruvia::task<void> CommandService::fillOperationsForDb(
             "mapping",
             { .columns_ = sourceColumns3 }
         )
-        .where(ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("mapping", "value"), "key") == "0")
+        .where(ruvia::pg_expr::json_text_equals(ruvia::db_expr::table_column("mapping", "value"), "key", "0"))
         .limit(1);
     const auto modbusPreset = ruvia::db_expr::case_when(
-        { { ruvia::db_expr::binary(modbusRegisterType, ruvia::db_binary_operator::equal, ruvia::db_expr::value("COIL")),
+        { { ruvia::pg_expr::json_text_equals(modbusElement, "registerType", "COIL"),
             ruvia::pg_expr::jsonb_build_array({ ruvia::pg_expr::jsonb_build_object({ sql::text("label"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(modbusLabelOne.query()), sql::text("1") }), sql::text("value"), sql::text("1") }), ruvia::pg_expr::jsonb_build_object({ sql::text("label"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(modbusLabelZero.query()), sql::text("0") }), sql::text("value"), sql::text("0") }) }) } },
         emptyArray()
     );
@@ -111,7 +110,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
     ruvia::pg_query s7;
     const auto s7Element = ruvia::db_expr::table_column("elements", "element");
     const auto s7Preset = ruvia::db_expr::case_when(
-        { { ruvia::db_expr::binary(ruvia::pg_expr::json_get_text(s7Element, "dataType"), ruvia::db_binary_operator::equal, ruvia::db_expr::value("BOOL")),
+        { { ruvia::pg_expr::json_text_equals(s7Element, "dataType", "BOOL"),
             ruvia::db_expr::value("[{\"label\":\"1\",\"value\":\"1\"},"
                                   "{\"label\":\"0\",\"value\":\"0\"}]")
                 .cast(ruvia::db_data_type::jsonb) } },
@@ -169,7 +168,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
             { .lateral_ = true, .with_ordinality_ = true, .columns_ = sourceColumns10 }
         );
     addDeviceFilters(sl651);
-    sl651.and_where(ruvia::pg_expr::json_get_text(function, "dir") == "DOWN");
+    sl651.and_where(ruvia::pg_expr::json_text_equals(function, "dir", "DOWN"));
     sl651.and_where(ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(sl651Element, "encode"), ruvia::db_expr::value("") }) != "JPEG");
 
     modbus.combine(ruvia::db_set_operation::union_all, s7)
@@ -180,8 +179,32 @@ ruvia::task<void> CommandService::fillOperationsForDb(
     queryBuilder.with("command_element", modbus.query(), { .columns_ = sourceColumns11 });
     const auto element = ruvia::db_expr::table_column("command_element", "element");
     const auto preset = ruvia::db_expr::table_column("command_element", "preset");
-    queryBuilder.select({ { "device_id", sql::text(ruvia::db_expr::table_column("command_element", "device_id")) }, { "operation_key", ruvia::db_expr::table_column("command_element", "operation_key") }, { "operation_name", ruvia::db_expr::table_column("command_element", "operation_name") }, { "value3", ruvia::pg_expr::json_get_text(element, "id") }, { "value4", ruvia::pg_expr::json_get_text(element, "name") }, { "value5", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "unit"), ruvia::db_expr::value("") }) }, { "value6", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "registerType"), ruvia::db_expr::value("") }) }, { "value7", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "dataType"), ruvia::db_expr::value("") }) }, { "value8", ruvia::pg_expr::json_get_text(element, "size") }, { "value9", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, "encode"), ruvia::db_expr::value("") }) }, { "value10", ruvia::pg_expr::json_get_text(element, "length") }, { "value11", ruvia::pg_expr::json_get_text(element, "digits") }, { "value12", ruvia::pg_expr::json_get_text(preset, "label") }, { "value13", ruvia::pg_expr::json_get_text(preset, "value") }, { "operation_position", ruvia::db_expr::table_column("command_element", "operation_position") }, { "element_position", ruvia::db_expr::table_column("command_element", "element_position") }, { "preset_position", ruvia::db_expr::table_column("command_element", "preset_position") } }).from_cte("command_element").order_by(ruvia::db_expr::table_column("command_element", "device_id")).add_order_by(ruvia::db_expr::table_column("command_element", "operation_position")).add_order_by(ruvia::db_expr::table_column("command_element", "operation_key")).add_order_by(ruvia::db_expr::table_column("command_element", "element_position")).add_order_by(ruvia::db_expr::table_column("command_element", "preset_position"), ruvia::order_direction::asc, ruvia::db_nulls_order::last);
-    const auto rows = co_await queryBuilder.get_raw_many();
+    const auto elementText = [&](std::string_view key) {
+        return ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(element, key), ruvia::db_expr::value("") });
+    };
+    queryBuilder.select({
+                            { "device_id", sql::text(ruvia::db_expr::table_column("command_element", "device_id")) },
+                            { "operation_key", sql::emptyText("operation_key", "command_element") },
+                            { "operation_name", sql::emptyText("operation_name", "command_element") },
+                            { "element_id", elementText("id") },
+                            { "element_name", elementText("name") },
+                            { "unit", elementText("unit") },
+                            { "register_type", elementText("registerType") },
+                            { "data_type", elementText("dataType") },
+                            { "size_text", ruvia::pg_expr::json_get_text(element, "size") },
+                            { "encode", elementText("encode") },
+                            { "length_text", ruvia::pg_expr::json_get_text(element, "length") },
+                            { "digits_text", ruvia::pg_expr::json_get_text(element, "digits") },
+                            { "preset_label", ruvia::pg_expr::json_get_text(preset, "label") },
+                            { "preset_value", ruvia::pg_expr::json_get_text(preset, "value") },
+                        })
+        .from_cte("command_element")
+        .order_by(ruvia::db_expr::table_column("command_element", "device_id"))
+        .add_order_by(ruvia::db_expr::table_column("command_element", "operation_position"))
+        .add_order_by(ruvia::db_expr::table_column("command_element", "operation_key"))
+        .add_order_by(ruvia::db_expr::table_column("command_element", "element_position"))
+        .add_order_by(ruvia::db_expr::table_column("command_element", "preset_position"), ruvia::order_direction::asc, ruvia::db_nulls_order::last);
+    const auto rows = co_await queryBuilder.get_many<entities::CommandElement>();
 
     struct OptionData {
         std::string label;
@@ -209,48 +232,46 @@ ruvia::task<void> CommandService::fillOperationsForDb(
 
     std::map<std::string, std::vector<OperationData>, std::less<>> configured;
     for (const auto& row : rows) {
-        const auto deviceId = row[0].template as<std::string>().value_or(std::string{});
+        const auto& deviceId = row.get<"device_id">();
         if (!items.contains(deviceId)) {
             continue;
         }
         auto& operations = configured[deviceId];
-        const auto operationKey = row[1].template as<std::string>().value_or(std::string{});
+        const auto& operationKey = row.get<"operation_key">();
         auto operation =
             std::find_if(operations.begin(), operations.end(), [&](const auto& value) {
                 return value.key == operationKey;
             });
         if (operation == operations.end()) {
-            operations.push_back({ operationKey, row[2].template as<std::string>().value_or(std::string{}), {} });
+            operations.push_back({ operationKey, row.get<"operation_name">(), {} });
             operation = std::prev(operations.end());
         }
-        const auto elementId = row[3].template as<std::string>().value_or(std::string{});
+        const auto& elementId = row.get<"element_id">();
         auto element = std::find_if(operation->elements.begin(), operation->elements.end(), [&](const auto& value) {
             return value.id == elementId;
         });
         if (element == operation->elements.end()) {
             ElementData data;
             data.id = elementId;
-            data.name = row[4].template as<std::string>().value_or(std::string{});
-            data.unit = row[5].template as<std::string>().value_or(std::string{});
-            data.registerType = row[6].template as<std::string>().value_or(std::string{});
-            data.dataType = row[7].template as<std::string>().value_or(std::string{});
-            if (!row[8].is_null()) {
-                data.size = service::utils::parseInt64(row[8].template as<std::string_view>().value_or(std::string_view{})).value_or(0);
+            data.name = row.get<"element_name">();
+            data.unit = row.get<"unit">();
+            data.registerType = row.get<"register_type">();
+            data.dataType = row.get<"data_type">();
+            if (!row.is_null<"size_text">()) {
+                data.size = service::utils::parseInt64(row.get<"size_text">()).value_or(0);
             }
-            data.encode = row[9].template as<std::string>().value_or(std::string{});
-            if (!row[10].is_null()) {
-                data.length = service::utils::parseInt64(row[10].template as<std::string_view>().value_or(std::string_view{})).value_or(0);
+            data.encode = row.get<"encode">();
+            if (!row.is_null<"length_text">()) {
+                data.length = service::utils::parseInt64(row.get<"length_text">()).value_or(0);
             }
-            if (!row[11].is_null()) {
-                data.digits = service::utils::parseInt64(row[11].template as<std::string_view>().value_or(std::string_view{})).value_or(0);
+            if (!row.is_null<"digits_text">()) {
+                data.digits = service::utils::parseInt64(row.get<"digits_text">()).value_or(0);
             }
             operation->elements.push_back(std::move(data));
             element = std::prev(operation->elements.end());
         }
-        if (!row[12].is_null() && !row[13].is_null()) {
-            element->options.push_back(
-                { row[12].template as<std::string>().value_or(std::string{}), row[13].template as<std::string>().value_or(std::string{}) }
-            );
+        if (!row.is_null<"preset_label">() && !row.is_null<"preset_value">()) {
+            element->options.push_back({ row.get<"preset_label">(), row.get<"preset_value">() });
         }
     }
 
@@ -259,16 +280,16 @@ ruvia::task<void> CommandService::fillOperationsForDb(
         using Binding = service::device::entities::ExternalIoBindingEntity;
         using Model = service::protocol::entities::ProtocolConfigEntity;
         auto ioBuilder = database.template repository<Source>().query_builder("s");
-        ioBuilder.select({ { "point", sql::text(Binding::column<"point_id">().with_alias("b").to_expr()) }, { "config", Model::column<"config">().with_alias("p").to_expr() } })
-            .template join<Binding>(ruvia::db_join_type::inner, "b", Binding::column<"device_id">().with_alias("b").to_expr() == Source::column<"device_id">().with_alias("s").to_expr())
+        ioBuilder.select({ { "point_id", sql::text(Binding::column<"point_id">("b").to_expr()) }, { "config", Model::column<"config">("p").to_expr() } })
+            .template join_using<Binding>(ruvia::db_join_type::inner, "b", { Binding::column_name<"device_id">() })
             .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">().with_alias("p").to_expr() == Source::column<"protocol_config_id">().with_alias("s").to_expr())
             .where(Source::column<"device_id">().with_alias("s").to_expr() == sql::uuid(*onlyDevice))
             .and_where(Binding::column<"kind">().with_alias("b").to_expr() == "DO")
             .and_where(Model::column<"deleted_at">().with_alias("p").to_expr().is_null())
             .and_where(Model::column<"enabled">().with_alias("p").to_expr().is_true());
-        for (const auto& row : co_await ioBuilder.get_raw_many()) {
-            const auto pointId = row[0].template as<std::string>().value_or(std::string{});
-            const auto parsed = ruvia::parse_json<service::protocol::ExternalIoConfig>(row[1].template as<std::string_view>().value_or("{}"));
+        for (const auto& row : co_await ioBuilder.get_many<entities::OutputPointConfig>()) {
+            const auto& pointId = row.get<"point_id">();
+            const auto parsed = ruvia::parse_json<service::protocol::ExternalIoConfig>(row.get<"config">());
             if (!parsed.has_value()) {
                 continue;
             }
@@ -338,15 +359,15 @@ ruvia::task<void> CommandService::fillOperationsForDb(
         item->second->template set<"commandOperations">(std::move(operationDtos));
     }
     auto mqttQueryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
-    mqttQueryBuilder.select({ { "id", ruvia::db_expr::table_column("d", service::device::entities::DeviceEntity::column_name<"id">()) }, { "config", ruvia::db_expr::table_column("p", service::device::entities::DeviceModelEntity::column_name<"config">()) } }).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", (ruvia::db_expr::table_column("p", service::device::entities::DeviceModelEntity::column_name<"device_id">()) == ruvia::db_expr::table_column("d", service::device::entities::DeviceEntity::column_name<"id">())) && (ruvia::db_expr::table_column("p", service::device::entities::DeviceModelEntity::column_name<"protocol">()) == ruvia::db_expr::value("MQTT")));
+    mqttQueryBuilder.select({ { "device_id", service::device::entities::DeviceModelEntity::column<"device_id">("p").to_expr() }, { "config", ruvia::db_expr::table_column("p", service::device::entities::DeviceModelEntity::column_name<"config">()) } }).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", (ruvia::db_expr::table_column("p", service::device::entities::DeviceModelEntity::column_name<"device_id">()) == ruvia::db_expr::table_column("d", service::device::entities::DeviceEntity::column_name<"id">())) && (ruvia::db_expr::table_column("p", service::device::entities::DeviceModelEntity::column_name<"protocol">()) == ruvia::db_expr::value("MQTT")));
     addDeviceFilters(mqttQueryBuilder);
-    const auto mqttRows = co_await mqttQueryBuilder.get_raw_many();
+    const auto mqttRows = co_await mqttQueryBuilder.get_many<service::device::entities::DeviceModelEntity>();
     for (const auto& row : mqttRows) {
-        const auto item = items.find(row[0].template as<std::string>().value_or(std::string{}));
+        const auto item = items.find(row.get<"device_id">());
         if (item == items.end()) {
             continue;
         }
-        const auto parsedConfig = ruvia::parse_json<service::protocol::MqttConfig>(row[1].template as<std::string_view>().value_or(std::string_view{}));
+        const auto parsedConfig = ruvia::parse_json<service::protocol::MqttConfig>(row.is_null<"config">() ? std::string_view{} : std::string_view(row.get<"config">()));
         if (!parsedConfig.has_value()) {
             throw std::invalid_argument("invalid MQTT configuration");
         }

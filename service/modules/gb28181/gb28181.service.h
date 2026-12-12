@@ -65,13 +65,14 @@ class Gb28181Service final {
             auto allowedBuilder = db(c).template repository<service::auth::entities::ResourceGrantEntity>().query_builder("allowed");
             allowedBuilder.select({ { "id", ruvia::db_expr::table_column("allowed", "resource_id") } })
                 .with("allowed", service::auth::ResourceAcl::accessibleIdsQuery(actor, "gb_device", "read"), { .columns_ = allowedColumns })
-                .from_cte("allowed");
-            const auto allowedRows = co_await allowedBuilder.get_raw_many();
+                .from_cte("allowed")
+                .where(ruvia::db_expr::table_column("allowed", "resource_id").is_not_null());
+            auto allowedRows = co_await allowedBuilder.template get_scalars<std::string>();
             std::unordered_set<std::string> allowed;
             allowed.reserve(allowedRows.size());
-            for (const auto& row : allowedRows) {
-                if (auto value = row[0].template as<std::string>(); value && !value->empty()) {
-                    allowed.emplace(std::move(*value));
+            for (auto& value : allowedRows) {
+                if (!value.empty()) {
+                    allowed.emplace(std::move(value));
                 }
             }
             ruvia::boxed_array<GbDeviceDto> filtered{};

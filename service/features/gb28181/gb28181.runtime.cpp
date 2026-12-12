@@ -909,7 +909,7 @@ ruvia::task<void> CollectorRuntime::renewOwnerLease(std::string key, std::string
         const auto sessionId = std::string_view(key).substr(control_protocol::stream::kSessionOwnerPrefix.size());
         try {
             (void)co_await redis_.with_options({ .timeout_ = std::chrono::seconds(3) })
-                .command("EXPIRE", control_protocol::stream::sessionDevice(sessionId), "86400");
+                .expire(control_protocol::stream::sessionDevice(sessionId), std::chrono::hours(24));
         } catch (const std::exception& error) {
             LOG_WARN << "[GB28181][Collector] session device TTL refresh failed: "
                      << error.what();

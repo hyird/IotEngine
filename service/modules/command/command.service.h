@@ -62,14 +62,14 @@ class CommandService final {
             service::device::DeviceAccessLevel::operate,
             context.userId
         );
-        const auto deviceRows = co_await deviceRemoteControlQuery(db(context), deviceId).get_raw_many();
-        if (deviceRows.empty()) {
+        const auto remoteControl = co_await deviceRemoteControlQuery(db(context), deviceId).template get_scalar<bool>();
+        if (!remoteControl) {
             service::common::fail(18001, "设备不存在", 404);
         }
         const auto capabilities = service::device::DeviceAccessService::capabilities(
             access.actor,
             access.level,
-            deviceRows.front()[0].template as<bool>().value_or(false)
+            *remoteControl
         );
         if (!capabilities.canCommand) {
             service::common::fail(18005, "设备未开启远程控制或当前账号无下发权限", 403);
@@ -81,11 +81,11 @@ class CommandService final {
     template <typename Context>
     ruvia::task<service::device::DeviceCommandCreateDto>
     createExternal(Context& context, std::string_view deviceId, const service::device::DeviceCommandBody& body, std::string_view accessKeyId) {
-        const auto deviceRows = co_await deviceRemoteControlQuery(db(context), deviceId).get_raw_many();
-        if (deviceRows.empty()) {
+        const auto remoteControl = co_await deviceRemoteControlQuery(db(context), deviceId).template get_scalar<bool>();
+        if (!remoteControl) {
             service::common::fail(18001, "设备不存在", 404);
         }
-        if (!deviceRows.front()[0].template as<bool>().value_or(false)) {
+        if (!*remoteControl) {
             service::common::fail(18005, "设备未开启远程控制", 403);
         }
         co_return co_await enqueueDevice(context, deviceId, body, "access-key:" + std::string(accessKeyId));
@@ -111,11 +111,6 @@ class CommandService final {
             }
             offset = end + 1;
         }
-        std::vector<ruvia::db_expr> idValues;
-        idValues.reserve(parsedIds.size());
-        for (const auto id : parsedIds) {
-            idValues.push_back(ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
-        }
 
         const auto createdAtMs = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"created_at">())), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
         const auto completedAtMs = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"completed_at">())), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
@@ -132,17 +127,14 @@ class CommandService final {
                 { "completed_at_ms", completedAtMs },
                 { "actual_values", ruvia::db_expr::column(Operation::column_name<"actual_values">()).cast(ruvia::db_data_type::text) },
             })
-            .where(ruvia::db_expr::binary(ruvia::db_expr::column(Operation::column_name<"id">()), ruvia::db_binary_operator::in, ruvia::db_expr::list(idValues)).is_true());
-        const auto rows = co_await statusQueryBuilder.get_raw_many();
+            .where(Operation::column<"id">().in(parsedIds));
+        const auto rows = co_await statusQueryBuilder.template get_many<entities::CommandStatus>();
 
         std::map<std::string, service::device::DeviceCommandStatusDto, std::less<>> byId;
         std::vector<std::string> deviceIds;
         for (const auto& row : rows) {
-            const auto cell = [&](std::size_t index) {
-                return row[index].template as<std::string_view>().value_or(std::string_view{});
-            };
-            const auto commandId = cell(0);
-            const auto deviceId = cell(1);
+            const auto& commandId = row.template get<"id">();
+            const auto& deviceId = row.template get<"device_id">();
             if (deviceId.empty()) {
                 service::common::fail(24006, "下发状态数据无效", 500);
             }
@@ -153,19 +145,19 @@ class CommandService final {
             service::device::DeviceCommandStatusDto item;
             item.template set<"commandId">(commandId)
                 .template set<"deviceId">(deviceId)
-                .template set<"deviceCode">(cell(2))
-                .template set<"protocol">(cell(3))
-                .template set<"status">(cell(4));
-            if (const auto reason = cell(5); !reason.empty()) {
+                .template set<"deviceCode">(row.template get<"device_code">())
+                .template set<"protocol">(row.template get<"protocol">())
+                .template set<"status">(row.template get<"status">());
+            if (const auto& reason = row.template get<"reason">(); !reason.empty()) {
                 item.template set<"reason">(reason);
             }
-            if (const auto createdAt = row[6].template as<std::int64_t>().value_or(0); createdAt != 0) {
+            if (const auto createdAt = row.template get<"created_at_ms">(); createdAt != 0) {
                 item.template set<"createdAtMs">(createdAt);
             }
-            if (const auto completedAt = row[7].template as<std::int64_t>().value_or(0); completedAt != 0) {
-                item.template set<"completedAtMs">(completedAt);
+            if (!row.template is_null<"completed_at_ms">() && row.template get<"completed_at_ms">() != 0) {
+                item.template set<"completedAtMs">(row.template get<"completed_at_ms">());
             }
-            if (const auto actualJson = cell(8); !actualJson.empty() && actualJson != "[]") {
+            if (const auto& actualJson = row.template get<"actual_values">(); !actualJson.empty() && actualJson != "[]") {
                 if (auto parsed = ruvia::json_value::parse(actualJson); parsed.has_value() && parsed.value().is_array()) {
                     ruvia::boxed_array<service::device::DeviceCommandActualValueDto> actualValues;
                     std::size_t actualCount = 0;
@@ -207,7 +199,7 @@ class CommandService final {
                     }
                 }
             }
-            byId.emplace(std::string(commandId), std::move(item));
+            byId.emplace(commandId, std::move(item));
         }
         for (const auto id : parsedIds) {
             if (!byId.contains(id)) {
@@ -238,7 +230,7 @@ class CommandService final {
     template <typename Context>
     static ruvia::task<void>
     fillOperations(Context& c, const service::device::DeviceItems& items, std::optional<std::string_view> onlyDevice) {
-        co_await fillOperationsForDb(db(c), items, onlyDevice);
+        return fillOperationsForDb(db(c), items, onlyDevice);
     }
 
   private:
@@ -252,10 +244,8 @@ class CommandService final {
     static auto deviceRemoteControlQuery(Database&& database, std::string_view deviceId) {
         const auto protocolParams = ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">());
         auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder();
-        queryBuilder.select({ { "value0", service::device::DeviceAccessService::remoteControlEnabled(protocolParams) } })
-            .where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == sql::uuid(deviceId))
-            .and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()).is_null())
-            .limit(1);
+        queryBuilder.select({ { "remote_control", service::device::DeviceAccessService::remoteControlEnabled(protocolParams) } })
+            .where(sql::activeId<service::device::entities::DeviceEntity>(deviceId));
         return queryBuilder;
     }
 

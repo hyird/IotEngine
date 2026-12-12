@@ -151,10 +151,11 @@ class DerivedService final {
         }
         bool hasOutputs = false;
         std::optional<std::string> emittedValuesJson;
+        static const ruvia::redis_script script{ kStateTransitionScript };
         co_return co_await runCasTransition(
             redis,
             device.stateKey,
-            kStateTransitionScript,
+            script,
             keys,
             [&](std::string_view before, State& state, std::vector<std::string>& store) {
                 const auto outputs = calculation.advance(state, incoming, message.occurredAtMs);
@@ -315,26 +316,19 @@ class DerivedService final {
     static ruvia::task<Result> runCasTransition(
         const Redis& redis,
         std::string_view stateKey,
-        std::string_view script,
+        const ruvia::redis_script& script,
         std::span<const std::string_view> keys,
         PrepareFn&& prepare,
         DuplicateDeadlineFn&& duplicateDeadline,
         FinishFn&& finish
     ) {
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
-            const auto previous = co_await redis.command("GET", stateKey);
-            if (previous.kind() != ruvia::redis_value::kind_type::null &&
-                !previous.is_string()) {
-                utils::redis::throwValue("derived state read", previous);
-            }
-            const std::string before = previous.is_string()
-                ? std::string(previous.string())
-                : std::string{};
+            const auto before = (co_await redis.get(stateKey)).value_or(std::string{});
             auto state = StateRecord::decode(before);
             std::vector<std::string> store;
             const auto nextDeadline = prepare(before, state, store);
             const std::vector<std::string_view> args(store.begin(), store.end());
-            const auto reply = co_await redis.eval(script, keys, args);
+            const auto reply = co_await redis.eval_script(script, keys, args);
             if (reply.kind() != ruvia::redis_value::kind_type::integer) {
                 utils::redis::throwValue("derived state CAS", reply);
             }
@@ -363,10 +357,11 @@ class DerivedService final {
         }
         bool hasOutputs = false;
         std::int64_t evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
+        static const ruvia::redis_script script{ kMultiSourceTransitionScript };
         co_return co_await runCasTransition(
             redis,
             device.stateKey,
-            kMultiSourceTransitionScript,
+            script,
             keys,
             [&](std::string_view before, State& state, std::vector<std::string>& store) {
                 evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);

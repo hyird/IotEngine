@@ -162,37 +162,38 @@ inline std::string eventPublicationKey(std::string_view eventId, std::string_vie
     return "iot:open-access:event:published:" + std::string(eventType) + ":" + std::string(eventId);
 }
 
-// 事件发布的键与参数；事件字段：event_id、event_type、device_id、device_code、occurred_at_ms、data_json。
-struct EventPublication final {
-    std::array<std::string, 5> keys;
-    std::array<std::string, 16> arguments;
-};
-
-inline EventPublication eventPublication(const RedisChannelScope& scope, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson, std::string_view instance) {
-    EventPublication publication{
-        .keys = { event(), eventPublicationKey(eventId, eventType), workerWakeStream(std::nullopt, instance), {}, {} },
-        .arguments = {
-            std::to_string(kEventCapacity),
-            std::to_string(kEventPublicationTtlSeconds),
-            std::to_string(kWorkerWakeCapacity),
-            std::string(workerStreamTaskName(WorkerStreamTask::Webhook)),
-            "event_id",
-            std::string(eventId),
-            "event_type",
-            std::string(eventType),
-            "device_id",
-            std::string(deviceId),
-            "device_code",
-            std::string(deviceCode),
-            "occurred_at_ms",
-            std::to_string(occurredAtMs),
-            "data_json",
-            std::string(dataJson),
-        },
+// 回调仅同步编码命令；不可保留指向事件或局部参数的视图。
+template <typename Encode>
+auto encodeEventPublication(const RedisChannelScope& scope, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson, std::string_view instance, Encode encode) {
+    const auto stream = event();
+    const auto receipt = eventPublicationKey(eventId, eventType);
+    const auto wake = workerWakeStream(std::nullopt, instance);
+    const auto channel = consumer::inputChannel(scope, stream);
+    const auto wakeChannel = consumer::inputChannel(scope, wake);
+    const auto capacity = std::to_string(kEventCapacity);
+    const auto ttl = std::to_string(kEventPublicationTtlSeconds);
+    const auto wakeCapacity = std::to_string(kWorkerWakeCapacity);
+    const auto timestamp = std::to_string(occurredAtMs);
+    const std::string_view keys[]{ stream, receipt, wake, channel, wakeChannel };
+    const std::string_view arguments[]{
+        capacity,
+        ttl,
+        wakeCapacity,
+        workerStreamTaskName(WorkerStreamTask::Webhook),
+        "event_id",
+        eventId,
+        "event_type",
+        eventType,
+        "device_id",
+        deviceId,
+        "device_code",
+        deviceCode,
+        "occurred_at_ms",
+        timestamp,
+        "data_json",
+        dataJson,
     };
-    publication.keys[3] = consumer::inputChannel(scope, publication.keys[0]);
-    publication.keys[4] = consumer::inputChannel(scope, publication.keys[2]);
-    return publication;
+    return encode(keys, arguments);
 }
 
 } // namespace service::message::access::stream

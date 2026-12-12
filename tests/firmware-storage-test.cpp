@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,7 +21,6 @@
 #include "service/common/message_edge.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/gateway/gateway.service.h"
-#include "service/utils/number.h"
 #include "service/utils/uuid.h"
 
 #include "tests/database.fixture.h"
@@ -63,52 +63,15 @@ std::string lowered(std::string text) {
     return text;
 }
 
-struct FakeCell {
-    std::string content;
-
-    template <typename Value>
-    [[nodiscard]] std::optional<Value> as() const {
-        if constexpr (std::is_same_v<Value, std::string_view>) {
-            return content;
-        } else {
-            static_assert(std::is_same_v<Value, std::int64_t>);
-            return service::utils::parseInt64(content);
-        }
-    }
-};
-
-struct FakeRow {
-    std::vector<FakeCell> cells;
-
-    [[nodiscard]] const FakeCell& operator[](std::size_t index) const { return cells.at(index); }
-};
-
-struct FakeResult {
-    std::vector<FakeRow> rows;
-
-    [[nodiscard]] auto begin() const noexcept { return rows.begin(); }
-
-    [[nodiscard]] auto end() const noexcept { return rows.end(); }
-
-    [[nodiscard]] bool empty() const noexcept { return rows.empty(); }
-
-    [[nodiscard]] const FakeRow& front() const { return rows.at(0); }
-};
-
-FakeRow row(std::initializer_list<std::string> values) {
-    FakeRow result;
-    for (const auto& value : values) {
-        result.cells.push_back({ value });
-    }
-    return result;
-}
+using service::edge::persistence::EdgeFirmwareEntity;
+using service::edge::persistence::FirmwareCleanupSchedule;
 
 struct FakeState {
     bool claimGranted = true;
     std::vector<std::pair<std::int32_t, std::int32_t>> claimLocks;
-    FakeResult expired;
-    FakeResult references;
-    FakeResult schedule;
+    std::vector<EdgeFirmwareEntity> expired;
+    std::vector<std::string> references;
+    std::vector<FirmwareCleanupSchedule> schedule;
     std::vector<std::string> removals;
     std::size_t transactions{};
     std::size_t commits{};
@@ -147,17 +110,23 @@ struct FakeFirmwareQuery {
     template <typename Entity>
     FakeFirmwareQuery& join(ruvia::db_join_type, std::string_view, const ruvia::db_predicate&) { return *this; }
 
-    ruvia::task<FakeResult> get_raw_many() const {
-        if (projection == 1) {
-            co_return state->references;
+    template <typename Value>
+    ruvia::task<std::span<const Value>> get_scalars() const {
+        static_assert(std::is_same_v<Value, std::string>);
+        require(projection == 1, "unexpected firmware reference projection");
+        co_return std::span<const Value>(state->references);
+    }
+
+    template <typename Row>
+    ruvia::task<std::span<const Row>> get_many() const {
+        if constexpr (std::is_same_v<Row, EdgeFirmwareEntity>) {
+            require(projection == 2, "unexpected expired firmware projection");
+            co_return std::span<const Row>(state->expired);
+        } else {
+            static_assert(std::is_same_v<Row, FirmwareCleanupSchedule>);
+            require(projection == 3, "unexpected cleanup schedule projection");
+            co_return std::span<const Row>(state->schedule);
         }
-        if (projection == 2) {
-            co_return state->expired;
-        }
-        if (projection == 3) {
-            co_return state->schedule;
-        }
-        throw std::runtime_error("unexpected firmware projection");
     }
 
     ruvia::task<std::uint64_t> execute() const {
@@ -318,7 +287,7 @@ void testLostClaimDoesNothing() {
     std::string id;
     const auto path = directory.managed(id);
     FirmwareDirectory::write(path, kExpired);
-    context.state->expired.rows.push_back(row({ id, path.string() }));
+    context.state->expired.emplace_back().set<"id">(id).set<"storage_path">(path.string());
     const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(!result.claimed && result.removedRecords == 0 && result.removedFiles == 0, "cleanup ran without the claim");
     require(
@@ -337,8 +306,8 @@ void testClaimedCleanup() {
     const auto expiredPath = directory.managed(expiredId);
     FirmwareDirectory::write(expiredPath, kExpired);
     service::common::UuidV7State outsideUuidState;
-    state.expired.rows.push_back(row({ service::utils::nextUuid(outsideUuidState), "/outside/firmware/directory.bin" }));
-    state.expired.rows.push_back(row({ expiredId, expiredPath.string() }));
+    state.expired.emplace_back().set<"id">(service::utils::nextUuid(outsideUuidState)).set<"storage_path">("/outside/firmware/directory.bin");
+    state.expired.emplace_back().set<"id">(expiredId).set<"storage_path">(expiredPath.string());
     std::string ignored;
     const auto orphan = directory.managed(ignored);
     const auto freshOrphan = directory.managed(ignored);
@@ -350,7 +319,7 @@ void testClaimedCleanup() {
     FirmwareDirectory::write(referenced, kExpired);
     FirmwareDirectory::write(unrelated, kExpired);
     FirmwareDirectory::write(uploading, kExpired);
-    state.references.rows.push_back(row({ referenced.string() }));
+    state.references.push_back(referenced.string());
     state.watchedAtCommit.push_back(expiredPath);
 
     const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
@@ -370,7 +339,7 @@ void testRemovalBatch() {
     for (std::size_t index = 0; index <= service::edge::gateway::kFirmwareCleanupBatch; ++index) {
         std::string id;
         const auto path = directory.managed(id);
-        context.state->expired.rows.push_back(row({ id, path.string() }));
+        context.state->expired.emplace_back().set<"id">(id).set<"storage_path">(path.string());
     }
     const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(result.removedRecords == service::edge::gateway::kFirmwareCleanupBatch && context.state->removals.size() == service::edge::gateway::kFirmwareCleanupBatch, "one cleanup run exceeded its record batch");
@@ -387,9 +356,9 @@ void testNextDeadline() {
     const auto active = directory.managed(id);
     FirmwareDirectory::write(collectable, kExpired);
     FirmwareDirectory::write(active, kExpired);
-    state.schedule.rows.push_back(row({ collectable.string(), "0", "5000" }));
-    state.schedule.rows.push_back(row({ active.string(), "1", "-100" }));
-    state.schedule.rows.push_back(row({ "/outside/firmware/directory.bin", "0", "-10" }));
+    state.schedule.emplace_back().set<"storage_path">(collectable.string()).set<"active_tasks">(0).set<"delay_ms">(5000);
+    state.schedule.emplace_back().set<"storage_path">(active.string()).set<"active_tasks">(1).set<"delay_ms">(-100);
+    state.schedule.emplace_back().set<"storage_path">("/outside/firmware/directory.bin").set<"active_tasks">(0).set<"delay_ms">(-10);
     auto delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay == std::chrono::milliseconds(5000), "record deadline ignored task activity, ownership or ordering");
 
@@ -399,7 +368,7 @@ void testNextDeadline() {
     delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay == std::chrono::milliseconds(5000), "recent orphan or unowned file advanced the deadline");
 
-    state.schedule.rows.front().cells[2].content = "7200000";
+    state.schedule.front().set<"delay_ms">(7200000);
     delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay > std::chrono::minutes(29) && *delay <= std::chrono::minutes(30), "orphan deadline is not its modification time plus retention");
 

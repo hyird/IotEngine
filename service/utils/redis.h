@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -154,26 +156,20 @@ inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, c
     return batches;
 }
 
-// Plain XREAD without a consumer group: the caller owns one cursor per stream.
-// The blocking wait ends on new entries, the timeout, or the stop token.
-template <typename Redis>
-ruvia::task<std::vector<StreamBatch>>
-readStreamsBlocking(const Redis& redis, std::span<const std::string> streams, std::span<const std::string> cursors, ruvia::stop_token stopToken, std::chrono::milliseconds timeout, std::size_t count) {
-    if (streams.empty() || streams.size() != cursors.size()) {
-        throw std::invalid_argument("XREAD requires one cursor per stream");
+// Redis deadlines and their comparison clock are both in integral milliseconds.
+inline ruvia::task<std::int64_t> clockMilliseconds(const ruvia::redis_executor& redis) {
+    const auto [seconds, micros] = co_await redis.command<std::pair<std::int64_t, std::int64_t>>("TIME");
+    if (seconds < 0 || micros < 0 || micros >= 1000000 || seconds > ((std::numeric_limits<std::int64_t>::max)() - micros / 1000) / 1000) {
+        throw std::runtime_error("invalid Redis clock");
     }
-    std::vector<std::string_view> args{ "XREAD", "COUNT" };
-    const auto countText = std::to_string(count);
-    const auto blockText = std::to_string(std::max<std::int64_t>(1, timeout.count()));
-    args.push_back(countText);
-    args.push_back("BLOCK");
-    args.push_back(blockText);
-    args.push_back("STREAMS");
-    args.insert(args.end(), streams.begin(), streams.end());
-    args.insert(args.end(), cursors.begin(), cursors.end());
-    const auto reply = co_await redis.with_options({ .stop_token_ = std::move(stopToken) })
-                           .command(std::span<const std::string_view>(args));
-    co_return parseStreamBatches("XREAD", reply);
+    co_return seconds * 1000 + micros / 1000;
+}
+
+[[nodiscard]] inline std::int64_t deadlineScore(double score) {
+    if (!(score >= -0x1p63 && score < 0x1p63) || std::trunc(score) != score) {
+        throw std::runtime_error("invalid Redis deadline score");
+    }
+    return static_cast<std::int64_t>(score);
 }
 
 // Id of the newest entry of a stream, or "0-0" when it is empty or absent.
@@ -679,35 +675,47 @@ ruvia::task<std::vector<std::string>> keysMatching(const Redis& redis, std::stri
 
 // ---- Reusable EVALSHA Pipeline, ZSET Deadline Scheduler & Lease Set ----
 
-template <typename Redis, typename PrepareBatch>
+// queue synchronously encodes one stable call per index. Only a NOSCRIPT slot
+// is known not to have executed; a transport failure must never replay a batch.
+template <typename Queue>
 ruvia::task<std::vector<redis_value>> evalShaPipeline(
-    const Redis& redis,
-    std::string& cachedSha1,
-    std::string_view script,
+    const ruvia::redis_executor& redis,
+    const ruvia::redis_script& script,
     std::string_view operation,
-    PrepareBatch&& prepareBatch
+    std::size_t count,
+    Queue queue
 ) {
-    auto isNoScript = [](const redis_value& reply) {
-        return reply.is_error() &&
-            std::string_view(reply.error()).starts_with("NOSCRIPT");
-    };
-    if (cachedSha1.empty()) {
-        cachedSha1 = co_await redis.script_load(script);
+    if (count == 0) {
+        co_return std::vector<redis_value>{};
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        auto batch = redis.pipeline();
-        prepareBatch(batch, std::string_view(cachedSha1));
-        auto replies = co_await std::move(batch).exec();
-        const bool needsReload = attempt == 0 &&
-            std::any_of(replies.begin(), replies.end(), isNoScript);
-        if (needsReload) {
-            cachedSha1 = co_await redis.script_load(script);
-            continue;
+    auto batch = redis.pipeline();
+    for (std::size_t index = 0; index < count; ++index) {
+        queue(batch, script.sha1(), index);
+    }
+    auto replies = co_await std::move(batch).exec();
+    std::vector<std::size_t> missing;
+    for (std::size_t index = 0; index < replies.size(); ++index) {
+        const auto& reply = replies[index];
+        if (reply.is_error()) {
+            if (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT ")) {
+                throwValue(operation, reply);
+            }
+            missing.push_back(index);
         }
-        requirePipelineSuccess(operation, replies);
-        co_return replies;
     }
-    throw std::runtime_error(std::string(operation) + " script reload exhausted");
+    if (!missing.empty()) {
+        (void)co_await redis.script_load(script.body());
+        auto retry = redis.pipeline();
+        for (const auto index : missing) {
+            queue(retry, script.sha1(), index);
+        }
+        auto recovered = co_await std::move(retry).exec();
+        requirePipelineSuccess(operation, recovered);
+        for (std::size_t slot = 0; slot < missing.size(); ++slot) {
+            replies[missing[slot]] = std::move(recovered[slot]);
+        }
+    }
+    co_return replies;
 }
 
 class ZsetDeadlineScheduler final {

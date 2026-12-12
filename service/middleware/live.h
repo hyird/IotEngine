@@ -35,6 +35,7 @@
 #include "service/middleware/request_context.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
+#include "service/utils/redis.h"
 
 namespace service::middleware {
 
@@ -217,11 +218,9 @@ class LiveSubscription final {
         }
         std::string userId;
         std::string sessionId;
-        try {
-            const auto& auth = context.state().get<AuthenticatedUser>();
-            userId = auth.userId;
-            sessionId = auth.sessionId;
-        } catch (const std::logic_error&) {
+        if (const auto* auth = context.state().try_get<AuthenticatedUser>()) {
+            userId = auth->userId;
+            sessionId = auth->sessionId;
         }
         subscriber_ = std::make_unique<service::common::LiveHub::Subscriber>(
             hub_,
@@ -445,8 +444,12 @@ return redis.call('PUBLISH', KEYS[2], '')
     const auto ttlText = std::to_string((std::max)(std::int64_t{ 1 }, static_cast<std::int64_t>(ttl.count())));
     const std::string_view keys[]{ key, channel };
     const std::string_view args[]{ userId, endpointName, scopeJson, ttlText };
-    const auto reply = co_await redis.eval(kPublishScopeScript, keys, args);
-    co_return reply.kind() == ruvia::redis_value::kind_type::integer&& reply.integer() >= 1;
+    static const ruvia::redis_script script{ kPublishScopeScript };
+    const auto reply = co_await redis.eval_script(script, keys, args);
+    if (!reply.is_integer()) {
+        service::utils::redis::throwValue("publish live scope", reply);
+    }
+    co_return reply.integer() >= 1;
 }
 
 // Serves the page SSE connection. Each channel sends one snapshot on subscription
@@ -581,7 +584,11 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
                 const std::string_view keys[]{ key };
                 const std::string_view args[]{ userId, endpointName, ttlText };
-                (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).eval(kInitSessionScript, keys, args);
+                static const ruvia::redis_script script{ kInitSessionScript };
+                const auto initialized = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).eval_script(script, keys, args);
+                if (!initialized.is_integer() || initialized.integer() != 1) {
+                    service::utils::redis::throwValue("initialize live session", initialized);
+                }
                 sessionInitialized = true;
             }
             std::vector<ruvia::http_header_view> headers(std::begin(kSseHeaders), std::end(kSseHeaders));
@@ -629,9 +636,9 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                     continue;
                 }
                 if (sessionId && scopeUpdated) {
-                    const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("HGET", service::message::live::sessionKey(*sessionId), "scope");
-                    if (reply.is_string()) {
-                        channels = co_await resolveChannels(context, reply.string());
+                    const auto scope = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).hget(service::message::live::sessionKey(*sessionId), "scope");
+                    if (scope) {
+                        channels = co_await resolveChannels(context, *scope);
                         appendUserChannel(channels);
                         std::set<std::string_view> activeEvents;
                         for (const auto& channel : channels) {
@@ -648,12 +655,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 }
                 recoveryPending = recoveryPending || changes.recovered;
                 if (recoveryPending) {
-                    std::optional<AuthenticatedUser> currentUser;
-                    try {
-                        currentUser = context.state().get<AuthenticatedUser>();
-                    } catch (const std::logic_error&) {
-                    }
-                    if (currentUser && !currentUser->sessionId.empty()) {
+                    if (const auto* currentUser = context.state().try_get<AuthenticatedUser>(); currentUser && !currentUser->sessionId.empty()) {
                         std::string authFailure;
                         try {
                             const auto& port = authPort(context);
@@ -670,7 +672,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                             }
                         } catch (const service::common::HttpError& authError) {
                             authFailure = live_detail::failurePayload(authError);
-                        } catch (const std::logic_error&) {
+
                         } catch (const ruvia::db_error& error) {
                             if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
                                 co_return;
@@ -779,8 +781,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 }
                 if ((woke == LiveWait::TimedOut || Clock::now() >= nextKeepalive) && subscription.ready()) {
                     if (sessionId) {
-                        const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
-                        (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("EXPIRE", service::message::live::sessionKey(*sessionId), ttlText);
+                        (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).expire(service::message::live::sessionKey(*sessionId), std::chrono::hours(24));
                     }
                     if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive>) {
                         co_await onKeepalive();

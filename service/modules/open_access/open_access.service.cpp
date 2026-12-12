@@ -89,8 +89,7 @@ ruvia::task<std::string> AccessService::publicDevices(ruvia::context& c, const A
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, deviceListOrder), emptyJsonArray() });
     const auto totalPages = ruvia::db_expr::call("ceil", { ruvia::db_expr::binary(ruvia::db_expr(total).cast(ruvia::db_data_type::numeric), ruvia::db_binary_operator::divide, ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::numeric)) }).cast(ruvia::db_data_type::big_int);
     queryBuilder.select({ { "value0", ruvia::pg_expr::jsonb_build_object({ sql::text("list"), list, sql::text("total"), total, sql::text("page"), ruvia::db_expr::value(pagination.page).cast(ruvia::db_data_type::big_int), sql::text("pageSize"), ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::big_int), sql::text("totalPages"), totalPages }).cast(ruvia::db_data_type::text) } }).from_cte("page");
-    const auto rows = co_await queryBuilder.get_raw_many();
-    co_return firstJson(rows);
+    co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 
 ruvia::task<std::string> AccessService::publicRealtime(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
@@ -113,8 +112,7 @@ ruvia::task<std::string> AccessService::publicHistory(ruvia::context& c, const A
     }
     const auto pagination = service::common::page(c.request());
     const auto query = publicHistoryQuery(db(c), deviceId, start, end, pagination.pageSize, pagination.offset, pagination.page);
-    const auto rows = co_await query.get_raw_many();
-    co_return firstJson(rows);
+    co_return (co_await query.get_scalar<std::string>()).value_or("[]");
 }
 
 ruvia::task<service::device::DeviceCommandCreateDto> AccessService::publicCommand(ruvia::context& c, const AccessSession& session, const service::device::DeviceCommandBody& body) {
@@ -168,12 +166,12 @@ ruvia::task<std::string> AccessService::publicAlerts(ruvia::context& c, const Ac
     ruvia::db_query counted;
     counted.select(ruvia::db_expr::count())
         .from(service::alert::entities::OpenAlertRecordEntity::table_name(), "record")
-        .join(ruvia::db_join_type::inner, service::open_access::entities::OpenAccessKeyDeviceEntity::table_name(), "binding", ruvia::db_expr::binary(ruvia::db_expr::table_column("binding", service::open_access::entities::OpenAccessKeyDeviceEntity::column_name<"device_id">()), ruvia::db_binary_operator::equal, ruvia::db_expr::table_column("record", service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">())));
+        .join_using(ruvia::db_join_type::inner, entities::OpenAccessKeyDeviceEntity::table_name(), "binding", { entities::OpenAccessKeyDeviceEntity::column_name<"device_id">() });
     applyFilters(counted, "record", "binding");
     ruvia::db_query pageRows;
     pageRows.select(ruvia::db_selection::star("record"))
         .from(service::alert::entities::OpenAlertRecordEntity::table_name(), "record")
-        .join(ruvia::db_join_type::inner, service::open_access::entities::OpenAccessKeyDeviceEntity::table_name(), "binding", ruvia::db_expr::binary(ruvia::db_expr::table_column("binding", service::open_access::entities::OpenAccessKeyDeviceEntity::column_name<"device_id">()), ruvia::db_binary_operator::equal, ruvia::db_expr::table_column("record", service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">())));
+        .join_using(ruvia::db_join_type::inner, entities::OpenAccessKeyDeviceEntity::table_name(), "binding", { entities::OpenAccessKeyDeviceEntity::column_name<"device_id">() });
     applyFilters(pageRows, "record", "binding");
     pageRows.order_by(ruvia::db_expr::table_column("record", service::alert::entities::OpenAlertRecordEntity::column_name<"triggered_at">()), ruvia::order_direction::desc)
         .add_order_by(ruvia::db_expr::table_column("record", service::alert::entities::OpenAlertRecordEntity::column_name<"id">()), ruvia::order_direction::desc)
@@ -194,8 +192,7 @@ ruvia::task<std::string> AccessService::publicAlerts(ruvia::context& c, const Ac
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, alertOrder), emptyJsonArray() });
     const auto totalPages = ruvia::db_expr::call("ceil", { ruvia::db_expr::binary(ruvia::db_expr(total).cast(ruvia::db_data_type::numeric), ruvia::db_binary_operator::divide, ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::numeric)) }).cast(ruvia::db_data_type::big_int);
     queryBuilder.select({ { "value0", ruvia::pg_expr::jsonb_build_object({ sql::text("list"), list, sql::text("total"), total, sql::text("page"), ruvia::db_expr::value(pagination.page).cast(ruvia::db_data_type::big_int), sql::text("pageSize"), ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::big_int), sql::text("totalPages"), totalPages }).cast(ruvia::db_data_type::text) } }).from_cte("page");
-    const auto rows = co_await queryBuilder.get_raw_many();
-    co_return firstJson(rows);
+    co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 
 ruvia::db_expr AccessService::emptyJsonArray() {
@@ -206,15 +203,15 @@ ruvia::task<std::optional<service::message::access::session::Entry>> AccessServi
     ruvia::context& c,
     std::string_view rawKey
 ) {
-    static constexpr std::string_view script = R"lua(
+    static const ruvia::redis_script script(R"lua(
 local version = redis.call('GET', KEYS[1])
 if not version then return nil end
 return redis.call('HGET', ARGV[2] .. version, ARGV[1])
-)lua";
+)lua");
     const auto keyHash = service::utils::sha256Hex(rawKey);
     const std::string_view keys[]{ service::message::access::session::kActiveVersionKey };
     const std::string_view args[]{ keyHash, service::message::access::session::kVersionPrefix };
-    const auto reply = co_await ruvia::redis(c).eval(script, keys, args);
+    const auto reply = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (reply.kind() == ruvia::redis_value::kind_type::null) {
         co_return std::nullopt;
     }
@@ -222,30 +219,6 @@ return redis.call('HGET', ARGV[2] .. version, ARGV[1])
         service::utils::redis::throwValue("load projected access session", reply);
     }
     co_return service::message::access::session::decode(reply.string());
-}
-
-std::string_view AccessService::projectionField(
-    const ruvia::redis_value& value,
-    std::string_view operation,
-    std::string_view field
-) {
-    if (value.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue(operation, value);
-    }
-    const auto& values = value.array();
-    if (values.size() % 2 != 0) {
-        service::utils::redis::throwValue(operation, value);
-    }
-    for (std::size_t index = 0; index < values.size(); index += 2) {
-        if (!values[index].is_string() ||
-            !values[index + 1].is_string()) {
-            service::utils::redis::throwValue(operation, value);
-        }
-        if (values[index].string() == field) {
-            return values[index + 1].string();
-        }
-    }
-    return {};
 }
 
 ruvia::task<std::optional<service::message::realtime::Device>> AccessService::loadRealtimeDevice(
@@ -259,34 +232,25 @@ ruvia::task<std::optional<service::message::realtime::Device>> AccessService::lo
     const auto deviceKey = service::message::projection::realtimeDeviceKey(*version, deviceId);
     const auto pointsKey = service::message::projection::realtimeDevicePointsKey(*version, deviceId);
     auto pipeline = ruvia::redis(c).pipeline();
-    pipeline.command("HGETALL", deviceKey);
-    pipeline.command("LRANGE", pointsKey, "0", "-1");
-    const auto replies = co_await std::move(pipeline).exec();
-    if (replies.size() != 2) {
-        throw std::runtime_error("incomplete realtime device projection reply");
-    }
-    if (replies[0].kind() != ruvia::redis_value::kind_type::array ||
-        replies[0].array().empty()) {
-        co_return std::nullopt;
-    }
-
+    pipeline.hget_all(deviceKey);
+    pipeline.lrange(pointsKey, 0, -1);
+    auto [fields, points] = co_await std::move(pipeline).exec_as<std::vector<ruvia::redis_key_value>, std::vector<std::string>>();
     service::message::realtime::Device result;
-    result.id.assign(projectionField(replies[0], "read realtime device metadata", "id"));
-    result.code.assign(projectionField(replies[0], "read realtime device metadata", "code"));
-    result.name.assign(projectionField(replies[0], "read realtime device metadata", "name"));
+    for (auto& field : fields) {
+        if (field.key() == "id") {
+            result.id = std::move(field).take_value();
+        } else if (field.key() == "code") {
+            result.code = std::move(field).take_value();
+        } else if (field.key() == "name") {
+            result.name = std::move(field).take_value();
+        }
+    }
     if (result.id.empty()) {
         co_return std::nullopt;
     }
-    if (replies[1].kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue("read realtime device points", replies[1]);
-    }
-    const auto& points = replies[1].array();
     result.points.reserve(points.size());
     for (const auto& point : points) {
-        if (!point.is_string()) {
-            service::utils::redis::throwValue("read realtime device points", replies[1]);
-        }
-        auto decoded = service::message::realtime::decodePoint(point.string());
+        auto decoded = service::message::realtime::decodePoint(point);
         if (!decoded) {
             throw std::runtime_error("invalid realtime point projection");
         }
@@ -337,9 +301,8 @@ ruvia::task<void> AccessService::requireSessionDevice(ruvia::context& c, const A
         service::common::fail(19011, "AccessKey 无权访问该设备", 403);
     }
     auto queryBuilder = db(c).template repository<service::device::entities::DeviceEntity>().query_builder();
-    queryBuilder.select({ { "value0", sql::integer(1) } }).where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()) == sql::uuid(deviceId)) && ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">()).is_null()).limit(1);
-    const auto rows = co_await queryBuilder.get_raw_many();
-    if (rows.empty()) {
+    queryBuilder.where((service::device::entities::DeviceEntity::column<"id">().to_expr() == sql::uuid(deviceId)) && service::device::entities::DeviceEntity::column<"deleted_at">().is_null());
+    if (!co_await queryBuilder.get_exists()) {
         service::common::fail(19001, "设备不存在", 404);
     }
 }

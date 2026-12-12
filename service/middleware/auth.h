@@ -92,21 +92,18 @@ inline AuthenticatedUser verifyAuth(ruvia::context& c) {
 }
 
 inline AuthenticatedUser requireAuth(ruvia::context& c) {
-    try {
-        const auto& cached = c.state().get<AuthenticatedUser>();
-        if (cached.expiresAt || !cached.userId.empty()) {
-            if (cached.expiresAt && std::chrono::system_clock::now() >= *cached.expiresAt) {
-                service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
-            }
-            const auto& port = authPort(c);
-            if (port.isRevoked != nullptr && port.isRevoked(c, cached)) {
-                service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
-            }
-            return cached;
-        }
-    } catch (const std::logic_error&) {
+    const auto* cached = c.state().try_get<AuthenticatedUser>();
+    if (!cached || (!cached->expiresAt && cached->userId.empty())) {
+        return verifyAuth(c);
     }
-    return verifyAuth(c);
+    if (cached->expiresAt && std::chrono::system_clock::now() >= *cached->expiresAt) {
+        service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
+    }
+    const auto& port = authPort(c);
+    if (port.isRevoked != nullptr && port.isRevoked(c, *cached)) {
+        service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
+    }
+    return *cached;
 }
 
 class AuthMiddleware final {

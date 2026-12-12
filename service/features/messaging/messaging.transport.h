@@ -1,6 +1,16 @@
 #pragma once
 
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
@@ -9,7 +19,7 @@
 
 namespace service::messaging::stream {
 
-inline constexpr std::string_view kAddAndWakeScript = R"lua(
+inline const ruvia::redis_script kAddAndWakeScript{ R"lua(
 local arguments = {'MAXLEN', '~', ARGV[1], '*'}
 for index = 4, #ARGV do arguments[#arguments + 1] = ARGV[index] end
 local id = redis.call('XADD', KEYS[1], unpack(arguments))
@@ -17,82 +27,30 @@ local wake = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[2], '*', 'task', AR
 redis.call('PUBLISH', KEYS[3], id)
 redis.call('PUBLISH', KEYS[4], wake)
 return id
-)lua";
+)lua" };
 
-template <typename Redis>
-ruvia::task<std::string> addAndWake(
-    const Redis& redis,
-    const service::message::RedisChannelScope& scope,
-    std::string_view stream,
-    const std::vector<service::message::StreamField>& fields,
-    std::optional<std::size_t> workerIndex,
-    service::message::WorkerStreamTask task,
-    std::size_t maxLength,
-    std::string_view instance
-) {
+// Ruvia 在返回任务或加入管道前同步编码所有视图。
+template <typename Encode>
+auto encodeAddAndWake(const service::message::RedisChannelScope& scope, std::string_view stream, std::span<const service::message::StreamField> fields, std::size_t maxLength, StreamWake wake, std::string_view instance, Encode encode) {
     if (fields.empty()) {
         throw std::invalid_argument("Redis Stream message must contain fields");
     }
-    const auto wakeStream = service::message::workerWakeStream(workerIndex, instance);
+    const auto wakeStream = service::message::workerWakeStream(wake.workerIndex, instance);
     const auto streamChannel = service::message::consumer::inputChannel(scope, stream);
     const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
-    const std::string_view keys[]{
-        stream,
-        wakeStream,
-        streamChannel,
-        wakeChannel
-    };
-    const auto maxLengthText = std::to_string(maxLength);
-    const auto wakeCapacityText = std::to_string(service::message::kWorkerWakeCapacity);
-    std::vector<std::string_view> arguments{
-        maxLengthText,
-        wakeCapacityText,
-        service::message::workerStreamTaskName(task)
-    };
-    arguments.reserve(arguments.size() + fields.size() * 2);
-    for (const auto& field : fields) {
-        arguments.push_back(field.name);
-        arguments.push_back(field.value);
-    }
-    const auto reply = co_await redis.eval(kAddAndWakeScript, keys, arguments);
-    if (!reply.is_string()) {
-        service::utils::redis::throwValue("atomic XADD/wake", reply);
-    }
-    co_return std::string(reply.string());
-}
-
-template <typename Pipeline>
-void queueAddAndWake(
-    Pipeline& pipeline,
-    std::string_view scriptSha,
-    const service::message::RedisChannelScope& scope,
-    std::string_view stream,
-    const std::vector<service::message::StreamField>& fields,
-    std::optional<std::size_t> workerIndex,
-    service::message::WorkerStreamTask task,
-    std::size_t maxLength,
-    std::string_view instance
-) {
-    if (fields.empty()) {
-        throw std::invalid_argument("Redis Stream message must contain fields");
-    }
-    const auto wakeStream = service::message::workerWakeStream(workerIndex, instance);
-    const auto streamChannel = service::message::consumer::inputChannel(scope, stream);
-    const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
-    const auto maxLengthText = std::to_string(maxLength);
+    const auto maxLengthText = std::to_string(maxLength == 0 ? 10000 : maxLength);
     const auto wakeCapacityText = std::to_string(service::message::kWorkerWakeCapacity);
     const std::string_view keys[]{ stream, wakeStream, streamChannel, wakeChannel };
-    std::vector<std::string_view> arguments{
-        maxLengthText,
-        wakeCapacityText,
-        service::message::workerStreamTaskName(task)
-    };
+    std::vector<std::string_view> arguments;
     arguments.reserve(3 + fields.size() * 2);
+    arguments.push_back(maxLengthText);
+    arguments.push_back(wakeCapacityText);
+    arguments.push_back(service::message::workerStreamTaskName(wake.task));
     for (const auto& field : fields) {
         arguments.push_back(field.name);
         arguments.push_back(field.value);
     }
-    pipeline.eval_sha(scriptSha, keys, arguments);
+    return encode(keys, arguments);
 }
 
 template <typename Redis>
@@ -112,7 +70,13 @@ ruvia::task<std::string> publishAndWake(
     std::size_t maxLength,
     std::string_view instance
 ) {
-    co_return co_await addAndWake(redis, scope, stream, fields, workerIndex, task, maxLength == 0 ? 10000 : maxLength, instance);
+    auto reply = co_await encodeAddAndWake(scope, stream, fields, maxLength, { workerIndex, task }, instance, [&redis](const auto& keys, const auto& args) {
+        return redis.eval_script(kAddAndWakeScript, keys, args);
+    });
+    if (!reply.is_string()) {
+        service::utils::redis::throwValue("atomic XADD/wake", reply);
+    }
+    co_return std::move(reply).take_string();
 }
 
 template <typename Redis>
@@ -237,7 +201,8 @@ return 1
             arguments.push_back(field.value);
         }
     }
-    const auto reply = co_await redis.eval(kPublishAllAndAcknowledgeScript, keys, arguments);
+    static const ruvia::redis_script script{ kPublishAllAndAcknowledgeScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("atomic XPENDING/XADD/XACK/XDEL", reply);
     }

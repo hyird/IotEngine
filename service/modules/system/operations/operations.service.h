@@ -33,9 +33,8 @@ class OperationsService final {
         try {
             const auto queryRows = co_await ruvia::db(context).query("SELECT 1");
             databaseReady = !queryRows.empty();
-            const auto reply = co_await ruvia::redis(context).command("PING");
-            redisReady = reply.is_string() &&
-                reply.string() == "PONG";
+            co_await ruvia::redis(context).ping();
+            redisReady = true;
         } catch (...) {
         }
 
@@ -113,10 +112,7 @@ class OperationsService final {
         std::vector<WorkerDiagnosticSnapshot> result(count);
         for (std::size_t index = 0; index < count; ++index) {
             const auto snapshotId = service::message::worker_metrics::snapshotId(index, identity.instanceId);
-            const ruvia::redis_find_options options{
-                .where_ = entities::WorkerSnapshotEntity::column<"id">() == snapshotId
-            };
-            const auto snapshot = co_await snapshots.find_first(options);
+            const auto snapshot = co_await snapshots.find_by_id(snapshotId);
             if (!snapshot) {
                 continue;
             }

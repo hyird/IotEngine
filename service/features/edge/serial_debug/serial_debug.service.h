@@ -199,7 +199,8 @@ class Service final {
         const auto ownerKey = SessionRecord::key(node, id);
         const std::string_view keys[]{ bindingKey, sequenceKey, ownerKey };
         const std::string_view args[]{ *stored, sequence, ticket.nodeSession };
-        const auto accepted = co_await ruvia::redis(c).eval(kAcceptCommandScript, keys, args);
+        static const ruvia::redis_script script{ kAcceptCommandScript };
+        const auto accepted = co_await ruvia::redis(c).eval_script(script, keys, args);
         if (accepted.kind() != ruvia::redis_value::kind_type::integer || accepted.integer() != 1) {
             service::common::fail(17028, "串口指令重复或会话已结束", 409);
         }
@@ -221,7 +222,8 @@ class Service final {
         const auto closedKey = BrowserBindingRecord::closedKey(id);
         const std::string_view keys[]{ currentKey, ownerKey, closedKey };
         const std::string_view args[]{ record.nodeSession };
-        const auto reply = co_await redis(c).eval(kRegisterSessionScript, keys, args);
+        static const ruvia::redis_script script{ kRegisterSessionScript };
+        const auto reply = co_await redis(c).eval_script(script, keys, args);
         co_return reply.kind() == ruvia::redis_value::kind_type::integer&& reply.integer() == 1;
     }
 
@@ -246,7 +248,8 @@ class Service final {
         const auto closedKey = BrowserBindingRecord::closedKey(id);
         const std::string_view keys[]{ currentKey, ownerKey, inputKey, closedKey };
         const std::string_view args[]{ ticket.nodeSession, encoded, envelope.serial_debug_request().action() };
-        const auto reply = co_await redis(c).eval(kEnqueueScript, keys, args);
+        static const ruvia::redis_script script{ kEnqueueScript };
+        const auto reply = co_await redis(c).eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
             co_return false;
         }
@@ -268,7 +271,8 @@ class Service final {
         const auto topic = service::message::serial_debug::eventTopic(scope, nodeId, id);
         const std::string_view keys[]{ ownerKey, outputKey, currentKey };
         const std::string_view args[]{ nodeSession, json, topic };
-        const auto reply = co_await ruvia::redis(c).eval(kSaveSerialEventScript, keys, args);
+        static const ruvia::redis_script script{ kSaveSerialEventScript };
+        const auto reply = co_await ruvia::redis(c).eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("save edge serial event", reply);
         }
@@ -280,7 +284,8 @@ class Service final {
         const auto outputKey = service::message::serial_debug::outputKey(ticket.nodeId, id);
         const std::string_view keys[]{ ownerKey, outputKey };
         const std::string_view args[]{ ticket.nodeSession };
-        const auto reply = co_await redis(c).eval(kReleaseScript, keys, args);
+        static const ruvia::redis_script script{ kReleaseScript };
+        const auto reply = co_await redis(c).eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("release edge serial session", reply);
         }

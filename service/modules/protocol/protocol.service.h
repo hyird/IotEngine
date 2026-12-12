@@ -290,22 +290,14 @@ class ProtocolService {
     ruvia::task<std::string> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> protocol) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 1000);
-        ruvia::db_find_options countOptions;
-        countOptions.where_ = entities::ProtocolConfigEntity::column<"deleted_at">().is_null();
-        if (protocol && !protocol->empty()) {
-            countOptions.where_ = std::move(countOptions.where_) &&
-                entities::ProtocolConfigEntity::column<"protocol">() == *protocol;
-        }
-        const auto total = co_await db(c).template repository<entities::ProtocolConfigEntity>().count(countOptions);
-
         auto query = protocolSelect(db(c));
         if (protocol && !protocol->empty()) {
-            query.and_where(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"protocol">()) == ruvia::db_expr::value(*protocol));
+            query.and_where(entities::ProtocolConfigEntity::column<"protocol">() == *protocol);
         }
         query.order_by(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"id">()), ruvia::order_direction::desc)
             .limit(static_cast<std::uint64_t>(pageSize))
             .offset(static_cast<std::uint64_t>((page - 1) * pageSize));
-        const auto rows = co_await query.get_raw_many();
+        const auto [rows, total] = co_await query.get_many_and_count();
 
         std::string result = "{\"list\":[";
         bool first = true;
@@ -325,14 +317,12 @@ class ProtocolService {
     template <typename Context>
     ruvia::task<std::string> detail(Context& c, std::string_view id) {
         auto query = protocolSelect(db(c));
-        query.where(entities::ProtocolConfigEntity::column<"deleted_at">().is_null())
-            .and_where(ruvia::db_expr::column(entities::ProtocolConfigEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
-            .limit(1);
-        const auto rows = co_await query.get_raw_many();
-        if (rows.empty()) {
+        query.and_where(entities::ProtocolConfigEntity::column<"id">() == id);
+        const auto row = co_await query.get_first();
+        if (!row) {
             service::common::fail(16001, "协议配置不存在", 404);
         }
-        co_return itemJson(rows.front());
+        co_return itemJson(*row);
     }
 
     template <typename Context>
@@ -343,13 +333,11 @@ class ProtocolService {
         options.where_ = entities::ProtocolConfigEntity::column<"deleted_at">().is_null() &&
             entities::ProtocolConfigEntity::column<"protocol">() == protocol &&
             entities::ProtocolConfigEntity::column<"enabled">() == true;
-        const auto total = co_await db(c).template repository<entities::ProtocolConfigEntity>().count(options);
-
         const std::array<ruvia::db_order_term, 1> findOrder1{ { { entities::ProtocolConfigEntity::column<"name">() } } };
         options.order_ = findOrder1;
         options.limit_ = pageSize;
         options.offset_ = (page - 1) * pageSize;
-        const auto rows = co_await db(c).template repository<entities::ProtocolConfigEntity>().find(options);
+        const auto [rows, total] = co_await db(c).template repository<entities::ProtocolConfigEntity>().find_and_count(options);
         std::string result = "{\"list\":[";
         bool first = true;
         for (const auto& row : rows) {
@@ -482,21 +470,14 @@ class ProtocolService {
                 if (protocol == "ExternalIO") {
                     validateConfig(protocol, mergedConfig, true);
                     const auto io = std::move(ruvia::parse_json<ExternalIoConfig>(mergedConfig.view())).value();
-                    const auto nodes = co_await edgeNodeReferences(transaction, id).get_raw_many();
-                    std::vector<std::string> requestedIds;
-                    std::vector<ruvia::db_expr> nodeIds;
-                    for (const auto& row : nodes) {
-                        const auto nodeId = row[0].template as<std::string_view>().value_or(std::string_view{});
-                        if (!nodeId.empty() && std::find(requestedIds.begin(), requestedIds.end(), nodeId) == requestedIds.end()) {
-                            requestedIds.emplace_back(nodeId);
-                            nodeIds.push_back(ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-                        }
-                    }
-                    if (!requestedIds.empty()) {
-                        ruvia::db_find_options nodeOptions;
-                        nodeOptions.where_ = ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr(), ruvia::db_binary_operator::in, ruvia::db_expr::list(nodeIds)).is_true();
-                        const auto fetchedNodes = co_await transaction.template repository<service::edge_node::entities::EdgeNodeEntity>().find(nodeOptions);
-                        if (fetchedNodes.size() != requestedIds.size()) {
+                    const auto nodeIds = co_await edgeNodeReferences(transaction, id).template get_scalars<std::string>();
+                    if (!nodeIds.empty()) {
+                        using Node = service::edge_node::entities::EdgeNodeEntity;
+                        auto query = transaction.template repository<Node>().query_builder();
+                        query.select({ { "model", Node::column<"model">().to_expr() }, { "capability", Node::column<"capability">().to_expr() } })
+                            .where(Node::column<"id">().in(nodeIds));
+                        const auto fetchedNodes = co_await query.get_many();
+                        if (fetchedNodes.size() != nodeIds.size()) {
                             service::common::fail(16009, "关联边缘节点不存在", 409);
                         }
                         for (const auto& node : fetchedNodes) {
@@ -702,21 +683,17 @@ class ProtocolService {
 
     // 边缘链路设备及其所在节点、全部派生点来源（设备型号、外部 IO 方案、设备级）；
     // 按 deviceId 或引用 configId（设备型号或外部 IO 方案）的设备筛选。
-    static ruvia::task<ruvia::db_rows> edgeDerivedDevices(ruvia::db_transaction& transaction, std::string_view deviceId, std::string_view configId);
+    static ruvia::task<ruvia::entity_rows<entities::EdgeDerivedDevice>> edgeDerivedDevices(ruvia::db_transaction& transaction, std::string_view deviceId, std::string_view configId);
 
-    static std::optional<EdgeDerivedGap> edgeDerivedGap(const ruvia::db_row& row, const std::vector<service::common::DerivedPoint>& points);
+    static std::optional<EdgeDerivedGap> edgeDerivedGap(const entities::EdgeDerivedDevice& row, const std::vector<service::common::DerivedPoint>& points);
 
     // 设备型号或外部 IO 方案替换为 config 后，引用它的边缘设备所在节点必须能计算其派生点。
     static ruvia::task<void> requireEdgeDerivedFunctions(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& config);
 
     template <typename Context>
     static ruvia::task<void> syncEdgeNodes(Context& c, std::string_view configId) {
-        const auto rows = co_await edgeNodeReferences(db(c), configId).get_raw_many();
-        for (const auto& row : rows) {
-            const auto nodeId = row[0].template as<std::string_view>().value_or(std::string_view{});
-            if (nodeId.empty()) {
-                continue;
-            }
+        const auto nodeIds = co_await edgeNodeReferences(db(c), configId).template get_scalars<std::string>();
+        for (const auto& nodeId : nodeIds) {
             try {
                 (void)co_await service::edge_node::EdgeService::queueSnapshot(c, nodeId, c.userId);
             } catch (const std::exception& error) {
@@ -736,7 +713,7 @@ class ProtocolService {
         return queryBuilder;
     }
 
-    static std::string itemJson(const ruvia::db_row& row);
+    static std::string itemJson(const entities::ProtocolConfigEntity& row);
 
     template <typename Context>
     ruvia::task<void> ensureNameAvailable(Context& c, std::string_view name, std::optional<std::string_view> excludedId) {

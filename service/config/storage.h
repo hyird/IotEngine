@@ -168,8 +168,6 @@ inline ruvia::task<bool> applyDeviceDataStoragePolicy(
             .where(ruvia::db_expr::column("hypertable_schema") == ruvia::db_expr::value("public"))
             .and_where(ruvia::db_expr::binary(ruvia::db_expr::column("hypertable_name"), ruvia::db_binary_operator::in, hypertables).is_true())
             .and_where(ruvia::db_expr::column("column_name") == ruvia::db_expr::value("report_time"));
-        const auto dimensionStatement = dimension.compile(ruvia::db_driver::postgresql);
-        const auto dimensions = co_await transaction.query(dimensionStatement.sql(), dimensionStatement.params());
 
         const auto compressAfter = ruvia::pg_expr::json_get_text(ruvia::db_expr::column("config"), "compress_after").cast(ruvia::db_data_type::interval);
         ruvia::db_query jobs;
@@ -179,8 +177,11 @@ inline ruvia::task<bool> applyDeviceDataStoragePolicy(
             .where(ruvia::db_expr::column("hypertable_schema") == ruvia::db_expr::value("public"))
             .and_where(ruvia::db_expr::binary(ruvia::db_expr::column("hypertable_name"), ruvia::db_binary_operator::in, hypertables).is_true())
             .and_where(ruvia::db_expr::column("proc_name") == ruvia::db_expr::value("policy_compression"));
-        const auto jobStatement = jobs.compile(ruvia::db_driver::postgresql);
-        const auto installedJobs = co_await transaction.query(jobStatement.sql(), jobStatement.params());
+        auto inspection = transaction.pipeline();
+        inspection.query(dimension).query(jobs);
+        const auto results = co_await inspection.flush();
+        const auto& dimensions = results[0].rows();
+        const auto& installedJobs = results[1].rows();
 
         const auto jobCount = installedJobs.front()[0].as<std::int64_t>().value();
         const auto matchingJobs = installedJobs.front()[1].as<std::int64_t>().value();

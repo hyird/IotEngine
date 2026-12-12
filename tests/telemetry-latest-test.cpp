@@ -68,6 +68,43 @@ service::message::ParsedDeviceMessage report(std::string deviceId, std::int64_t 
     return message;
 }
 
+ruvia::task<void> verifyMixedScriptCache(const ruvia::redis_executor& redis) {
+    const ruvia::redis_script script{ "return redis.call('INCRBY', KEYS[1], ARGV[1])" };
+    (void)co_await redis.command("SCRIPT", "FLUSH");
+    const auto replies = co_await service::utils::redis::evalShaPipeline(
+        redis,
+        script,
+        "recover mixed script cache",
+        4,
+        [&script](auto& pipeline, std::string_view sha, std::size_t index) {
+            const std::string_view keys[]{ "mixed:counter" };
+            const auto delta = std::to_string(index + 1);
+            const std::string_view args[]{ delta };
+            // The first two slots miss. EVAL populates the cache before the final EVALSHA.
+            if (index == 2) {
+                pipeline.eval(script.body(), keys, args);
+            } else {
+                pipeline.eval_sha(sha, keys, args);
+            }
+        }
+    );
+    require(replies.size() == 4 && replies[0].integer() == 8 && replies[1].integer() == 10 && replies[2].integer() == 3 && replies[3].integer() == 7, "script recovery duplicated a completed write or reordered reply slots");
+    require((co_await redis.get("mixed:counter")) == "10", "script cache recovery replayed a completed increment");
+
+    // A command failure after a write is not proof that the script didn't run.
+    const ruvia::redis_script failAfterWrite{ "redis.call('INCR', KEYS[1]); return redis.error_reply('NOSCRIPTED validation failed')" };
+    bool rejected = false;
+    try {
+        (void)co_await service::utils::redis::evalShaPipeline(redis, failAfterWrite, "script failure", 1, [](auto& batch, std::string_view sha, std::size_t) {
+            const std::string_view keys[]{ "failed:counter" };
+            batch.eval_sha(sha, keys);
+        });
+    } catch (const ruvia::redis_error& error) {
+        rejected = error.code() == ruvia::backend_error_code::command_failed;
+    }
+    require(rejected && (co_await redis.get("failed:counter")) == "1", "Redis script failure was retried or lost");
+}
+
 ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     namespace latest = service::telemetry::latest;
     const auto channel = service::message::live::channel(kChannels, service::message::live::topic::kDeviceRealtime);
@@ -184,6 +221,7 @@ ruvia::task<void> run(ruvia::event_loop loop, std::uint16_t port) {
     co_await client.connect();
     std::exception_ptr error;
     try {
+        co_await verifyMixedScriptCache(client.executor());
         co_await verifyLatest(client.executor());
     } catch (...) {
         error = std::current_exception();

@@ -2,6 +2,8 @@
 
 #include <tuple>
 
+#include <ruvia/redis_executor.h>
+
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
@@ -21,7 +23,7 @@ class DebugPacketService {
         if (acquisitionId.empty() || (state != "success" && state != "partial" && state != "failed")) {
             throw std::invalid_argument("invalid acquisition completion");
         }
-        static constexpr std::string_view script = R"lua(
+        static constexpr std::string_view kScript = R"lua(
 if redis.call('EXISTS',KEYS[1])==0 then return 0 end
 local previous=redis.call('HGET',KEYS[1],'state')
 if previous and previous~='running' then return 0 end
@@ -31,8 +33,9 @@ redis.call('HSET',KEYS[1],'state',ARGV[1],'finished_at_ms',now)
 return 1
 )lua";
         const std::string key = std::string(DebugAcquisitionStorage::prefix) + std::string(acquisitionId);
-        const std::vector<std::string_view> keys{ key }, args{ state };
-        const auto result = co_await redis.eval(script, keys, args);
+        const std::string_view keys[]{ key }, args[]{ state };
+        static const ruvia::redis_script script{ kScript };
+        const auto result = co_await redis.eval_script(script, keys, args);
         if (result.is_error()) {
             utils::redis::throwValue("finish debug acquisition", result);
         }
@@ -48,7 +51,7 @@ return 1
             co_return;
         }
         // 索引保存轮次 ID；每轮持有独立报文集合，状态更新只修改原记录。
-        static constexpr std::string_view script = R"lua(
+        static constexpr std::string_view kScript = R"lua(
 local fields={}
 for i=1,#ARGV,2 do fields[ARGV[i]]=ARGV[i+1] end
 local prefix='iot:debug:v4:'
@@ -246,12 +249,12 @@ return changed and 1 or 0
             }
         }
         const auto identity = eventId.empty() ? service::utils::nextUuid(uuidState) : std::string(eventId);
+        static const ruvia::redis_script script{ kScript };
+        const auto timestamp = std::to_string(time);
         for (std::size_t offset = 0; offset < std::max<std::size_t>(1, payload.size()); offset += 4096) {
             const auto chunk = payload.subspan(offset, std::min<std::size_t>(4096, payload.size() - offset));
             const auto hex = ruvia::encode_upper_hex(std::as_bytes(chunk));
-            const auto timestamp = std::to_string(time);
             const auto offsetText = std::to_string(baseOffset + offset);
-            const auto& stableId = identity;
             const auto transportStatus = direction == "RX" ? "received" : status == "failed" && reason == "socket_write_failed" ? "failed"
                 : status == "sending"                                                                                           ? "sending"
                                                                                                                                 : "sent";
@@ -290,7 +293,7 @@ return changed and 1 or 0
                 columnName<DebugPacketHash, "offset">(),
                 offsetText,
                 columnName<DebugPacketHash, "event_id">(),
-                stableId,
+                identity,
                 columnName<DebugPacketHash, "transport_status">(),
                 transportStatus,
                 columnName<DebugPacketHash, "response_status">(),
@@ -311,7 +314,7 @@ return changed and 1 or 0
             for (const auto& field : parsedFields) {
                 args.push_back(field);
             }
-            const auto result = co_await redis.eval(script, keys, args);
+            const auto result = co_await redis.eval_script(script, keys, args);
             if (result.is_error()) {
                 utils::redis::throwValue("append debug packet", result);
             }

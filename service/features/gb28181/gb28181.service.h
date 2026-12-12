@@ -408,8 +408,7 @@ class GbProjectionService {
 
         auto deviceQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
         deviceQueryBuilder.select({ { "id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
-        for (const auto& row : co_await deviceQueryBuilder.get_raw_many()) {
-            const auto id = row[0].template as<std::string_view>().value_or(std::string_view{});
+        for (const auto& id : co_await deviceQueryBuilder.template get_scalars<std::string>()) {
             if (!id.empty()) {
                 arguments.emplace_back("0");
                 arguments.push_back(control_protocol::stream::ownerDeadlineMember(control_protocol::stream::kDeviceDeadlineKind, id));
@@ -418,10 +417,10 @@ class GbProjectionService {
 
         auto streamQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
         streamQueryBuilder.select({ { "app", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) }, { "stream", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) }, { "schema", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
-        for (const auto& row : co_await streamQueryBuilder.get_raw_many()) {
-            const auto app = row[0].template as<std::string>().value_or(std::string{});
-            const auto stream = row[1].template as<std::string>().value_or(std::string{});
-            const auto schema = row[2].template as<std::string>().value_or(std::string{});
+        for (const auto& row : co_await streamQueryBuilder.get_many()) {
+            const auto& app = row.template get<"app">();
+            const auto& stream = row.template get<"stream">();
+            const auto& schema = row.template get<"schema">();
             if (!app.empty() && !stream.empty() && !schema.empty()) {
                 arguments.emplace_back("0");
                 arguments.push_back(control_protocol::stream::ownerDeadlineMember(control_protocol::stream::kStreamDeadlineKind, media::StreamStatus::identity(app, stream, schema)));
@@ -430,10 +429,7 @@ class GbProjectionService {
         if (arguments.size() == 3) {
             co_return;
         }
-        const auto reply = co_await ruvia::redis(context).command(std::vector<std::string_view>(arguments.begin(), arguments.end()));
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("seed GB28181 owner deadlines", reply);
-        }
+        (void)co_await ruvia::redis(context).template command<std::int64_t>(std::vector<std::string_view>(arguments.begin(), arguments.end()));
     }
 
   private:
@@ -444,7 +440,8 @@ class GbProjectionService {
         const auto limit = std::to_string(kOwnerExpiryBatch);
         const std::string_view keys[]{ control_protocol::stream::kOwnerDeadlines };
         const std::string_view arguments[]{ control_protocol::stream::kOwnerPrefix, limit, kOwnerExpiryProcessingMs };
-        const auto reply = co_await redis.eval(kClaimDueOwnersScript, keys, arguments);
+        static const ruvia::redis_script script{ kClaimDueOwnersScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() < 2 || reply.array().size() % 2 != 0) {
             service::utils::redis::throwValue("claim GB28181 owner deadlines", reply);
         }
@@ -483,7 +480,8 @@ class GbProjectionService {
     static ruvia::task<void> completeOwnerExpiry(const ruvia::redis_executor& redis, const DueOwner& owner) {
         const std::string_view keys[]{ control_protocol::stream::kOwnerDeadlines };
         const std::string_view arguments[]{ owner.member, owner.score };
-        const auto reply = co_await redis.eval(kCompleteOwnerExpiryScript, keys, arguments);
+        static const ruvia::redis_script script{ kCompleteOwnerExpiryScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("complete GB28181 owner expiry", reply);
         }
@@ -499,8 +497,7 @@ class GbProjectionService {
 
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
             currentQueryBuilder.select({ { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(id))).lock({ .mode_ = ruvia::db_row_lock::update });
-            const auto current = co_await currentQueryBuilder.get_raw_many();
-            if (current.empty() || !current.front()[0].template as<bool>().value_or(false)) {
+            if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return false;
             }
             if (co_await ruvia::redis(context).get(ownerKey)) {
@@ -528,8 +525,7 @@ class GbProjectionService {
 
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
             currentQueryBuilder.select({ { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(schema))).lock({ .mode_ = ruvia::db_row_lock::update });
-            const auto current = co_await currentQueryBuilder.get_raw_many();
-            if (current.empty() || !current.front()[0].template as<bool>().value_or(false)) {
+            if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return false;
             }
             if (co_await ruvia::redis(context).get(ownerKey)) {
@@ -565,24 +561,19 @@ class GbProjectionService {
 
         auto deviceQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
         deviceQueryBuilder.select({ { "id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) }, { "name", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"name">()) }, { "custom_name", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"custom_name">()), ruvia::db_expr::value(std::string_view{}) }) }, { "manufacturer", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"manufacturer">()) }, { "remote_address", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"remote_address">()) }, { "registration_source", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"registration_source">()) }, { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) }, { "last_seen_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"last_seen_at">()) }) } }).order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()));
-        const auto devices = co_await deviceQueryBuilder.get_raw_many();
+        auto devices = co_await deviceQueryBuilder.get_many();
         snapshot.devices.reserve(devices.size());
-        for (const auto& row : devices) {
+        deviceIndexes.reserve(devices.size());
+        for (auto& row : devices) {
             device::Device device;
-            device.id = row[0].template as<std::string>().value_or(std::string{});
-            device.name = row[1].template as<std::string>().value_or(std::string{});
-            device.customName =
-                row[2].template as<std::string>().value_or(std::string{});
-            device.manufacturer =
-                row[3].template as<std::string>().value_or(std::string{});
-            device.remoteAddress =
-                row[4].template as<std::string>().value_or(std::string{});
-            device.registrationSource =
-                row[5].template as<std::string>().value_or(std::string{});
-            device.online = row[6].template as<bool>().value_or(false);
-            if (const auto parsed = service::common::parseUtcTimestamp(
-                    row[7].template as<std::string_view>().value_or(std::string_view{})
-                )) {
+            device.id = std::move(row).template take<"id">();
+            device.name = std::move(row).template take<"name">();
+            device.customName = std::move(row).template take<"custom_name">();
+            device.manufacturer = std::move(row).template take<"manufacturer">();
+            device.remoteAddress = std::move(row).template take<"remote_address">();
+            device.registrationSource = std::move(row).template take<"registration_source">();
+            device.online = row.template get<"online">();
+            if (const auto parsed = service::common::parseUtcTimestamp(row.template get<"last_seen_at">())) {
                 device.lastSeen = *parsed;
             }
             deviceIndexes.emplace(device.id, snapshot.devices.size());
@@ -591,21 +582,18 @@ class GbProjectionService {
 
         auto channelQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181ChannelEntity>().query_builder();
         channelQueryBuilder.select({ { "device_id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">()) }, { "id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()) }, { "name", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"name">()) }, { "custom_name", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">()), ruvia::db_expr::value(std::string_view{}) }) }, { "manufacturer", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"manufacturer">()) }, { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"online">()) }, { "ptz_type", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"ptz_type">()) } }).order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">())).add_order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()));
-        const auto channels = co_await channelQueryBuilder.get_raw_many();
-        for (const auto& row : channels) {
-            const auto device = deviceIndexes.find(
-                row[0].template as<std::string>().value_or(std::string{})
-            );
+        for (auto& row : co_await channelQueryBuilder.get_many()) {
+            const auto device = deviceIndexes.find(row.template get<"device_id">());
             if (device == deviceIndexes.end()) {
                 continue;
             }
             snapshot.devices[device->second].channels.push_back(device::Channel{
-                .id = row[1].template as<std::string>().value_or(std::string{}),
-                .name = row[2].template as<std::string>().value_or(std::string{}),
-                .customName = row[3].template as<std::string>().value_or(std::string{}),
-                .manufacturer = row[4].template as<std::string>().value_or(std::string{}),
-                .online = row[5].template as<bool>().value_or(false),
-                .ptzType = row[6].template as<int>().value_or(-1),
+                .id = std::move(row).template take<"id">(),
+                .name = std::move(row).template take<"name">(),
+                .customName = std::move(row).template take<"custom_name">(),
+                .manufacturer = std::move(row).template take<"manufacturer">(),
+                .online = row.template get<"online">(),
+                .ptzType = row.template get<"ptz_type">(),
             });
         }
 
@@ -717,8 +705,7 @@ class GbProjectionService {
 
             auto cursorQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
             cursorQueryBuilder.select({ { "projection_cursor", (ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"projection_cursor">()) >= projectionCursor(streamMessageId)) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(device.id))).lock({ .mode_ = ruvia::db_row_lock::update });
-            const auto cursor = co_await cursorQueryBuilder.get_raw_many();
-            if (!cursor.empty() && cursor.front()[0].template as<bool>().value_or(false)) {
+            if ((co_await cursorQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return ProjectionResult::AlreadyApplied;
             }
             const auto currentOwner = co_await ruvia::redis(context).get(ownerKey);
@@ -834,8 +821,7 @@ class GbProjectionService {
 
             auto cursorQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
             cursorQueryBuilder.select({ { "projection_cursor", (ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"projection_cursor">()) >= projectionCursor(streamMessageId)) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(stream.app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream.stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(stream.schema))).lock({ .mode_ = ruvia::db_row_lock::update });
-            const auto cursor = co_await cursorQueryBuilder.get_raw_many();
-            if (!cursor.empty() && cursor.front()[0].template as<bool>().value_or(false)) {
+            if ((co_await cursorQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return ProjectionResult::AlreadyApplied;
             }
             const auto currentOwner = co_await ruvia::redis(context).get(ownerKey);
@@ -903,7 +889,8 @@ class GbControlService final {
         }
         const auto inputChannel = service::message::consumer::inputChannel(scope, controlKey);
         const std::string_view keys[]{ controlKey, ownerKey, inputChannel };
-        const auto published = co_await redis.eval(kPublishControlCommandScript, keys, args);
+        static const ruvia::redis_script script{ kPublishControlCommandScript };
+        const auto published = co_await redis.eval_script(script, keys, args);
         if (published.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("GB28181 command publish", published);
         }
@@ -922,7 +909,8 @@ class GbControlService final {
     ) {
         const std::string_view keys[]{ ownerKey, claimKey, cancelKey };
         const std::string_view args[]{ ownerToken, deadline };
-        const auto claimed = co_await redis.eval(kClaimControlExecutionScript, keys, args);
+        static const ruvia::redis_script script{ kClaimControlExecutionScript };
+        const auto claimed = co_await redis.eval_script(script, keys, args);
         if (claimed.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("GB28181 command claim", claimed);
         }
@@ -940,14 +928,11 @@ class GbControlService final {
     // Creates the consumer group of a Collector incarnation stream and
     // refreshes its lifetime.
     static ruvia::task<void> ensureCollectorStream(const ruvia::redis_executor& redis, std::string_view stream, std::string_view group) {
-        co_await service::utils::redis::ensureGroup(redis, stream, group, std::chrono::seconds(600));
+        co_await service::utils::redis::ensureGroup(redis, stream, group, kCollectorStreamTtl);
     }
 
     static ruvia::task<void> refreshCollectorStream(const ruvia::redis_executor& redis, std::string_view stream) {
-        const auto refreshed = co_await redis.command("EXPIRE", stream, kCollectorStreamTtlSeconds);
-        if (refreshed.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("GB28181 Collector stream lifetime", refreshed);
-        }
+        (void)co_await redis.expire(stream, kCollectorStreamTtl);
     }
 
     static ruvia::task<ProjectionPublishResult> publishProjection(
@@ -975,7 +960,8 @@ class GbControlService final {
             args.push_back(field.name);
             args.push_back(field.value);
         }
-        const auto published = co_await redis.eval(kPublishProjectionScript, keys, args);
+        static const ruvia::redis_script script{ kPublishProjectionScript };
+        const auto published = co_await redis.eval_script(script, keys, args);
         co_return parseProjectionPublishResult(published);
     }
 
@@ -1038,7 +1024,8 @@ class GbControlService final {
             service::message::workerStreamTaskName(service::message::WorkerStreamTask::Gb28181Projector),
             wakeCapacity,
         };
-        const auto reply = co_await redis.eval(kClaimOwnerLeaseScript, keys, arguments);
+        static const ruvia::redis_script script{ kClaimOwnerLeaseScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("claim GB28181 owner lease", reply);
         }
@@ -1049,7 +1036,8 @@ class GbControlService final {
         const auto redis = connection.with_options({ .timeout_ = std::chrono::seconds(3) });
         const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines };
         const std::string_view arguments[]{ token, kOwnerLeaseMs, deadlineMember };
-        const auto reply = co_await redis.eval(kRenewOwnerLeaseScript, keys, arguments);
+        static const ruvia::redis_script script{ kRenewOwnerLeaseScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("renew GB28181 owner lease", reply);
         }
@@ -1062,7 +1050,8 @@ class GbControlService final {
         const auto redis = connection.with_options({ .timeout_ = std::chrono::seconds(3) });
         const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines };
         const std::string_view arguments[]{ token, settledMember };
-        const auto reply = co_await redis.eval(kReleaseOwnerLeaseScript, keys, arguments);
+        static const ruvia::redis_script script{ kReleaseOwnerLeaseScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("release GB28181 owner lease", reply);
         }
@@ -1088,7 +1077,8 @@ class GbControlService final {
         const auto deadlineChannel = service::message::consumer::deadlineChannel(scope, controlStream, group);
         const std::string_view keys[]{ replyTopic, controlStream, resultKey, claimKey, deadlineKey, deadlineChannel };
         const std::string_view arguments[]{ group, messageId, result, ttl, ttl, claimOwner };
-        const auto reply = co_await redis.eval(kPublishReplyAndAcknowledgeScript, keys, arguments);
+        static const ruvia::redis_script script{ kPublishReplyAndAcknowledgeScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("GB28181 reply/ack", reply);
         }
@@ -1132,7 +1122,8 @@ class GbControlService final {
         const auto deadlineChannel = service::message::consumer::deadlineChannel(scope, stream, group);
         const std::string_view keys[]{ doneKey, stream, receiptTopic, deadlines, deadlineChannel };
         const std::string_view arguments[]{ appliedValue, ttl, group, messageId, projectionId };
-        const auto reply = co_await redis.eval(kMarkProjectionDoneScript, keys, arguments);
+        static const ruvia::redis_script script{ kMarkProjectionDoneScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("GB28181 projection done", reply);
         }
@@ -1239,12 +1230,8 @@ class GbControlService final {
             const auto streamId = control_protocol::requiredText(input.get<"streamId">(), "流编号不能为空");
             using Stream = service::gb28181::persistence::Gb28181StreamEntity;
             auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
-            streamQuery.select({ { "app", Stream::column<"app">().to_expr() }, { "schema", Stream::column<"schema">().to_expr() } })
-                .where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true())
-                .order_by(Stream::column<"updated_at">().to_expr(), ruvia::order_direction::desc)
-                .limit(1);
-            const auto rows = co_await streamQuery.get_raw_many();
-            bool activeExists = !rows.empty();
+            streamQuery.where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true());
+            bool activeExists = co_await streamQuery.get_exists();
             if (!activeExists) {
                 for (const std::string_view candidate : { std::string_view{ "rtsp" }, std::string_view{ "rtmp" }, std::string_view{ "hls" }, std::string_view{ "ts" }, std::string_view{ "fmp4" } }) {
                     if (co_await ruvia::redis(context).get(control_protocol::stream::owner(media::StreamStatus::identity("rtp", streamId, std::string(candidate))))) {
@@ -1264,12 +1251,11 @@ class GbControlService final {
                 deviceQuery.select({ { "id", Device::column<"id">().to_expr() } });
                 std::string matchedDevice;
                 const auto streamSuffix = std::string_view(streamId).substr(3);
-                for (const auto& row : co_await deviceQuery.get_raw_many()) {
-                    const auto candidate = row[0].template as<std::string_view>().value_or(std::string_view{});
+                for (auto& candidate : co_await deviceQuery.template get_scalars<std::string>()) {
                     if (!candidate.empty() && streamSuffix.size() > candidate.size() + 1 &&
                         streamSuffix.starts_with(candidate) && streamSuffix[candidate.size()] == '_' &&
                         candidate.size() > matchedDevice.size()) {
-                        matchedDevice = std::string(candidate);
+                        matchedDevice = std::move(candidate);
                     }
                 }
                 if (!matchedDevice.empty()) {
@@ -1290,15 +1276,9 @@ class GbControlService final {
                 .where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true())
                 .order_by(Stream::column<"updated_at">().to_expr(), ruvia::order_direction::desc)
                 .limit(1);
-            const auto rows = co_await streamQuery.get_raw_many();
-            const auto ownerKey = !rows.empty()
-                ? control_protocol::stream::owner(
-                      media::StreamStatus::identity(
-                          std::string(rows.front()[0].template as<std::string_view>().value_or("rtp")),
-                          streamId,
-                          std::string(rows.front()[1].template as<std::string_view>().value_or("rtsp"))
-                      )
-                  )
+            const auto active = co_await streamQuery.get_first();
+            const auto ownerKey = active
+                ? control_protocol::stream::owner(media::StreamStatus::identity(active->template get<"app">(), streamId, active->template get<"schema">()))
                 : control_protocol::stream::owner(streamId);
             co_return co_await dispatchByOwnerKey(
                 context,
@@ -1314,7 +1294,7 @@ class GbControlService final {
 
   private:
     static constexpr std::string_view kOwnerLeaseMs{ "15000" };
-    static constexpr std::string_view kCollectorStreamTtlSeconds{ "600" };
+    static constexpr std::chrono::seconds kCollectorStreamTtl{ 600 };
 
     template <typename Context>
     static service::message::gb28181::Health healthJson(Context& context, const ConfigProjectionRecord& state) {

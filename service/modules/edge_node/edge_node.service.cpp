@@ -286,11 +286,9 @@ ruvia::task<debug::EventResult> EdgeService::openSerial(debug::EventContext& c, 
         if (!path.starts_with("/dev/") || path.find_first_of("\r\n") != std::string::npos) {
             service::common::fail(17021, "串口路径无效", 400);
         }
-        ruvia::db_query port;
         auto portBuilder = db(c).template repository<entities::EdgeNodeSerialEntity>().query_builder();
         portBuilder.select({ { "available", ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"available">()) } }).where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"node_id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"path">()) == path);
-        const auto rows = co_await portBuilder.get_raw_many();
-        if (rows.empty() || !rows.front()[0].template as<bool>().value_or(false)) {
+        if (!(co_await portBuilder.get_scalar<bool>()).value_or(false)) {
             service::common::fail(17008, "节点串口不存在或不可用", 409);
         }
         const auto result = co_await serialOperation(c, session->node, session->id, session->connection, "serial-open", [&path](service::message::serial_debug::Request& request) {
@@ -383,12 +381,11 @@ ruvia::task<debug::EventResult> EdgeService::openTerminal(debug::EventContext& c
     try {
         auto queryBuilder = db(c).template repository<entities::EdgeNodeEntity>().query_builder();
         queryBuilder.select({ { "enrollment_status", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "terminal")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid)).limit(1);
-        const auto nodes = co_await queryBuilder.get_raw_many();
-        if (nodes.empty()) {
+        const auto node = co_await queryBuilder.get_first<entities::NodeCapability>();
+        if (!node) {
             service::common::fail(17001, "边缘节点不存在", 404);
         }
-        if (nodes.front()[0].template as<std::string_view>().value_or(std::string_view{}) != "approved" ||
-            !nodes.front()[1].template as<bool>().value_or(false)) {
+        if (node->get<"enrollment_status">() != "approved" || !node->get<"capability">()) {
             service::common::fail(17022, "节点未检测到 ttyd", 409);
         }
         if (!co_await redis(c).get(service::message::edge::sessionKey(session->node))) {

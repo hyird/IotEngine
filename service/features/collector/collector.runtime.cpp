@@ -185,7 +185,6 @@ auto CollectorWorker::renewTargetLeasesBatch() -> ruvia::task<void> {
     try {
         results = co_await ownership::renewTargetsBatch(
             redis_.with_options({ .timeout_ = std::chrono::seconds(3) }),
-            renewTargetSha_,
             items
         );
     } catch (const std::exception& error) {
@@ -411,7 +410,7 @@ auto CollectorWorker::renewWorkerState() -> ruvia::task<void> {
         }
         snapshots.push_back({ {}, linkStateFields(state->second) });
     }
-    co_await CollectorStateService::retainLinkSnapshotsBatch(redis_, retainSnapshotSha_, snapshots, identity_.index, identity_.instanceId);
+    co_await CollectorStateService::retainLinkSnapshotsBatch(redis_, snapshots, identity_.index, identity_.instanceId);
 }
 
 auto CollectorWorker::consumeCommand(bool high) -> ruvia::task<bool> {
@@ -1059,7 +1058,6 @@ auto CollectorWorker::renewConnectionState() -> ruvia::task<void> {
     }
     const auto results = co_await CollectorStateService::renewRoutesBatch(
         redis_.with_options({ .timeout_ = std::chrono::seconds(3) }),
-        renewRouteSha_,
         live,
         identity_.index,
         workerInstanceId_,

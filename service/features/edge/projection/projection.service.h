@@ -83,11 +83,6 @@ redis.call('ZADD', KEYS[2], now[1] * 1000 + math.floor(now[2] / 1000) + tonumber
 return 1
 )lua";
 
-inline constexpr std::string_view kLeaseOwnedScript = R"lua(
-if redis.call('GET', KEYS[1]) == ARGV[1] then return 1 end
-return 0
-)lua";
-
 inline constexpr std::string_view kReleaseLeaseScript = R"lua(
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 return redis.call('DEL', KEYS[1])
@@ -163,59 +158,53 @@ class ProjectorStreams final {
 
     template <typename Redis>
     static ruvia::task<bool> claimLease(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kClaimLeaseScript, key, token, true, "claim edge projector lease");
+        static const ruvia::redis_script script{ kClaimLeaseScript };
+        return leaseScript(redis, script, key, token, "claim edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> renewLease(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kRenewLeaseScript, key, token, true, "renew edge projector lease");
+        static const ruvia::redis_script script{ kRenewLeaseScript };
+        return leaseScript(redis, script, key, token, "renew edge projector lease");
     }
 
     template <typename Redis>
     static ruvia::task<bool> leaseOwned(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kLeaseOwnedScript, key, token, false, "check edge projector lease");
+        const auto owner = co_await redis.get(key);
+        co_return owner && *owner == token;
     }
 
     template <typename Redis>
     static ruvia::task<bool> releaseLease(const Redis& redis, std::string_view key, std::string_view token) {
-        co_return co_await leaseScript(redis, kReleaseLeaseScript, key, token, false, "release edge projector lease");
+        static const ruvia::redis_script script{ kReleaseLeaseScript };
+        const std::string_view keys[]{ key };
+        const std::string_view arguments[]{ token };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
+        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+            service::utils::redis::throwValue("release edge projector lease", reply);
+        }
+        co_return reply.integer() == 1;
     }
 
     template <typename Redis>
     static ruvia::task<void> registerStream(const Redis& redis, std::string_view streamName) {
-        const auto reply = co_await redis.command(
-            "SADD",
-            service::message::edge::projector_stream::kStreamRegistry,
-            streamName
-        );
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("register edge projector stream", reply);
-        }
+        (void)co_await redis.sadd(service::message::edge::projector_stream::kStreamRegistry, streamName);
     }
 
     // Drops registry members whose Stream no longer exists.
     template <typename Redis>
     static ruvia::task<void> cleanupRegistry(const Redis& redis) {
-        const std::string registry(service::message::edge::projector_stream::kStreamRegistry);
-        const auto reply = co_await redis.command("SMEMBERS", registry);
-        if (reply.kind() == ruvia::redis_value::kind_type::null) {
-            co_return;
-        }
-        if (reply.kind() != ruvia::redis_value::kind_type::array) {
-            service::utils::redis::throwValue("list edge projector streams", reply);
-        }
-        for (const auto& value : reply.array()) {
-            if (!value.is_string()) {
-                continue;
-            }
-            const std::string streamName(value.string());
+        constexpr auto registry = service::message::edge::projector_stream::kStreamRegistry;
+        const auto streams = co_await redis.smembers(registry);
+        for (const auto& streamName : streams) {
             const auto owner = ownerFromStream(streamName);
             if (!owner) {
                 throw std::runtime_error("invalid registered edge projector stream");
             }
             const auto lease = service::message::edge::projector_stream::leaseKey(owner->second, owner->first);
             const std::string_view keys[]{ registry, streamName, lease, service::message::edge::projector_stream::kRecoveryDeadlines };
-            const auto removed = co_await redis.eval(kSeedRecoveryDeadlineScript, keys, std::span<const std::string_view>{});
+            static const ruvia::redis_script script{ kSeedRecoveryDeadlineScript };
+            const auto removed = co_await redis.eval_script(script, keys);
             if (removed.kind() != ruvia::redis_value::kind_type::integer) {
                 service::utils::redis::throwValue("clean edge projector registry", removed);
             }
@@ -256,7 +245,8 @@ class ProjectorStreams final {
     static ruvia::task<std::vector<ProjectorStreamOwner>> discoverDeadStreams(const Redis& redis, std::string_view currentStream, std::size_t workerIndex, std::string_view instance) {
         std::map<std::string, ProjectorStreamOwner, std::less<>> dead;
         const std::string_view keys[]{ service::message::edge::projector_stream::kRecoveryDeadlines };
-        const auto due = co_await redis.eval(kDueRecoveryStreamsScript, keys, std::span<const std::string_view>{});
+        static const ruvia::redis_script script{ kDueRecoveryStreamsScript };
+        const auto due = co_await redis.eval_script(script, keys);
         if (due.kind() != ruvia::redis_value::kind_type::array) {
             service::utils::redis::throwValue("find due edge projector recovery", due);
         }
@@ -280,7 +270,7 @@ class ProjectorStreams final {
                 // Stream; neither case is safe to steal. Seeing our own recovery
                 // token is not enough either: the lease may expire before the
                 // first read, so it must be renewed (token-checked) first.
-                if (std::string_view(current->data(), current->size()) != token ||
+                if (*current != token ||
                     !co_await renewLease(redis, lease, token)) {
                     continue;
                 }
@@ -299,10 +289,10 @@ class ProjectorStreams final {
 
     template <typename Redis>
     static ruvia::task<bool> eraseDeadStream(const Redis& redis, const ProjectorStreamOwner& deadStream) {
-        const std::string registry(service::message::edge::projector_stream::kStreamRegistry);
-        const std::string_view keys[]{ deadStream.lease, deadStream.stream, registry, service::message::edge::projector_stream::kRecoveryDeadlines };
+        const std::string_view keys[]{ deadStream.lease, deadStream.stream, service::message::edge::projector_stream::kStreamRegistry, service::message::edge::projector_stream::kRecoveryDeadlines };
         const std::string_view arguments[]{ deadStream.token };
-        const auto reply = co_await redis.eval(kEraseDeadStreamScript, keys, arguments);
+        static const ruvia::redis_script script{ kEraseDeadStreamScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("erase dead edge projector stream", reply);
         }
@@ -324,7 +314,8 @@ class ProjectorStreams final {
         for (const auto& message : messages) {
             arguments.push_back(message.id);
         }
-        const auto reply = co_await redis.eval(kAcknowledgeFencedScript, keys, std::span<const std::string_view>(arguments));
+        static const ruvia::redis_script script{ kAcknowledgeFencedScript };
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("fenced edge projector acknowledgement", reply);
         }
@@ -334,7 +325,8 @@ class ProjectorStreams final {
     template <typename Redis>
     static ruvia::task<std::chrono::milliseconds> nextRecoveryDelay(const Redis& redis) {
         const std::string_view keys[]{ service::message::edge::projector_stream::kRecoveryDeadlines };
-        const auto reply = co_await redis.eval(kNextRecoveryDeadlineScript, keys, std::span<const std::string_view>{});
+        static const ruvia::redis_script script{ kNextRecoveryDeadlineScript };
+        const auto reply = co_await redis.eval_script(script, keys);
         if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() <= 0) {
             throw std::runtime_error("edge projector recovery deadline missing");
         }
@@ -343,13 +335,13 @@ class ProjectorStreams final {
 
   private:
     template <typename Redis>
-    static ruvia::task<bool> leaseScript(const Redis& redis, std::string_view script, std::string_view key, std::string_view token, bool withTtl, std::string_view operation) {
-        const auto ttl = std::to_string(kLeaseTtl.count());
-        const auto stream = std::string(service::message::edge::projector_stream::kStreamPrefix) +
-            std::string(key.substr(service::message::edge::projector_stream::kLeasePrefix.size()));
+    static ruvia::task<bool> leaseScript(const Redis& redis, const ruvia::redis_script& script, std::string_view key, std::string_view token, std::string_view operation) {
+        static const auto ttl = std::to_string(kLeaseTtl.count());
+        std::string stream(service::message::edge::projector_stream::kStreamPrefix);
+        stream.append(key.substr(service::message::edge::projector_stream::kLeasePrefix.size()));
         const std::string_view keys[]{ key, service::message::edge::projector_stream::kRecoveryDeadlines };
         const std::string_view arguments[]{ token, ttl, stream };
-        const auto reply = co_await redis.eval(script, keys, std::span<const std::string_view>(arguments, withTtl ? 3U : 1U));
+        const auto reply = co_await redis.eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue(operation, reply);
         }
@@ -562,9 +554,9 @@ class ProjectionService final {
 
     static ruvia::task<std::optional<std::int64_t>> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage& parsed, const service::configuration::DerivedConfiguration& config) {
         if (config.snapshotDigest.empty()) {
-            co_return co_await appendDerivedExpiry(context, parsed, config);
+            return appendDerivedExpiry(context, parsed, config);
         }
-        co_return co_await service::configuration::lockAcquisition(context, [&context, &parsed, &config](ruvia::db_transaction& fence) -> ruvia::task<std::optional<std::int64_t>> {
+        return service::configuration::lockAcquisition(context, [&context, &parsed, &config](ruvia::db_transaction& fence) -> ruvia::task<std::optional<std::int64_t>> {
             if (parsed.configurationEpoch < 0 || parsed.configurationEpoch != co_await service::configuration::acquisitionEpoch(fence, parsed.connectionId)) {
                 co_return std::nullopt;
             }
@@ -624,25 +616,25 @@ class ProjectionService final {
     }
 
     static ruvia::task<void> hydrateAuth(ruvia::web_worker_context& context) {
-        auto queryBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeNodeEntity>().query_builder();
-        queryBuilder.select({ { "imei", ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"imei">().name()) }, { "id", (ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name())).cast(ruvia::db_data_type::text) }, { "enrollment_status", ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"enrollment_status">().name()) } });
-        const auto rows = co_await queryBuilder.get_raw_many();
+        using Node = persistence::EdgeNodeEntity;
+        auto queryBuilder = ruvia::db(context).repository<Node>().query_builder();
+        queryBuilder.select({ Node::column<"imei">().select(), Node::column<"id">().to_expr().cast(ruvia::db_data_type::text).as("id"), Node::column<"enrollment_status">().select() });
+        const auto rows = co_await queryBuilder.get_many<persistence::EdgeAuthorization>();
         if (rows.empty()) {
             co_return;
         }
         auto pipeline = ruvia::redis(context).pipeline();
         for (const auto& row : rows) {
-            const auto key = service::message::edge::authKey(row[0].template as<std::string_view>().value_or(std::string_view{}));
-            const auto value = row[1].template as<std::string>().value_or(std::string{}) + "|" + row[2].template as<std::string>().value_or(std::string{});
+            const auto key = service::message::edge::authKey(row.get<"imei">());
+            const auto value = row.get<"id">() + "|" + row.get<"enrollment_status">();
             pipeline.set(key, value);
         }
-        const auto replies = co_await std::move(pipeline).exec();
-        service::utils::redis::requirePipelineSuccess("hydrate edge authorization", replies);
+        (void)co_await std::move(pipeline).exec_each<ruvia::redis_set_result>();
     }
 
     // Projects one ingress entry. Telemetry, completed uploads and raw-acquisition
     // calculations are collected in `batch` and applied once per Stream batch.
-    static ruvia::task<void> project(ruvia::web_worker_context& context, std::size_t workerIndex, ProjectionState& state, std::string_view wire, std::string_view receivedAtText, ProjectionBatch& batch) {
+    static ruvia::task<void> project(ruvia::web_worker_context& context, ProjectionState& state, std::string_view wire, std::string_view receivedAtText, ProjectionBatch& batch) {
         auto& catalog = state.catalog;
         pb::Envelope envelope;
         if (!protocol::decode(wire, envelope)) {
@@ -674,7 +666,7 @@ class ProjectionService final {
                 co_await saveDtuStatus(context, nodeId, envelope.dtu_status());
                 break;
             case pb::Envelope::kCapabilityReport:
-                co_await saveCapabilities(context, workerIndex, nodeId, envelope.capability_report());
+                co_await saveCapabilities(context, nodeId, envelope.capability_report());
                 break;
             case pb::Envelope::kExternalIoStatus:
                 co_await saveIoState(context, nodeId, envelope.session_epoch(), envelope.sequence(), envelope.external_io_status());
@@ -683,7 +675,7 @@ class ProjectionService final {
                 co_await saveNetworkResult(context, nodeId, envelope.network_config_result());
                 break;
             case pb::Envelope::kVpnConfigResult:
-                co_await saveVpnResult(context, workerIndex, nodeId, envelope.vpn_config_result());
+                co_await saveVpnResult(context, nodeId, envelope.vpn_config_result());
                 break;
             case pb::Envelope::kFirmwareUpdateResult:
                 co_await saveFirmwareResult(context, nodeId, envelope.firmware_update_result());
@@ -895,7 +887,7 @@ class ProjectionService final {
         std::string_view statusOnly
     ) {
         const auto projected = ruvia::db_expr::case_when(
-            { { ruvia::pg_expr::json_get_text(persistence::EdgeDtuEntity::column<"config">().to_expr(), "debugEnabled") == "true", ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb) } },
+            { { ruvia::pg_column<persistence::EdgeDtuEntity, "config">().json_text_equals("debugEnabled", "true"), ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb) } },
             ruvia::db_expr::value(statusOnly).cast(ruvia::db_data_type::jsonb)
         );
         auto updateBuilder = ruvia::db(context).template repository<persistence::EdgeDtuEntity>().update_builder();
@@ -1003,11 +995,11 @@ class ProjectionService final {
         conflict.update_columns_ = updatedColumns3;
         conflict.update_set_ = conflictUpdates2;
 
-        queryBuilder.insert_from(queryColumns, queryValues.query()).on_conflict(conflict).returning({ { "id", (ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"id">().name())).cast(ruvia::db_data_type::text) }, { "enrollment_status", ruvia::db_expr::column(service::edge::persistence::EdgeNodeEntity::column<"enrollment_status">().name()) } });
-        const auto rows = co_await queryBuilder.get_raw_many();
+        queryBuilder.insert_from(queryColumns, queryValues.query()).on_conflict(conflict).returning({ Node::column<"id">().to_expr().cast(ruvia::db_data_type::text).as("id"), Node::column<"enrollment_status">().select() });
+        const auto authorization = co_await queryBuilder.get_first<persistence::EdgeAuthorization>();
         const auto key = service::message::edge::authKey(hello.imei());
-        const auto nodeId = rows.front()[0].template as<std::string>().value_or(std::string{});
-        const auto enrollmentStatus = rows.front()[1].template as<std::string>().value_or(std::string{});
+        const auto& nodeId = authorization.value().get<"id">();
+        const auto& enrollmentStatus = authorization->get<"enrollment_status">();
         const auto value = nodeId + "|" + enrollmentStatus;
         (void)co_await ruvia::redis(context).set(key, value);
         if (enrollmentStatus == "approved") {
@@ -1021,7 +1013,7 @@ class ProjectionService final {
                 .where(ruvia::db_expr::table_column("task", service::edge::persistence::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
                 .and_where(ruvia::db_expr::table_column("task", service::edge::persistence::EdgeTaskEntity::column<"task_type">().name()) == ruvia::db_expr::value(std::string_view{ "firmware" }))
                 .and_where(ruvia::db_expr::table_column("task", service::edge::persistence::EdgeTaskEntity::column<"status">().name()) == ruvia::db_expr::value(std::string_view{ "running" }))
-                .and_where(ruvia::pg_expr::json_get_text(service::edge::persistence::EdgeTaskEntity::column<"result">("task").to_expr(), "state") == "flashing")
+                .and_where(ruvia::pg_column<persistence::EdgeTaskEntity, "result">("task").json_text_equals("state", "flashing"))
                 .order_by(ruvia::db_expr::table_column("task", service::edge::persistence::EdgeTaskEntity::column<"created_at">().name()), ruvia::order_direction::desc)
                 .limit(1);
 
@@ -1040,9 +1032,8 @@ class ProjectionService final {
                 .returning({ ruvia::db_expr::table_column("target", "firmware_id") });
 
             auto recoveryBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeFirmwareEntity>().update_builder("firmware");
-            ruvia::pg_write_query_builder(recoveryBuilder.with("target", target).with("completed", completed.query()).set(service::edge::persistence::EdgeFirmwareEntity::column<"version">().set((ruvia::db_expr::value(std::string_view(hello.software_version()))).cast(ruvia::db_data_type::text)))).update_from_cte("completed").builder().where(ruvia::db_expr::table_column("firmware", service::edge::persistence::EdgeFirmwareEntity::column<"id">().name()) == ruvia::db_expr::table_column("completed", "firmware_id")).returning({ { "id", (ruvia::db_expr::table_column("firmware", service::edge::persistence::EdgeFirmwareEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } });
-            const auto rebooted = co_await recoveryBuilder.get_raw_many();
-            if (!rebooted.empty()) {
+            ruvia::pg_write_query_builder(recoveryBuilder.with("target", target).with("completed", completed.query()).set(persistence::EdgeFirmwareEntity::column<"version">().set(ruvia::db_expr::value(std::string_view(hello.software_version())).cast(ruvia::db_data_type::text)))).update_from_cte("completed").builder().where(persistence::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::table_column("completed", "firmware_id"));
+            if ((co_await recoveryBuilder.execute()).affected_rows() > 0) {
                 scheduleFirmwareCleanup(context);
             }
         }
@@ -1228,7 +1219,6 @@ class ProjectionService final {
 
     static ruvia::task<void> saveCapabilities(
         ruvia::web_worker_context& context,
-        std::size_t workerIndex,
         std::string_view nodeId,
         const pb::CapabilityReport& report
     ) {
@@ -1351,7 +1341,7 @@ class ProjectionService final {
             const auto ioJson = ruvia::to_json(io);
             using service::common::database::text;
             const auto capabilityColumn = persistence::EdgeNodeEntity::column<"capability">().to_expr();
-            const auto negotiated = ruvia::pg_expr::json_get_text(capabilityColumn, "supportsExternalIo") == "true";
+            const auto negotiated = ruvia::pg_expr::json_text_equals(capabilityColumn, "supportsExternalIo", "true");
             const auto ioValue = ruvia::db_expr::case_when({ { negotiated, (ruvia::db_expr::value(std::string_view(ioJson.data(), ioJson.size()))).cast(ruvia::db_data_type::jsonb) } }, (ruvia::db_expr::value("{\"supported\":false,\"channels\":[]}")).cast(ruvia::db_data_type::jsonb));
             std::vector<ruvia::db_expr> capabilityFields{
                 text("protocols"),
@@ -1380,7 +1370,7 @@ class ProjectionService final {
                 using Type = ruvia::db_data_type;
                 const auto version = ruvia::pg_expr::json_get(capabilityColumn, "networkConfigVersion");
                 const auto minimum = ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(service::message::edge::managed_network::kConfigVersion).cast(Type::big_int) });
-                const auto negotiatedManagedNetwork = (ruvia::pg_expr::json_get_text(capabilityColumn, "networkConfig") == "true") &&
+                const auto negotiatedManagedNetwork = ruvia::pg_expr::json_text_equals(capabilityColumn, "networkConfig", "true") &&
                     (ruvia::db_expr::call("jsonb_typeof", { version }) == "number") && (version >= minimum);
                 const auto managed = ruvia::pg_expr::jsonb_build_object({
                     text("managedNetwork"),
@@ -1431,7 +1421,6 @@ class ProjectionService final {
     // Completes the VPN edge_task; the VPN feature projects the result onto vpn_route.
     static ruvia::task<void> saveVpnResult(
         ruvia::web_worker_context& context,
-        std::size_t workerIndex,
         std::string_view nodeId,
         const pb::VpnConfigResult& result
     ) {
@@ -1458,21 +1447,23 @@ class ProjectionService final {
         using service::common::database::uuid;
         const auto request = Task::column<"request">().to_expr();
         auto completedBuilder = ruvia::db(context).template repository<Task>().query_builder();
-        completedBuilder.select({ { "request", ruvia::pg_expr::json_get_text(request, "peerId") }, { "value1", ruvia::pg_expr::json_get_text(request, "enabled") }, { "value2", ruvia::pg_expr::json_get_text(request, "configVersion") } })
+        completedBuilder.select({ { "peer_id", ruvia::pg_expr::json_get_text(request, "peerId") }, { "enabled", ruvia::pg_expr::json_get_text(request, "enabled") }, { "config_version", ruvia::pg_expr::json_get_text(request, "configVersion") } })
             .where(Task::column<"id">().to_expr() == uuid(id))
             .and_where(Task::column<"node_id">().to_expr() == uuid(nodeId))
             .and_where(Task::column<"task_type">() == "vpn")
             .and_where(Task::column<"status">() == std::string_view(status));
+        // Legacy requests without a valid revision are ignored before decoding
+        // enabled. For a valid revision malformed booleans must still fail.
         const auto rows = co_await completedBuilder.get_raw_many();
         for (const auto& row : rows) {
-            const auto configVersion = row[2].template try_as<std::int64_t>().value_or(std::nullopt);
+            const auto configVersion = row.at("config_version").try_as<std::int64_t>().value_or(std::nullopt);
             if (!configVersion) {
                 continue;
             }
             service::message::vpn::EdgeConfigResult event;
-            event.set<"peerId">(row[0].template as<std::string_view>().value_or(std::string_view{}))
+            event.set<"peerId">(row.at("peer_id").as<std::string_view>().value_or(std::string_view{}))
                 .set<"configVersion">(*configVersion)
-                .set<"enabled">(row[1].template as<bool>().value_or(true))
+                .set<"enabled">(row.at("enabled").as<bool>().value_or(true))
                 .set<"applied">(applied)
                 .set<"errorMessage">(std::string_view(result.error_message()));
             (void)co_await notifyVpn(context, service::message::vpn::kEdgeConfigResultOperation, service::message::rpc::encode(event));
@@ -1776,7 +1767,8 @@ class ProjectionService final {
         const auto key = stored.key();
         const std::string_view keys[]{ key };
         const std::string_view args[]{ signature, index, count, wire };
-        const auto reply = co_await redis.eval(persistence::kStoreTelemetryPartScript, keys, args);
+        static const ruvia::redis_script script{ persistence::kStoreTelemetryPartScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() == ruvia::redis_value::kind_type::integer && reply.integer() == 0) {
             co_return std::nullopt;
         }
@@ -1804,7 +1796,8 @@ class ProjectionService final {
         for (const auto& upload : uploads) {
             const auto key = upload.key();
             const std::string_view keys[]{ key };
-            const auto reply = co_await redis.eval(persistence::kFinishTelemetryUploadScript, keys, std::span<const std::string_view>{});
+            static const ruvia::redis_script script{ persistence::kFinishTelemetryUploadScript };
+            const auto reply = co_await redis.eval_script(script, keys);
             if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
                 service::utils::redis::throwValue("finish telemetry upload", reply);
             }
@@ -2020,7 +2013,8 @@ class ProjectionService final {
         const std::string_view keys[]{ key, leaseKey, topic };
         const auto order = std::to_string(sequence);
         const std::string_view args[]{ nodeId, *lease, timestamp, std::string_view(json.data(), json.size()), std::string_view(document.data(), document.size()), order };
-        (void)co_await ruvia::redis(context).eval(persistence::kSaveIoStateScript, keys, args);
+        static const ruvia::redis_script script{ persistence::kSaveIoStateScript };
+        (void)co_await ruvia::redis(context).eval_script(script, keys, args);
     }
 
     static ruvia::task<void> saveIoResult(ruvia::web_worker_context& context, std::string_view nodeId, const pb::CommandResult& result) {
@@ -2041,7 +2035,7 @@ class ProjectionService final {
             .set(Task::column<"updated_at">().set_now())
             .set(Task::column<"completed_at">().set(result.write_ack_missing() ? ruvia::db_expr::null() : ruvia::db_expr::call("now")))
             .where((Task::column<"id">() == id && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed")))
-            .and_where(ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "channel") == result.node_io_channel())
+            .and_where(ruvia::pg_column<Task, "request">().json_text_equals("channel", result.node_io_channel()))
             .and_where(Task::column<"result">().to_expr() != ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb));
         const auto changed = co_await update.execute();
         if (changed.affected_rows() > 0) {
@@ -2076,11 +2070,11 @@ class ProjectionService final {
             .template join<Attempt>(ruvia::db_join_type::inner, "a", Attempt::column<"operation_id">("a").to_expr() == Operation::column<"id">("o").to_expr())
             .where(((Operation::column<"id">("o").to_expr() == ruvia::db_expr::value(commandId).cast(ruvia::db_data_type::uuid)) && (Operation::column<"device_id">("o").to_expr() == ruvia::db_expr::value(deviceId).cast(ruvia::db_data_type::uuid))) && (Attempt::column<"node_id">("a").to_expr() == ruvia::db_expr::value(nodeId)));
         operationBuilder.add_select({ { "storage_interval", config::detail::textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storageIntervalSeconds"), "0") } });
-        const auto operations = co_await operationBuilder.get_raw_many();
-        if (operations.empty()) {
+        const auto operation = co_await operationBuilder.get_first<persistence::CommandReadback>();
+        if (!operation) {
             co_return;
         }
-        const std::string commandProtocol(operations.front()[0].template as<std::string_view>().value_or(""));
+        const auto& commandProtocol = operation->get<"protocol">();
         const auto domainState = protocol::commandResultDomainState(
             result.state(),
             result.write_ack_missing(),
@@ -2106,7 +2100,7 @@ class ProjectionService final {
         // Envelope decoding bounds UUID bytes but does not require exactly 16.
         pb::CommandResult verified;
         if (readbackIdBytes.size() == 16) {
-            const auto parsedSubmitted = ruvia::json_value::parse(operations.front()[1].template as<std::string_view>().value_or("[]"));
+            const auto parsedSubmitted = ruvia::json_value::parse(operation->get<"elements">());
             if (!parsedSubmitted.has_value()) {
                 throw std::runtime_error("invalid submitted command elements");
             }
@@ -2127,8 +2121,8 @@ class ProjectionService final {
                 *verified.add_actual_values() = actual;
             }
         }
-        const auto modelId = operations.front()[2].template as<std::string_view>().value_or("");
-        const auto modelPolicy = operations.front()[3].template as<std::string_view>().value_or("");
+        const auto modelId = operation->is_null<"model_id">() ? std::string_view{} : std::string_view(operation->get<"model_id">());
+        const std::string_view modelPolicy = operation->get<"storage_policy">();
         auto readback = protocol::TelemetryValues::commandReadbackJson(verified, commandProtocol == "ExternalIO");
         if (commandProtocol == "ExternalIO" && (modelId.empty() || (modelPolicy != "report" && modelPolicy != "change"))) {
             readback.clear();
@@ -2147,7 +2141,7 @@ class ProjectionService final {
             parsed.occurredAtMs = receivedAtMs;
             parsed.observedAtMs = completedAtMs;
             parsed.storagePolicy = commandProtocol == "ExternalIO" ? modelPolicy : std::string_view(device->second.storagePolicy);
-            parsed.storageIntervalSeconds = commandProtocol == "ExternalIO" ? metadata::storageIntervalSeconds(operations.front()[4]) : device->second.storageIntervalSeconds;
+            parsed.storageIntervalSeconds = commandProtocol == "ExternalIO" ? metadata::storageIntervalSeconds(operation->get<"storage_interval">()) : device->second.storageIntervalSeconds;
             parsed.onlineWindowMs = device->second.onlineWindowMs;
             parsed.source = "edge";
             parsed.valuesJson = std::move(readback);
@@ -2216,7 +2210,7 @@ class ProjectionService final {
                 { "updated_at_ms", std::to_string(service::message::utcNowMilliseconds()) }
             };
             co_await service::utils::redis::setHash(ruvia::redis(context), key, fields);
-            (void)co_await ruvia::redis(context).command("PERSIST", key);
+            (void)co_await ruvia::redis(context).persist(key);
             updated.push_back(deviceId);
         }
         if (!updated.empty()) {

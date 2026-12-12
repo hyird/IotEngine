@@ -23,7 +23,7 @@ namespace service::live {
 template <typename Redis>
 ruvia::task<void> publishOutboxNotify(const Redis& redis, const service::message::RedisChannelScope& scope) {
     try {
-        (void)co_await redis.command("PUBLISH", service::message::live::outboxNotifyChannel(scope), "1");
+        (void)co_await redis.publish(service::message::live::outboxNotifyChannel(scope), "1");
     } catch (const std::exception& error) {
         // Outbox rows are durable in PostgreSQL and recovered by the coordinator's
         // bounded poll if a wakeup notification cannot be published.
@@ -56,7 +56,7 @@ ruvia::task<void> publishAuthRevoke(
 ) {
     try {
         const auto payload = service::message::live::encodeAuthRevoke(kind, targetId);
-        (void)co_await redis.command("PUBLISH", service::message::live::authRevokeChannel(scope), payload);
+        (void)co_await redis.publish(service::message::live::authRevokeChannel(scope), payload);
     } catch (const std::exception& error) {
         LOG_WARN << "publish auth revocation failed: " << error.what();
     }
@@ -65,11 +65,9 @@ ruvia::task<void> publishAuthRevoke(
 // UI notifications are ephemeral. Runtime configuration additionally keeps its
 // durable relay entry so every instance can notify its Collector Workers.
 inline constexpr std::string_view kPublishChangeScript = R"lua(
-if ARGV[1] == 'runtime-config' then
-  local id = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[3], '*',
-             'schema_version', '2', 'topic', ARGV[1], 'ids', ARGV[2])
-  redis.call('PUBLISH', KEYS[3], id)
-end
+local id = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[3], '*',
+           'schema_version', '2', 'topic', ARGV[1], 'ids', ARGV[2])
+redis.call('PUBLISH', KEYS[3], id)
 return redis.call('PUBLISH', KEYS[1], ARGV[2])
 )lua";
 
@@ -78,10 +76,15 @@ template <typename Redis>
 ruvia::task<void> publish(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view topic, std::span<const std::string> ids = {}) {
     const auto channel = service::message::live::channel(scope, topic);
     const auto joined = service::message::live::joinIds(ids);
+    if (topic != service::message::live::topic::kRuntimeConfig) {
+        (void)co_await redis.publish(channel, joined);
+        co_return;
+    }
     const auto inputChannel = service::message::consumer::inputChannel(scope, service::message::live::kChanges);
     const std::string_view keys[]{ channel, service::message::live::kChanges, inputChannel };
     const std::string_view args[]{ topic, joined, service::message::live::kChangesCapacity };
-    const auto reply = co_await redis.eval(kPublishChangeScript, keys, args);
+    static const ruvia::redis_script script{ kPublishChangeScript };
+    const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("publish live change", reply);
     }
@@ -122,7 +125,8 @@ ruvia::task<void> relayConfiguration(Context& context, std::string_view entryId,
     }
     const std::vector<std::string_view> keyViews(keys.begin(), keys.end());
     const std::vector<std::string_view> argViews(args.begin(), args.end());
-    const auto reply = co_await redis(context).eval(kRelayConfigurationScript, keyViews, argViews);
+    static const ruvia::redis_script script{ kRelayConfigurationScript };
+    const auto reply = co_await redis(context).eval_script(script, keyViews, argViews);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::utils::redis::throwValue("relay collector configuration", reply);
     }

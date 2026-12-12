@@ -95,7 +95,7 @@ class AccessService final {
                                                                                     ruvia::db_nulls_order::default_ } } };
         auto queryBuilder = db(c).template repository<service::open_access::entities::OpenAccessKeyEntity>().query_builder("listed");
         queryBuilder.select({ { "item", sql::text(ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("listed", "item"), keyOrder), emptyJsonArray() })) } }).with("listed", listed).from_cte("listed");
-        co_return firstJson(co_await queryBuilder.get_raw_many());
+        co_return (co_await queryBuilder.template get_scalar<std::string>()).value_or("[]");
     }
 
     template <typename Context>
@@ -114,7 +114,7 @@ class AccessService final {
                                                                  ruvia::db_order_term{ ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
 
         queryBuilder.select({ { "value0", sql::text(ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, deviceOrder), emptyJsonArray() })) } }).from_cte("scoped_device").where(ruvia::db_expr::column("access_rank") > sql::integer(0));
-        co_return firstJson(co_await queryBuilder.get_raw_many());
+        co_return (co_await queryBuilder.template get_scalar<std::string>()).value_or("[]");
     }
 
     template <typename Context>
@@ -275,7 +275,7 @@ class AccessService final {
                                                                                         ruvia::db_nulls_order::default_ } } };
         auto queryBuilder = db(c).template repository<service::open_access::entities::OpenWebhookEntity>().query_builder("listed");
         queryBuilder.select({ { "item", sql::text(ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("listed", "item"), webhookOrder), emptyJsonArray() })) } }).with("listed", listed).from_cte("listed");
-        co_return firstJson(co_await queryBuilder.get_raw_many());
+        co_return (co_await queryBuilder.template get_scalar<std::string>()).value_or("[]");
     }
 
     template <typename Context>
@@ -383,7 +383,7 @@ class AccessService final {
     ruvia::task<ruvia::boxed_array<MqttItem>> listMqtt(Context& c, const WebhookQueryParams& filters) {
         const auto actor = co_await service::device::DeviceAccessService::instance().actor(c, c.userId);
         auto qBuilder = db(c).template repository<service::open_access::entities::OpenMqttEntity>().query_builder("m");
-        qBuilder.select({ { "id", sql::text(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"id">())) }, { "access_key_id", sql::text(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())) }, { "name", ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"name">()) }, { "value3", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"name">()) }, { "broker_url", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"broker_url">()) }, { "status", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"status">()) }, { "timeout_seconds", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"timeout_seconds">()) }, { "event_types", sql::text(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"event_types">())) }, { "username", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"username">()) }, { "password", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"password">()).is_not_null() }, { "last_triggered_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_triggered_at">()) }) }, { "last_success_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_success_at">()) }) }, { "last_failure_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_failure_at">()) }) }, { "last_error", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_error">()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"created_at">()) }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"updated_at">()) }) } }).template join<service::open_access::entities::OpenAccessKeyEntity>(ruvia::db_join_type::inner, "k", ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"id">()) == ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())).where(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null()).and_where(ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"deleted_at">()).is_null()).order_by(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"created_at">()), ruvia::order_direction::desc);
+        qBuilder.select({ { "id", sql::text(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"id">())) }, { "access_key_id", sql::text(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())) }, { "access_key_name", ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"name">()) }, { "name", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"name">()) }, { "broker_url", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"broker_url">()) }, { "status", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"status">()) }, { "timeout_seconds", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"timeout_seconds">()) }, { "event_types", sql::text(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"event_types">())) }, { "username", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"username">()) }, { "has_password", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"password">()).is_not_null() }, { "last_triggered_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_triggered_at">()) }) }, { "last_success_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_success_at">()) }) }, { "last_failure_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_failure_at">()) }) }, { "last_error", ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"last_error">()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"created_at">()) }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"updated_at">()) }) } }).template join<service::open_access::entities::OpenAccessKeyEntity>(ruvia::db_join_type::inner, "k", ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"id">()) == ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())).where(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null()).and_where(ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"deleted_at">()).is_null()).order_by(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"created_at">()), ruvia::order_direction::desc);
         if (!actor.superadmin) {
             const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
             const auto keyOwner = ruvia::db_expr::table_column("k", service::open_access::entities::OpenAccessKeyEntity::column_name<"created_by">()) == sql::uuid(actor.userId);
@@ -398,31 +398,28 @@ class AccessService final {
         if (const auto& key = filters.get<"accessKeyId">(); key) {
             qBuilder.and_where(ruvia::db_expr::table_column("m", service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">()) == sql::uuid(key->view()));
         }
-        const auto rows = co_await qBuilder.get_raw_many();
+        const auto rows = co_await qBuilder.template get_many<entities::MqttListRow>();
         ruvia::boxed_array<MqttItem> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
-            const auto field = [&row](std::size_t i) {
-                return row[i].template as<std::string_view>().value_or(std::string_view{});
-            };
-            item.set<"id">(field(0)).template set<"accessKeyId">(field(1)).template set<"accessKeyName">(field(2)).template set<"name">(field(3)).template set<"brokerUrl">(field(4)).template set<"status">(field(5)).template set<"timeoutSeconds">(row[6].template as<std::int64_t>().value_or(5)).template set<"hasPassword">(row[9].template as<bool>().value_or(false)).template set<"createdAt">(field(14)).template set<"updatedAt">(field(15));
+            item.set<"id">(row.template get<"id">()).template set<"accessKeyId">(row.template get<"access_key_id">()).template set<"accessKeyName">(row.template get<"access_key_name">()).template set<"name">(row.template get<"name">()).template set<"brokerUrl">(row.template get<"broker_url">()).template set<"status">(row.template get<"status">()).template set<"timeoutSeconds">(row.template get<"timeout_seconds">()).template set<"hasPassword">(row.template get<"has_password">()).template set<"createdAt">(row.template get<"created_at">()).template set<"updatedAt">(row.template get<"updated_at">());
             ruvia::array<ruvia::string> events;
-            for (const auto& event : parseStringArray(field(7))) {
+            for (const auto& event : parseStringArray(row.template get<"event_types">())) {
                 events.push_back(ruvia::string(event));
             }
             item.set<"eventTypes">(std::move(events));
-            const auto nullable = [&]<ruvia::fixed_string Name>(std::size_t index) {
-                if (const auto value = row[index].template as<std::string_view>()) {
-                    item.template set<Name>(*value);
+            const auto nullable = [&]<ruvia::fixed_string Name, ruvia::fixed_string Column>() {
+                if (row.template has_value<Column>()) {
+                    item.template set<Name>(row.template get<Column>());
                 } else {
                     item.template set<Name>(nullptr);
                 }
             };
-            nullable.template operator()<"username">(8);
-            nullable.template operator()<"lastTriggeredAt">(10);
-            nullable.template operator()<"lastSuccessAt">(11);
-            nullable.template operator()<"lastFailureAt">(12);
-            nullable.template operator()<"lastError">(13);
+            nullable.template operator()<"username", "username">();
+            nullable.template operator()<"lastTriggeredAt", "last_triggered_at">();
+            nullable.template operator()<"lastSuccessAt", "last_success_at">();
+            nullable.template operator()<"lastFailureAt", "last_failure_at">();
+            nullable.template operator()<"lastError", "last_error">();
         }
         co_return result;
     }
@@ -445,22 +442,21 @@ class AccessService final {
         if (id) {
             auto currentBuilder = db(c).template repository<service::open_access::entities::OpenMqttEntity>().query_builder();
             currentBuilder.select({ { "password", ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"password">()) }, { "access_key_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) == sql::uuid(*id)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null());
-            const auto rows = co_await currentBuilder.get_raw_many();
-            if (rows.empty()) {
+            auto current = co_await currentBuilder.get_first();
+            if (!current) {
                 service::common::fail(19001, "MQTT 配置不存在", 404);
             }
-            const auto existingKeyId = rows.front()[1].template as<std::string_view>().value_or(std::string_view{});
+            const auto& existingKeyId = current->template get<"access_key_id">();
             if (existingKeyId != keyId) {
                 (void)co_await requireKey(c, existingKeyId);
             }
-            const auto storedPassword = rows.front()[0].template as<std::string_view>().value_or(std::string_view{});
-            if (!storedPassword.empty()) {
+            if (current->template has_value<"password">() && !current->template get<"password">().empty()) {
+                existingCiphertext = std::move(*current).template take<"password">();
                 password = service::common::decryptPersistedSecret(
                     service::common::masterSecretKey(c),
                     "open_mqtt:password:" + std::string(*id),
-                    storedPassword
+                    existingCiphertext
                 );
-                existingCiphertext = std::string(storedPassword);
             }
         }
         const bool passwordProvided = payload.template is_present<"password">();
@@ -473,12 +469,11 @@ class AccessService final {
         }
         const auto name = service::utils::trim(payload.get<"name">().view());
         auto duplicateBuilder = db(c).template repository<service::open_access::entities::OpenMqttEntity>().query_builder();
-        duplicateBuilder.select({ { "value0", ruvia::db_expr::value(1) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">()) == sql::uuid(keyId)) && (ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"name">()) == ruvia::db_expr::value(name)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null());
+        duplicateBuilder.where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">()) == sql::uuid(keyId)) && (ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"name">()) == ruvia::db_expr::value(name)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null());
         if (id) {
             duplicateBuilder.and_where(ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) != sql::uuid(*id));
         }
-        const auto duplicateRows = co_await duplicateBuilder.get_raw_many();
-        if (!duplicateRows.empty()) {
+        if (co_await duplicateBuilder.get_exists()) {
             service::common::fail(19003, "同一调用配置下的 MQTT 名称已存在", 409);
         }
         const auto targetId = id ? std::string(*id) : service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
@@ -516,17 +511,16 @@ class AccessService final {
     template <typename Context>
     ruvia::task<void> removeMqtt(Context& c, std::string_view id) {
         auto lookup = db(c).template repository<service::open_access::entities::OpenMqttEntity>().query_builder();
-        lookup.select({ { "access_key_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null()).limit(1);
-        const auto lookupRows = co_await lookup.get_raw_many();
-        if (lookupRows.empty()) {
+        lookup.select({ { "access_key_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"access_key_id">())) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null());
+        const auto keyId = co_await lookup.template get_scalar<std::string>();
+        if (!keyId) {
             service::common::fail(19001, "MQTT 配置不存在", 404);
         }
-        (void)co_await requireKey(c, lookupRows.front()[0].template as<std::string_view>().value_or(std::string_view{}));
+        (void)co_await requireKey(c, *keyId);
         co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
             auto qBuilder = transaction.template repository<service::open_access::entities::OpenMqttEntity>().update_builder();
-            qBuilder.set(service::open_access::entities::OpenMqttEntity::column<"deleted_at">().set_now()).set(service::open_access::entities::OpenMqttEntity::column<"updated_at">().set_now()).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null()).returning({ { "id", ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) } });
-            const auto existingRows = co_await qBuilder.get_raw_many();
-            if (existingRows.empty()) {
+            qBuilder.set(service::open_access::entities::OpenMqttEntity::column<"deleted_at">().set_now()).set(service::open_access::entities::OpenMqttEntity::column<"updated_at">().set_now()).where((ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenMqttEntity::column_name<"deleted_at">()).is_null());
+            if ((co_await qBuilder.execute()).affected_rows() == 0) {
                 service::common::fail(19001, "MQTT 配置不存在", 404);
             }
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
@@ -643,7 +637,7 @@ class AccessService final {
         );
         const auto totalPages = ruvia::db_expr::call("ceil", { ruvia::db_expr::binary(ruvia::db_expr(total).cast(ruvia::db_data_type::numeric), ruvia::db_binary_operator::divide, ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::numeric)) }).cast(ruvia::db_data_type::big_int);
         queryBuilder.select({ { "value0", ruvia::pg_expr::jsonb_build_object({ sql::text("list"), list, sql::text("total"), total, sql::text("page"), ruvia::db_expr::value(pagination.page).cast(ruvia::db_data_type::big_int), sql::text("pageSize"), ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::big_int), sql::text("totalPages"), totalPages }).cast(ruvia::db_data_type::text) } }).from_cte("page");
-        co_return firstJson(co_await queryBuilder.get_raw_many());
+        co_return (co_await queryBuilder.template get_scalar<std::string>()).value_or("[]");
     }
 
     ruvia::task<AccessSession> authenticate(ruvia::context& c, std::string_view requiredScope);
@@ -660,18 +654,10 @@ class AccessService final {
         if (!device) {
             service::common::fail(19001, "设备不存在", 404);
         }
-        const auto latest = co_await redis(c).command("HGETALL", service::message::telemetry::latestKey(device->id));
+        const auto latest = co_await redis(c).hget_all(service::message::telemetry::latestKey(device->id));
         std::map<std::string_view, std::string_view, std::less<>> latestFields;
-        if (latest.kind() == ruvia::redis_value::kind_type::array) {
-            const auto values = latest.array();
-            for (std::size_t index = 0; index + 1 < values.size(); index += 2) {
-                if (values[index].is_string() &&
-                    values[index + 1].is_string()) {
-                    latestFields.insert_or_assign(values[index].string(), values[index + 1].string());
-                }
-            }
-        } else {
-            service::utils::redis::throwValue("read realtime device values", latest);
+        for (const auto& entry : latest) {
+            latestFields.emplace(entry.key(), entry.value());
         }
         std::string body = "{\"device\":{\"id\":" + service::utils::jsonQuoted(deviceId) +
             ",\"code\":" + service::utils::jsonQuoted(device->code) +
@@ -719,7 +705,6 @@ class AccessService final {
     }
 
     static ruvia::task<std::optional<service::message::access::session::Entry>> loadSession(ruvia::context& c, std::string_view rawKey);
-    static std::string_view projectionField(const ruvia::redis_value& value, std::string_view operation, std::string_view field);
     static ruvia::task<std::optional<service::message::realtime::Device>> loadRealtimeDevice(ruvia::context& c, std::string_view deviceId);
 
     struct KeyState final {
@@ -746,14 +731,6 @@ class AccessService final {
     };
 
     static std::string requestAccessKey(const ruvia::context_request& request);
-
-    template <typename Rows>
-    static std::string firstJson(const Rows& rows) {
-        if (rows.empty() || rows.front().empty() || rows.front()[0].is_null()) {
-            return "[]";
-        }
-        return rows.front()[0].template as<std::string>().value_or(std::string{});
-    }
 
     template <typename Range>
     static std::string stringArrayJson(const Range& values) {
@@ -784,8 +761,7 @@ class AccessService final {
         }
 
         queryBuilder.select({ { "value0", ruvia::db_expr::count() } }).from_cte("scoped_device").where(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::in, ruvia::db_expr::list(deviceIds)).is_true() && (ruvia::db_expr::column("access_rank") >= sql::integer(requireOperate ? 2 : 1)));
-        const auto rows = co_await queryBuilder.get_raw_many();
-        const auto visible = rows.front()[0].template as<std::int64_t>().value_or(-1);
+        const auto visible = (co_await queryBuilder.template get_scalar<std::int64_t>()).value_or(-1);
         if (visible != static_cast<std::int64_t>(ids.size())) {
             service::common::fail(19011, requireOperate ? "所选设备中包含无控制权限的设备" : "所选设备中包含无访问权限的设备", 403);
         }
@@ -807,9 +783,8 @@ class AccessService final {
             );
         }
         auto queryBuilder = db(c).template repository<service::open_access::entities::OpenAccessKeyEntity>().query_builder();
-        queryBuilder.select({ { "value0", sql::integer(1) } }).where(predicate.is_true()).limit(1);
-        const auto rows = co_await queryBuilder.get_raw_many();
-        if (!rows.empty()) {
+        queryBuilder.where(predicate.is_true());
+        if (co_await queryBuilder.get_exists()) {
             service::common::fail(19003, "调用配置名称已存在", 409);
         }
     }
@@ -829,9 +804,8 @@ class AccessService final {
             );
         }
         auto queryBuilder = db(c).template repository<service::open_access::entities::OpenWebhookEntity>().query_builder();
-        queryBuilder.select({ { "value0", sql::integer(1) } }).where(predicate.is_true()).limit(1);
-        const auto rows = co_await queryBuilder.get_raw_many();
-        if (!rows.empty()) {
+        queryBuilder.where(predicate.is_true());
+        if (co_await queryBuilder.get_exists()) {
             service::common::fail(19003, "同一调用配置下的 Webhook 名称已存在", 409);
         }
     }
@@ -840,60 +814,55 @@ class AccessService final {
     ruvia::task<KeyState> requireKey(Context& c, std::string_view id, std::string_view requiredAction = "write") {
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         auto queryBuilder = db(c).template repository<service::open_access::entities::OpenAccessKeyEntity>().query_builder();
-        queryBuilder.select({ { "name", ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"name">()) }, { "status", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"status">())) }, { "scopes", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"scopes">())) }, { "expires_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"expires_at">()) }) }, { "remark", ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"remark">()) }, { "created_by", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"created_by">())) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"deleted_at">()).is_null()).limit(1);
-        const auto rows = co_await queryBuilder.get_raw_many();
-        if (rows.empty()) {
+        queryBuilder.select({ { "name", ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"name">()) }, { "status", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"status">())) }, { "scopes", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"scopes">())) }, { "expires_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"expires_at">()) }) }, { "remark", ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"remark">()) }, { "created_by", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"created_by">())) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyEntity::column_name<"deleted_at">()).is_null());
+        auto row = co_await queryBuilder.get_first();
+        if (!row) {
             service::common::fail(19001, "调用配置不存在", 404);
         }
-        const auto& row = rows.front();
         KeyState state;
-        state.name = row[0].template as<std::string>().value_or(std::string{});
-        state.status = row[1].template as<std::string>().value_or(std::string{});
-        state.scopes = parseStringArray(row[2].template as<std::string_view>().value_or(std::string_view{}));
-        if (!row[3].is_null()) {
-            state.expiresAt = row[3].template as<std::string>().value_or(std::string{});
+        state.name = std::move(*row).template take<"name">();
+        state.status = std::move(*row).template take<"status">();
+        state.scopes = parseStringArray(row->template get<"scopes">());
+        if (row->template has_value<"expires_at">()) {
+            state.expiresAt = std::move(*row).template take<"expires_at">();
         }
-        if (!row[4].is_null()) {
-            state.remark = row[4].template as<std::string>().value_or(std::string{});
+        if (row->template has_value<"remark">()) {
+            state.remark = std::move(*row).template take<"remark">();
         }
-        state.createdBy = row[5].template as<std::string>().value_or(std::string{});
+        state.createdBy = std::move(*row).template take<"created_by">();
         if (!actor.superadmin && state.createdBy != actor.userId &&
             !co_await service::auth::ResourceAcl::hasAccess(c, actor, "open_access_key", id, requiredAction)) {
             service::common::fail(19011, "无权访问该调用配置", 403);
         }
         auto devicesQueryBuilder = db(c).template repository<service::open_access::entities::OpenAccessKeyDeviceEntity>().query_builder();
         devicesQueryBuilder.select({ { "device_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyDeviceEntity::column_name<"device_id">())) } }).where(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyDeviceEntity::column_name<"access_key_id">()) == sql::uuid(id)).order_by(ruvia::db_expr::column(service::open_access::entities::OpenAccessKeyDeviceEntity::column_name<"device_id">()));
-        const auto devices = co_await devicesQueryBuilder.get_raw_many();
-        for (const auto& device : devices) {
-            state.deviceIds.emplace_back(device[0].template as<std::string_view>().value_or(std::string_view{}));
-        }
+        state.deviceIds = co_await devicesQueryBuilder.template get_scalars<std::string>();
         co_return state;
     }
 
     template <typename Context>
     ruvia::task<WebhookState> requireWebhook(Context& c, std::string_view id, std::string_view requiredAction = "write") {
         auto queryBuilder = db(c).template repository<service::open_access::entities::OpenWebhookEntity>().query_builder();
-        queryBuilder.select({ { "access_key_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"access_key_id">())) }, { "name", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"name">()) }, { "url", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"url">()) }, { "status", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"status">())) }, { "timeout_seconds", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"timeout_seconds">()) }, { "skip_tls_verify", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"skip_tls_verify">()) }, { "headers", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"headers">())) }, { "event_types", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"event_types">())) }, { "secret", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"secret">()) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"deleted_at">()).is_null()).limit(1);
-        const auto rows = co_await queryBuilder.get_raw_many();
-        if (rows.empty()) {
+        queryBuilder.select({ { "access_key_id", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"access_key_id">())) }, { "name", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"name">()) }, { "url", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"url">()) }, { "status", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"status">())) }, { "timeout_seconds", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"timeout_seconds">()) }, { "skip_tls_verify", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"skip_tls_verify">()) }, { "headers", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"headers">())) }, { "event_types", sql::text(ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"event_types">())) }, { "secret", ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"secret">()) } }).where((ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"id">()) == sql::uuid(id)) && ruvia::db_expr::column(service::open_access::entities::OpenWebhookEntity::column_name<"deleted_at">()).is_null());
+        auto row = co_await queryBuilder.get_first();
+        if (!row) {
             service::common::fail(19001, "Webhook 不存在", 404);
         }
-        const auto& row = rows.front();
         WebhookState state;
-        state.accessKeyId = row[0].template as<std::string>().value_or(std::string{});
-        state.name = row[1].template as<std::string>().value_or(std::string{});
-        state.url = row[2].template as<std::string>().value_or(std::string{});
-        state.status = row[3].template as<std::string>().value_or(std::string{});
-        state.timeout = row[4].template as<std::int64_t>().value_or(state.timeout);
-        state.skipTlsVerify = row[5].template as<bool>().value_or(false);
-        state.headers = row[6].template as<std::string>().value_or(std::string{});
-        state.events = parseStringArray(row[7].template as<std::string_view>().value_or(std::string_view{}));
-        if (const auto rawSecret = row[8].template as<std::string_view>(); rawSecret && !rawSecret->empty()) {
-            state.storedSecret = std::string(*rawSecret);
+        state.accessKeyId = std::move(*row).template take<"access_key_id">();
+        state.name = std::move(*row).template take<"name">();
+        state.url = std::move(*row).template take<"url">();
+        state.status = std::move(*row).template take<"status">();
+        state.timeout = row->template get<"timeout_seconds">();
+        state.skipTlsVerify = row->template get<"skip_tls_verify">();
+        state.headers = std::move(*row).template take<"headers">();
+        state.events = parseStringArray(row->template get<"event_types">());
+        if (row->template has_value<"secret">() && !row->template get<"secret">().empty()) {
+            state.storedSecret = std::move(*row).template take<"secret">();
             state.secret = service::common::decryptPersistedSecret(
                 service::common::masterSecretKey(c),
                 "open_webhook:secret:" + std::string(id),
-                *rawSecret
+                *state.storedSecret
             );
         }
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);

@@ -4,17 +4,21 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -209,130 +213,125 @@ inline std::string elementKey(std::string_view version, std::string_view deviceI
 
 namespace detail {
 
-inline std::string stringReply(const ruvia::redis_value& value, std::string_view operation) {
-    if (!value.is_string()) {
-        service::utils::redis::throwValue(operation, value);
+inline auto elementFieldNames(std::size_t ordinal) {
+    const auto prefix = std::to_string(ordinal) + ":";
+    std::array<std::string, ElementDefinition::kFieldNames.size()> names;
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        names[index] = prefix;
+        names[index].append(ElementDefinition::kFieldNames[index]);
     }
-    return std::string(value.string());
+    return names;
 }
 
-inline std::int64_t integerReply(const ruvia::redis_value& value, std::string_view operation) {
-    if (value.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue(operation, value);
-    }
-    return value.integer();
-}
+// 每条写入都与快照的清理索引一起入队；发布活动版本前必须确认所有批次。
+class SnapshotWriter final {
+    using Field = std::pair<std::string_view, std::string_view>;
 
-inline void requireOk(const ruvia::redis_value& value, std::string_view operation) {
-    if (stringReply(value, operation) != "OK") {
-        throw std::runtime_error(std::string(operation) + " returned an unexpected status");
-    }
-}
+  public:
+    SnapshotWriter(const ruvia::redis_executor& redis, std::string keys)
+        : redis_(redis), keys_(std::move(keys)), pipeline_(redis.pipeline()) {}
 
-inline std::vector<std::string> stringArray(const ruvia::redis_value& value, std::string_view operation) {
-    if (value.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue(operation, value);
-    }
-    std::vector<std::string> result;
-    result.reserve(value.array().size());
-    for (const auto& entry : value.array()) {
-        if (!entry.is_string()) {
-            service::utils::redis::throwValue(operation, value);
+    void hash(std::string_view key, std::initializer_list<Field> fields, std::span<const message::StreamField> extra = {}) {
+        if (extra.empty()) {
+            pipeline_->hset(key, std::span(fields.begin(), fields.size()));
+        } else {
+            std::vector<Field> values;
+            values.reserve(fields.size() + extra.size());
+            for (const auto& field : extra) {
+                values.emplace_back(field.name, field.value);
+            }
+            values.insert(values.end(), fields.begin(), fields.end());
+            pipeline_->hset(key, values);
         }
-        result.emplace_back(entry.string());
+        remember(key);
     }
-    return result;
-}
 
-inline std::vector<std::string> sortedStrings(std::vector<std::string> values) {
-    std::ranges::sort(values);
-    return values;
-}
-
-inline std::vector<message::StreamField> hashFields(const ruvia::redis_value& value, std::string_view operation) {
-    if (value.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue(operation, value);
-    }
-    const auto values = value.array();
-    if (values.size() % 2 != 0) {
-        service::utils::redis::throwValue(operation, value);
-    }
-    std::vector<message::StreamField> result;
-    result.reserve(values.size() / 2);
-    for (std::size_t index = 0; index < values.size(); index += 2) {
-        if (!values[index].is_string() ||
-            !values[index + 1].is_string()) {
-            service::utils::redis::throwValue(operation, value);
+    void element(std::string_view key, std::size_t ordinal, const ElementDefinition& element) {
+        const auto names = elementFieldNames(ordinal);
+        const auto values = element.fieldValues();
+        std::array<Field, ElementDefinition::kFieldNames.size()> fields;
+        for (std::size_t index = 0; index < fields.size(); ++index) {
+            fields[index] = { names[index], values[index] };
         }
-        result.push_back(
-            { std::string(values[index].string()), std::string(values[index + 1].string()) }
-        );
+        pipeline_->hset(key, fields);
+        remember(key);
     }
-    return result;
-}
 
-template <typename Redis>
-ruvia::task<std::vector<ruvia::redis_value>>
-execute(const Redis& redis, const std::vector<std::vector<std::string>>& commands) {
-    if (commands.empty()) {
-        co_return std::vector<ruvia::redis_value>{};
+    void add(std::string_view key, std::string_view id) {
+        pipeline_->sadd(key, id);
+        remember(key);
     }
-    auto pipeline = redis.pipeline();
-    std::vector<std::string_view> views;
-    for (const auto& command : commands) {
-        views.assign(command.begin(), command.end());
-        pipeline.command(views);
+
+    void push(std::string_view key, std::string_view id) {
+        pipeline_->rpush(key, id);
+        remember(key);
     }
-    auto replies = co_await std::move(pipeline).exec();
-    for (const auto& reply : replies) {
-        if (reply.is_error()) {
-            service::utils::redis::throwValue("runtime pipeline", reply);
+
+    void points(std::string_view key, const std::vector<RealtimePointDefinition>& points) {
+        constexpr std::size_t chunkSize = 256;
+        for (std::size_t offset = 0; offset < points.size(); offset += chunkSize) {
+            const auto count = std::min(chunkSize, points.size() - offset);
+            if (count == 1) {
+                push(key, message::realtime::encodePoint(points[offset]));
+                continue;
+            }
+            // 类型化 RPUSH 只支持单值；保留多点一次入队的原子边界。
+            std::vector<std::string> encoded;
+            encoded.reserve(count);
+            std::vector<std::string_view> args;
+            args.reserve(count + 2);
+            args.push_back("RPUSH");
+            args.push_back(key);
+            for (std::size_t index = offset; index < offset + count; ++index) {
+                args.push_back(encoded.emplace_back(message::realtime::encodePoint(points[index])));
+            }
+            pipeline_->command(args);
+            hasMultiPush_ = true;
+            remember(key);
         }
     }
-    co_return replies;
-}
 
-template <typename Redis>
-ruvia::task<void> flush(const Redis& redis, std::vector<std::vector<std::string>>& commands) {
-    if (commands.empty()) {
-        co_return;
-    }
-    (void)co_await execute(redis, commands);
-    commands.clear();
-}
+    [[nodiscard]] bool full() const noexcept { return pending_ >= 512; }
 
-inline void appendRememberedKey(std::vector<std::vector<std::string>>& commands, std::string_view version, const std::string& key) {
-    commands.push_back({ "SADD", prefix(version) + ":keys", key });
-}
-
-inline void appendHash(std::vector<std::vector<std::string>>& commands, std::string_view version, std::string key, const std::vector<message::StreamField>& fields) {
-    std::vector<std::string> command{ "HSET", key };
-    command.reserve(2 + fields.size() * 2);
-    for (const auto& field : fields) {
-        command.push_back(field.name);
-        command.push_back(field.value);
-    }
-    commands.push_back(std::move(command));
-    appendRememberedKey(commands, version, key);
-}
-
-inline void appendId(std::vector<std::vector<std::string>>& commands, std::string_view version, std::string key, std::string_view id) {
-    commands.push_back({ "SADD", key, std::string(id) });
-    appendRememberedKey(commands, version, key);
-}
-
-inline void appendRealtimePoints(std::vector<std::vector<std::string>>& commands, std::string_view version, std::string key, const std::vector<RealtimePointDefinition>& points) {
-    constexpr std::size_t chunkSize = 256;
-    for (std::size_t offset = 0; offset < points.size(); offset += chunkSize) {
-        const auto end = std::min(points.size(), offset + chunkSize);
-        std::vector<std::string> command{ "RPUSH", key };
-        command.reserve(2 + end - offset);
-        for (std::size_t index = offset; index < end; ++index) {
-            command.push_back(service::message::realtime::encodePoint(points[index]));
+    ruvia::task<void> flush() {
+        if (!pending_) {
+            co_return;
         }
-        commands.push_back(std::move(command));
-        appendRememberedKey(commands, version, key);
+        if (hasMultiPush_) {
+            const auto replies = co_await std::move(*pipeline_).exec();
+            for (const auto& reply : replies) {
+                if (!reply.is_integer()) {
+                    utils::redis::throwValue("runtime projection pipeline", reply);
+                }
+            }
+        } else {
+            (void)co_await std::move(*pipeline_).exec_each<std::int64_t>();
+        }
+        pipeline_.emplace(redis_.pipeline());
+        pending_ = 0;
+        hasMultiPush_ = false;
     }
+
+  private:
+    void remember(std::string_view key) {
+        pipeline_->sadd(keys_, key);
+        pending_ += 2;
+    }
+
+    const ruvia::redis_executor& redis_;
+    std::string keys_;
+    std::optional<ruvia::redis_pipeline> pipeline_;
+    std::size_t pending_ = 0;
+    bool hasMultiPush_ = false;
+};
+
+inline std::vector<message::StreamField> hashFields(std::vector<ruvia::redis_key_value>&& entries) {
+    std::vector<message::StreamField> fields;
+    fields.reserve(entries.size());
+    for (auto& entry : entries) {
+        fields.push_back({ std::string(entry.key()), std::move(entry).take_value() });
+    }
+    return fields;
 }
 
 inline std::string_view field(const std::vector<message::StreamField>& fields, std::string_view name) noexcept {
@@ -476,119 +475,77 @@ inline ElementDefinition element(const std::vector<message::StreamField>& fields
     return result;
 }
 
-template <typename Redis>
-ruvia::task<std::vector<std::string>> members(const Redis& redis, std::string_view key) {
-    const std::array<std::string_view, 2> args{ "SMEMBERS", key };
-    co_return sortedStrings(
-        stringArray(co_await redis.command(args), "SMEMBERS runtime")
-    );
-}
-
-template <typename Redis>
-ruvia::task<void> eraseSnapshot(const Redis& redis, std::string_view version) {
-    const auto keysSet = prefix(version) + ":keys";
-    const std::array<std::string_view, 2> keysArgs{ "SMEMBERS", keysSet };
-    auto keys = stringArray(co_await redis.command(keysArgs), "SMEMBERS runtime snapshot keys");
-    keys.push_back(keysSet);
-    constexpr std::size_t batchSize = 128;
-    std::vector<std::string_view> args;
-    for (std::size_t offset = 0; offset < keys.size(); offset += batchSize) {
-        const auto end = std::min(keys.size(), offset + batchSize);
-        args.clear();
-        args.reserve(1 + (end - offset));
-        args.push_back("UNLINK");
-        for (std::size_t index = offset; index < end; ++index) {
-            args.push_back(keys[index]);
+inline ruvia::task<void> eraseSnapshot(const ruvia::redis_executor& redis, std::string_view version) {
+    auto keysSet = prefix(version) + ":keys";
+    auto keys = co_await redis.smembers(keysSet);
+    keys.push_back(std::move(keysSet));
+    std::array<std::string_view, 128> batch;
+    for (std::size_t offset = 0; offset < keys.size(); offset += batch.size()) {
+        const auto count = std::min(batch.size(), keys.size() - offset);
+        for (std::size_t index = 0; index < count; ++index) {
+            batch[index] = keys[offset + index];
         }
-        (void)integerReply(co_await redis.command(args), "UNLINK runtime snapshot keys");
+        (void)co_await redis.unlink(std::span(batch).first(count));
     }
 }
 
 } // namespace detail
 
-template <typename Redis>
-ruvia::task<void> eraseExpiredSnapshots(const Redis& redis, std::int64_t nowMilliseconds, std::string_view preserveVersion) {
-    const auto maxScore = std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds);
-    const std::array<std::string_view, 4> expiredArgs{
+inline ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds, std::string_view preserveVersion) {
+    const auto expired = co_await redis.command<std::vector<std::string>>(
         "ZRANGEBYSCORE",
-        service::message::projection::kRuntimeVersionsKey,
+        message::projection::kRuntimeVersionsKey,
         "-inf",
-        maxScore
-    };
-    const auto expired = detail::stringArray(
-        co_await redis.command(expiredArgs),
-        "ZRANGEBYSCORE runtime versions"
+        std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds)
     );
     for (const auto& candidate : expired) {
         if (candidate == preserveVersion) {
             continue;
         }
         co_await detail::eraseSnapshot(redis, candidate);
-        const std::array<std::string_view, 3> removeArgs{ "ZREM", service::message::projection::kRuntimeVersionsKey, candidate };
-        (void)detail::integerReply(
-            co_await redis.command(removeArgs),
-            "ZREM runtime version"
-        );
+        (void)co_await redis.zrem(message::projection::kRuntimeVersionsKey, candidate);
     }
 }
 
 // Service projection. The version pointer is switched only after every readable
 // Hash/Set/List has been written, so readers never observe a partial snapshot.
-template <typename Redis>
-ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
+inline ruvia::task<std::string> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
     const auto snapshotSignature = signature(snapshot);
-    const std::array<std::string_view, 2> getActiveArgs{ "GET", service::message::projection::kRuntimeActiveVersionKey };
-    const auto activeReply = co_await redis.command(getActiveArgs);
-    if (!activeReply.is_null()) {
-        const auto active = detail::stringReply(activeReply, "GET active runtime");
-        const auto metaKey = metadataKey(active);
-        const std::array<std::string_view, 3> signatureArgs{ "HGET", metaKey, "signature" };
-        const auto signatureReply = co_await redis.command(signatureArgs);
-        if (!signatureReply.is_null() &&
-            detail::stringReply(signatureReply, "HGET runtime signature") ==
-                snapshotSignature) {
-            co_return active;
+    if (auto active = co_await redis.get(message::projection::kRuntimeActiveVersionKey)) {
+        if (co_await redis.hget(metadataKey(*active), "signature") == snapshotSignature) {
+            co_return std::move(*active);
         }
     }
 
     const auto version = service::utils::nextUuid(uuidState);
     const auto createdAt = message::utcNowMilliseconds();
-    const auto createdAtText = std::to_string(createdAt);
-    const std::array<std::string_view, 4> versionArgs{ "ZADD", service::message::projection::kRuntimeVersionsKey, createdAtText, version };
-    (void)detail::integerReply(
-        co_await redis.command(versionArgs),
-        "ZADD runtime version"
-    );
+    const auto score = static_cast<double>(createdAt);
+    (void)co_await redis.zadd(message::projection::kRuntimeVersionsKey, score, version);
     const auto snapshotPrefix = prefix(version);
     const auto linksKey = snapshotPrefix + ":links";
     const auto devicesKey = snapshotPrefix + ":devices";
-    std::vector<std::vector<std::string>> commands;
-    commands.reserve(1024);
-    constexpr std::size_t pipelineSize = 512;
-
-    detail::appendHash(commands, version, metadataKey(version), { { "version", version }, { "signature", snapshotSignature }, { "created_at_ms", std::to_string(createdAt) } });
+    detail::SnapshotWriter writer(redis, snapshotPrefix + ":keys");
+    writer.hash(metadataKey(version), { { "version", version }, { "signature", snapshotSignature }, { "created_at_ms", std::to_string(createdAt) } });
 
     for (const auto& link : snapshot.links) {
-        detail::appendId(commands, version, linksKey, link.id);
-        detail::appendHash(commands, version, linkKey(version, link.id), { { "id", link.id }, { "name", link.name }, { "mode", link.mode }, { "protocol", link.protocol }, { "ip", link.ip }, { "port", std::to_string(link.port) }, { "status", link.status }, { "debug_enabled", link.debugEnabled ? "1" : "0" } });
-        const auto targetsKey = linkKey(version, link.id) + ":targets";
+        const auto key = linkKey(version, link.id);
+        writer.add(linksKey, link.id);
+        writer.hash(key, { { "id", link.id }, { "name", link.name }, { "mode", link.mode }, { "protocol", link.protocol }, { "ip", link.ip }, { "port", std::to_string(link.port) }, { "status", link.status }, { "debug_enabled", link.debugEnabled ? "1" : "0" } });
+        const auto targetsKey = key + ":targets";
         for (const auto& target : link.targets) {
-            detail::appendId(commands, version, targetsKey, target.id);
-            detail::appendHash(commands, version, targetKey(version, link.id, target.id), { { "id", target.id }, { "name", target.name }, { "ip", target.ip }, { "port", std::to_string(target.port) }, { "status", target.status }, { "mqtt_config", target.mqttConfig } });
+            writer.add(targetsKey, target.id);
+            writer.hash(targetKey(version, link.id, target.id), { { "id", target.id }, { "name", target.name }, { "ip", target.ip }, { "port", std::to_string(target.port) }, { "status", target.status }, { "mqtt_config", target.mqttConfig } });
         }
-        if (commands.size() >= pipelineSize) {
-            co_await detail::flush(redis, commands);
+        if (writer.full()) {
+            co_await writer.flush();
         }
     }
 
     for (const auto& device : snapshot.devices) {
-        commands.push_back({ "RPUSH", devicesKey, device.id });
-        detail::appendRememberedKey(commands, version, devicesKey);
-        detail::appendHash(commands, version, deviceKey(version, device.id), ConnectionConfig::fields(device));
-        detail::appendHash(
-            commands,
-            version,
-            deviceKey(version, device.id),
+        const auto key = deviceKey(version, device.id);
+        writer.push(devicesKey, device.id);
+        writer.hash(
+            key,
             { { "id", device.id },
               { "model_id", device.modelId },
               { "code", device.code },
@@ -624,61 +581,42 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
               { "storage_policy", device.storagePolicy },
               { "storage_interval_seconds", std::to_string(device.storageIntervalSeconds) },
               { "command_fast_read_duration", std::to_string(device.commandFastReadDuration) },
-              { "command_fast_read_interval", std::to_string(device.commandFastReadInterval) } }
+              { "command_fast_read_interval", std::to_string(device.commandFastReadInterval) } },
+            ConnectionConfig::fields(device)
         );
-        const auto elementsKey = deviceKey(version, device.id) + ":elements";
+        if (writer.full()) {
+            co_await writer.flush();
+        }
+        const auto elementsKey = key + ":elements";
         for (std::size_t ordinal = 0; ordinal < device.elements.size(); ++ordinal) {
             const auto& element = device.elements[ordinal];
             const auto& configKey = element.configKey.empty() ? element.id : element.configKey;
-            commands.push_back({ "RPUSH", elementsKey, configKey });
-            detail::appendRememberedKey(commands, version, elementsKey);
-            const auto key = elementKey(version, device.id, configKey);
-            const auto fieldPrefix = std::to_string(ordinal) + ":";
-            auto values = element.fieldValues();
-            std::vector<std::string> command{ "HSET", key };
-            command.reserve(2 + 2 * ElementDefinition::kFieldNames.size());
-            for (std::size_t field = 0; field < ElementDefinition::kFieldNames.size(); ++field) {
-                auto fieldName = fieldPrefix;
-                fieldName.append(ElementDefinition::kFieldNames[field]);
-                command.push_back(std::move(fieldName));
-                command.push_back(std::move(values[field]));
-            }
-            commands.push_back(std::move(command));
-            detail::appendRememberedKey(commands, version, key);
-            if (commands.size() >= pipelineSize) {
-                co_await detail::flush(redis, commands);
+            writer.push(elementsKey, configKey);
+            writer.element(elementKey(version, device.id, configKey), ordinal, element);
+            if (writer.full()) {
+                co_await writer.flush();
             }
         }
     }
 
     for (const auto& device : snapshot.realtimeDevices) {
-        detail::appendHash(commands, version, service::message::projection::realtimeDeviceKey(version, device.id), { { "id", device.id }, { "code", device.code }, { "name", device.name } });
-        detail::appendRealtimePoints(commands, version, service::message::projection::realtimeDevicePointsKey(version, device.id), device.points);
-        if (commands.size() >= pipelineSize) {
-            co_await detail::flush(redis, commands);
+        writer.hash(message::projection::realtimeDeviceKey(version, device.id), { { "id", device.id }, { "code", device.code }, { "name", device.name } });
+        writer.points(message::projection::realtimeDevicePointsKey(version, device.id), device.points);
+        if (writer.full()) {
+            co_await writer.flush();
         }
     }
-    co_await detail::flush(redis, commands);
+    co_await writer.flush();
 
-    const auto previousReply = co_await redis.command(getActiveArgs);
-    if (!previousReply.is_null()) {
-        const auto previous = detail::stringReply(previousReply, "GET active runtime");
-        if (!previous.empty() && previous != version) {
-            const std::array<std::string_view, 4> previousVersionArgs{ "ZADD", service::message::projection::kRuntimeVersionsKey, createdAtText, previous };
-            (void)detail::integerReply(
-                // The score is the time this version stopped being active, not its creation
-                // time. Refresh it on every switch so readers that captured the old pointer
-                // receive the complete grace window even after a long-lived generation.
-                co_await redis.command(previousVersionArgs),
-                "ZADD previous runtime version"
-            );
-        }
+    // 发布期间活动版本可能变化，重新读取并从本次切换起计算旧版本宽限期。
+    const auto previous = co_await redis.get(message::projection::kRuntimeActiveVersionKey);
+    if (previous && !previous->empty() && *previous != version) {
+        (void)co_await redis.zadd(message::projection::kRuntimeVersionsKey, score, *previous);
     }
-    const std::array<std::string_view, 3> activateArgs{ "SET", service::message::projection::kRuntimeActiveVersionKey, version };
-    detail::requireOk(
-        co_await redis.command(activateArgs),
-        "SET active runtime version"
-    );
+    const auto activated = co_await redis.set(message::projection::kRuntimeActiveVersionKey, version);
+    if (!activated.applied()) {
+        throw std::runtime_error("SET active runtime version was not applied");
+    }
 
     // A worker may have read the previous pointer just before this switch. Keep completed
     // snapshots for a bounded grace window so its multi-key load cannot be torn down midway.
@@ -686,38 +624,47 @@ ruvia::task<std::string> project(const Redis& redis, const RuntimeSnapshot& snap
     co_return version;
 }
 
-template <typename Redis>
-ruvia::task<std::string> activeVersion(const Redis& redis) {
-    const std::array<std::string_view, 2> getActiveArgs{ "GET", service::message::projection::kRuntimeActiveVersionKey };
-    const auto versionReply = co_await redis.command(getActiveArgs);
-    if (versionReply.is_null()) {
+inline ruvia::task<std::string> activeVersion(const ruvia::redis_executor& redis) {
+    auto version = co_await redis.get(message::projection::kRuntimeActiveVersionKey);
+    if (!version) {
         throw std::runtime_error("runtime is not ready");
     }
-    co_return detail::stringReply(versionReply, "GET active runtime");
+    co_return std::move(*version);
 }
 
-template <typename Redis>
-ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
+inline ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version) {
     RuntimeSnapshot snapshot;
-
-    const auto resolvedLinkIds = co_await detail::members(redis, prefix(version) + ":links");
-    std::vector<std::vector<std::string>> linkCommands;
-    linkCommands.reserve(resolvedLinkIds.size() * 2);
-    for (const auto& linkId : resolvedLinkIds) {
-        linkCommands.push_back({ "HGETALL", linkKey(version, linkId) });
-        linkCommands.push_back({ "SMEMBERS", linkKey(version, linkId) + ":targets" });
+    using Ids = std::vector<std::string>;
+    using Hash = std::vector<ruvia::redis_key_value>;
+    const auto snapshotPrefix = prefix(version);
+    auto [linkIds, deviceIds] = co_await redis.pipeline()
+                                    .smembers(snapshotPrefix + ":links")
+                                    .lrange(snapshotPrefix + ":devices", 0, -1)
+                                    .exec_as<Ids, Ids>();
+    if (linkIds.empty() && deviceIds.empty()) {
+        co_return snapshot;
     }
-    const auto linkReplies = linkCommands.empty() ? std::vector<ruvia::redis_value>{} : co_await detail::execute(redis, linkCommands);
-
-    struct TargetLoad {
-        std::size_t linkIndex;
-        std::string key;
-    };
-
-    std::vector<TargetLoad> targetLoads;
-    snapshot.links.reserve(resolvedLinkIds.size());
-    for (std::size_t index = 0; index < resolvedLinkIds.size(); ++index) {
-        const auto fields = detail::hashFields(linkReplies[index * 2], "link config");
+    std::ranges::sort(linkIds);
+    // 同一不可变版本下按回复类型组批，集合排序，列表保留协议顺序。
+    auto hashes = redis.pipeline();
+    auto children = redis.pipeline();
+    for (const auto& id : linkIds) {
+        const auto key = linkKey(version, id);
+        hashes.hget_all(key);
+        children.smembers(key + ":targets");
+    }
+    for (const auto& id : deviceIds) {
+        const auto key = deviceKey(version, id);
+        hashes.hget_all(key);
+        children.lrange(key + ":elements", 0, -1);
+    }
+    auto records = co_await std::move(hashes).exec_each<Hash>();
+    auto childIds = co_await std::move(children).exec_each<Ids>();
+    auto targets = redis.pipeline();
+    std::vector<std::size_t> targetLinks;
+    snapshot.links.reserve(linkIds.size());
+    for (std::size_t index = 0; index < linkIds.size(); ++index) {
+        const auto fields = detail::hashFields(std::move(records[index]));
         LinkDefinition link;
         link.id = detail::field(fields, "id");
         link.name = detail::field(fields, "name");
@@ -727,23 +674,19 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
         link.port = static_cast<std::uint16_t>(detail::integer(fields, "port"));
         link.status = detail::field(fields, "status");
         link.debugEnabled = detail::field(fields, "debug_enabled") == "1";
-        auto targets = detail::stringArray(linkReplies[index * 2 + 1], "link targets");
-        std::sort(targets.begin(), targets.end());
-        const auto linkIndex = snapshot.links.size();
-        for (const auto& targetId : targets) {
-            targetLoads.push_back({ linkIndex, targetKey(version, link.id, targetId) });
+        auto& ids = childIds[index];
+        std::ranges::sort(ids);
+        link.targets.reserve(ids.size());
+        for (const auto& id : ids) {
+            targets.hget_all(targetKey(version, link.id, id));
+            targetLinks.push_back(index);
         }
         snapshot.links.push_back(std::move(link));
     }
-    if (!targetLoads.empty()) {
-        std::vector<std::vector<std::string>> targetCommands;
-        targetCommands.reserve(targetLoads.size());
-        for (const auto& load : targetLoads) {
-            targetCommands.push_back({ "HGETALL", load.key });
-        }
-        const auto targetReplies = co_await detail::execute(redis, targetCommands);
-        for (std::size_t index = 0; index < targetLoads.size(); ++index) {
-            const auto targetFields = detail::hashFields(targetReplies[index], "target config");
+    if (!targetLinks.empty()) {
+        auto targetReplies = co_await std::move(targets).exec_each<Hash>();
+        for (std::size_t index = 0; index < targetLinks.size(); ++index) {
+            const auto targetFields = detail::hashFields(std::move(targetReplies[index]));
             LinkTargetDefinition target;
             target.id = detail::field(targetFields, "id");
             target.name = detail::field(targetFields, "name");
@@ -752,86 +695,63 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
             target.status = detail::field(targetFields, "status");
             const auto mqttConfig = detail::field(targetFields, "mqtt_config");
             target.mqttConfig = mqttConfig.empty() ? "{}" : std::string(mqttConfig);
-            snapshot.links[targetLoads[index].linkIndex].targets.push_back(std::move(target));
-        }
-    }
-
-    const auto deviceIds = detail::stringArray(
-        co_await redis.command("LRANGE", prefix(version) + ":devices", "0", "-1"),
-        "ordered runtime devices"
-    );
-    std::vector<std::vector<std::string>> deviceCommands;
-    deviceCommands.reserve(deviceIds.size() * 2);
-    for (const auto& deviceId : deviceIds) {
-        deviceCommands.push_back({ "HGETALL", deviceKey(version, deviceId) });
-        deviceCommands.push_back({ "LRANGE", deviceKey(version, deviceId) + ":elements", "0", "-1" });
-    }
-    const auto deviceReplies = co_await detail::execute(redis, deviceCommands);
-
-    struct ElementLoad {
-        std::size_t deviceIndex;
-        std::string key;
-        std::size_t ordinal;
-    };
-
-    std::vector<ElementLoad> elementLoads;
-    snapshot.devices.reserve(deviceIds.size());
-    for (std::size_t index = 0; index < deviceIds.size(); ++index) {
-        snapshot.devices.push_back(
-            detail::device(detail::hashFields(deviceReplies[index * 2], "device config"))
-        );
-        const auto elements = detail::stringArray(deviceReplies[index * 2 + 1], "ordered device element ids");
-        const auto deviceIndex = snapshot.devices.size() - 1;
-        for (std::size_t ordinal = 0; ordinal < elements.size(); ++ordinal) {
-            elementLoads.push_back({ deviceIndex, elementKey(version, deviceIds[index], elements[ordinal]), ordinal });
+            snapshot.links[targetLinks[index]].targets.push_back(std::move(target));
         }
     }
 
     constexpr std::size_t elementBatchSize = 512;
-    for (std::size_t offset = 0; offset < elementLoads.size(); offset += elementBatchSize) {
-        const auto end = std::min(elementLoads.size(), offset + elementBatchSize);
-        std::vector<std::vector<std::string>> elementCommands;
-        elementCommands.reserve(end - offset);
-        for (std::size_t index = offset; index < end; ++index) {
-            const auto& load = elementLoads[index];
-            std::vector<std::string> command{ "HMGET", load.key };
-            command.reserve(2 + ElementDefinition::kFieldNames.size());
-            const auto prefix = std::to_string(load.ordinal) + ":";
-            for (const auto field : ElementDefinition::kFieldNames) {
-                auto fieldName = prefix;
-                fieldName.append(field);
-                command.push_back(std::move(fieldName));
+    const auto fieldCount = ElementDefinition::kFieldNames.size();
+    std::vector<message::StreamField> fields;
+    fields.reserve(fieldCount);
+    for (const auto name : ElementDefinition::kFieldNames) {
+        fields.push_back({ std::string(name), {} });
+    }
+    snapshot.devices.reserve(deviceIds.size());
+    std::size_t deviceIndex = 0;
+    std::size_t ordinal = 0;
+    while (deviceIndex < deviceIds.size()) {
+        auto elements = redis.pipeline();
+        std::array<std::size_t, elementBatchSize> owners;
+        std::size_t count = 0;
+        while (deviceIndex < deviceIds.size() && count < elementBatchSize) {
+            const auto index = linkIds.size() + deviceIndex;
+            const auto& ids = childIds[index];
+            if (ordinal == 0) {
+                auto& device = snapshot.devices.emplace_back(detail::device(detail::hashFields(std::move(records[index]))));
+                device.elements.reserve(ids.size());
             }
-            elementCommands.push_back(std::move(command));
+            for (; ordinal < ids.size() && count < elementBatchSize; ++ordinal) {
+                const auto names = detail::elementFieldNames(ordinal);
+                std::array<std::string_view, fieldCount> views;
+                std::ranges::copy(names, views.begin());
+                elements.hmget(elementKey(version, deviceIds[deviceIndex], ids[ordinal]), views);
+                owners[count++] = deviceIndex;
+            }
+            if (ordinal == ids.size()) {
+                ++deviceIndex;
+                ordinal = 0;
+            }
         }
-        const auto elementReplies = co_await detail::execute(redis, elementCommands);
-        for (std::size_t index = offset; index < end; ++index) {
-            const auto& reply = elementReplies[index - offset];
-            if (reply.kind() != ruvia::redis_value::kind_type::array ||
-                reply.array().size() != ElementDefinition::kFieldNames.size()) {
-                service::utils::redis::throwValue("ordered element config", reply);
+        if (count == 0) {
+            break;
+        }
+        auto replies = co_await std::move(elements).exec_each<std::vector<std::optional<std::string>>>();
+        for (std::size_t index = 0; index < count; ++index) {
+            auto& values = replies[index];
+            if (values.size() != fieldCount) {
+                throw std::runtime_error("ordered element config failed");
             }
-            std::vector<message::StreamField> fields;
-            fields.reserve(ElementDefinition::kFieldNames.size());
-            for (std::size_t field = 0; field < ElementDefinition::kFieldNames.size(); ++field) {
-                const auto& value = reply.array()[field];
-                if (!value.is_string()) {
-                    service::utils::redis::throwValue("ordered element field", value);
+            for (std::size_t field = 0; field < fieldCount; ++field) {
+                if (!values[field]) {
+                    throw std::runtime_error("ordered element field failed");
                 }
-                fields.push_back({ std::string(ElementDefinition::kFieldNames[field]), std::string(value.string()) });
+                fields[field].value = std::move(*values[field]);
             }
-            snapshot.devices[elementLoads[index].deviceIndex].elements.push_back(
-                detail::element(fields)
-            );
+            snapshot.devices[owners[index]].elements.push_back(detail::element(fields));
         }
     }
     snapshot.buildIndexes();
     co_return snapshot;
-}
-
-template <typename Redis>
-ruvia::task<RuntimeSnapshot> load(const Redis& redis) {
-    co_return co_await load(redis, co_await activeVersion(redis));
 }
 
 } // namespace service::collector::config
@@ -846,14 +766,6 @@ inline std::string targetKey(std::string_view linkId, std::string_view targetId)
     return message::collector::targetOwnerKey(linkId, targetId);
 }
 
-template <typename Redis>
-ruvia::task<bool> isLinkOwner(const Redis& redis, std::string_view linkId, std::string_view expectedOwner) {
-    const auto ownerKey = key(linkId);
-    const std::array<std::string_view, 2> ownerArgs{ "GET", ownerKey };
-    const auto owner = co_await redis.command(ownerArgs);
-    co_return owner.is_string() && owner.string() == expectedOwner;
-}
-
 inline constexpr std::string_view kRetainTargetScript = R"lua(
 local current=redis.call('GET',KEYS[1])
 if current and current~=ARGV[1] then return 0 end
@@ -866,7 +778,8 @@ ruvia::task<bool> retainTarget(const Redis& redis, std::string_view linkId, std:
     const auto lease = targetKey(linkId, targetId);
     const std::string_view keys[]{ lease };
     const std::string_view args[]{ owner };
-    const auto reply = co_await redis.eval(kRetainTargetScript, keys, args);
+    static const ruvia::redis_script script{ kRetainTargetScript };
+    const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         utils::redis::throwValue("claim target ownership", reply);
     }
@@ -878,18 +791,6 @@ if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
 return redis.call('PEXPIRE',KEYS[1],15000)
 )lua";
 
-template <typename Redis>
-ruvia::task<bool> renewTarget(const Redis& redis, std::string_view linkId, std::string_view targetId, std::string_view owner) {
-    const auto lease = targetKey(linkId, targetId);
-    const std::string_view keys[]{ lease };
-    const std::string_view args[]{ owner };
-    const auto reply = co_await redis.eval(kRenewTargetScript, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("renew target ownership", reply);
-    }
-    co_return reply.integer() == 1;
-}
-
 inline constexpr std::string_view kReleaseTargetScript = R"lua(
 if redis.call('GET',KEYS[1])==ARGV[1] then
   redis.call('DEL',KEYS[1])
@@ -898,32 +799,25 @@ end
 return 0
 )lua";
 
-template <typename Redis>
-ruvia::task<std::vector<bool>> renewTargetsBatch(
-    const Redis& redis,
-    std::string& cachedSha1,
+inline ruvia::task<std::vector<bool>> renewTargetsBatch(
+    const ruvia::redis_executor& redis,
     const std::vector<std::tuple<std::string, std::string, std::string>>& items
 ) {
     if (items.empty()) {
         co_return std::vector<bool>{};
     }
-    std::vector<std::string> keys;
-    keys.reserve(items.size());
-    for (const auto& [linkId, targetId, owner] : items) {
-        (void)owner;
-        keys.push_back(targetKey(linkId, targetId));
-    }
-    const auto replies = co_await service::utils::redis::evalShaPipeline(
+    static const ruvia::redis_script script{ kRenewTargetScript };
+    const auto replies = co_await utils::redis::evalShaPipeline(
         redis,
-        cachedSha1,
-        kRenewTargetScript,
+        script,
         "renew target ownership batch",
-        [&](auto& batch, std::string_view sha1) {
-            for (std::size_t index = 0; index < items.size(); ++index) {
-                const std::string_view k[]{ keys[index] };
-                const std::string_view a[]{ std::get<2>(items[index]) };
-                batch.eval_sha(sha1, k, a);
-            }
+        items.size(),
+        [&](auto& batch, std::string_view sha, std::size_t index) {
+            const auto& [linkId, targetId, owner] = items[index];
+            const auto key = targetKey(linkId, targetId);
+            const std::string_view keys[]{ key };
+            const std::string_view args[]{ owner };
+            batch.eval_sha(sha, keys, args);
         }
     );
     std::vector<bool> results;
@@ -942,7 +836,8 @@ ruvia::task<void> releaseTarget(const Redis& redis, std::string_view linkId, std
     const auto lease = targetKey(linkId, targetId);
     const std::string_view keys[]{ lease };
     const std::string_view args[]{ owner };
-    const auto reply = co_await redis.eval(kReleaseTargetScript, keys, args);
+    static const ruvia::redis_script script{ kReleaseTargetScript };
+    const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         utils::redis::throwValue("release target ownership", reply);
     }
@@ -975,7 +870,8 @@ ruvia::task<OwnedSnapshot> retain(const Redis& redis, RuntimeSnapshot snapshot, 
             const auto lease = key(link.id);
             const std::string_view keys[]{ lease };
             const std::string_view args[]{ instanceId };
-            const auto reply = co_await redis.eval(kRetainLinkOwnershipScript, keys, args);
+            static const ruvia::redis_script script{ kRetainLinkOwnershipScript };
+            const auto reply = co_await redis.eval_script(script, keys, args);
             if (reply.kind() != ruvia::redis_value::kind_type::array ||
                 reply.array().size() != 2 ||
                 reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
@@ -1061,9 +957,8 @@ class CollectorCommandService final {
     CollectorCommandService(const CollectorCommandService&) = delete;
     CollectorCommandService& operator=(const CollectorCommandService&) = delete;
 
-    template <typename Redis>
     static ruvia::task<TransmissionReservation> reserveTransmission(
-        const Redis& redis,
+        const ruvia::redis_executor& redis,
         const message::ProtocolTask& task,
         std::int64_t nowMs
     ) {
@@ -1072,15 +967,8 @@ class CollectorCommandService final {
         }
         // 发送前的幂等认领锁：保留一天，避免同一命令被重复发送。
         const auto key = message::collector::commandSentKey(task.messageId);
-        const std::array<std::string_view, 6> claimedArgs{ "SET", key, "1", "NX", "EX", "86400" };
-        const auto claimed = co_await redis.command(claimedArgs);
-        if (claimed.kind() == ruvia::redis_value::kind_type::null) {
-            co_return TransmissionReservation::Duplicate;
-        }
-        if (claimed.is_error()) {
-            utils::redis::throwValue("claim command transmission", claimed);
-        }
-        co_return TransmissionReservation::Reserved;
+        const auto claimed = co_await redis.set(key, "1", { .condition_ = ruvia::redis_set_condition::if_absent, .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(24)) });
+        co_return claimed.applied() ? TransmissionReservation::Reserved : TransmissionReservation::Duplicate;
     }
 
     // 广播子任务返回其父命令。
@@ -1461,7 +1349,8 @@ class CollectorStateService final {
             workerInstanceId,
             ttl
         };
-        const auto reply = co_await redis.eval(CollectorDeviceRouteRecord::bindScript, keys, args);
+        static const ruvia::redis_script script{ CollectorDeviceRouteRecord::bindScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
             utils::redis::throwValue("bind device route", reply);
         }
@@ -1486,7 +1375,8 @@ class CollectorStateService final {
         const auto epoch = std::to_string(sessionEpoch);
         const std::string_view keys[]{ key, runtimeKey, revisionKey, message::collector::kConnectionDeadlinesKey };
         const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epoch, reason, now, deviceId };
-        const auto reply = co_await redis.eval(CollectorDeviceRouteRecord::eraseScript, keys, args);
+        static const ruvia::redis_script script{ CollectorDeviceRouteRecord::eraseScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             utils::redis::throwValue("erase device route", reply);
         }
@@ -1500,7 +1390,8 @@ class CollectorStateService final {
         const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
         const std::string_view keys[]{ key, message::collector::kConnectionDeadlinesKey };
         const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epoch, ttl, message::collector::kLinkOwnerPrefix, deviceId };
-        const auto reply = co_await redis.eval(CollectorDeviceRouteRecord::renewScript, keys, args);
+        static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             utils::redis::throwValue("renew device route", reply);
         }
@@ -1541,49 +1432,34 @@ class CollectorStateService final {
         co_await retainSnapshot(redis, key, event.get("worker_instance_id"), record.fields);
     }
 
-    template <typename Redis>
-    static ruvia::task<void> retainLinkSnapshotsBatch(const Redis& redis, std::string& cachedSha1, const std::vector<message::StreamMessage>& events, std::size_t workerIndex, std::string_view instanceId) {
+    static ruvia::task<void> retainLinkSnapshotsBatch(const ruvia::redis_executor& redis, const std::vector<message::StreamMessage>& events, std::size_t workerIndex, std::string_view instanceId) {
         if (events.empty()) {
             co_return;
         }
         const auto now = message::utcNowMilliseconds();
         const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
 
-        struct Prepared {
-            std::string key;
-            std::string owner;
-            CollectorLinkRecord record;
-            std::vector<std::string_view> views;
-        };
-
-        std::vector<Prepared> prepared;
-        prepared.reserve(events.size());
-        for (const auto& event : events) {
-            Prepared item{
-                .key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId),
-                .owner = std::string(event.get("worker_instance_id")),
-                .record = CollectorLinkRecord::fromEvent(event, now),
-                .views = {}
-            };
-            item.views.reserve(2 + item.record.fields.size() * 2);
-            item.views.push_back(ttl);
-            item.views.push_back(item.owner);
-            for (const auto& field : item.record.fields) {
-                item.views.push_back(field.name);
-                item.views.push_back(field.value);
-            }
-            prepared.push_back(std::move(item));
-        }
-        const auto replies = co_await service::utils::redis::evalShaPipeline(
+        static const ruvia::redis_script script{ CollectorWorkerRecord::retainScript };
+        std::vector<std::string_view> args;
+        const auto replies = co_await utils::redis::evalShaPipeline(
             redis,
-            cachedSha1,
-            CollectorWorkerRecord::retainScript,
+            script,
             "retain collector link snapshots",
-            [&](auto& batch, std::string_view sha1) {
-                for (const auto& item : prepared) {
-                    const std::string_view keys[]{ item.key };
-                    batch.eval_sha(sha1, keys, item.views);
+            events.size(),
+            [&](auto& batch, std::string_view sha, std::size_t index) {
+                const auto& event = events[index];
+                const auto key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
+                const auto record = CollectorLinkRecord::fromEvent(event, now);
+                const std::string_view keys[]{ key };
+                args.clear();
+                args.reserve(2 + record.fields.size() * 2);
+                args.push_back(ttl);
+                args.push_back(event.get("worker_instance_id"));
+                for (const auto& field : record.fields) {
+                    args.push_back(field.name);
+                    args.push_back(field.value);
                 }
+                batch.eval_sha(sha, keys, args);
             }
         );
         for (const auto& reply : replies) {
@@ -1593,10 +1469,8 @@ class CollectorStateService final {
         }
     }
 
-    template <typename Redis>
     static ruvia::task<std::vector<bool>> renewRoutesBatch(
-        const Redis& redis,
-        std::string& cachedSha1,
+        const ruvia::redis_executor& redis,
         const std::vector<std::tuple<std::string, std::string, std::uint64_t>>& items,
         std::size_t workerIndex,
         std::string_view workerInstanceId,
@@ -1608,30 +1482,19 @@ class CollectorStateService final {
         const auto worker = std::to_string(workerIndex);
         const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
 
-        struct Prepared {
-            std::string key;
-            std::string epoch;
-        };
-
-        std::vector<Prepared> prepared;
-        prepared.reserve(items.size());
-        for (const auto& [connectionId, deviceId, epoch] : items) {
-            (void)connectionId;
-            prepared.push_back({ message::collector::connectionKey(deviceId), std::to_string(epoch) });
-        }
-        const auto replies = co_await service::utils::redis::evalShaPipeline(
+        static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
+        const auto replies = co_await utils::redis::evalShaPipeline(
             redis,
-            cachedSha1,
-            CollectorDeviceRouteRecord::renewScript,
+            script,
             "renew device routes batch",
-            [&](auto& batch, std::string_view sha1) {
-                for (std::size_t index = 0; index < items.size(); ++index) {
-                    const auto& [connectionId, deviceId, epoch] = items[index];
-                    (void)epoch;
-                    const std::string_view keys[]{ prepared[index].key, message::collector::kConnectionDeadlinesKey };
-                    const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, prepared[index].epoch, ttl, message::collector::kLinkOwnerPrefix, deviceId };
-                    batch.eval_sha(sha1, keys, args);
-                }
+            items.size(),
+            [&](auto& batch, std::string_view sha, std::size_t index) {
+                const auto& [connectionId, deviceId, epoch] = items[index];
+                const auto key = message::collector::connectionKey(deviceId);
+                const auto epochText = std::to_string(epoch);
+                const std::string_view keys[]{ key, message::collector::kConnectionDeadlinesKey };
+                const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epochText, ttl, message::collector::kLinkOwnerPrefix, deviceId };
+                batch.eval_sha(sha, keys, args);
             }
         );
         std::vector<bool> results;
@@ -1675,7 +1538,8 @@ class CollectorStateService final {
             views.push_back(field.value);
         }
         const std::string_view keys[]{ key };
-        const auto reply = co_await redis.eval(CollectorWorkerRecord::retainScript, keys, views);
+        static const ruvia::redis_script script{ CollectorWorkerRecord::retainScript };
+        const auto reply = co_await redis.eval_script(script, keys, views);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             utils::redis::throwValue("retain collector snapshot", reply);
         }
@@ -1685,7 +1549,8 @@ class CollectorStateService final {
     static ruvia::task<void> eraseSnapshot(const Redis& redis, const std::string& key, std::string_view workerInstanceId) {
         const std::string_view keys[]{ key };
         const std::string_view args[]{ workerInstanceId };
-        const auto reply = co_await redis.eval(CollectorWorkerRecord::eraseScript, keys, args);
+        static const ruvia::redis_script script{ CollectorWorkerRecord::eraseScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             utils::redis::throwValue("erase collector snapshot", reply);
         }
@@ -1702,7 +1567,8 @@ class CollectorStateService final {
             views.push_back(field.value);
         }
         const std::string_view keys[]{ key };
-        const auto reply = co_await redis.eval(CollectorWorkerRecord::storeScript, keys, views);
+        static const ruvia::redis_script script{ CollectorWorkerRecord::storeScript };
+        const auto reply = co_await redis.eval_script(script, keys, views);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             utils::redis::throwValue("store collector snapshot", reply);
         }

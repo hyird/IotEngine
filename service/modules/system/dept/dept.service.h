@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,31 +38,31 @@ class DeptService {
     ruvia::task<DeptPageDataDto> list(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> keyword, std::optional<std::string_view> status, std::optional<std::string_view> parentId) {
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
-        ruvia::db_find_options options;
-        options.where_ = entities::DeptEntity::column<"deleted_at">().is_null();
+        if (page - 1 > (std::numeric_limits<std::int64_t>::max)() / pageSize) {
+            service::common::fail(service::common::kBadRequestErrorCode, "分页超出允许范围", 400);
+        }
+        auto where = entities::DeptEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
             const auto pattern = "%" + std::string(*keyword) + "%";
-            options.where_ =
-                std::move(options.where_) && (ruvia::pg_column<entities::DeptEntity, "name">().ilike(pattern) || ruvia::pg_column<entities::DeptEntity, "code">().ilike(pattern));
+            where =
+                std::move(where) && (ruvia::pg_column<entities::DeptEntity, "name">().ilike(pattern) || ruvia::pg_column<entities::DeptEntity, "code">().ilike(pattern));
         }
         if (status && (*status == "enabled" || *status == "disabled")) {
-            options.where_ = std::move(options.where_) && entities::DeptEntity::column<"status">() == *status;
+            where = std::move(where) && entities::DeptEntity::column<"status">() == *status;
         }
         if (parentId) {
-            options.where_ = std::move(options.where_) &&
+            where = std::move(where) &&
                 (parentId->empty() ? entities::DeptEntity::column<"parent_id">().is_null()
                                    : entities::DeptEntity::column<"parent_id">() == *parentId);
         }
-        const auto total = static_cast<std::int64_t>(
-            co_await db(c).template repository<entities::DeptEntity>().count(options)
-        );
         auto query = departmentSelect(c);
-        query.where(options.where_)
+        query.where(std::move(where))
             .order_by(ruvia::db_expr::column(entities::DeptEntity::column_name<"sort_order">()))
             .add_order_by(ruvia::db_expr::column(entities::DeptEntity::column_name<"id">()))
             .limit(pageSize)
             .offset((page - 1) * pageSize);
-        const auto rows = co_await query.template get_many<entities::DepartmentDetails>();
+        const auto [rows, count] = co_await query.template get_many_and_count<entities::DepartmentDetails>();
+        const auto total = static_cast<std::int64_t>(count);
         ruvia::boxed_array<DeptItemDto> departments;
         for (const auto& row : rows) {
             auto& item = departments.emplace_back();
@@ -72,7 +73,7 @@ class DeptService {
             .template set<"total">(total)
             .template set<"page">(page)
             .template set<"pageSize">(pageSize)
-            .template set<"totalPages">(total == 0 ? 0 : (total + pageSize - 1) / pageSize);
+            .template set<"totalPages">(total == 0 ? 0 : 1 + (total - 1) / pageSize);
         co_return result;
     }
 

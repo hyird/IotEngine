@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <ruvia/stop_token.h>
@@ -17,6 +18,7 @@
 #include "service/common/worker.h"
 #include "service/features/messaging/messaging.service.h"
 #include "service/utils/log.h"
+#include "service/utils/redis.h"
 #include "service/utils/worker_task.h"
 
 namespace service::messaging::outbox {
@@ -91,6 +93,10 @@ class OutboxRuntime final : private OutboxService {
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         const std::string holderId = identity.instanceId + ":" + std::to_string(identity.index);
+        using service::utils::redis::RedisLeaseSet;
+        constexpr std::string_view leaseKey = "iot:coordinator:outbox:lease";
+        constexpr auto leaseTtl = std::chrono::seconds(5);
+        const auto redis = ruvia::redis(context);
         if (hub_) {
             hub_->setOutboxNotify([this] {
                 wake();
@@ -110,11 +116,9 @@ class OutboxRuntime final : private OutboxService {
             if (now >= nextLeaseCheck) {
                 bool held = false;
                 try {
-                    held = isCoordinator
-                        ? co_await renewOutboxLease(context, holderId)
-                        : co_await tryAcquireOutboxLease(context, holderId);
-                    if (!held && isCoordinator) {
-                        held = co_await tryAcquireOutboxLease(context, holderId);
+                    held = isCoordinator && co_await RedisLeaseSet::renewIfOwned(redis, leaseKey, holderId, leaseTtl);
+                    if (!held) {
+                        held = co_await RedisLeaseSet::acquire(redis, leaseKey, holderId, leaseTtl);
                     }
                 } catch (const std::exception& error) {
                     LOG_WARN << "outbox coordinator lease error: " << error.what();
@@ -220,7 +224,11 @@ class OutboxRuntime final : private OutboxService {
             hub_->setOutboxNotify({});
         }
         if (isCoordinator) {
-            co_await releaseOutboxLease(context, holderId);
+            try {
+                (void)co_await RedisLeaseSet::releaseIfOwned(redis, leaseKey, holderId);
+            } catch (const std::exception& error) {
+                LOG_WARN << "outbox coordinator lease release: " << error.what();
+            }
         }
         observability_.setGauge("iot_engine_outbox_coordinator_active", 0);
         try {

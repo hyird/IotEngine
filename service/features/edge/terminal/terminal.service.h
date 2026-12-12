@@ -209,7 +209,8 @@ class TerminalService final {
             const auto encoded = binding.encode();
             const std::string_view keys[]{ nodeKey, ownerKey, bindingKey, closedKey };
             const std::string_view args[]{ binding.nodeSession, encoded };
-            const auto registered = co_await ruvia::redis(c).eval(kOpenTerminalScript, keys, args);
+            static const ruvia::redis_script openScript{ kOpenTerminalScript };
+            const auto registered = co_await ruvia::redis(c).eval_script(openScript, keys, args);
             if (registered.kind() != ruvia::redis_value::kind_type::integer || registered.integer() != 1) {
                 service::common::fail(17022, "终端打开已取消或节点已重连", 409);
             }
@@ -345,7 +346,8 @@ class TerminalService final {
             const std::string_view keys[]{ bindingKey, readyKey, inputSequence, outputAck };
             const auto lifetime = std::to_string(kBrowserLifetime.count());
             const std::string_view args[]{ lifetime };
-            const auto renewed = co_await ruvia::redis(c).eval(kExpireKeysScript, keys, args);
+            static const ruvia::redis_script expireScript{ kExpireKeysScript };
+            const auto renewed = co_await ruvia::redis(c).eval_script(expireScript, keys, args);
             if (renewed.kind() != ruvia::redis_value::kind_type::integer) {
                 service::utils::redis::throwValue("renew edge terminal browser state", renewed);
             }
@@ -388,7 +390,8 @@ class TerminalService final {
         }
         const std::string_view keys[]{ currentKey, ownerKey, browserKey, closedKey, queueKey, sequenceKey, inputAckKey, outputAckKey, outputSequenceKey, readyKey, outputKey };
         const std::string_view args[]{ binding.nodeSession, owner, encoded, kind, sequence, acknowledged };
-        const auto result = co_await redis(c).eval(kEnqueueBrowserInputScript, keys, args);
+        static const ruvia::redis_script enqueueScript{ kEnqueueBrowserInputScript };
+        const auto result = co_await redis(c).eval_script(enqueueScript, keys, args);
         if (result.kind() != ruvia::redis_value::kind_type::integer || result.integer() != 1) {
             service::common::fail(17022, "终端已关闭、尚未就绪或指令队列已满", 409);
         }
@@ -421,7 +424,8 @@ class TerminalService final {
         const auto outputSequence = TerminalSessionRecord::terminalOutputSequenceKey(nodeId, terminalId);
         const std::string_view keys[]{ nodeKey, owner, output, inputAck, outputSequence };
         const std::string_view arguments[]{ nodeSession, "120" };
-        const auto result = co_await redis(c).eval(kRefreshScript, keys, arguments);
+        static const ruvia::redis_script script{ kRefreshScript };
+        const auto result = co_await redis(c).eval_script(script, keys, arguments);
         if (result.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("refresh edge terminal state", result);
         }
@@ -441,7 +445,8 @@ class TerminalService final {
         const auto key = service::message::terminal::terminalInputKey(nodeId);
         const std::string_view keys[]{ key };
         const std::string_view arguments[]{ wire, "4096", "120" };
-        const auto reply = co_await redis(c).eval(kEnqueueInputScript, keys, arguments);
+        static const ruvia::redis_script script{ kEnqueueInputScript };
+        const auto reply = co_await redis(c).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("enqueue edge terminal input", reply);
         }
@@ -459,7 +464,8 @@ class TerminalService final {
         const auto outputSequenceKey = TerminalSessionRecord::terminalOutputSequenceKey(nodeId, terminalId);
         const std::string_view keys[]{ ownershipKey, outputKey, inputAckKey, outputSequenceKey };
         const std::string_view arguments[]{ nodeSession };
-        const auto reply = co_await redis(c).eval(kReleaseTerminalSessionScript, keys, arguments);
+        static const ruvia::redis_script script{ kReleaseTerminalSessionScript };
+        const auto reply = co_await redis(c).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("release edge terminal session", reply);
         }
@@ -483,7 +489,8 @@ class TerminalService final {
                                                                                                               : "data",
                                             topic,
                                             ackTopic };
-        const auto reply = co_await redis(c).eval(kSaveTerminalFrameScript, keys, arguments);
+        static const ruvia::redis_script script{ kSaveTerminalFrameScript };
+        const auto reply = co_await redis(c).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("append edge terminal output", reply);
         }
@@ -513,7 +520,8 @@ class TerminalService final {
         const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, terminalId);
         const std::string_view keys[]{ owner, output, inputAck, outputSequence };
         const std::string_view args[]{ epoch, wire, topic, ackTopic };
-        const auto result = co_await redis(c).eval(kFailScript, keys, args);
+        static const ruvia::redis_script script{ kFailScript };
+        const auto result = co_await redis(c).eval_script(script, keys, args);
         if (result.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("close failed terminal", result);
         }
@@ -557,7 +565,8 @@ class TerminalService final {
         const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, id);
         const std::string_view keys[]{ ownershipKey, outputKey, sequenceKey };
         const std::string_view arguments[]{ epoch, wire, sequence, ttl, topic };
-        const auto reply = co_await ruvia::redis(c).eval(kSaveTerminalDataScript, keys, arguments);
+        static const ruvia::redis_script script{ kSaveTerminalDataScript };
+        const auto reply = co_await ruvia::redis(c).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("append sequenced terminal output", reply);
         }
@@ -588,7 +597,8 @@ class TerminalService final {
         const auto topic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, id);
         const std::string_view keys[]{ ownershipKey, ackKey };
         const std::string_view arguments[]{ epoch, sequence, ttl, topic };
-        const auto reply = co_await ruvia::redis(c).eval(kSaveTerminalAckScript, keys, arguments);
+        static const ruvia::redis_script script{ kSaveTerminalAckScript };
+        const auto reply = co_await ruvia::redis(c).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("advance terminal input ack", reply);
         }

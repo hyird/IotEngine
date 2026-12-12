@@ -9,6 +9,10 @@
 
 namespace service::auth::entities {
 
+RUVIA_DB_PROJECTION(ActorAccess, RUVIA_DB_COLUMN(department_id, std::string), RUVIA_DB_COLUMN(department_path, std::string), RUVIA_DB_COLUMN(superadmin, bool));
+
+RUVIA_DB_PROJECTION(RefreshSession, RUVIA_DB_COLUMN(user_id, std::string), RUVIA_DB_COLUMN(refresh_token_hash, std::string), RUVIA_DB_COLUMN(revoked, bool), RUVIA_DB_COLUMN(expired, bool));
+
 RUVIA_DB_ENTITY(
     AuthSessionEntity,
     "sys_auth_session",

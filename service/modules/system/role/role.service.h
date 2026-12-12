@@ -50,17 +50,13 @@ class RoleService {
         if (status && (*status == "enabled" || *status == "disabled")) {
             where = std::move(where) && entities::RoleEntity::column<"status">() == *status;
         }
-        ruvia::db_find_options countOptions;
-        countOptions.where_ = std::move(where);
-        const auto total = static_cast<std::int64_t>(
-            co_await db(c).template repository<entities::RoleEntity>().count(countOptions)
-        );
         auto query = roleSelect(c);
-        query.where(countOptions.where_)
+        query.where(std::move(where))
             .order_by(ruvia::db_expr::column(entities::RoleEntity::column_name<"id">()), ruvia::order_direction::desc)
             .limit(pageSize)
             .offset((page - 1) * pageSize);
-        const auto rows = co_await query.get_many();
+        const auto [rows, count] = co_await query.get_many_and_count();
+        const auto total = static_cast<std::int64_t>(count);
 
         ruvia::boxed_array<RoleItemDto> roles;
         for (const auto& row : rows) {
@@ -73,7 +69,7 @@ class RoleService {
             .template set<"total">(total)
             .template set<"page">(page)
             .template set<"pageSize">(pageSize)
-            .template set<"totalPages">(total == 0 ? 0 : (total + pageSize - 1) / pageSize);
+            .template set<"totalPages">(total == 0 ? 0 : 1 + (total - 1) / pageSize);
         co_return result;
     }
 
@@ -247,10 +243,10 @@ class RoleService {
             .builder()
             .where(entities::RoleEntity::column<"id">() == id)
             .order_by(ruvia::db_expr::table_column("values", kPermissionColumn));
-        const auto rows = co_await query.template get_many<entities::RolePermission>();
+        const auto permissions = co_await query.template get_scalars<std::string>();
         ruvia::array<ruvia::string> result;
-        for (const auto& row : rows) {
-            result.emplace_back(row.template get<"permission">());
+        for (const auto& permission : permissions) {
+            result.emplace_back(permission);
         }
         co_return result;
     }
@@ -304,10 +300,10 @@ class RoleService {
             .where(service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == operatorId)
             .and_where(entities::RoleEntity::column<"status">().with_alias("r") == "enabled")
             .and_where(entities::RoleEntity::column<"deleted_at">().with_alias("r").is_null());
-        const auto rows = co_await grantedQuery.template get_many<entities::RolePermission>();
+        auto rows = co_await grantedQuery.template get_scalars<std::string>();
         std::set<std::string, std::less<>> held;
-        for (const auto& row : rows) {
-            held.emplace(row.template get<"permission">());
+        for (auto& permission : rows) {
+            held.emplace(std::move(permission));
         }
         for (const auto& permission : *requested) {
             const auto value = permission.view();

@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -88,7 +89,7 @@ struct RecordingRedis {
         : reply(test::redisInteger(result)) {}
 
     ruvia::task<ruvia::redis_value>
-    eval(std::string_view, std::span<const std::string_view> inputKeys, std::span<const std::string_view> inputArguments) const {
+    eval_script(const ruvia::redis_script&, std::span<const std::string_view> inputKeys, std::span<const std::string_view> inputArguments) const {
         keys.assign(inputKeys.begin(), inputKeys.end());
         arguments.assign(inputArguments.begin(), inputArguments.end());
         co_return reply;
@@ -109,66 +110,6 @@ struct FailingLatestPipeline {
     }
 };
 
-struct FailingConfigRedis {
-    explicit FailingConfigRedis(bool failSet = true, bool activeVersion = false)
-        : failActiveSet(failSet), hasActiveVersion(activeVersion) {}
-
-    const ruvia::redis_value one = test::redisInteger(1);
-    const ruvia::redis_value previous = test::redisString("previous-version");
-    const ruvia::redis_value signature = test::redisString("different-signature");
-    const ruvia::redis_value error = test::redisError("injected active pointer failure");
-    const ruvia::redis_value ok = test::redisString("OK");
-    const ruvia::redis_value empty = test::redisReply("*0\r\n");
-
-    struct Pipeline {
-        const FailingConfigRedis* owner;
-        std::vector<std::vector<std::string>> commands;
-
-        void command(std::span<const std::string_view> arguments) {
-            commands.emplace_back(arguments.begin(), arguments.end());
-        }
-
-        ruvia::task<std::vector<ruvia::redis_value>> exec() && {
-            owner->pipelineCommands.insert(owner->pipelineCommands.end(), commands.begin(), commands.end());
-            co_return std::vector<ruvia::redis_value>(commands.size(), owner->one);
-        }
-    };
-
-    [[nodiscard]] Pipeline pipeline() const { return Pipeline{ this }; }
-
-    ruvia::task<ruvia::redis_value>
-    command(std::span<const std::string_view> arguments) const {
-        if (arguments.empty()) {
-            throw std::logic_error("empty command");
-        }
-        commands.emplace_back(arguments.begin(), arguments.end());
-        if (arguments.front() == "GET" && !hasActiveVersion) {
-            co_return ruvia::redis_value{};
-        }
-        if (arguments.front() == "GET") {
-            co_return previous;
-        }
-        if (arguments.front() == "HGET") {
-            co_return signature;
-        }
-        if (arguments.front() == "SET" && failActiveSet) {
-            co_return error;
-        }
-        if (arguments.front() == "SET") {
-            co_return ok;
-        }
-        if (arguments.front() == "ZRANGEBYSCORE") {
-            co_return empty;
-        }
-        co_return one;
-    }
-
-    mutable std::vector<std::vector<std::string>> commands;
-    mutable std::vector<std::vector<std::string>> pipelineCommands;
-    bool failActiveSet;
-    bool hasActiveVersion;
-};
-
 void require(bool condition, std::string_view message) {
     if (!condition) {
         throw std::runtime_error(std::string(message));
@@ -179,7 +120,7 @@ ruvia::task<ruvia::redis_value> redisCommand(
     const ruvia::redis_executor& redis,
     std::initializer_list<std::string_view> arguments
 ) {
-    co_return co_await redis.command(std::span(arguments.begin(), arguments.size()));
+    return redis.command(std::span(arguments.begin(), arguments.size()));
 }
 
 std::int64_t redisInteger(const ruvia::redis_value& reply) {
@@ -2328,29 +2269,132 @@ void testAtomicStreamFinalizationContract() {
     });
 }
 
+void testTransmissionReservation() {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        using collector::CollectorCommandService;
+        using collector::TransmissionReservation;
+        service::message::ProtocolTask task;
+        task.messageId = "command-a";
+        task.createdAtMs = 100000;
+        constexpr std::string_view key = "iot:v2:command:sent:command-a";
+        require(co_await CollectorCommandService::reserveTransmission(redis, task, 160000) == TransmissionReservation::Expired && !(co_await redis.exists(key)), "expired command reserved transmission");
+        require(co_await CollectorCommandService::reserveTransmission(redis, task, 159999) == TransmissionReservation::Reserved, "command just before its deadline was rejected");
+        const auto ttl = (co_await redis.pttl(key)).remaining();
+        require(co_await redis.get(key) == "1" && ttl && *ttl > std::chrono::hours(24) - std::chrono::seconds(5) && *ttl <= std::chrono::hours(24), "transmission reservation lost its marker or one-day retention");
+        (void)co_await redis.pexpire(key, std::chrono::minutes(1));
+        require(co_await CollectorCommandService::reserveTransmission(redis, task, 159999) == TransmissionReservation::Duplicate, "duplicate transmission was accepted");
+        const auto duplicateTtl = (co_await redis.pttl(key)).remaining();
+        require(duplicateTtl && *duplicateTtl <= std::chrono::minutes(1), "duplicate transmission extended the reservation");
+
+        co_await redis.command<void>("ACL", "SETUSER", "default", "-set");
+        task.messageId = "command-b";
+        bool rejected = false;
+        try {
+            (void)co_await CollectorCommandService::reserveTransmission(redis, task, 159999);
+        } catch (const ruvia::redis_error& error) {
+            rejected = error.code() == ruvia::backend_error_code::command_failed;
+        }
+        require(rejected && !(co_await redis.exists(service::message::collector::commandSentKey(task.messageId))), "Redis failure allowed transmission or was mistaken for a duplicate");
+    });
+}
+
+void testCollectorLeaseBatches() {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        using collector::CollectorStateService;
+        namespace keys = service::message::collector;
+        constexpr std::string_view instance = "instance";
+        const auto first = collector::CollectorLinkRecord::key("one", 3, instance);
+        const auto second = collector::CollectorLinkRecord::key("two", 3, instance);
+        (void)co_await redis.hset(first, "worker_instance_id", "a", "state", "connected");
+        (void)co_await redis.pexpire(first, std::chrono::seconds(2));
+        const std::vector<service::message::StreamMessage> events{
+            { {}, { { "link_id", "one" }, { "worker_instance_id", "a" }, { "state", "replaced" } } },
+            { {}, { { "link_id", "two" }, { "worker_instance_id", "b" }, { "state", "listening" } } }
+        };
+        co_await CollectorStateService::retainLinkSnapshotsBatch(redis, events, 3, instance);
+        const auto ttl = (co_await redis.pttl(first)).remaining();
+        require(ttl && *ttl > std::chrono::seconds(10) && co_await redis.hget(first, "state") == "connected" && co_await redis.hget(second, "worker_instance_id") == "b" && co_await redis.hget(second, "state") == "listening", "batched heartbeat lost short owner identities or overwrote live link state");
+
+        require(co_await collector::ownership::retainTarget(redis, "one", "target", "a"), "target lease was not acquired");
+        const std::vector<std::tuple<std::string, std::string, std::string>> targets{
+            { "one", "target", "b" },
+            { "one", "target", "a" }
+        };
+        const auto retained = co_await collector::ownership::renewTargetsBatch(redis, targets);
+        require(retained == std::vector<bool>{ false, true }, "target renewal mixed owners or reordered results");
+
+        const auto route = keys::connectionKey("device");
+        (void)co_await redis.set(keys::linkOwnerKey("one"), instance);
+        (void)co_await redis.hset(route, "instance_id", instance, "worker_id", "3", "worker_instance_id", "a", "connection_id", "conn", "session_epoch", "7", "link_id", "one");
+        (void)co_await redis.pexpire(route, std::chrono::seconds(2));
+        const std::vector<std::tuple<std::string, std::string, std::uint64_t>> routes{
+            { "conn", "device", 7 },
+            { "conn", "device", 6 }
+        };
+        const auto renewed = co_await CollectorStateService::renewRoutesBatch(redis, routes, 3, "a", instance);
+        const auto routeTtl = (co_await redis.pttl(route)).remaining();
+        require(renewed == std::vector<bool>{ true, false } && routeTtl && *routeTtl > std::chrono::seconds(10) && (co_await redis.zscore(keys::kConnectionDeadlinesKey, "device")).has_value(), "route renewal lost the deadline or confused current and stale epochs");
+    });
+}
+
 void testRuntimeProjectionRejectsRedisErrors() {
-    service::common::UuidV7State uuidState;
-    FailingConfigRedis redis;
-    bool rejected = false;
-    try {
-        (void)runTask(service::collector::config::project(redis, service::collector::RuntimeSnapshot{}, uuidState));
-    } catch (const std::runtime_error& error) {
-        rejected = std::string_view(error.what()).find("active runtime") !=
-            std::string_view::npos;
-    }
-    require(rejected, "runtime projection reported success after the active-version SET failed");
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        service::common::UuidV7State uuidState;
+        collector::RuntimeSnapshot snapshot;
+        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
+        snapshot.links.push_back({ .id = "new-link" });
+        for (const auto denied : { "-hset", "-set" }) {
+            co_await redis.command<void>("ACL", "SETUSER", "default", denied);
+            bool rejected = false;
+            try {
+                (void)co_await collector::config::project(redis, snapshot, uuidState);
+            } catch (const ruvia::redis_error& error) {
+                rejected = error.code() == ruvia::backend_error_code::command_failed;
+            }
+            co_await redis.command<void>("ACL", "SETUSER", "default", "+hset", "+set");
+            require(rejected && co_await collector::config::activeVersion(redis) == previous, "failed pipeline or active-version SET published a snapshot or reported success");
+        }
+    });
 }
 
 void testRuntimeProjectionRefreshesPreviousGrace() {
-    service::common::UuidV7State uuidState;
-    FailingConfigRedis redis(false, true);
-    (void)runTask(service::collector::config::project(redis, service::collector::RuntimeSnapshot{}, uuidState));
-    const auto refresh = std::ranges::find_if(redis.commands, [](const auto& command) {
-        return command.size() >= 4 && command.front() == "ZADD" &&
-            command.back() == "previous-version";
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        namespace config = collector::config;
+        namespace projection = service::message::projection;
+        service::common::UuidV7State uuidState;
+        collector::RuntimeSnapshot snapshot;
+        snapshot.links.push_back({ .id = "link", .targets = { { .id = "target", .port = 502 } } });
+        auto& device = snapshot.devices.emplace_back();
+        device.id = "device";
+        device.linkId = "link";
+        device.elements = { { .configKey = "point", .id = "point", .name = "first" }, { .configKey = "point", .id = "point", .name = "second" } };
+        snapshot.realtimeDevices.push_back({ .id = device.id, .points = { { "p1", "first", "V" }, { "p2", "second", "A" } } });
+        const auto previous = co_await config::project(redis, snapshot, uuidState);
+        require(co_await config::project(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
+        (void)co_await redis.zadd(projection::kRuntimeVersionsKey, 0, previous);
+        snapshot.links.front().name = "updated";
+        const auto current = co_await config::project(redis, snapshot, uuidState);
+        const auto refreshed = co_await redis.zscore(projection::kRuntimeVersionsKey, previous);
+        require(current != previous && refreshed && *refreshed > 0 && co_await config::activeVersion(redis) == current, "runtime projection did not restart the previous snapshot grace window");
+        const auto loaded = co_await config::load(redis, previous);
+        require(loaded.links.size() == 1 && loaded.links.front().name.empty() && loaded.links.front().targets == snapshot.links.front().targets && loaded.devices == snapshot.devices, "previous snapshot lost its targets, devices or ordered element occurrences");
+        const auto pointsKey = projection::realtimeDevicePointsKey(previous, device.id);
+        const auto points = co_await redis.lrange(pointsKey, 0, -1);
+        require(points.size() == 2 && points[0] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[0]) && points[1] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[1]), "runtime projection reordered realtime points");
+        const auto expiry = service::utils::redis::deadlineScore(*refreshed) + config::kSnapshotGraceMilliseconds;
+        co_await config::eraseExpiredSnapshots(redis, expiry - 1, current);
+        require(co_await redis.exists(pointsKey), "previous snapshot disappeared before its grace deadline");
+        co_await config::eraseExpiredSnapshots(redis, expiry, current);
+        require(!(co_await redis.exists(pointsKey)) && !(co_await redis.exists(config::metadataKey(previous))) && !(co_await redis.zscore(projection::kRuntimeVersionsKey, previous)) && co_await redis.exists(config::metadataKey(current)), "snapshot cleanup removed the active version or left stale keys");
+        (void)co_await redis.hdel(config::elementKey(current, device.id, "point"), "1:name");
+        bool rejected = false;
+        try {
+            (void)co_await config::load(redis, current);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, "runtime snapshot accepted a missing field in an ordered element");
     });
-    require(refresh != redis.commands.end(), "runtime projection did not retain the previous snapshot");
-    require(refresh->size() == 4 && (*refresh)[2] != "NX", "runtime projection did not restart the previous snapshot grace window");
 }
 
 void testRuntimeElementOrderingContract() {
@@ -3846,6 +3890,8 @@ int main() {
         run("deadline scheduler", testDeadlineScheduler);
         run("runtime writable contract", testRuntimeWritableContract);
         run("atomic stream finalization contract", testAtomicStreamFinalizationContract);
+        run("command transmission reservation", testTransmissionReservation);
+        run("collector lease batches", testCollectorLeaseBatches);
         run("runtime projection Redis errors", testRuntimeProjectionRejectsRedisErrors);
         run("runtime projection previous grace", testRuntimeProjectionRefreshesPreviousGrace);
         run("runtime element ordering contract", testRuntimeElementOrderingContract);

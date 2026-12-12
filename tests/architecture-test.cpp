@@ -829,13 +829,16 @@ void testStorageOwnership() {
     require(std::regex_search(std::string{ "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])" }, rawHashAccess), "storage ownership check misses Lua Hash writes");
     require(std::regex_search(std::string{ "command(redis, {\"hgetall\", key})" }, rawHashAccess), "storage ownership check misses raw Hash reads");
     require(!std::regex_search(std::string{ "redis.call('GET', KEYS[1]); redis.call('XACK', KEYS[2], ARGV[1])" }, rawHashAccess), "storage ownership check mistakes lock and queue commands for Hash records");
-    const std::regex redisExecution(R"((?:\.|->)\s*(?:command|eval|pipeline)\s*\()");
+    const std::regex redisExecution(R"((?:\.|->)\s*(?:template\s+)?(?:command(?:\s*<[^;()]+>)?|eval|eval_sha|eval_script|script_load|pipeline)\s*\()");
     const std::string scriptDefinition =
         "static constexpr std::string_view bindScript = R\"lua(\n"
         "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])\n)lua\";";
     require(!std::regex_search(withoutEntityScriptDefinitions(scriptDefinition), rawHashAccess), "pure constexpr entity mapping was mistaken for Redis I/O");
     for (const auto* execution : { "redis.command({\"HSET\", key, field, value});",
                                    "return redis . eval(bindScript, keys, args);",
+                                   "return redis.eval_script(script, keys, args);",
+                                   "batch.eval_sha(sha, keys, args);",
+                                   "redis.template command<std::vector<std::string>>(args);",
                                    "auto request = redis->pipeline();" }) {
         require(std::regex_search(withoutEntityScriptDefinitions(scriptDefinition + execution), redisExecution), "entity mapping allowance hides a Redis client execution");
     }

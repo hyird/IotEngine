@@ -1,11 +1,12 @@
 #pragma once
 
 #include <algorithm>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
+
+#include <ruvia/model_json.h>
 
 #include "service/common/http.h"
 #include "service/common/uuid.h"
@@ -160,7 +161,9 @@ inline bool isAlertName(const ruvia::string& value) {
 }
 
 inline bool isAlertUuidList(const ruvia::array<ruvia::string>& values) {
-    return !values.empty() && values.size() <= 1000 && std::ranges::all_of(values, [](const ruvia::string& id) { return ruvia::uuid::try_parse(id.view()).has_value(); });
+    return !values.empty() && values.size() <= 1000 && std::ranges::all_of(values, [](const ruvia::string& id) {
+        return ruvia::uuid::try_parse(id.view()).has_value();
+    });
 }
 
 inline std::vector<std::string> uniqueAlertIds(const ruvia::array<ruvia::string>& values) {
@@ -172,6 +175,7 @@ inline std::vector<std::string> uniqueAlertIds(const ruvia::array<ruvia::string>
 }
 
 RUVIA_MODEL(ApplyTemplateInput, RUVIA_REQUIRED_FIELD_NAME("template_id", templateId, ruvia::string, RUVIA_UUID("请选择告警模板")), RUVIA_REQUIRED_FIELD_NAME("device_ids", deviceIds, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isAlertUuidList, "请选择有效的目标设备")));
+RUVIA_MODEL(ApplyTemplateResult, RUVIA_REQUIRED_FIELD(success, std::int64_t), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_REQUIRED_FIELD(createdIds, ruvia::array<ruvia::string>));
 RUVIA_MODEL(AlertBatchBody, RUVIA_REQUIRED_FIELD(ids, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isAlertUuidList, "请选择有效的操作对象")));
 // 条件和扩展协议列表保留原文；条件的跨字段业务约束在 Service 中校验。
 RUVIA_MODEL(RuleInput, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isAlertName, "规则名称无效")), RUVIA_REQUIRED_FIELD_NAME("device_id", deviceId, ruvia::string, RUVIA_UUID("请选择关联设备")), RUVIA_OPTIONAL_FIELD(severity, ruvia::string, decltype(kDefaultSeverity), RUVIA_ONE_OF("severity 无效", "critical", "warning", "info")), RUVIA_REQUIRED_FIELD(conditions, ruvia::json_value), RUVIA_OPTIONAL_FIELD(logic, ruvia::string, decltype(kDefaultLogic), RUVIA_ONE_OF("logic 无效", "and", "or")), RUVIA_OPTIONAL_FIELD_NAME("silence_duration", silenceDuration, std::int64_t, decltype(kDefaultSilenceDuration), RUVIA_MIN(0, "静默时长不能为负"), RUVIA_MAX(86400, "静默时长过长")), RUVIA_OPTIONAL_FIELD_NAME("recovery_condition", recoveryCondition, ruvia::string, decltype(kDefaultRecoveryCondition), RUVIA_MAX_BYTES(32, "恢复条件过长")), RUVIA_OPTIONAL_FIELD_NAME("recovery_wait_seconds", recoveryWaitSeconds, std::int64_t, decltype(kDefaultRecoveryWaitSeconds), RUVIA_MIN(0, "恢复等待不能为负"), RUVIA_MAX(86400, "恢复等待过长")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(remark, ruvia::string, decltype(kDefaultRemark), RUVIA_MAX_BYTES(500, "备注过长")));

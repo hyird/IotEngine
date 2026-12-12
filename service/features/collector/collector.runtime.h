@@ -124,7 +124,7 @@ class CollectorWorker final {
     [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisBlocking_; }
 
     [[nodiscard]] ruvia::task<void> shutdownRedis() {
-        co_await redisClient_->shutdown();
+        return redisClient_->shutdown();
     }
 
   private:
@@ -492,9 +492,6 @@ class CollectorWorker final {
     bool controlRecovering_ = true;
     bool linkEventRecovering_ = true;
     bool ingressDraining_ = false;
-    std::string renewTargetSha_;
-    std::string renewRouteSha_;
-    std::string retainSnapshotSha_;
     std::deque<IngressWork> ingressWork_;
     bool stopping_ = false;
     bool shutdownStarted_ = false;

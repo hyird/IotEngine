@@ -44,7 +44,10 @@ try {
         (await request('GET', `/v1/roles?keyword=${tag}`)).data.list[0].description,
         'HTTP update'
     );
-    assert.equal((await request('GET', `/v1/roles?keyword=${tag}&pageSize=1`)).data.total, 1);
+    const emptyPage = (await request('GET', `/v1/roles?keyword=${tag}&pageSize=1&page=2`)).data;
+    assert.deepEqual(emptyPage.list, []);
+    assert.equal(emptyPage.total, 1);
+    assert.equal(emptyPage.totalPages, 1);
 
     await request('POST', '/v1/departments', { name: tag, code: tag });
     const [root] = await sql`SELECT id FROM sys_department WHERE code=${tag}`;

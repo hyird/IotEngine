@@ -3,19 +3,15 @@
 // 数据库配置读取与 Collector 配置投影编排。
 
 #include <algorithm>
-#include <array>
 #include <cctype>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <memory>
 #include <optional>
-#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -45,7 +41,7 @@
 #include "service/features/messaging/messaging.transport.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
-#include "service/utils/number.h"
+#include "service/utils/redis.h"
 #include "service/utils/startup.h"
 #include "service/utils/uuid.h"
 
@@ -68,10 +64,10 @@ auto lockAcquisition(Context& context, Callback apply) {
 
 template <typename Database>
 ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view nodeId) {
-    ruvia::db_find_options options;
-    options.where_ = persistence::AcquisitionEpochEntity::column<"node_id">() == nodeId;
-    const auto row = co_await database.template repository<persistence::AcquisitionEpochEntity>().find_first(options);
-    co_return row ? row->template get<"epoch">() : -1;
+    using Epoch = persistence::AcquisitionEpochEntity;
+    auto query = database.template repository<Epoch>().query_builder();
+    query.select({ { "epoch", Epoch::column<"epoch">().to_expr() } }).where(Epoch::column<"node_id">() == nodeId);
+    co_return (co_await query.template get_scalar<std::int64_t>()).value_or(-1);
 }
 
 // Without a consumer, release the lock as soon as the messages have been classified.
@@ -164,40 +160,12 @@ inline std::int64_t integerInRange(std::string_view value, std::int64_t minimum,
     return parsed < minimum || parsed > maximum ? fallback : parsed;
 }
 
-template <typename Row>
-std::string cell(const Row& row, std::size_t column) {
-    return row[column].template as<std::string>().value_or(std::string{});
+inline std::uint16_t port(std::string_view value) noexcept {
+    return static_cast<std::uint16_t>(integerInRange(value, 0, (std::numeric_limits<std::uint16_t>::max)(), 0));
 }
 
-// JSON ->> returns text; configuration also accepts integral decimal and exponent tokens.
-template <typename Row>
-std::int64_t cellInt(const Row& row, std::size_t column, std::int64_t fallback = 0) {
-    return configIntegerText(row[column].template as<std::string_view>().value_or(std::string_view{}), fallback);
-}
-
-template <typename Row>
-std::uint16_t cellPort(const Row& row, std::size_t column, std::uint16_t fallback = 0) {
-    return static_cast<std::uint16_t>(integerInRange(
-        row[column].template as<std::string_view>().value_or(std::string_view{}),
-        0,
-        std::numeric_limits<std::uint16_t>::max(),
-        fallback
-    ));
-}
-
-template <typename Row>
-std::uint8_t cellUInt8(const Row& row, std::size_t column, std::uint8_t fallback = 0) {
-    return static_cast<std::uint8_t>(integerInRange(
-        row[column].template as<std::string_view>().value_or(std::string_view{}),
-        0,
-        std::numeric_limits<std::uint8_t>::max(),
-        fallback
-    ));
-}
-
-template <typename Row>
-bool cellBool(const Row& row, std::size_t column) {
-    return row[column].template as<bool>().value_or(false);
+inline ruvia::db_expr defaultText(const ruvia::db_expr& object, std::string_view key, std::string_view fallback = "") {
+    return ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(object, key), ruvia::db_expr::value(fallback) });
 }
 
 } // namespace detail
@@ -212,16 +180,13 @@ auto deviceModelsQuery(Database&& database) {
 
     const auto parameters = Device::column<"protocol_params">("d").to_expr();
     const auto config = Model::column<"config">("p").to_expr();
-    const auto defaultText = [](const ruvia::db_expr& object, std::string_view key, std::string_view fallback) {
-        return ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(object, key), ruvia::db_expr::value(fallback) });
-    };
+    using detail::defaultText;
     const auto heartbeat = ruvia::pg_expr::json_get(parameters, "heartbeat");
     const auto registration = ruvia::pg_expr::json_get(parameters, "registration");
     const auto connection = ruvia::pg_expr::json_get(config, "connection");
     const auto packet = ruvia::pg_expr::json_get(config, "packet");
     auto deviceQueryBuilder = database.template repository<Device>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (Device::column<"id">("d").to_expr()).cast(Type::text) }, { "value1", ruvia::pg_expr::json_get_text(parameters, "device_code") }, { "name", Device::column<"name">("d").to_expr() }, { "link_id", (Device::column<"link_id">("d").to_expr()).cast(Type::text) }, { "endpoint", ruvia::pg_expr::json_get_text(Link::column<"endpoint">("l").to_expr(), "mode") }, { "value5", defaultText(parameters, "target_id", "") }, { "protocol", Model::column<"protocol">("p").to_expr() }, { "value7", defaultText(parameters, "timezone", service::message::device::kDefaultTimezone) }, { "value8", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(parameters, "online_timeout"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value9", defaultText(heartbeat, "mode", "OFF") }, { "value10", defaultText(heartbeat, "content", "") }, { "value11", defaultText(registration, "mode", "OFF") }, { "value12", defaultText(registration, "content", "") }, { "value13", defaultText(parameters, "modbus_mode", "TCP") }, { "value14", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(parameters, "slave_id"), ruvia::db_expr::value("")), ruvia::db_expr::value("1") }) }, { "value15", defaultText(connection, "mode", "RACK_SLOT") }, { "value16", defaultText(connection, "connectionType", "PG") }, { "value17", defaultText(connection, "rack", "0") }, { "value18", defaultText(connection, "slot", "1") }, { "value19", defaultText(connection, "localTSAP", "0100") }, { "value20", defaultText(connection, "remoteTSAP", "0101") }, { "value21", defaultText(connection, "handshakeTimeout", "5000") }, { "value22", defaultText(connection, "directProbeTimeout", "5000") }, { "value23", defaultText(connection, "probeMode", "STANDARD") }, { "value24", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(config, "readInterval"), ruvia::db_expr::value("")), ruvia::db_expr::value("300") }) }, { "value25", defaultText(config, "storagePolicy", "report") }, { "value26", defaultText(config, "commandFastReadDuration", "60") }, { "value27", defaultText(config, "commandFastReadInterval", "1") }, { "value28", defaultText(packet, "mergeGap", "100") }, { "value29", defaultText(packet, "maxQuantity", "125") }, { "value30", (Model::column<"id">("p").to_expr()).cast(Type::text) }, { "value31", defaultText(config, "responseMode", "M1") }, { "debug_enabled", Device::column<"debug_enabled">("d").to_expr() }, { "value33", defaultText(connection, "frame", "3E") }, { "value34", defaultText(connection, "version", "2007") }, { "value35", defaultText(connection, "network", "0") }, { "value36", defaultText(connection, "station", "255") }, { "value37", defaultText(connection, "moduleIo", "1023") }, { "value38", defaultText(connection, "multidrop", "0") }, { "value39", defaultText(connection, "monitoringTimer", "16") }, { "value40", defaultText(connection, "destinationNetwork", "0") }, { "value41", defaultText(connection, "destinationNode", "0") }, { "value42", defaultText(connection, "destinationUnit", "0") }, { "value43", defaultText(connection, "sourceNetwork", "0") }, { "value44", defaultText(connection, "sourceNode", "0") }, { "value45", defaultText(connection, "sourceUnit", "0") }, { "value46", defaultText(connection, "wakeupBytes", "4") }, { "value47", defaultText(connection, "writePassword", "") }, { "value48", defaultText(connection, "operatorCode", "") }, { "value49", (config).cast(Type::text) }, { "value50", defaultText(parameters, "parameters", "{}") }, { "value51", (Link::column<"endpoint">("l").to_expr()).cast(Type::text) }, { "value52", Link::column<"name">("l").to_expr() }, { "status", Link::column<"status">("l").to_expr() }, { "value54", Link::column<"debug_enabled">("l").to_expr() }, { "value55", Device::column<"status">("d").to_expr() }, { "enabled", Model::column<"enabled">("p").to_expr() }, { "execution", Link::column<"execution">("l").to_expr() }, { "deleted_at", Link::column<"deleted_at">("l").is_null() && Model::column<"deleted_at">("p").is_null() } });
-    deviceQueryBuilder.add_select({ { "storage_interval", defaultText(config, "storageIntervalSeconds", "0") } });
+    deviceQueryBuilder.select({ { "id", Device::column<"id">("d").to_expr().cast(Type::text) }, { "device_code", defaultText(parameters, "device_code", "") }, { "name", Device::column<"name">("d").to_expr() }, { "link_id", Device::column<"link_id">("d").to_expr().cast(Type::text) }, { "target_id", defaultText(parameters, "target_id", "") }, { "protocol", ruvia::db_expr::coalesce({ Model::column<"protocol">("p").to_expr(), ruvia::db_expr::value("") }) }, { "timezone", defaultText(parameters, "timezone", service::message::device::kDefaultTimezone) }, { "online_timeout", defaultText(parameters, "online_timeout", "300") }, { "heartbeat_mode", defaultText(heartbeat, "mode", "OFF") }, { "heartbeat_content", defaultText(heartbeat, "content", "") }, { "registration_mode", defaultText(registration, "mode", "OFF") }, { "registration_content", defaultText(registration, "content", "") }, { "modbus_mode", defaultText(parameters, "modbus_mode", "TCP") }, { "slave_id", defaultText(parameters, "slave_id", "1") }, { "s7_mode", defaultText(connection, "mode", "RACK_SLOT") }, { "s7_connection_type", defaultText(connection, "connectionType", "PG") }, { "s7_rack", defaultText(connection, "rack", "0") }, { "s7_slot", defaultText(connection, "slot", "1") }, { "s7_local_tsap", defaultText(connection, "localTSAP", "0100") }, { "s7_remote_tsap", defaultText(connection, "remoteTSAP", "0101") }, { "s7_handshake_timeout", defaultText(connection, "handshakeTimeout", "5000") }, { "s7_probe_timeout", defaultText(connection, "directProbeTimeout", "5000") }, { "s7_probe_mode", defaultText(connection, "probeMode", "STANDARD") }, { "read_interval", defaultText(config, "readInterval", "300") }, { "storage_policy", defaultText(config, "storagePolicy", "report") }, { "storage_interval", defaultText(config, "storageIntervalSeconds", "0") }, { "command_fast_read_duration", defaultText(config, "commandFastReadDuration", "60") }, { "command_fast_read_interval", defaultText(config, "commandFastReadInterval", "1") }, { "modbus_merge_gap", defaultText(packet, "mergeGap", "100") }, { "modbus_max_quantity", defaultText(packet, "maxQuantity", "125") }, { "model_id", ruvia::db_expr::coalesce({ Model::column<"id">("p").to_expr().cast(Type::text), ruvia::db_expr::value("") }) }, { "sl651_response_mode", defaultText(config, "responseMode", "M1") }, { "debug_enabled", Device::column<"debug_enabled">("d").to_expr() }, { "mc_frame", defaultText(connection, "frame", "3E") }, { "dlt645_version", defaultText(connection, "version", "2007") }, { "mc_network", defaultText(connection, "network", "0") }, { "mc_station", defaultText(connection, "station", "255") }, { "mc_module_io", defaultText(connection, "moduleIo", "1023") }, { "mc_multidrop", defaultText(connection, "multidrop", "0") }, { "mc_monitoring_timer", defaultText(connection, "monitoringTimer", "16") }, { "fins_destination_network", defaultText(connection, "destinationNetwork", "0") }, { "fins_destination_node", defaultText(connection, "destinationNode", "0") }, { "fins_destination_unit", defaultText(connection, "destinationUnit", "0") }, { "fins_source_network", defaultText(connection, "sourceNetwork", "0") }, { "fins_source_node", defaultText(connection, "sourceNode", "0") }, { "fins_source_unit", defaultText(connection, "sourceUnit", "0") }, { "dlt645_wakeup_bytes", defaultText(connection, "wakeupBytes", "4") }, { "dlt645_write_password", defaultText(connection, "writePassword", "") }, { "dlt645_operator_code", defaultText(connection, "operatorCode", "") }, { "config", ruvia::db_expr::coalesce({ config.cast(Type::text), ruvia::db_expr::value("") }) }, { "parameters", defaultText(parameters, "parameters", "{}") }, { "endpoint", Link::column<"endpoint">("l").to_expr().cast(Type::text) }, { "link_name", Link::column<"name">("l").to_expr() }, { "link_status", Link::column<"status">("l").to_expr() }, { "link_debug_enabled", Link::column<"debug_enabled">("l").to_expr() }, { "device_status", Device::column<"status">("d").to_expr() }, { "enabled", Model::column<"enabled">("p").is_true() }, { "execution", Link::column<"execution">("l").to_expr() }, { "available", Link::column<"deleted_at">("l").is_null() && Model::column<"deleted_at">("p").is_null() } });
     deviceQueryBuilder.template join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l").to_expr() == Device::column<"link_id">("d").to_expr())
         .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"device_id">("p").to_expr() == Device::column<"id">("d").to_expr())
         .and_where(Device::column<"deleted_at">("d").is_null());
@@ -230,76 +195,71 @@ auto deviceModelsQuery(Database&& database) {
     return deviceQueryBuilder;
 }
 
-template <typename Database, typename Query>
-ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const Query& deviceQuery) {
-    using detail::cell;
-    using detail::cellBool;
-    using detail::cellInt;
-    const auto rows = co_await deviceQuery.get_raw_many();
+namespace detail {
+
+inline std::vector<DeviceModel> decodeDeviceModels(ruvia::entity_rows<persistence::RuntimeDevice> rows) {
     std::vector<DeviceModel> devices;
     devices.reserve(rows.size());
-    for (const auto& row : rows) {
-        DeviceModel model;
+    for (auto& row : rows) {
+        auto& model = devices.emplace_back();
         auto& device = model.device;
-        device.id = cell(row, 0);
-        device.code = cell(row, 1);
-        device.name = cell(row, 2);
-        device.linkId = cell(row, 3);
-        device.linkMode = cell(row, 4);
-        device.targetId = cell(row, 5);
-        device.protocol = cell(row, 6);
-        device.timezone = cell(row, 7);
-        device.onlineTimeout = cellInt(row, 8, 300);
-        device.heartbeatMode = cell(row, 9);
-        device.heartbeatBytes = packetBytes(device.heartbeatMode, row[10].template as<std::string_view>().value_or(std::string_view{}));
-        device.registrationMode = cell(row, 11);
-        device.registrationBytes = packetBytes(device.registrationMode, row[12].template as<std::string_view>().value_or(std::string_view{}));
+        device.id = std::move(row).template take<"id">();
+        device.code = std::move(row).template take<"device_code">();
+        device.name = std::move(row).template take<"name">();
+        device.linkId = std::move(row).template take<"link_id">();
+        device.targetId = std::move(row).template take<"target_id">();
+        device.protocol = std::move(row).template take<"protocol">();
+        device.timezone = std::move(row).template take<"timezone">();
+        device.onlineTimeout = configIntegerText(row.template get<"online_timeout">(), 300);
+        device.heartbeatMode = std::move(row).template take<"heartbeat_mode">();
+        device.heartbeatBytes = packetBytes(device.heartbeatMode, row.template get<"heartbeat_content">());
+        device.registrationMode = std::move(row).template take<"registration_mode">();
+        device.registrationBytes = packetBytes(device.registrationMode, row.template get<"registration_content">());
+        device.modbusMode = std::move(row).template take<"modbus_mode">();
+        device.slaveId = static_cast<std::uint8_t>(detail::integerInRange(row.template get<"slave_id">(), 0, (std::numeric_limits<std::uint8_t>::max)(), 1));
+        device.s7ConnectionMode = std::move(row).template take<"s7_mode">();
+        device.s7ConnectionType = std::move(row).template take<"s7_connection_type">();
+        device.s7Rack = configIntegerText(row.template get<"s7_rack">());
+        device.s7Slot = configIntegerText(row.template get<"s7_slot">(), 1);
+        device.s7LocalTsap = std::move(row).template take<"s7_local_tsap">();
+        device.s7RemoteTsap = std::move(row).template take<"s7_remote_tsap">();
+        device.s7HandshakeTimeoutMs = configIntegerText(row.template get<"s7_handshake_timeout">());
+        device.s7DirectProbeTimeoutMs = configIntegerText(row.template get<"s7_probe_timeout">());
+        device.s7ProbeMode = std::move(row).template take<"s7_probe_mode">();
+        device.readInterval = std::clamp<std::int64_t>(configIntegerText(row.template get<"read_interval">(), 300), 1, (std::numeric_limits<std::uint32_t>::max)());
+        device.calculationConfig = std::move(row).template take<"config">();
+        device.parameters = std::move(row).template take<"parameters">();
+        device.storagePolicy = std::move(row).template take<"storage_policy">();
+        device.storageIntervalSeconds = std::clamp<std::int64_t>(configIntegerText(row.template get<"storage_interval">()), 0, service::message::kStorageIntervalSecondsMaximum);
+        device.commandFastReadDuration = std::clamp<std::int64_t>(configIntegerText(row.template get<"command_fast_read_duration">(), 60), 0, 3600);
+        device.commandFastReadInterval = std::clamp<std::int64_t>(configIntegerText(row.template get<"command_fast_read_interval">(), 1), 1, 3600);
+        device.modbusMergeGap = configIntegerText(row.template get<"modbus_merge_gap">(), 100);
+        device.modbusMaxQuantity = configIntegerText(row.template get<"modbus_max_quantity">(), 125);
+        device.modelId = std::move(row).template take<"model_id">();
+        device.sl651ResponseMode = std::move(row).template take<"sl651_response_mode">();
+        device.debugEnabled = row.template get<"debug_enabled">();
+        service::collector::ConnectionConfig::apply(device, { { "mc_frame", std::move(row).template take<"mc_frame">() }, { "dlt645_version", std::move(row).template take<"dlt645_version">() }, { "mc_network", std::move(row).template take<"mc_network">() }, { "mc_station", std::move(row).template take<"mc_station">() }, { "mc_module_io", std::move(row).template take<"mc_module_io">() }, { "mc_multidrop", std::move(row).template take<"mc_multidrop">() }, { "mc_monitoring_timer", std::move(row).template take<"mc_monitoring_timer">() }, { "fins_destination_network", std::move(row).template take<"fins_destination_network">() }, { "fins_destination_node", std::move(row).template take<"fins_destination_node">() }, { "fins_destination_unit", std::move(row).template take<"fins_destination_unit">() }, { "fins_source_network", std::move(row).template take<"fins_source_network">() }, { "fins_source_node", std::move(row).template take<"fins_source_node">() }, { "fins_source_unit", std::move(row).template take<"fins_source_unit">() }, { "dlt645_wakeup_bytes", std::move(row).template take<"dlt645_wakeup_bytes">() }, { "dlt645_write_password", std::move(row).template take<"dlt645_write_password">() }, { "dlt645_operator_code", std::move(row).template take<"dlt645_operator_code">() } });
+        const auto parsedEndpoint = ruvia::parse_json<EndpointConfig>(row.template get<"endpoint">());
+        if (!parsedEndpoint.has_value()) {
+            throw std::invalid_argument("invalid endpoint configuration");
+        }
+        const auto& endpoint = parsedEndpoint.value();
+        model.endpoint.name = std::move(row).template take<"link_name">();
+        model.endpoint.enabled = row.template get<"link_status">() == "enabled";
+        model.endpoint.debugEnabled = row.template get<"link_debug_enabled">();
+        model.enabled = model.endpoint.enabled && row.template get<"device_status">() == "enabled" && row.template get<"enabled">();
+        model.execution = std::move(row).template take<"execution">();
+        model.available = row.template get<"available">();
+        model.endpoint.transport = configText(endpoint.get<"transport">());
+        model.endpoint.interfaceName = configText(endpoint.get<"interfaceName">());
+        model.endpoint.mode = configText(endpoint.get<"mode">());
+        device.linkMode = model.endpoint.mode;
         if (device.linkMode != "TCP Server" || device.protocol == "SL651") {
             device.heartbeatMode = "OFF";
             device.heartbeatBytes.clear();
             device.registrationMode = "OFF";
             device.registrationBytes.clear();
         }
-        device.modbusMode = cell(row, 13);
-        device.slaveId = detail::cellUInt8(row, 14, 1);
-        device.s7ConnectionMode = cell(row, 15);
-        device.s7ConnectionType = cell(row, 16);
-        device.s7Rack = cellInt(row, 17);
-        device.s7Slot = cellInt(row, 18, 1);
-        device.s7LocalTsap = cell(row, 19);
-        device.s7RemoteTsap = cell(row, 20);
-        device.s7HandshakeTimeoutMs = cellInt(row, 21);
-        device.s7DirectProbeTimeoutMs = cellInt(row, 22);
-        device.s7ProbeMode = cell(row, 23);
-        device.readInterval = std::clamp<std::int64_t>(cellInt(row, 24, 300), 1, std::numeric_limits<std::uint32_t>::max());
-        device.calculationConfig = cell(row, 49);
-        device.parameters = cell(row, 50);
-        device.storagePolicy = cell(row, 25);
-        device.storageIntervalSeconds = std::clamp<std::int64_t>(cellInt(row, 59, 0), 0, service::message::kStorageIntervalSecondsMaximum);
-        device.commandFastReadDuration = std::clamp<std::int64_t>(cellInt(row, 26, 60), 0, 3600);
-        device.commandFastReadInterval = std::clamp<std::int64_t>(cellInt(row, 27, 1), 1, 3600);
-        device.modbusMergeGap = cellInt(row, 28, 100);
-        device.modbusMaxQuantity = cellInt(row, 29, 125);
-        device.modelId = cell(row, 30);
-        device.sl651ResponseMode = cell(row, 31);
-        device.debugEnabled = cellBool(row, 32);
-        service::collector::ConnectionConfig::apply(device, { { "mc_frame", cell(row, 33) }, { "dlt645_version", cell(row, 34) }, { "mc_network", cell(row, 35) }, { "mc_station", cell(row, 36) }, { "mc_module_io", cell(row, 37) }, { "mc_multidrop", cell(row, 38) }, { "mc_monitoring_timer", cell(row, 39) }, { "fins_destination_network", cell(row, 40) }, { "fins_destination_node", cell(row, 41) }, { "fins_destination_unit", cell(row, 42) }, { "fins_source_network", cell(row, 43) }, { "fins_source_node", cell(row, 44) }, { "fins_source_unit", cell(row, 45) }, { "dlt645_wakeup_bytes", cell(row, 46) }, { "dlt645_write_password", cell(row, 47) }, { "dlt645_operator_code", cell(row, 48) } });
-        const std::string_view endpointJson = row[51].template as<std::string_view>().value_or(std::string_view{});
-        const auto parsedEndpoint = ruvia::parse_json<EndpointConfig>(endpointJson);
-        if (!parsedEndpoint.has_value()) {
-            throw std::invalid_argument("invalid endpoint configuration");
-        }
-        const auto& endpoint = parsedEndpoint.value();
-
-        model.endpoint.name = cell(row, 52);
-        model.endpoint.enabled = cell(row, 53) == "enabled";
-        model.endpoint.debugEnabled = cellBool(row, 54);
-        model.enabled = model.endpoint.enabled && cell(row, 55) == "enabled" && cellBool(row, 56);
-        model.execution = cell(row, 57);
-        model.available = cellBool(row, 58);
-        model.endpoint.transport = configText(endpoint.get<"transport">());
-        model.endpoint.interfaceName = configText(endpoint.get<"interfaceName">());
-        model.endpoint.mode = configText(endpoint.get<"mode">());
         model.endpoint.ip = configText(endpoint.get<"ip">());
         model.endpoint.port = configInteger(endpoint.get<"port">());
         model.endpoint.baudRate = configInteger(endpoint.get<"baud_rate">(), 9600);
@@ -317,8 +277,15 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             model.points.clear();
         }
         model.calculation.config = device.calculationConfig;
-        devices.push_back(std::move(model));
     }
+    return devices;
+}
+
+} // namespace detail
+
+template <typename Database, typename Query>
+ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const Query& deviceQuery) {
+    auto devices = detail::decodeDeviceModels(co_await deviceQuery.template get_many<persistence::RuntimeDevice>());
     if (devices.empty()) {
         co_return devices;
     }
@@ -327,7 +294,8 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
     using Protocol = persistence::ProtocolConfigEntity;
     using Op = ruvia::db_binary_operator;
     std::vector<ruvia::db_expr> ids;
-    std::map<std::string, DeviceModel*, std::less<>> byId;
+    ids.reserve(devices.size());
+    std::map<std::string_view, DeviceModel*, std::less<>> byId;
     for (auto& model : devices) {
         ids.push_back((ruvia::db_expr::value(model.device.id)).cast(ruvia::db_data_type::uuid));
         byId.emplace(model.device.id, &model);
@@ -335,19 +303,21 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
     auto ioBuilder = database.template repository<Source>().query_builder("s");
     ioBuilder.select({ { "device", (Source::column<"device_id">("s").to_expr()).cast(ruvia::db_data_type::text) }, { "model", (Source::column<"protocol_config_id">("s").to_expr()).cast(ruvia::db_data_type::text) }, { "derived", Source::column<"derived_config">("s").to_expr() }, { "config", Protocol::column<"config">("p").to_expr() }, { "point", (Binding::column<"point_id">("b").to_expr()).cast(ruvia::db_data_type::text) }, { "kind", Binding::column<"kind">("b").to_expr() }, { "channel", Binding::column<"channel">("b").to_expr() } })
         .template join<Protocol>(ruvia::db_join_type::inner, "p", Protocol::column<"id">("p").to_expr() == Source::column<"protocol_config_id">("s").to_expr())
-        .template join<Binding>(ruvia::db_join_type::inner, "b", Binding::column<"device_id">("b").to_expr() == Source::column<"device_id">("s").to_expr())
+        .template join_using<Binding>(ruvia::db_join_type::inner, "b", { Binding::column<"device_id">().name() })
         .where(ruvia::db_expr::binary(Source::column<"device_id">("s").to_expr(), Op::in, ruvia::db_expr::list(ids)).is_true())
         .add_order_by(Source::column<"device_id">("s").to_expr())
         .add_order_by(Binding::column<"point_id">("b").to_expr());
-    for (const auto& row : co_await ioBuilder.get_raw_many()) {
-        auto& model = *byId.at(cell(row, 0));
+    for (auto rows = co_await ioBuilder.template get_many<persistence::ExternalIoPointBinding>(); auto& row : rows) {
+        auto& model = *byId.at(row.template get<"device">());
         if (model.configurationInvalid) {
             continue;
         }
-        model.externalIoModelId = cell(row, 1);
-        model.deviceDerivedConfig = cell(row, 2);
-        model.externalIoConfig = cell(row, 3);
-        model.externalIo.push_back({ .id = cell(row, 4), .channel = cell(row, 6), .kind = cell(row, 5) });
+        if (model.externalIo.empty()) {
+            model.externalIoModelId = std::move(row).template take<"model">();
+            model.deviceDerivedConfig = std::move(row).template take<"derived">();
+            model.externalIoConfig = std::move(row).template take<"config">();
+        }
+        model.externalIo.push_back({ .id = std::move(row).template take<"point">(), .channel = std::move(row).template take<"channel">(), .kind = std::move(row).template take<"kind">() });
     }
     for (auto& model : devices) {
         if (model.externalIo.empty()) {
@@ -358,7 +328,7 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             throw std::invalid_argument("invalid external IO configuration");
         }
         const auto& io = parsedIo.value();
-        const auto ioPoints = io.get<ruvia::json_value>("points").take_value();
+        const auto ioPoints = io.template get<ruvia::json_value>("points").take_value();
         if (!ioPoints) {
             throw std::runtime_error("external IO model has no points");
         }
@@ -480,29 +450,26 @@ ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinit
 // Collector 运行快照：collector 链路与目标、启用的 collector 设备，以及全部未删除设备的实时点位读模型。
 template <typename Database>
 ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& db, std::string_view masterKey = {}) {
-    using detail::cell;
-    using detail::cellBool;
-    using detail::cellInt;
-    service::collector::RuntimeSnapshot snapshot;
-
     using Type = ruvia::db_data_type;
-    const auto endpointText = [&](std::string_view key) {
-        return ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name()), key);
-    };
-    auto linkQueryBuilder = db.template repository<service::configuration::persistence::LinkEntity>().query_builder();
-    linkQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name())).cast(Type::text) }, { "name", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"name">().name()) }, { "value2", endpointText("mode") }, { "protocol", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"protocol">().name()) }, { "value4", ruvia::db_expr::coalesce({ endpointText("ip"), ruvia::db_expr::value("") }) }, { "value5", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(endpointText("port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") }) }, { "status", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"status">().name()) }, { "debug_enabled", ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"debug_enabled">().name()) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"execution">().name()) == ruvia::db_expr::value("collector")).add_order_by(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name()));
-    const auto links = co_await linkQueryBuilder.get_raw_many();
-    for (const auto& row : links) {
-        service::collector::LinkDefinition link;
-        link.id = cell(row, 0);
-        link.name = cell(row, 1);
-        link.mode = cell(row, 2);
-        link.protocol = cell(row, 3);
-        link.ip = cell(row, 4);
-        link.port = detail::cellPort(row, 5);
-        link.status = cell(row, 6);
-        link.debugEnabled = cellBool(row, 7);
-        snapshot.links.push_back(std::move(link));
+    using Link = persistence::LinkEntity;
+    service::collector::RuntimeSnapshot snapshot;
+    const auto endpoint = Link::column<"endpoint">("l").to_expr();
+    using detail::defaultText;
+    const auto collector = Link::column<"deleted_at">("l").is_null() && (Link::column<"execution">("l") == "collector");
+    auto linkQueryBuilder = db.template repository<Link>().query_builder("l");
+    linkQueryBuilder.select({ { "id", Link::column<"id">("l").to_expr().cast(Type::text) }, { "name", Link::column<"name">("l").to_expr() }, { "mode", defaultText(endpoint, "mode") }, { "protocol", Link::column<"protocol">("l").to_expr() }, { "ip", defaultText(endpoint, "ip") }, { "port", defaultText(endpoint, "port", "0") }, { "status", Link::column<"status">("l").to_expr() }, { "debug_enabled", Link::column<"debug_enabled">("l").to_expr() } }).where(collector).add_order_by(Link::column<"id">("l").to_expr());
+    auto links = co_await linkQueryBuilder.template get_many<persistence::RuntimeLink>();
+    snapshot.links.reserve(links.size());
+    for (auto& row : links) {
+        auto& link = snapshot.links.emplace_back();
+        link.id = std::move(row).template take<"id">();
+        link.name = std::move(row).template take<"name">();
+        link.mode = std::move(row).template take<"mode">();
+        link.protocol = std::move(row).template take<"protocol">();
+        link.ip = std::move(row).template take<"ip">();
+        link.port = detail::port(row.template get<"port">());
+        link.status = std::move(row).template take<"status">();
+        link.debugEnabled = row.template get<"debug_enabled">();
     }
     std::unordered_map<std::string_view, std::size_t> linkIndexes;
     linkIndexes.reserve(snapshot.links.size());
@@ -510,26 +477,28 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
         linkIndexes.emplace(snapshot.links[index].id, index);
     }
 
-    const auto targetText = [&](std::string_view key) {
-        return ruvia::pg_expr::json_get_text(ruvia::db_expr::column("target"), key);
-    };
-    auto targetQueryBuilder = db.template repository<service::configuration::persistence::LinkEntity>().query_builder("l");
-    ruvia::pg_query_builder(targetQueryBuilder.select({ { "id", (ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"id">().name())).cast(Type::text) }, { "value1", targetText("id") }, { "value2", targetText("name") }, { "value3", targetText("ip") }, { "value4", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(targetText("port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") }) }, { "value5", ruvia::db_expr::coalesce({ targetText("status"), ruvia::db_expr::value("enabled") }) }, { "value6", ruvia::db_expr::coalesce({ targetText("mqtt"), ruvia::db_expr::value("{}") }) } })).join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"endpoint">().name()), "targets"), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) }), "target", {}, { .lateral_ = true }).builder().and_where(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"execution">().name()) == ruvia::db_expr::value("collector")).and_where(ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"endpoint">().name()), "mode") == ruvia::db_expr::value("TCP Client")).add_order_by(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"id">().name()));
-    const auto targets = co_await targetQueryBuilder.get_raw_many();
-    for (const auto& row : targets) {
-        const auto linkId = cell(row, 0);
+    const auto targetValue = ruvia::db_expr::column("target");
+    auto targetQueryBuilder = db.template repository<Link>().query_builder("l");
+    targetQueryBuilder.select({ { "link_id", Link::column<"id">("l").to_expr().cast(Type::text) }, { "id", defaultText(targetValue, "id") }, { "name", defaultText(targetValue, "name") }, { "ip", defaultText(targetValue, "ip") }, { "port", defaultText(targetValue, "port", "0") }, { "status", defaultText(targetValue, "status", "enabled") }, { "mqtt", defaultText(targetValue, "mqtt", "{}") } });
+    ruvia::pg_query_builder(targetQueryBuilder)
+        .join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(endpoint, "targets"), ruvia::db_expr::value("[]").cast(Type::jsonb) }) }), "target", {}, { .lateral_ = true })
+        .builder()
+        .where(collector)
+        .and_where(ruvia::pg_column(Link::column<"endpoint">("l")).json_text_equals("mode", "TCP Client"))
+        .add_order_by(Link::column<"id">("l").to_expr());
+    for (auto targets = co_await targetQueryBuilder.template get_many<persistence::RuntimeTarget>(); auto& row : targets) {
+        const auto& linkId = row.template get<"link_id">();
         const auto link = linkIndexes.find(linkId);
         if (link == linkIndexes.end()) {
             continue;
         }
-        service::collector::LinkTargetDefinition target;
-        target.id = cell(row, 1);
-        target.name = cell(row, 2);
-        target.ip = cell(row, 3);
-        target.port = detail::cellPort(row, 4);
-        target.status = cell(row, 5);
-        target.mqttConfig = decryptTargetMqttConfig(cell(row, 6), masterKey, linkId, target.id);
-        snapshot.links[link->second].targets.push_back(std::move(target));
+        auto& target = snapshot.links[link->second].targets.emplace_back();
+        target.id = std::move(row).template take<"id">();
+        target.name = std::move(row).template take<"name">();
+        target.ip = std::move(row).template take<"ip">();
+        target.port = detail::port(row.template get<"port">());
+        target.status = std::move(row).template take<"status">();
+        target.mqttConfig = decryptTargetMqttConfig(row.template get<"mqtt">(), masterKey, linkId, target.id);
     }
 
     // 同一次模型投影分出采集执行上下文与完整实时读模型；不再另行展开协议 JSON。
@@ -551,10 +520,6 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
 
     co_return snapshot;
 }
-
-} // namespace service::configuration
-
-namespace service::configuration {
 
 class ConfigurationService final {
   public:
@@ -590,7 +555,7 @@ class ConfigurationService final {
     // inactive generation deadline instead of scheduling a periodic scan.
     template <typename Context>
     static ruvia::task<std::optional<std::int64_t>> retireSnapshots(Context& context) {
-        co_return co_await db(context).in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::int64_t>> {
+        return db(context).in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::int64_t>> {
             co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kConfigurationProjection);
             const auto redisExecutor = redis(context);
             const auto active = co_await redisExecutor.get(service::message::projection::kRuntimeActiveVersionKey);
@@ -598,30 +563,19 @@ class ConfigurationService final {
                 co_return std::nullopt;
             }
             co_await service::collector::config::eraseExpiredSnapshots(redisExecutor, service::message::utcNowMilliseconds(), *active);
-            const auto generations = co_await redisExecutor.command("ZRANGE", service::message::projection::kRuntimeVersionsKey, "0", "1", "WITHSCORES");
-            if (generations.kind() != ruvia::redis_value::kind_type::array) {
-                service::utils::redis::throwValue("runtime snapshot deadlines", generations);
-            }
-            std::optional<std::int64_t> deadline;
-            const auto values = generations.array();
-            for (std::size_t index = 0; index + 1 < values.size(); index += 2) {
-                if (!values[index].is_string() ||
-                    !values[index + 1].is_string()) {
-                    service::utils::redis::throwValue("runtime snapshot deadline entry", generations);
-                }
-                if (values[index].string() == *active) {
+            const auto generations = co_await redisExecutor.zrange_with_scores(service::message::projection::kRuntimeVersionsKey, 0, 1);
+            for (const auto& generation : generations) {
+                if (generation.value() == *active) {
                     continue;
                 }
-                const auto text = values[index + 1].string();
-                std::int64_t createdAt{};
-                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), createdAt);
-                if (error != std::errc{} || end != text.data() + text.size()) {
+                const auto createdAt = service::utils::redis::deadlineScore(generation.score());
+                constexpr auto grace = service::collector::config::kSnapshotGraceMilliseconds;
+                if (createdAt > (std::numeric_limits<std::int64_t>::max)() - grace) {
                     throw std::runtime_error("invalid runtime snapshot deadline");
                 }
-                deadline = createdAt + service::collector::config::kSnapshotGraceMilliseconds;
-                break;
+                co_return createdAt + grace;
             }
-            co_return deadline;
+            co_return std::nullopt;
         });
     }
 

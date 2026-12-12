@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -48,7 +49,12 @@ redis.call('PUBLISH', KEYS[5], wake)
 return id
 )lua";
 
-// 投递结果入队与 DeliveryProgressRecord 进度原子写入：KEYS[1]=结果流，KEYS[2]=进度 Hash，KEYS[3]=唤醒流；
+inline const ruvia::redis_script& publishEventScript() {
+    static const ruvia::redis_script script(kPublishEventScript);
+    return script;
+}
+
+// 投递结果入队与 deliveryProgressKey 进度原子写入：KEYS[1]=结果流，KEYS[2]=进度 Hash，KEYS[3]=唤醒流；
 // KEYS[4]=结果流输入通知频道，KEYS[5]=唤醒流输入通知频道。
 // ARGV[1]=目标 ID，ARGV[2]=结果流长度上限，ARGV[3]=进度 TTL 秒，ARGV[4]=唤醒流长度上限，ARGV[5]=唤醒任务名，
 // ARGV[6]='1' 时记录目标已完成，ARGV[7..]=结果字段名/值。目标已完成时返回 false。
@@ -76,6 +82,10 @@ RUVIA_DB_ENTITY(OpenAccessLogEntity, "open_access_log", RUVIA_DB_COLUMN(id, std:
 RUVIA_DB_ENTITY(OpenWebhookEntity, "open_webhook", RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(access_key_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }), RUVIA_DB_COLUMN(url, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }), RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::inferred, .enum_name_ = ruvia::fixed_string{ "status_enum" }, .default_expression_ = ruvia::fixed_string{ "'enabled'::status_enum" } }), RUVIA_DB_COLUMN(secret, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(headers, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }), RUVIA_DB_COLUMN(event_types, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[\"device.data.reported\"]'::jsonb" } }), RUVIA_DB_COLUMN(timeout_seconds, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .default_expression_ = ruvia::fixed_string{ "5" } }), RUVIA_DB_COLUMN(last_triggered_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_success_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_failure_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_http_status, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .nullable_ = true }), RUVIA_DB_COLUMN(last_error, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(deleted_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(skip_tls_verify, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }));
 
 RUVIA_DB_ENTITY(OpenMqttEntity, "open_mqtt", RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(access_key_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }), RUVIA_DB_COLUMN(broker_url, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }), RUVIA_DB_COLUMN(username, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(password, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "'enabled'" } }), RUVIA_DB_COLUMN(event_types, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[\"device.data.reported\"]'::jsonb" } }), RUVIA_DB_COLUMN(timeout_seconds, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .default_expression_ = ruvia::fixed_string{ "5" } }), RUVIA_DB_COLUMN(last_triggered_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_success_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_failure_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_error, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(deleted_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }));
+
+RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
+
+RUVIA_DB_PROJECTION(DeliveryTarget, RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(device_name, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(url, std::string), RUVIA_DB_COLUMN(secret, std::string), RUVIA_DB_COLUMN(headers, std::string), RUVIA_DB_COLUMN(timeout_seconds, std::int64_t), RUVIA_DB_COLUMN(skip_tls_verify, bool), RUVIA_DB_COLUMN(expires_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(event_type, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(username, std::string), RUVIA_DB_COLUMN(password, std::string));
 
 // 投递重试队列：Sorted Set（KEYS[1]）按下次投递毫秒时间排序重试 ID；条目 Hash 为 ARGV 前缀 + 重试 ID，
 // 保存事件快照、目标与已尝试次数，自首次失败起按保留期 PEXPIREAT 过期，过期后由 Redis 丢弃。
@@ -130,27 +140,9 @@ namespace service::access::delivery {
 // Existing Hash stores completed target IDs as dynamic fields, with value 1.
 // Ruvia Redis ORM cannot map this key format and dynamic fields; the result message
 // and progress must be written atomically by the same Lua operation.
-struct DeliveryProgressRecord final {
-    std::set<std::string, std::less<>> completedTargets;
-
-    static std::string key(std::string_view eventType, std::string_view eventId) {
-        return "iot:open-access:delivery-progress:" + std::string(eventType) + ":" + std::string(eventId);
-    }
-
-    static DeliveryProgressRecord decode(const ruvia::redis_value& reply) {
-        if (reply.kind() != ruvia::redis_value::kind_type::array) {
-            throw std::runtime_error("read webhook delivery progress: expected array");
-        }
-        DeliveryProgressRecord record;
-        for (const auto& value : reply.array()) {
-            if (!value.is_string()) {
-                throw std::runtime_error("webhook delivery progress contains a non-string target");
-            }
-            record.completedTargets.emplace(value.string());
-        }
-        return record;
-    }
-};
+inline std::string deliveryProgressKey(std::string_view eventType, std::string_view eventId) {
+    return "iot:open-access:delivery-progress:" + std::string(eventType) + ":" + std::string(eventId);
+}
 
 // 投递重试条目：键与字段为固定契约，原子入队、认领与排期由 persistence 中的 Lua 维护。
 struct DeliveryRetryRecord final {
@@ -227,85 +219,78 @@ struct LatestValuesRecord final {
     std::map<std::string, Point, std::less<>> latest;
     bool hasConfigured{};
 
-    static LatestValuesRecord decode(const ruvia::redis_value& reply) {
+    static LatestValuesRecord decode(std::span<const ruvia::redis_key_value> entries) {
         LatestValuesRecord record;
         auto& configured = record.configured;
         auto& latest = record.latest;
         auto& hasConfigured = record.hasConfigured;
-        if (reply.kind() == ruvia::redis_value::kind_type::array) {
-            const auto& entries = reply.array();
-            for (std::size_t index = 0; index + 1 < entries.size(); index += 2) {
-                if (!entries[index].is_string() ||
-                    !entries[index + 1].is_string()) {
-                    continue;
-                }
-                const auto field = entries[index].string();
-                const auto raw = entries[index + 1].string();
-                if (field == "_element_ids") {
-                    hasConfigured = true;
-                    const auto parsedValue = ruvia::json_value::parse(raw);
-                    if (!parsedValue.has_value()) {
-                        throw std::invalid_argument("invalid latest values configuration");
-                    }
-                    const auto& parsed = parsedValue.value();
-                    if (parsed.is_object()) {
-                        (void)parsed.for_each_field(
-                            [&](std::string_view name, const ruvia::json_value&) {
-                                if (!name.empty()) {
-                                    configured.emplace(name);
-                                }
-                                return true;
-                            }
-                        );
-                    }
-                    continue;
-                }
-                if (field.empty() || field.front() == '_') {
-                    continue;
-                }
+        for (const auto& entry : entries) {
+            const auto field = entry.key();
+            const auto raw = entry.value();
+            if (field == "_element_ids") {
+                hasConfigured = true;
                 const auto parsedValue = ruvia::json_value::parse(raw);
                 if (!parsedValue.has_value()) {
-                    throw std::invalid_argument("invalid latest point value");
+                    throw std::invalid_argument("invalid latest values configuration");
                 }
                 const auto& parsed = parsedValue.value();
-                if (!parsed.is_object()) {
-                    continue;
-                }
-                Point point;
-                point.id.assign(field);
-                if (const auto value = parsed.get<ruvia::string>("id").take_value()) {
-                    point.id.assign(value->view());
-                }
-                point.name = point.id;
-                if (const auto value = parsed.get<ruvia::string>("name").take_value()) {
-                    point.name.assign(value->view());
-                }
-                if (const auto value = parsed.get<ruvia::string>("unit").take_value()) {
-                    point.unit.assign(value->view());
-                }
-                if (const auto value = parsed.get<ruvia::string>("dataType").take_value()) {
-                    point.dataType.assign(value->view());
-                }
-                if (const auto value = parsed.get<ruvia::string>("encode").take_value()) {
-                    point.encode.assign(value->view());
-                }
-                if (const auto value = parsed.get<std::int64_t>("sort").take_value()) {
-                    point.sort = *value;
-                }
-                if (const auto value = parsed.get<std::int64_t>("observedAt").take_value()) {
-                    point.observedAt = *value;
-                }
-                if (const auto value = parsed.get<ruvia::json_value>("value").take_value()) {
-                    point.value = service::message::telemetry::canonicalPointJson(
-                        value->view(),
-                        point.dataType
+                if (parsed.is_object()) {
+                    (void)parsed.for_each_field(
+                        [&](std::string_view name, const ruvia::json_value&) {
+                            if (!name.empty()) {
+                                configured.emplace(name);
+                            }
+                            return true;
+                        }
                     );
                 }
-                if (const auto value = parsed.get<ruvia::string>("access").take_value(); value && value->view() == "rw") {
-                    point.access = "rw";
-                }
-                latest.insert_or_assign(point.id, std::move(point));
+                continue;
             }
+            if (field.empty() || field.front() == '_') {
+                continue;
+            }
+            const auto parsedValue = ruvia::json_value::parse(raw);
+            if (!parsedValue.has_value()) {
+                throw std::invalid_argument("invalid latest point value");
+            }
+            const auto& parsed = parsedValue.value();
+            if (!parsed.is_object()) {
+                continue;
+            }
+            Point point;
+            point.id.assign(field);
+            if (const auto value = parsed.get<ruvia::string>("id").take_value()) {
+                point.id.assign(value->view());
+            }
+            point.name = point.id;
+            if (const auto value = parsed.get<ruvia::string>("name").take_value()) {
+                point.name.assign(value->view());
+            }
+            if (const auto value = parsed.get<ruvia::string>("unit").take_value()) {
+                point.unit.assign(value->view());
+            }
+            if (const auto value = parsed.get<ruvia::string>("dataType").take_value()) {
+                point.dataType.assign(value->view());
+            }
+            if (const auto value = parsed.get<ruvia::string>("encode").take_value()) {
+                point.encode.assign(value->view());
+            }
+            if (const auto value = parsed.get<std::int64_t>("sort").take_value()) {
+                point.sort = *value;
+            }
+            if (const auto value = parsed.get<std::int64_t>("observedAt").take_value()) {
+                point.observedAt = *value;
+            }
+            if (const auto value = parsed.get<ruvia::json_value>("value").take_value()) {
+                point.value = service::message::telemetry::canonicalPointJson(
+                    value->view(),
+                    point.dataType
+                );
+            }
+            if (const auto value = parsed.get<ruvia::string>("access").take_value(); value && value->view() == "rw") {
+                point.access = "rw";
+            }
+            latest.insert_or_assign(point.id, std::move(point));
         }
         return record;
     }

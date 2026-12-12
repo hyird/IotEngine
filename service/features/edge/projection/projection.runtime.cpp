@@ -265,7 +265,7 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
                 co_await ProjectionService::refreshMetadata(context, state_, nodeId);
             }
         } else if (kind == service::message::edge::projector_stream::kIngressKind) {
-            co_await ProjectionService::project(context, workerIndex_, state_, message.get("wire"), message.get("received_at_ms"), projected);
+            co_await ProjectionService::project(context, state_, message.get("wire"), message.get("received_at_ms"), projected);
         }
     }
     if (leaseLost_.load()) {

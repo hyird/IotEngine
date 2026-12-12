@@ -49,25 +49,22 @@ class UserService {
         if (page - 1 > (std::numeric_limits<std::int64_t>::max)() / pageSize) {
             service::common::fail(service::common::kBadRequestErrorCode, "分页超出允许范围", 400);
         }
-        ruvia::db_find_options options;
-        options.where_ = entities::UserEntity::column<"deleted_at">().is_null();
+        auto where = entities::UserEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
             const auto pattern = "%" + std::string(*keyword) + "%";
-            options.where_ =
-                std::move(options.where_) && (ruvia::pg_column<entities::UserEntity, "username">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "nickname">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "email">().ilike(pattern));
+            where =
+                std::move(where) && (ruvia::pg_column<entities::UserEntity, "username">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "nickname">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "email">().ilike(pattern));
         }
         if (status && (*status == "enabled" || *status == "disabled")) {
-            options.where_ = std::move(options.where_) && entities::UserEntity::column<"status">() == *status;
+            where = std::move(where) && entities::UserEntity::column<"status">() == *status;
         }
-        const auto total = static_cast<std::int64_t>(
-            co_await db(c).template repository<entities::UserEntity>().count(options)
-        );
         auto query = userSelect(c);
-        query.where(options.where_)
+        query.where(std::move(where))
             .order_by(ruvia::db_expr::column(entities::UserEntity::column_name<"id">()), ruvia::order_direction::desc)
             .limit(pageSize)
             .offset((page - 1) * pageSize);
-        const auto rows = co_await query.template get_many<entities::UserDetails>();
+        const auto [rows, count] = co_await query.template get_many_and_count<entities::UserDetails>();
+        const auto total = static_cast<std::int64_t>(count);
 
         ruvia::boxed_array<UserItemDto> users;
         for (const auto& row : rows) {
@@ -80,7 +77,7 @@ class UserService {
             .template set<"total">(total)
             .template set<"page">(page)
             .template set<"pageSize">(pageSize)
-            .template set<"totalPages">(total == 0 ? 0 : (total + pageSize - 1) / pageSize);
+            .template set<"totalPages">(total == 0 ? 0 : 1 + (total - 1) / pageSize);
         co_return result;
     }
 
@@ -300,8 +297,8 @@ class UserService {
                 co_return;
             }
             const auto payload = service::message::live::encodeAuthRevoke("user", userId);
-            (void)co_await redis(c).command("PUBLISH", service::message::live::authRevokeChannel(identity->channels), payload);
-            (void)co_await redis(c).command("PUBLISH", service::message::live::channel(identity->channels, service::message::live::topic::kAuth), userId);
+            (void)co_await redis(c).publish(service::message::live::authRevokeChannel(identity->channels), payload);
+            (void)co_await redis(c).publish(service::message::live::channel(identity->channels, service::message::live::topic::kAuth), userId);
         } catch (const std::exception& error) {
             LOG_WARN << "publish user auth revocation failed: " << error.what();
         }
@@ -392,10 +389,10 @@ class UserService {
             .where(entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
             .and_where(service::role::entities::RoleEntity::column<"status">().with_alias("r") == "enabled")
             .and_where(service::role::entities::RoleEntity::column<"deleted_at">().with_alias("r").is_null());
-        const auto rows = co_await query.template get_many<service::role::entities::RolePermission>();
+        auto rows = co_await query.template get_scalars<std::string>();
         std::set<std::string, std::less<>> permissions;
-        for (const auto& row : rows) {
-            permissions.emplace(row.template get<"permission">());
+        for (auto& permission : rows) {
+            permissions.emplace(std::move(permission));
         }
         co_return permissions;
     }
@@ -457,9 +454,8 @@ class UserService {
                     )
                     .builder()
                     .where(service::role::entities::RoleEntity::column<"id">().with_alias("r") == roleIdView);
-                const auto rolePerms = co_await permQuery.template get_many<service::role::entities::RolePermission>();
-                for (const auto& perm : rolePerms) {
-                    const auto code = perm.template get<"permission">();
+                const auto rolePerms = co_await permQuery.template get_scalars<std::string>();
+                for (const auto& code : rolePerms) {
                     if (code == "*" || !operatorPermissions->contains(code)) {
                         service::common::fail(service::common::kPermissionDeniedErrorCode, "无权分配超出自身权限范围的角色", 403);
                     }

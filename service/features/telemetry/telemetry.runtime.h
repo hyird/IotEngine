@@ -12,8 +12,8 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
@@ -128,12 +128,12 @@ class PersistenceRuntime final {
                 try {
                     std::optional<std::int64_t> redisNowMs;
                     if (!changed && deadline) {
-                        redisNowMs = co_await latest::deadlineTimeMilliseconds(redis);
+                        redisNowMs = co_await service::utils::redis::clockMilliseconds(redis);
                     }
                     if (changed || (deadline && *redisNowMs >= *deadline)) {
                         deadline = co_await TelemetryService::retireExpiredFreshness(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
                         changed = false;
-                        redisNowMs = deadline ? std::optional(co_await latest::deadlineTimeMilliseconds(redis)) : std::nullopt;
+                        redisNowMs = deadline ? std::optional(co_await service::utils::redis::clockMilliseconds(redis)) : std::nullopt;
                     }
                     const auto wait = deadline
                         ? std::optional(std::chrono::milliseconds(std::max<std::int64_t>(0, *deadline - *redisNowMs)))
