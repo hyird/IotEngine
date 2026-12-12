@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -22,9 +23,10 @@ void require(bool value, const std::string& reason) {
 }
 
 double evaluate(std::string_view text, const std::map<std::string, double, std::less<>>& inputs = {}) {
-    return Expression(text).evaluate([&](std::string_view name) {
+    const auto resolve = [&inputs](std::string_view name) {
         return inputs.at(std::string(name));
-    });
+    };
+    return Expression(text).evaluate(resolve);
 }
 
 void equal(std::string_view text, double expected, const std::map<std::string, double, std::less<>>& inputs = {}) {
@@ -78,9 +80,10 @@ void basicSemantics() {
     domain("sqrt(-1)", "开平方");
     domain("1e308 * 10", "溢出");
     try {
-        (void)Expression("x").evaluate([](std::string_view) {
+        const auto nonFinite = [](std::string_view) {
             return std::nan("");
-        });
+        };
+        (void)Expression("x").evaluate(nonFinite);
         throw std::runtime_error("a non-finite input must be rejected");
     } catch (const std::domain_error& error) {
         require(std::string_view(error.what()).find("有限") != std::string_view::npos, "non-finite input reason changed");
@@ -237,9 +240,27 @@ void levels() {
 }
 
 service::utils::ExprValue evalTyped(std::string_view text, const std::map<std::string, service::utils::ExprValue, std::less<>>& inputs = {}) {
-    return Expression(text).evaluateValue([&](std::string_view name) {
+    const auto resolve = [&inputs](std::string_view name) {
         return inputs.at(std::string(name));
-    });
+    };
+    return Expression(text).evaluateValue(resolve);
+}
+
+void emptyResolver() {
+    const Expression skipped("if(true, 1, x)");
+    require(skipped.evaluate({}) == 1, "short circuit must not require a resolver");
+    require(std::get<std::int64_t>(skipped.evaluateValue({})) == 1, "typed short circuit must not require a resolver");
+    const Expression variable("x");
+    try {
+        (void)variable.evaluate({});
+        throw std::runtime_error("empty numeric resolver must throw on lookup");
+    } catch (const std::bad_function_call&) {
+    }
+    try {
+        (void)variable.evaluateValue({});
+        throw std::runtime_error("empty typed resolver must throw on lookup");
+    } catch (const std::bad_function_call&) {
+    }
 }
 
 void typedSemantics() {
@@ -291,6 +312,7 @@ int main() {
         bits();
         bcdValues();
         levels();
+        emptyResolver();
         typedSemantics();
         std::cout << "expression tests passed\n";
         return 0;

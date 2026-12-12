@@ -20,6 +20,7 @@
 #include <ruvia/asio_bridge.h>
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
+#include <ruvia/timeout_duration.h>
 
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/utils/log.h"
@@ -1828,7 +1829,7 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     session.remote = *remote;
     session.viewerCount = 1;
     session.inviteExpiresAt =
-        std::chrono::steady_clock::now() + std::chrono::seconds(sipConfig_.inviteTimeoutSeconds);
+        ruvia::deadline_after(std::chrono::seconds(sipConfig_.inviteTimeoutSeconds));
 
     const auto viewerId = makeToken("viewer");
 
@@ -2364,7 +2365,7 @@ void SipServer::scheduleDeadline(DeadlineKind kind, std::string key, std::chrono
     const auto composite = deadlineKey(kind, key);
     const auto generation = ++deadlineGenerations_[composite];
     deadlines_.push(Deadline{
-        .at = std::chrono::steady_clock::now() + delay,
+        .at = ruvia::deadline_after(delay),
         .kind = kind,
         .key = std::move(key),
         .generation = generation,

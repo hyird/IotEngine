@@ -408,26 +408,14 @@ class ResourceAcl final {
     }
 
     [[nodiscard]] static ruvia::db_predicate actionsMatchExpr(const ruvia::db_expr& actionsCol, std::string_view requiredAction) {
-        const auto has = [&](std::string_view name) {
-            return ruvia::pg_expr::json_has_key(actionsCol, name);
-        };
         if (requiredAction == "manage") {
-            return has("manage");
+            return ruvia::pg_expr::json_has_key(actionsCol, "manage");
         }
-        if (requiredAction == "write") {
-            return has("write") || has("manage");
-        }
-        if (requiredAction == "control") {
-            return has("control") || has("manage");
-        }
-        if (requiredAction == "share") {
-            return has("share") || has("manage");
+        if (requiredAction == "write" || requiredAction == "control" || requiredAction == "share") {
+            return ruvia::pg_expr::json_has_any_key(actionsCol, { requiredAction, "manage" });
         }
         // Any valid grant implies "read".
-        auto any = has("read") || has("write");
-        any.or_where(has("control"));
-        any.or_where(has("share"));
-        return any || has("manage");
+        return ruvia::pg_expr::json_has_any_key(actionsCol, { "read", "write", "control", "share", "manage" });
     }
 
     template <typename Source>
@@ -445,8 +433,8 @@ class ResourceAcl final {
             ruvia::db_expr::value(false),
         });
         query.select({
-                         { "department_id", ruvia::db_expr::coalesce({ User::column<"department_id">("u").to_expr().cast(Type::text), ruvia::db_expr::value("") }) },
-                         { "department_path", ruvia::db_expr::coalesce({ Dept::column<"materialized_path">("d").to_expr(), ruvia::db_expr::value("") }) },
+                         User::column<"department_id">("u").coalesce_text(),
+                         Dept::column<"materialized_path">("d").coalesce("", "department_path"),
                          { "superadmin", isAdminExpr },
                      })
             .template join<Dept>(ruvia::db_join_type::left, "d", Dept::column<"id">("d") == User::column<"department_id">("u") && Dept::column<"deleted_at">("d").is_null())
@@ -485,7 +473,7 @@ class ResourceAcl final {
         ruvia::db_query ids;
         ids.select({ (Grant::column<"resource_id">("g").to_expr()).cast(ruvia::db_data_type::text) })
             .from(Grant::table_name(), "g")
-            .join(ruvia::db_join_type::left, Dept::table_name(), "d", Grant::column<"subject_type">("g").to_expr() == ruvia::db_expr::value("dept") && Dept::column<"id">("d") == Grant::column<"subject_id">("g") && Dept::column<"deleted_at">("d").is_null())
+            .join(ruvia::db_join_type::left, Dept::table_name(), "d", Grant::column<"subject_type">("g") == "dept" && Dept::column<"id">("d") == Grant::column<"subject_id">("g") && Dept::column<"deleted_at">("d").is_null())
             .where(Grant::column<"resource_type">("g").to_expr() == ruvia::db_expr::value(resourceType))
             .and_where(actionsMatchExpr(Grant::column<"actions">("g").to_expr(), requiredAction))
             .and_where(subjectMatch);
@@ -510,8 +498,8 @@ class ResourceAcl final {
         using Dept = service::dept::entities::DeptEntity;
 
         auto query = authorizationRepository<Grant>(source).query_builder("g");
-        query.select({ { "id", Grant::column<"id">("g").to_expr() } })
-            .template join<Dept>(ruvia::db_join_type::left, "d", Grant::column<"subject_type">("g").to_expr() == ruvia::db_expr::value("dept") && Dept::column<"id">("d") == Grant::column<"subject_id">("g") && Dept::column<"deleted_at">("d").is_null())
+        query.select({ Grant::column<"id">("g").select() })
+            .template join<Dept>(ruvia::db_join_type::left, "d", Grant::column<"subject_type">("g") == "dept" && Dept::column<"id">("d") == Grant::column<"subject_id">("g") && Dept::column<"deleted_at">("d").is_null())
             .where(Grant::column<"resource_type">("g").to_expr() == ruvia::db_expr::value(resourceType))
             .and_where(Grant::column<"resource_id">("g").to_expr() == ruvia::db_expr::value(resourceId))
             .and_where(actionsMatchExpr(Grant::column<"actions">("g").to_expr(), requiredAction));
@@ -573,8 +561,8 @@ class ResourceAcl final {
         });
         const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
         const std::array<ruvia::db_assignment, 2> updateCols{ {
-            { Grant::column_name<"actions">(), ruvia::db_expr::value("[\"read\",\"write\",\"control\",\"share\",\"manage\"]").cast(Type::jsonb) },
-            { Grant::column_name<"updated_at">(), ruvia::db_expr::now() },
+            Grant::column<"actions">().set(ruvia::db_expr::value("[\"read\",\"write\",\"control\",\"share\",\"manage\"]").cast(Type::jsonb)),
+            Grant::column<"updated_at">().set_now(),
         } };
         auto builder = tx.template repository<Grant>().insert_builder();
         builder.insert_from(cols, values.query())
@@ -600,19 +588,19 @@ class ResourceAcl final {
         auto query = db(c).template repository<Grant>().query_builder("g");
         query.select({
                          { "id", Grant::column<"id">("g").to_expr().cast(ruvia::db_data_type::text) },
-                         { "subject_type", Grant::column<"subject_type">("g").to_expr() },
+                         Grant::column<"subject_type">("g").select(),
                          { "subject_id", Grant::column<"subject_id">("g").to_expr().cast(ruvia::db_data_type::text) },
-                         { "resource_type", Grant::column<"resource_type">("g").to_expr() },
-                         { "resource_id", Grant::column<"resource_id">("g").to_expr() },
+                         Grant::column<"resource_type">("g").select(),
+                         Grant::column<"resource_id">("g").select(),
                          { "actions", Grant::column<"actions">("g").to_expr().cast(ruvia::db_data_type::text) },
-                         { "created_by", ruvia::db_expr::coalesce({ Grant::column<"created_by">("g").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) },
+                         Grant::column<"created_by">("g").coalesce_text(),
                          { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { Grant::column<"created_at">("g").to_expr() }) },
                          { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { Grant::column<"updated_at">("g").to_expr() }) },
                      })
             .where(Grant::column<"resource_type">("g") == resourceType)
             .and_where(Grant::column<"resource_id">("g") == resourceId)
-            .order_by(Grant::column<"subject_type">("g").to_expr())
-            .add_order_by(Grant::column<"id">("g").to_expr());
+            .order_by(Grant::column<"subject_type">("g").asc())
+            .add_order_by(Grant::column<"id">("g").asc());
         const auto rows = co_await query.template get_many<Grant>();
         ruvia::array<ResourceGrantItemDto> items;
         for (const auto& row : rows) {
@@ -688,8 +676,8 @@ class ResourceAcl final {
         });
         const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
         const std::array<ruvia::db_assignment, 2> updateCols{ {
-            { Grant::column_name<"actions">(), ruvia::db_expr::value(actionsJson).cast(Type::jsonb) },
-            { Grant::column_name<"updated_at">(), ruvia::db_expr::now() },
+            Grant::column<"actions">().set(ruvia::db_expr::value(actionsJson).cast(Type::jsonb)),
+            Grant::column<"updated_at">().set_now(),
         } };
         auto builder = db(c).template repository<Grant>().insert_builder();
         builder.insert_from(cols, values.query())
@@ -941,7 +929,7 @@ class AuthService {
             auto sessionBuilder = tx.repository<Session>().query_builder("s");
             sessionBuilder.select({
                                       { "user_id", Session::column<"user_id">("s").to_expr().cast(Type::text) },
-                                      { "refresh_token_hash", Session::column<"refresh_token_hash">("s").to_expr() },
+                                      Session::column<"refresh_token_hash">("s").select(),
                                       { "revoked", Session::column<"revoked_at">("s").is_not_null() },
                                       { "expired", Session::column<"expires_at">("s").to_expr() <= ruvia::pg_expr::clock_timestamp() },
                                   })
@@ -1043,8 +1031,8 @@ class AuthService {
         }
         using Session = entities::AuthSessionEntity;
         const ruvia::db_assignment revokeCols[]{
-            { Session::column_name<"revoked_at">(), ruvia::db_expr::now() },
-            { Session::column_name<"updated_at">(), ruvia::db_expr::now() },
+            Session::column<"revoked_at">().set_now(),
+            Session::column<"updated_at">().set_now(),
         };
         (void)co_await db(c).template repository<Session>().update(
             Session::column<"id">() == payload.sessionId &&
@@ -1086,8 +1074,8 @@ class AuthService {
     static ruvia::task<void> revokeSessionOnRefreshFailure(ruvia::db_transaction& tx, std::string_view sessionId) {
         using Session = entities::AuthSessionEntity;
         const ruvia::db_assignment revokeCols[]{
-            { Session::column_name<"revoked_at">(), ruvia::db_expr::now() },
-            { Session::column_name<"updated_at">(), ruvia::db_expr::now() },
+            Session::column<"revoked_at">().set_now(),
+            Session::column<"updated_at">().set_now(),
         };
         (void)co_await tx.repository<Session>().update(
             Session::column<"id">() == sessionId && Session::column<"revoked_at">().is_null(),

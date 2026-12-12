@@ -397,7 +397,7 @@ class GbProjectionService {
         std::vector<std::string> arguments{ "ZADD", std::string(control_protocol::stream::kOwnerDeadlines), "NX" };
 
         auto deviceQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
-        deviceQueryBuilder.select({ { "id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
+        deviceQueryBuilder.select({ service::gb28181::persistence::Gb28181DeviceEntity::column<"id">().select() }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
         for (const auto& id : co_await deviceQueryBuilder.template get_scalars<std::string>()) {
             if (!id.empty()) {
                 arguments.emplace_back("0");
@@ -406,7 +406,7 @@ class GbProjectionService {
         }
 
         auto streamQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
-        streamQueryBuilder.select({ { "app", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) }, { "stream", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) }, { "schema", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
+        streamQueryBuilder.select({ service::gb28181::persistence::Gb28181StreamEntity::column<"app">().select(), service::gb28181::persistence::Gb28181StreamEntity::column<"stream">().select(), service::gb28181::persistence::Gb28181StreamEntity::column<"schema">().select() }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) == ruvia::db_expr::value(true)));
         for (const auto& row : co_await streamQueryBuilder.get_many()) {
             const auto& app = row.template get<"app">();
             const auto& stream = row.template get<"stream">();
@@ -478,7 +478,7 @@ class GbProjectionService {
             co_await ruvia::pg_transaction(transaction).advisory_lock(id, service::message::lock::kGb28181OwnerSeed);
 
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
-            currentQueryBuilder.select({ { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(id))).lock({ .mode_ = ruvia::db_row_lock::update });
+            currentQueryBuilder.select({ service::gb28181::persistence::Gb28181DeviceEntity::column<"online">().select() }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(id))).lock({ .mode_ = ruvia::db_row_lock::update });
             if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return false;
             }
@@ -506,7 +506,7 @@ class GbProjectionService {
             co_await ruvia::pg_transaction(transaction).advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
 
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
-            currentQueryBuilder.select({ { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"online">()) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(schema))).lock({ .mode_ = ruvia::db_row_lock::update });
+            currentQueryBuilder.select({ service::gb28181::persistence::Gb28181StreamEntity::column<"online">().select() }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(schema))).lock({ .mode_ = ruvia::db_row_lock::update });
             if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return false;
             }
@@ -542,7 +542,7 @@ class GbProjectionService {
         std::unordered_map<std::string, std::size_t> deviceIndexes;
 
         auto deviceQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
-        deviceQueryBuilder.select({ { "id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) }, { "name", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"name">()) }, { "custom_name", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"custom_name">()), ruvia::db_expr::value(std::string_view{}) }) }, { "manufacturer", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"manufacturer">()) }, { "remote_address", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"remote_address">()) }, { "registration_source", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"registration_source">()) }, { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()) }, { "last_seen_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"last_seen_at">()) }) } }).order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()));
+        deviceQueryBuilder.select({ service::gb28181::persistence::Gb28181DeviceEntity::column<"id">().select(), service::gb28181::persistence::Gb28181DeviceEntity::column<"name">().select(), { "custom_name", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"custom_name">()), ruvia::db_expr::value(std::string_view{}) }) }, service::gb28181::persistence::Gb28181DeviceEntity::column<"manufacturer">().select(), service::gb28181::persistence::Gb28181DeviceEntity::column<"remote_address">().select(), service::gb28181::persistence::Gb28181DeviceEntity::column<"registration_source">().select(), service::gb28181::persistence::Gb28181DeviceEntity::column<"online">().select(), { "last_seen_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"last_seen_at">()) }) } }).order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()));
         auto devices = co_await deviceQueryBuilder.get_many();
         snapshot.devices.reserve(devices.size());
         deviceIndexes.reserve(devices.size());
@@ -563,7 +563,7 @@ class GbProjectionService {
         }
 
         auto channelQueryBuilder = ruvia::db(context).template repository<service::gb28181::persistence::Gb28181ChannelEntity>().query_builder();
-        channelQueryBuilder.select({ { "device_id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">()) }, { "id", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()) }, { "name", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"name">()) }, { "custom_name", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">()), ruvia::db_expr::value(std::string_view{}) }) }, { "manufacturer", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"manufacturer">()) }, { "online", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"online">()) }, { "ptz_type", ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"ptz_type">()) } }).order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">())).add_order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()));
+        channelQueryBuilder.select({ service::gb28181::persistence::Gb28181ChannelEntity::column<"device_id">().select(), service::gb28181::persistence::Gb28181ChannelEntity::column<"id">().select(), service::gb28181::persistence::Gb28181ChannelEntity::column<"name">().select(), { "custom_name", ruvia::db_expr::coalesce({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"custom_name">()), ruvia::db_expr::value(std::string_view{}) }) }, service::gb28181::persistence::Gb28181ChannelEntity::column<"manufacturer">().select(), service::gb28181::persistence::Gb28181ChannelEntity::column<"online">().select(), service::gb28181::persistence::Gb28181ChannelEntity::column<"ptz_type">().select() }).order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"device_id">())).add_order_by(ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()));
         for (auto& row : co_await channelQueryBuilder.get_many()) {
             const auto device = deviceIndexes.find(row.template get<"device_id">());
             if (device == deviceIndexes.end()) {
@@ -639,16 +639,17 @@ class GbProjectionService {
         const std::array<ruvia::borrowed_text, 2> sourceColumns1{ { "device_id", "id" } };
         conflict.conflict_target_ = sourceColumns1;
 
-        const std::array<ruvia::db_assignment, 6> conflictUpdates2{ { { "name", service::gb28181::persistence::Gb28181ChannelEntity::column<"name">().excluded() }, { "custom_name", updateCustomNames ? service::gb28181::persistence::Gb28181ChannelEntity::column<"custom_name">().excluded() : ruvia::db_expr::coalesce({ service::gb28181::persistence::Gb28181ChannelEntity::column<"custom_name">().excluded(), service::gb28181::persistence::Gb28181ChannelEntity::column<"custom_name">("gb28181_channel").to_expr() }) }, { "manufacturer", service::gb28181::persistence::Gb28181ChannelEntity::column<"manufacturer">().excluded() }, { "online", service::gb28181::persistence::Gb28181ChannelEntity::column<"online">().excluded() }, { "ptz_type", service::gb28181::persistence::Gb28181ChannelEntity::column<"ptz_type">().excluded() }, { "updated_at", ruvia::db_expr::now() } } };
+        using Channel = persistence::Gb28181ChannelEntity;
+        const std::array<ruvia::db_assignment, 6> conflictUpdates2{ { Channel::column<"name">().set_excluded(), Channel::column<"custom_name">().set(updateCustomNames ? Channel::column<"custom_name">().excluded() : ruvia::db_expr::coalesce({ Channel::column<"custom_name">().excluded(), Channel::column<"custom_name">("gb28181_channel").to_expr() })), Channel::column<"manufacturer">().set_excluded(), Channel::column<"online">().set_excluded(), Channel::column<"ptz_type">().set_excluded(), Channel::column<"updated_at">().set_now() } };
         conflict.update_set_ = conflictUpdates2;
         conflict.update_where_ = (ruvia::db_tuple({
-                                      service::gb28181::persistence::Gb28181ChannelEntity::column<"name">("gb28181_channel").to_expr(),
-                                      service::gb28181::persistence::Gb28181ChannelEntity::column<"custom_name">("gb28181_channel").to_expr(),
-                                      service::gb28181::persistence::Gb28181ChannelEntity::column<"manufacturer">("gb28181_channel").to_expr(),
-                                      service::gb28181::persistence::Gb28181ChannelEntity::column<"online">("gb28181_channel").to_expr(),
-                                      service::gb28181::persistence::Gb28181ChannelEntity::column<"ptz_type">("gb28181_channel").to_expr(),
+                                      Channel::column<"name">("gb28181_channel").to_expr(),
+                                      Channel::column<"custom_name">("gb28181_channel").to_expr(),
+                                      Channel::column<"manufacturer">("gb28181_channel").to_expr(),
+                                      Channel::column<"online">("gb28181_channel").to_expr(),
+                                      Channel::column<"ptz_type">("gb28181_channel").to_expr(),
                                   }))
-                                     .is_distinct_from(ruvia::db_tuple({ service::gb28181::persistence::Gb28181ChannelEntity::column<"name">().excluded(), service::gb28181::persistence::Gb28181ChannelEntity::column<"custom_name">().excluded(), service::gb28181::persistence::Gb28181ChannelEntity::column<"manufacturer">().excluded(), service::gb28181::persistence::Gb28181ChannelEntity::column<"online">().excluded(), service::gb28181::persistence::Gb28181ChannelEntity::column<"ptz_type">().excluded() }));
+                                     .is_distinct_from(ruvia::db_tuple({ Channel::column<"name">().excluded(), Channel::column<"custom_name">().excluded(), Channel::column<"manufacturer">().excluded(), Channel::column<"online">().excluded(), Channel::column<"ptz_type">().excluded() }));
         upsert.on_conflict(conflict)
             .returning({ ruvia::db_expr::column(service::gb28181::persistence::Gb28181ChannelEntity::column_name<"id">()) });
 
@@ -726,23 +727,20 @@ class GbProjectionService {
 
                 const std::array<ruvia::borrowed_text, 1> sourceColumns4{ Entity::column_name<"id">() };
                 conflict.conflict_target_ = sourceColumns4;
-                const auto excluded = [](auto column) {
-                    return ruvia::db_assignment{ column, ruvia::db_expr::excluded(column) };
-                };
                 if (changes.contains(device::DeviceChange::Catalog)) {
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"name">()));
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"manufacturer">()));
+                    updates.push_back(Entity::column<"name">().set_excluded());
+                    updates.push_back(Entity::column<"manufacturer">().set_excluded());
                 }
                 if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog)) {
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"remote_address">()));
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"registration_source">()));
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"online">()));
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"last_seen_at">()));
+                    updates.push_back(Entity::column<"remote_address">().set_excluded());
+                    updates.push_back(Entity::column<"registration_source">().set_excluded());
+                    updates.push_back(Entity::column<"online">().set_excluded());
+                    updates.push_back(Entity::column<"last_seen_at">().set_excluded());
                 }
                 if (changes.contains(device::DeviceChange::DeviceName)) {
-                    updates.push_back(excluded(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"custom_name">()));
+                    updates.push_back(Entity::column<"custom_name">().set_excluded());
                 }
-                updates.push_back({ "updated_at", ruvia::db_expr::now() });
+                updates.push_back(Entity::column<"updated_at">().set_now());
 
                 std::array<ruvia::borrowed_text, 8> updateColumns;
                 for (std::size_t index = 0; index < updates.size(); ++index) {
@@ -818,8 +816,9 @@ class GbProjectionService {
                 co_return ProjectionResult::OwnerChanged;
             }
 
+            using Stream = persistence::Gb28181StreamEntity;
             const std::array<std::string_view, 6> upsertColumns{ "app", "stream", "schema", "online", "reader_count", "updated_at" };
-            auto upsertBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().insert_builder();
+            auto upsertBuilder = transaction.template repository<Stream>().insert_builder();
             ruvia::db_values_builder upsertValues(upsertColumns);
             upsertValues.row({ ruvia::db_expr::value(stream.app), ruvia::db_expr::value(stream.stream), ruvia::db_expr::value(stream.schema), ruvia::db_expr::value(stream.online), ruvia::db_expr::value(stream.readerCount), ruvia::db_expr::now() });
             ruvia::db_conflict_options conflict;
@@ -827,12 +826,12 @@ class GbProjectionService {
             const std::array<ruvia::borrowed_text, 3> conflictColumns5{ { "app", "stream", "schema" } };
             conflict.conflict_target_ = conflictColumns5;
 
-            const std::array<ruvia::db_assignment, 3> conflictUpdates6{ { { "online", service::gb28181::persistence::Gb28181StreamEntity::column<"online">().excluded() }, { "reader_count", service::gb28181::persistence::Gb28181StreamEntity::column<"reader_count">().excluded() }, { "updated_at", ruvia::db_expr::now() } } };
+            const std::array<ruvia::db_assignment, 3> conflictUpdates6{ { Stream::column<"online">().set_excluded(), Stream::column<"reader_count">().set_excluded(), Stream::column<"updated_at">().set_now() } };
             const std::array<ruvia::borrowed_text, 3> updatedColumns7{ { "online", "reader_count", "updated_at" } };
             conflict.update_columns_ = updatedColumns7;
             conflict.update_set_ = conflictUpdates6;
 
-            conflict.update_where_ = (ruvia::db_tuple({ service::gb28181::persistence::Gb28181StreamEntity::column<"online">("gb28181_stream").to_expr(), service::gb28181::persistence::Gb28181StreamEntity::column<"reader_count">("gb28181_stream").to_expr() })).is_distinct_from(ruvia::db_tuple({ service::gb28181::persistence::Gb28181StreamEntity::column<"online">().excluded(), service::gb28181::persistence::Gb28181StreamEntity::column<"reader_count">().excluded() }));
+            conflict.update_where_ = (ruvia::db_tuple({ Stream::column<"online">("gb28181_stream").to_expr(), Stream::column<"reader_count">("gb28181_stream").to_expr() })).is_distinct_from(ruvia::db_tuple({ Stream::column<"online">().excluded(), Stream::column<"reader_count">().excluded() }));
             upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(conflict);
             (void)co_await upsertBuilder.execute();
 
@@ -1230,7 +1229,7 @@ class GbControlService final {
             if (activeExists && streamId.starts_with("gb_")) {
                 using Device = service::gb28181::persistence::Gb28181DeviceEntity;
                 auto deviceQuery = ruvia::db(context).template repository<Device>().query_builder();
-                deviceQuery.select({ { "id", Device::column<"id">().to_expr() } });
+                deviceQuery.select({ Device::column<"id">().select() });
                 std::string matchedDevice;
                 const auto streamSuffix = std::string_view(streamId).substr(3);
                 for (auto& candidate : co_await deviceQuery.template get_scalars<std::string>()) {
@@ -1254,9 +1253,9 @@ class GbControlService final {
             const auto streamId = control_protocol::requiredText(input.get<"streamId">(), "流编号不能为空");
             using Stream = service::gb28181::persistence::Gb28181StreamEntity;
             auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
-            streamQuery.select({ { "app", Stream::column<"app">().to_expr() }, { "schema", Stream::column<"schema">().to_expr() } })
+            streamQuery.select({ Stream::column<"app">().select(), Stream::column<"schema">().select() })
                 .where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true())
-                .order_by(Stream::column<"updated_at">().to_expr(), ruvia::order_direction::desc);
+                .order_by(Stream::column<"updated_at">().desc());
             const auto active = co_await streamQuery.get_first();
             const auto ownerKey = active
                 ? control_protocol::stream::owner(media::StreamStatus::identity(active->template get<"app">(), streamId, active->template get<"schema">()))

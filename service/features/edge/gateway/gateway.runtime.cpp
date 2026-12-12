@@ -1,5 +1,7 @@
 #include "service/features/edge/gateway/gateway.runtime.h"
 
+#include <ruvia/timeout_duration.h>
+
 namespace service::edge::gateway {
 
 auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket) -> ruvia::task<void> {
@@ -612,7 +614,7 @@ auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::ut
                 bool scheduled = false;
                 try {
                     const auto delay = co_await GatewayService::nextFirmwareCleanupDelay(context, directory_);
-                    due = delay ? std::optional(std::chrono::steady_clock::now() + *delay) : std::nullopt;
+                    due = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
                     scheduled = true;
                 } catch (const std::exception& error) {
                     LOG_ERROR << "firmware cleanup schedule failed: " << error.what();

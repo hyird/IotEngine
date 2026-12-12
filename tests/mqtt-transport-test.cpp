@@ -1,6 +1,8 @@
 #include <iostream>
-#include "service/common/message_envelope.h"
 
+#include <ruvia/asio_bridge.h>
+
+#include "service/common/message_envelope.h"
 #include "service/features/collector/engine/engine.runtime.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
@@ -20,8 +22,9 @@ void testBrokerReconnect() {
     asio::io_context io;
     asio::ip::tcp::acceptor broker(io, { asio::ip::address_v4::loopback(), 0 });
     asio::ip::tcp::socket peer(io);
-    asio::steady_timer timeout(io, std::chrono::seconds(8));
-    DeadlineScheduler scheduler(io);
+    ruvia::event_loop_attachment worker(io, { .blocking_pool_ = nullptr });
+    ruvia::event_loop_runner_guard runner(worker);
+    DeadlineScheduler scheduler(worker.loop());
     service::common::UuidV7State uuid;
     RuntimeSnapshot snapshot;
     LinkDefinition link{ .id = "wire-link", .mode = "TCP Client", .protocol = "MQTT", .status = "enabled" };
@@ -38,7 +41,6 @@ void testBrokerReconnect() {
     std::vector<service::message::ParsedDeviceMessage> telemetry;
     std::set<std::string> connections;
     unsigned subscriptions = 0, acknowledgements = 0, claims = 0, releases = 0;
-    bool timedOut = false;
     std::function<void(std::vector<ProtocolAction>)> apply;
     apply = [&](std::vector<ProtocolAction> actions) {
         for (auto& action : actions) {
@@ -140,7 +142,7 @@ void testBrokerReconnect() {
                     if (acknowledgements == 2) {
                         tcp.stop();
                         scheduler.stop();
-                        io.stop();
+                        worker.request_stop();
                     } else {
                         accept();
                     }
@@ -162,16 +164,8 @@ void testBrokerReconnect() {
     };
     accept();
     tcp.reload(snapshot);
-    timeout.async_wait([&](std::error_code error) {
-        if (!error) {
-            timedOut = true;
-            tcp.stop();
-            scheduler.stop();
-            io.stop();
-        }
-    });
-    io.run();
-    require(!timedOut && acknowledgements == 2 && subscriptions == 2 && connections.size() == 2, "MQTT did not reconnect and resubscribe");
+    io.run_for(std::chrono::seconds(8));
+    require(acknowledgements == 2 && subscriptions == 2 && connections.size() == 2, "MQTT did not reconnect and resubscribe");
     require(claims == 2 && releases == 2, "MQTT target ownership was not released");
     require(telemetry[0].acquisitionId != telemetry[1].acquisitionId, "reconnect reused telemetry identity");
 }

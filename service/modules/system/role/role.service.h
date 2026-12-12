@@ -161,7 +161,7 @@ class RoleService {
         }
         if (body.is_present<"description">()) {
             if (body.is_null<"description">() || !body.get<"description">() || body.get<"description">()->view().empty()) {
-                changes.push_back({ entities::RoleEntity::column_name<"description">(), ruvia::db_expr::null() });
+                changes.push_back(entities::RoleEntity::column<"description">().set_null());
                 changed = true;
             } else {
                 append(entities::RoleEntity::column_name<"description">(), body.get<"description">()->view());
@@ -171,13 +171,13 @@ class RoleService {
             append(entities::RoleEntity::column_name<"status">(), body.get<"status">()->view());
         }
         if (body.get<"permissions">()) {
-            changes.push_back({ entities::RoleEntity::column_name<"permissions">(), ruvia::db_expr::value(permissionsJson(body.get<"permissions">())).cast(ruvia::db_data_type::jsonb) });
+            changes.push_back(entities::RoleEntity::column<"permissions">().set(ruvia::db_expr::value(permissionsJson(body.get<"permissions">())).cast(ruvia::db_data_type::jsonb)));
             changed = true;
         }
         if (!changed) {
             co_return;
         }
-        changes.push_back({ entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
+        changes.push_back(entities::RoleEntity::column<"updated_at">().set_now());
         (void)co_await db(c).template repository<entities::RoleEntity>().update(entities::RoleEntity::column<"id">() == id, changes);
         co_await service::system::OutboxService::notifyCommitted(c);
     }
@@ -204,8 +204,8 @@ class RoleService {
             service::common::fail(13004, "角色仍有用户使用，不能删除", 409);
         }
         const ruvia::db_assignment deletionChanges[]{
-            { entities::RoleEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
-            { entities::RoleEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
+            entities::RoleEntity::column<"deleted_at">().set_now(),
+            entities::RoleEntity::column<"updated_at">().set_now()
         };
         (void)co_await db(c).template repository<entities::RoleEntity>().update(
             entities::RoleEntity::column<"id">() == id,
@@ -218,7 +218,7 @@ class RoleService {
     template <typename Context>
     static ruvia::db_query_builder<entities::RoleEntity> roleSelect(Context& c) {
         auto roles = db(c).template repository<entities::RoleEntity>().query_builder("role");
-        roles.select({ { "id" }, { "name" }, { "code" }, { "description", ruvia::db_expr::coalesce({ entities::RoleEntity::column<"description">("role").to_expr(), ruvia::db_expr::value("") }) }, { "status" }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::RoleEntity::column<"created_at">("role").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::RoleEntity::column<"updated_at">("role").to_expr() }) } });
+        roles.select({ { "id" }, { "name" }, { "code" }, entities::RoleEntity::column<"description">("role").coalesce(""), { "status" }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::RoleEntity::column<"created_at">("role").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::RoleEntity::column<"updated_at">("role").to_expr() }) } });
         return roles;
     }
 

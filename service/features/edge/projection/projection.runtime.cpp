@@ -1,5 +1,7 @@
 #include "service/features/edge/projection/projection.runtime.h"
 
+#include <ruvia/timeout_duration.h>
+
 namespace service::edge::projection {
 
 auto ProjectionRuntime::start(ruvia::web_worker_ref worker) -> void {
@@ -110,7 +112,8 @@ auto ProjectionRuntime::consume(ruvia::web_worker_context& context, ReadSet& rea
         try {
             if (std::chrono::steady_clock::now() >= reads.nextDiscovery) {
                 co_await adoptDeadStreams(redis, reads);
-                reads.nextDiscovery = std::chrono::steady_clock::now() + co_await ProjectorStreams::nextRecoveryDelay(redis);
+                const auto started = std::chrono::steady_clock::now();
+                reads.nextDiscovery = ruvia::deadline_after(started, co_await ProjectorStreams::nextRecoveryDelay(redis));
             }
         } catch (const std::exception& error) {
             LOG_WARN << "edge stream discovery failed: " << error.what();

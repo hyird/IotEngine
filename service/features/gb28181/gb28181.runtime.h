@@ -1,6 +1,5 @@
 #pragma once
 
-#include <asio/steady_timer.hpp>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -22,6 +21,7 @@
 #include <ruvia/task.h>
 #include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/uuid.h"
@@ -69,7 +69,7 @@ class CollectorRuntime final {
         std::string streamId;
         std::string deadlineMember;
         std::chrono::steady_clock::time_point expiresAt{};
-        std::unique_ptr<asio::steady_timer> timer;
+        ruvia::worker_timer_registration timer;
         bool renewing{ false };
     };
 
@@ -136,8 +136,9 @@ class CollectorRuntime final {
     [[nodiscard]] bool ownsLocal(std::string_view key, std::string_view token) const;
     [[nodiscard]] ruvia::task<void> releaseOwner(std::string key, std::string token, std::string settledMember = {});
     [[nodiscard]] ruvia::task<void> renewOwnerLease(std::string key, std::string token);
-    void armOwnerLeaseTimer(std::string key);
-    void expireOwnerLease(std::string key, std::string token);
+    [[nodiscard]] bool armOwnerLeaseTimer(const std::string& key, OwnerLease& lease, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] ruvia::task<void> expireAndReleaseOwner(std::string key, std::string token);
+    void expireOwnerLease(const std::string& key, const std::string& token, std::optional<std::chrono::steady_clock::time_point> timerDeadline = {});
     void invalidateOwnerTarget(const std::string& key, const std::string& token, const std::string& deviceId, const std::string& streamId);
 };
 

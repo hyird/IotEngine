@@ -178,7 +178,7 @@ inline ruvia::db_expr booleanText(ruvia::db_expr value) {
 }
 
 inline ruvia::db_expr configVersion(const ruvia::db_expr& status, std::string_view key) {
-    const auto text = ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), key);
+    const auto text = ruvia::pg_expr::json_path_text(status, { "config", key });
     const auto valid = ruvia::pg_expr::regex(
         text,
         "^-?[0-9]{1,18}$"
@@ -191,7 +191,7 @@ inline ruvia::db_expr configVersion(const ruvia::db_expr& status, std::string_vi
 
 inline ruvia::db_expr configState(const ruvia::db_expr& status) {
     return ruvia::db_expr::coalesce(
-        { ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "state"),
+        { ruvia::pg_expr::json_path_text(status, { "config", "state" }),
           (ruvia::db_expr::value(std::string_view{ "idle" })).cast(ruvia::db_data_type::text) }
     );
 }
@@ -302,7 +302,7 @@ auto requeueDesiredQuery(Database&& database, std::string_view nodeId, std::opti
     queryBuilder.select({
                             { "desired_revision", desired },
                             { "state", configState(status) },
-                            { "message", db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "message"), db_expr::value(std::string_view{}) }) },
+                            { "message", db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), db_expr::value(std::string_view{}) }) },
                             { "stale_snapshot", db_expr::case_when({ { hasSnapshot, snapshotEpochIsStale() } }, db_expr::value(false).cast(db_data_type::boolean)) },
                             { "has_snapshot", hasSnapshot },
                         })
@@ -333,7 +333,7 @@ auto requeuePendingQuery(Database&& database, std::string_view nodeId, std::uint
         .and_where(capabilityEnabled())
         .and_where(configVersion(status, "desiredVersion") == db_expr::value(static_cast<std::int64_t>(revision)).cast(db_data_type::big_int))
         .and_where(configState(status) == expectedState)
-        .and_where(db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), "message"), db_expr::value(std::string_view{}) }) == expectedMessage);
+        .and_where(db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), db_expr::value(std::string_view{}) }) == expectedMessage);
     return queryBuilder;
 }
 
@@ -717,7 +717,7 @@ class ConfigService final {
         const std::array<ruvia::borrowed_text, 2> sourceColumns1{ { Revision::column<"node_id">().name(), Revision::column<"revision">().name() } };
         conflict.conflict_target_ = sourceColumns1;
 
-        const std::array<ruvia::db_assignment, 5> conflictUpdates2{ { { Revision::column<"sha256">().name(), Revision::column<"sha256">().excluded() }, { Revision::column<"item_count">().name(), Revision::column<"item_count">().excluded() }, { Revision::column<"status">().name(), ruvia::db_expr::value(std::string_view{ "pending" }) }, { Revision::column<"message">().name(), ruvia::db_expr::value(std::string_view{}) }, { Revision::column<"completed_at">().name(), ruvia::db_expr::null() } } };
+        const std::array<ruvia::db_assignment, 5> conflictUpdates2{ { Revision::column<"sha256">().set_excluded(), Revision::column<"item_count">().set_excluded(), Revision::column<"status">().set(std::string_view{ "pending" }), Revision::column<"message">().set(std::string_view{}), Revision::column<"completed_at">().set_null() } };
         const std::array<ruvia::borrowed_text, 5> updatedColumns{ { Revision::column<"sha256">().name(), Revision::column<"item_count">().name(), Revision::column<"status">().name(), Revision::column<"message">().name(), Revision::column<"completed_at">().name() } };
         conflict.update_columns_ = updatedColumns;
         conflict.update_set_ = conflictUpdates2;
@@ -1197,7 +1197,7 @@ class ConfigService final {
         auto dtuBuilder = database.template repository<Dtu>().query_builder();
         dtuBuilder.select({ Dtu::column<"wire_hex">().select() })
             .where(Dtu::column<"node_id">().to_expr() == service::common::database::uuid(nodeId))
-            .order_by(Dtu::column<"channel_id">().to_expr());
+            .order_by(Dtu::column<"channel_id">().asc());
         const auto channels = co_await dtuBuilder.template get_scalars<std::string>();
         if (!channels.empty() && !dtuSupported.value_or(false)) {
             throw std::runtime_error("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
@@ -1219,7 +1219,7 @@ class ConfigService final {
         using Link = service::configuration::persistence::LinkEntity;
         using Model = service::configuration::persistence::DeviceModelEntity;
         auto selection = service::configuration::deviceModelsQuery(database);
-        selection.and_where(Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("edge"))
+        selection.and_where(Link::column<"execution">("l") == "edge")
             .and_where(Link::column<"edge_node_id">("l").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
             .and_where(Link::column<"deleted_at">("l").is_null())
             .and_where(Model::column<"deleted_at">("p").is_null());
@@ -1496,7 +1496,7 @@ class EdgeControlService final {
             co_await service::live::notifyOutboxIfWorker(context);
         }
         auto next = ruvia::db(context).repository<Task>().query_builder();
-        next.select({ { "delay", (ruvia::db_expr::aggregate("min", { deadline }) - now).cast(ruvia::db_data_type::big_int) } }).where(pending);
+        next.select({ { "delay", ((ruvia::db_expr::min)(deadline)-now).cast(ruvia::db_data_type::big_int) } }).where(pending);
         const auto delay = co_await next.get_scalar<std::int64_t>();
         if (!delay) {
             co_return std::nullopt;

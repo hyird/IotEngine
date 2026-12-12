@@ -9,7 +9,7 @@ ruvia::db_expr DeviceAccessService::accessLevelRank(const ruvia::db_expr& level)
     return ruvia::db_expr::case_when(
         {
             { has("manage"), sql::integer(4) },
-            { has("control") || has("write"), sql::integer(2) },
+            { ruvia::pg_expr::json_has_any_key(level, { "control", "write" }), sql::integer(2) },
             { has("read"), sql::integer(1) },
         },
         sql::integer(0)

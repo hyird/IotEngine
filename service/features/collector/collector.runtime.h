@@ -68,7 +68,7 @@ class CollectorWorker final {
           commands_(redis_, uuidState_, identity_, collectorGroup(), consumer_, message::deadLetterStream(identity_.index, identity_.instanceId)),
           derived_(redis_, uuidState_, identity_),
           packets_(identity_.index, loadedSnapshot_, networkConnections_, routes_),
-          scheduler_(ruvia::asio_context(loop_)),
+          scheduler_(loop_),
           engine_(protocols()),
           scope_(workerHandle_),
           tcp_(

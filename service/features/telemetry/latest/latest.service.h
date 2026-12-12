@@ -443,7 +443,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     const auto timeout = ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr(), "online_timeout");
     const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^[0-9]{1,8}$"), ruvia::db_expr::least({ ruvia::db_expr::greatest({ (timeout).cast(Type::big_int), ruvia::db_expr::value(std::int64_t{ 1 }) }), ruvia::db_expr::value(std::int64_t{ 31536000 }) }) } });
     auto deviceQueryBuilder = db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr()).cast(Type::text) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "online_window_ms", ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(std::int64_t{ 300 }) }) * ruvia::db_expr::value(std::int64_t{ 1000 }) } }).and_where(service::configuration::persistence::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(selected).add_order_by(service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr());
+    deviceQueryBuilder.select({ { "id", (service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr()).cast(Type::text) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "online_window_ms", ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(std::int64_t{ 300 }) }) * ruvia::db_expr::value(std::int64_t{ 1000 }) } }).and_where(service::configuration::persistence::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(selected).add_order_by(service::configuration::persistence::DeviceEntity::column<"id">("d").asc());
     const auto devices = co_await deviceQueryBuilder.template get_many<persistence::DeviceMetadata>();
     if (devices.empty()) {
         co_return;
@@ -519,7 +519,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         const std::array<ruvia::pg_source_column, 2> columns{ { { .name_ = "id" }, { .name_ = "position" } } };
         const auto order = ruvia::pg_expr::json_get(config, "pointOrder");
         const auto array = ruvia::db_expr::case_when({ { ruvia::db_expr::call("jsonb_typeof", { order }) == "array", order } }, (ruvia::db_expr::value("[]")).cast(Type::jsonb));
-        positions.select({ ruvia::db_expr::call("min", { ruvia::db_expr::table_column("display_order", "position") }) })
+        positions.select({ (ruvia::db_expr::min)(ruvia::db_expr::table_column("display_order", "position")) })
             .from_function(ruvia::db_expr::call("jsonb_array_elements_text", { array }), "display_order", { .with_ordinality_ = true, .columns_ = columns })
             .where(ruvia::db_expr::table_column("display_order", "id") == id);
         return ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(positions.query()), (ruvia::db_expr::value(2147483647)).cast(Type::big_int) });

@@ -103,7 +103,7 @@ struct FakeFirmwareQuery {
 
     FakeFirmwareQuery& and_where(const ruvia::db_predicate&) { return *this; }
 
-    FakeFirmwareQuery& order_by(const ruvia::db_expr&) { return *this; }
+    FakeFirmwareQuery& order_by(const ruvia::db_order_term&) { return *this; }
 
     FakeFirmwareQuery& group_by(std::initializer_list<ruvia::db_expr>) { return *this; }
 

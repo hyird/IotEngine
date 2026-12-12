@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -26,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/asio_bridge.h>
 #include <ruvia/event_loop.h>
 #include <ruvia/redis_executor.h>
 
@@ -2095,24 +2097,90 @@ void testProtocolJsonEscaping() {
     require(json.find("\"name\":\"A\\u0001\\tB\\u00c0\\\"\"") != std::string::npos && json.find("\"unit\":\"\\u001f\"") != std::string::npos, "Modbus element text did not keep control characters and invalid UTF-8 as JSON escapes");
 }
 
-void testDeadlineScheduler() {
+struct CollectorTestWorker {
     asio::io_context io;
-    collector::DeadlineScheduler scheduler(io);
-    int completed = 0;
-    const auto cancelled =
-        scheduler.scheduleAfter(std::chrono::milliseconds(1), [&] {
-            completed += 100;
-        });
-    scheduler.cancel(cancelled);
-    (void)scheduler.scheduleAfter(std::chrono::milliseconds(1), [&] {
-        ++completed;
-    });
-    (void)scheduler.scheduleAfter(std::chrono::milliseconds(2), [&] {
-        ++completed;
+    std::exception_ptr failure;
+    ruvia::event_loop_attachment worker{
+        io,
+        { .blocking_pool_ = nullptr, .failure_ = [this](std::exception_ptr error) noexcept {
+             failure = std::move(error);
+         } }
+    };
+    ruvia::event_loop_runner_guard runner{ worker };
+    collector::DeadlineScheduler scheduler{ worker.loop() };
+
+    void stop() {
         scheduler.stop();
-    });
-    io.run();
-    require(completed == 2, "deadline scheduler cancellation or execution failed");
+        worker.request_stop();
+        io.run();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    }
+};
+
+void testDeadlineScheduler() {
+    {
+        CollectorTestWorker fixture;
+        auto& scheduler = fixture.scheduler;
+        auto tcp = scheduler.borrowTcpDeadlines();
+        const auto due = std::chrono::steady_clock::now();
+        std::vector<int> order;
+        std::size_t firstBatch = 0;
+        collector::DeadlineScheduler::Token cancelled = 0;
+        (void)scheduler.scheduleAfter(std::chrono::hours::max(), [&] {
+            order.push_back(-1);
+        });
+        (void)scheduler.schedule(due, [&] {
+            scheduler.cancel(cancelled);
+            asio::post(fixture.io, [&] {
+                firstBatch = order.size();
+            });
+            (void)tcp.scheduleAfter(std::chrono::milliseconds(1), [&, last = std::make_unique<int>(300)] {
+                order.push_back(*last);
+                scheduler.stop();
+                fixture.worker.request_stop();
+            });
+        });
+        cancelled = scheduler.schedule(due, [&] {
+            order.push_back(-2);
+        });
+        for (int index = 0; index < 300; ++index) {
+            (void)scheduler.schedule(due, [&, index] {
+                order.push_back(index);
+            });
+        }
+        fixture.io.run_for(std::chrono::seconds(2));
+        require(firstBatch == 255, "deadline storm did not yield to I/O at the callback budget");
+        require(std::ranges::equal(order, std::views::iota(0, 301)), "deadline ordering, cancellation or reentrant scheduling failed");
+        require(scheduler.size() == 0 && scheduler.scheduleAfter(std::chrono::seconds(1), [] {
+        }) == 0,
+                "stopped scheduler retained work");
+        fixture.stop();
+    }
+    {
+        CollectorTestWorker fixture;
+        bool called = false;
+        (void)fixture.scheduler.scheduleAfter(std::chrono::hours(1), [&] {
+            called = true;
+        });
+        fixture.worker.request_stop();
+        fixture.io.run();
+        require(!called && fixture.scheduler.size() == 0, "worker shutdown delivered or retained a cancelled deadline");
+    }
+    {
+        CollectorTestWorker fixture;
+        (void)fixture.scheduler.scheduleAfter(std::chrono::milliseconds(0), [] {
+            throw std::runtime_error("deadline callback failed");
+        });
+        fixture.io.run_for(std::chrono::seconds(2));
+        require(fixture.failure != nullptr, "deadline callback failure was not reported to its worker");
+        try {
+            std::rethrow_exception(fixture.failure);
+        } catch (const std::runtime_error& error) {
+            require(std::string_view(error.what()) == "deadline callback failed", "worker lost the original deadline failure");
+        }
+    }
 }
 
 void testRuntimeWritableContract() {
@@ -2904,12 +2972,14 @@ void testPollStagger() {
     window.open(99999, now);
     require(window.active(now + std::chrono::seconds(3599)) && !window.active(now + std::chrono::seconds(3600)), "fast-read duration was not clamped to 3600 s");
     require(window.pollInterval(0, 0, now + std::chrono::seconds(3600)) == std::chrono::seconds(1), "poll interval below one second was not clamped");
+    const auto nearLimit = std::chrono::steady_clock::time_point::max() - std::chrono::seconds(1);
+    window.open(60, nearLimit);
+    require(window.active(nearLimit) && !window.active(std::chrono::steady_clock::time_point::max()), "fast-read deadline wrapped past the clock limit");
 }
 
 void testTcpServerListenersAreWorkerLocal() {
-    asio::io_context io;
-    collector::DeadlineScheduler scheduler0(io);
-    collector::DeadlineScheduler scheduler1(io);
+    CollectorTestWorker fixture;
+    auto& io = fixture.io;
     asio::ip::tcp::acceptor probe(
         io,
         { asio::ip::make_address("127.0.0.1"), 0 }
@@ -2937,9 +3007,9 @@ void testTcpServerListenersAreWorkerLocal() {
     };
 
     service::common::UuidV7State firstWorkerUuids;
-    collector::TcpTransport firstWorker(firstWorkerUuids, io, scheduler0.borrowTcpDeadlines(), 0, 2, onConnection0, noPacket, noDisconnect, onState);
+    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, onConnection0, noPacket, noDisconnect, onState);
     service::common::UuidV7State secondWorkerUuids;
-    collector::TcpTransport secondWorker(secondWorkerUuids, io, scheduler1.borrowTcpDeadlines(), 1, 2, onConnection1, noPacket, noDisconnect, onState);
+    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, 2, onConnection1, noPacket, noDisconnect, onState);
     firstWorker.reload(snapshot);
     secondWorker.reload(snapshot);
 
@@ -2966,7 +3036,6 @@ void testTcpServerListenersAreWorkerLocal() {
         require(!error, "a TCP Server listener rejected a local connection");
         clients.push_back(std::move(client));
     }
-    io.restart();
     io.run_for(std::chrono::milliseconds(250));
     require(!acceptedWorkers.empty(), "no Collector Worker accepted a connection on its local listener");
     require(std::ranges::all_of(acceptedWorkers, [](std::size_t worker) {
@@ -2980,14 +3049,12 @@ void testTcpServerListenersAreWorkerLocal() {
 
     firstWorker.stop();
     secondWorker.stop();
-    scheduler0.stop();
-    scheduler1.stop();
-    io.stop();
+    fixture.stop();
 }
 
 void testTcpClientTargetReconcile() {
-    asio::io_context io;
-    collector::DeadlineScheduler scheduler(io);
+    CollectorTestWorker fixture;
+    auto& io = fixture.io;
     asio::ip::tcp::acceptor firstServer(
         io,
         { asio::ip::make_address("127.0.0.1"), 0 }
@@ -3015,7 +3082,7 @@ void testTcpClientTargetReconcile() {
     std::map<std::string, std::vector<std::string>, std::less<>> connectedByTarget;
     std::vector<std::string> disconnected;
     service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, scheduler.borrowTcpDeadlines(), 0, 1, [&connectedByTarget](collector::ProtocolConnectionInfo info) {
+    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectedByTarget](collector::ProtocolConnectionInfo info) {
         connectedByTarget[info.targetId].push_back(std::move(info.connectionId));
     },
                                 [](collector::IngressPacket) {
@@ -3039,7 +3106,6 @@ void testTcpClientTargetReconcile() {
     next.devices.front().readInterval = 10;
     const auto plan = collector::ProtocolEngine(sessionFactories()).planReconcile(previous, next);
     tcp.reconcile(next, plan);
-    io.restart();
     io.run_for(std::chrono::milliseconds(250));
 
     require(connectedByTarget["target-a"].size() == 1 && connectedByTarget["target-a"].front() == originalFirst, "Modbus device update reconnected its unchanged TCP Client target");
@@ -3050,14 +3116,12 @@ void testTcpClientTargetReconcile() {
     tcp.stop();
     firstServer.close();
     secondServer.close();
-    scheduler.stop();
-    io.stop();
+    fixture.stop();
 }
 
 void testTcpClientTargetsUseConnectionClaim() {
-    asio::io_context io;
-    collector::DeadlineScheduler scheduler0(io);
-    collector::DeadlineScheduler scheduler1(io);
+    CollectorTestWorker fixture;
+    auto& io = fixture.io;
     asio::ip::tcp::acceptor server(
         io,
         { asio::ip::make_address("127.0.0.1"), 0 }
@@ -3113,7 +3177,7 @@ void testTcpClientTargetsUseConnectionClaim() {
     const auto noState = [](collector::LinkState) {
     };
     service::common::UuidV7State firstWorkerUuids;
-    collector::TcpTransport firstWorker(firstWorkerUuids, io, scheduler0.borrowTcpDeadlines(), 0, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
+    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
         require(claimTokens.contains(info.connectionId), "TCP connection lost its claimed generation");
         connectedWorkers.push_back(0);
         (void)info;
@@ -3124,7 +3188,7 @@ void testTcpClientTargetsUseConnectionClaim() {
                                         claim,
                                         release);
     service::common::UuidV7State secondWorkerUuids;
-    collector::TcpTransport secondWorker(secondWorkerUuids, io, scheduler1.borrowTcpDeadlines(), 1, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
+    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
         require(claimTokens.contains(info.connectionId), "TCP connection lost its claimed generation");
         connectedWorkers.push_back(1);
         (void)info;
@@ -3145,14 +3209,12 @@ void testTcpClientTargetsUseConnectionClaim() {
     firstWorker.stop();
     secondWorker.stop();
     server.close();
-    scheduler0.stop();
-    scheduler1.stop();
-    io.stop();
+    fixture.stop();
 }
 
 void testTcpClientLateClaimCompletionAfterStop() {
-    asio::io_context io;
-    collector::DeadlineScheduler scheduler(io);
+    CollectorTestWorker fixture;
+    auto& io = fixture.io;
     asio::ip::tcp::acceptor server(
         io,
         { asio::ip::make_address("127.0.0.1"), 0 }
@@ -3173,7 +3235,7 @@ void testTcpClientLateClaimCompletionAfterStop() {
     snapshot.links.front().targets.front().port = server.local_endpoint().port();
     snapshot.devices.resize(1);
     service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, scheduler.borrowTcpDeadlines(), 0, 1, [](collector::ProtocolConnectionInfo) {
+    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [](collector::ProtocolConnectionInfo) {
     },
                                 [](collector::IngressPacket) {
                                 },
@@ -3214,7 +3276,6 @@ void testTcpClientLateClaimCompletionAfterStop() {
     require(tcp.connectionId(snapshot.links.front().id, snapshot.links.front().targets.front().id) == secondToken, "a late claim callback changed the replacement target generation");
     require(leaseOwners.empty(), "a late successful claim was not CAS-released after the original target stopped");
     claims.back().second(true);
-    io.restart();
     io.run_for(std::chrono::milliseconds(250));
     require(accepted.size() == 1, "the replacement target did not establish its claimed physical connection");
     require(released.size() == 2 && released.back() == firstToken, "a late claim callback did not CAS-release the stopped generation");
@@ -3224,13 +3285,12 @@ void testTcpClientLateClaimCompletionAfterStop() {
     require(released.size() == 3 && released.back() == secondToken, "stopping the replacement target did not release only its own generation");
     require(leaseOwners.empty(), "stopping the replacement target left its lease owned");
     server.close();
-    scheduler.stop();
-    io.stop();
+    fixture.stop();
 }
 
 void testTcpClientRevokePendingConnect() {
-    asio::io_context io;
-    collector::DeadlineScheduler scheduler(io);
+    CollectorTestWorker fixture;
+    auto& io = fixture.io;
     asio::ip::tcp::acceptor server(
         io,
         { asio::ip::make_address("127.0.0.1"), 0 }
@@ -3252,7 +3312,7 @@ void testTcpClientRevokePendingConnect() {
     snapshot.links.front().targets.front().port = server.local_endpoint().port();
     snapshot.devices.resize(1);
     service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, scheduler.borrowTcpDeadlines(), 0, 1, [](collector::ProtocolConnectionInfo) {
+    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [](collector::ProtocolConnectionInfo) {
     },
                                 [](collector::IngressPacket) {
                                 },
@@ -3286,13 +3346,12 @@ void testTcpClientRevokePendingConnect() {
 
     tcp.stop();
     server.close();
-    scheduler.stop();
-    io.stop();
+    fixture.stop();
 }
 
 void testTcpCloseDuringPendingWrite() {
-    asio::io_context io;
-    collector::DeadlineScheduler scheduler(io);
+    CollectorTestWorker fixture;
+    auto& io = fixture.io;
     asio::ip::tcp::acceptor server(io, { asio::ip::make_address("127.0.0.1"), 0 });
     auto accepted = std::make_shared<asio::ip::tcp::socket>(io);
     server.async_accept(*accepted, [](const std::error_code&) {
@@ -3301,7 +3360,7 @@ void testTcpCloseDuringPendingWrite() {
     std::string connectionId;
     int writeCompletions = 0;
     service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, scheduler.borrowTcpDeadlines(), 0, 1, [&connectionId](collector::ProtocolConnectionInfo info) {
+    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectionId](collector::ProtocolConnectionInfo info) {
         connectionId = std::move(info.connectionId);
     },
                                 [](collector::IngressPacket) {
@@ -3320,7 +3379,6 @@ void testTcpCloseDuringPendingWrite() {
     io.run_for(std::chrono::milliseconds(250));
     require(!connectionId.empty(), "pending-write fixture did not connect");
 
-    io.restart();
     tcp.send(connectionId, std::vector<std::uint8_t>(8 * 1024 * 1024, 0x5A), [&writeCompletions](bool) {
         ++writeCompletions;
     });
@@ -3331,8 +3389,7 @@ void testTcpCloseDuringPendingWrite() {
     tcp.stop();
     server.close();
     accepted->close();
-    scheduler.stop();
-    io.stop();
+    fixture.stop();
 }
 
 void testEdgeRawAcquisitionContract() {

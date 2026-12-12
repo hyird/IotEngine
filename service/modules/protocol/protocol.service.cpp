@@ -1063,7 +1063,7 @@ MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
 ruvia::task<void> ProtocolService::validateMqttDeviceProperties(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& config) {
     using Device = service::device::entities::DeviceEntity;
     auto builder = transaction.template repository<Device>().query_builder();
-    builder.select({ { "parameters", ruvia::db_expr::column(Device::column_name<"protocol_params">()) } })
+    builder.select({ Device::column<"protocol_params">().as("parameters") })
         .where(ruvia::db_expr::column(Device::column_name<"protocol_config_id">()) == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))
         .and_where(ruvia::db_expr::column(Device::column_name<"deleted_at">()).is_null());
     const auto rows = co_await builder.get_scalars<std::string>();
@@ -1086,7 +1086,7 @@ ruvia::task<void> ProtocolService::validateDeviceDerivedConfigurations(ruvia::db
     using Source = service::device::entities::ExternalIoSourceEntity;
     using Model = entities::ProtocolConfigEntity;
     auto builder = transaction.template repository<Device>().query_builder("d");
-    builder.select({ { "primary_id", Device::column<"protocol_config_id">("d").to_expr().cast(ruvia::db_data_type::text) }, { "primary_config", Model::column<"config">("p").to_expr() }, { "io_config", Model::column<"config">("i").to_expr() }, { "derived", Source::column<"derived_config">("s").to_expr() }, { "device", Device::column<"id">("d").to_expr().cast(ruvia::db_data_type::text) }, { "node", Source::column<"node_id">("s").to_expr().cast(ruvia::db_data_type::text) }, { "io_id", Source::column<"protocol_config_id">("s").to_expr().cast(ruvia::db_data_type::text) } })
+    builder.select({ { "primary_id", Device::column<"protocol_config_id">("d").to_expr().cast(ruvia::db_data_type::text) }, Model::column<"config">("p").as("primary_config"), Model::column<"config">("i").as("io_config"), Source::column<"derived_config">("s").as("derived"), { "device", Device::column<"id">("d").to_expr().cast(ruvia::db_data_type::text) }, { "node", Source::column<"node_id">("s").to_expr().cast(ruvia::db_data_type::text) }, { "io_id", Source::column<"protocol_config_id">("s").to_expr().cast(ruvia::db_data_type::text) } })
         .template join<Source>(ruvia::db_join_type::inner, "s", Source::column<"device_id">("s") == Device::column<"id">("d"))
         .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">("p") == Device::column<"protocol_config_id">("d"))
         .template join<Model>(ruvia::db_join_type::inner, "i", Model::column<"id">("i") == Source::column<"protocol_config_id">("s"))
@@ -1122,7 +1122,7 @@ ruvia::task<ruvia::entity_rows<entities::EdgeDerivedDevice>> ProtocolService::ed
         return ruvia::db_expr::value(value).cast(ruvia::db_data_type::uuid);
     };
     auto builder = transaction.template repository<Device>().query_builder("d");
-    builder.select({ { "device", Device::column<"name">("d").to_expr() }, { "node", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(Node::column<"name">("n").to_expr(), ruvia::db_expr::value("")), Node::column<"imei">("n").to_expr() }) }, { "capability", Node::column<"capability">("n").to_expr() }, { "primary_id", text(Device::column<"protocol_config_id">("d").to_expr()) }, { "primary_config", Model::column<"config">("p").to_expr() }, { "io_id", text(Source::column<"protocol_config_id">("s").to_expr()) }, { "io_config", Model::column<"config">("i").to_expr() }, { "derived", Source::column<"derived_config">("s").to_expr() } })
+    builder.select({ Device::column<"name">("d").as("device"), { "node", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(Node::column<"name">("n").to_expr(), ruvia::db_expr::value("")), Node::column<"imei">("n").to_expr() }) }, Node::column<"capability">("n").select(), { "primary_id", text(Device::column<"protocol_config_id">("d").to_expr()) }, Model::column<"config">("p").as("primary_config"), { "io_id", text(Source::column<"protocol_config_id">("s").to_expr()) }, Model::column<"config">("i").as("io_config"), Source::column<"derived_config">("s").as("derived") })
         .template join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
         .template join<Node>(ruvia::db_join_type::inner, "n", Node::column<"id">("n") == Link::column<"edge_node_id">("l"))
         .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">("p") == Device::column<"protocol_config_id">("d"))

@@ -289,7 +289,7 @@ ruvia::task<debug::EventResult> EdgeService::openSerial(debug::EventContext& c, 
             service::common::fail(17021, "串口路径无效", 400);
         }
         auto portBuilder = db(c).template repository<entities::EdgeNodeSerialEntity>().query_builder();
-        portBuilder.select({ { "available", ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"available">()) } }).where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"node_id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"path">()) == path);
+        portBuilder.select({ entities::EdgeNodeSerialEntity::column<"available">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"node_id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"path">()) == path);
         if (!(co_await portBuilder.get_scalar<bool>()).value_or(false)) {
             service::common::fail(17008, "节点串口不存在或不可用", 409);
         }
@@ -382,7 +382,7 @@ ruvia::task<debug::EventResult> EdgeService::openTerminal(debug::EventContext& c
     std::exception_ptr failure;
     try {
         auto queryBuilder = db(c).template repository<entities::EdgeNodeEntity>().query_builder();
-        queryBuilder.select({ { "enrollment_status", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "terminal")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid));
+        queryBuilder.select({ entities::EdgeNodeEntity::column<"enrollment_status">().select(), { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "terminal")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid));
         const auto node = co_await queryBuilder.get_first<entities::NodeCapability>();
         if (!node) {
             service::common::fail(17001, "边缘节点不存在", 404);

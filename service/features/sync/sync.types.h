@@ -351,9 +351,10 @@ inline TargetWrite targetValue(const service::utils::Expression& expression, std
     } else {
         double result{};
         try {
-            result = expression.evaluate([&source](std::string_view) {
+            const auto resolve = [&source](std::string_view) {
                 return *source.number;
-            });
+            };
+            result = expression.evaluate(resolve);
         } catch (const std::domain_error& error) {
             throw std::invalid_argument(std::string("公式计算失败：") + error.what());
         }

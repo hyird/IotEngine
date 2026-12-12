@@ -11,10 +11,13 @@
 namespace service::utils::network {
 
 [[nodiscard]] inline std::string formatIpv4(std::uint32_t address) {
-    return std::to_string((address >> 24U) & 0xffU) + "." +
-        std::to_string((address >> 16U) & 0xffU) + "." +
-        std::to_string((address >> 8U) & 0xffU) + "." +
-        std::to_string(address & 0xffU);
+    return ruvia::ip_address::ipv4({
+                                       static_cast<std::uint8_t>(address >> 24U),
+                                       static_cast<std::uint8_t>(address >> 16U),
+                                       static_cast<std::uint8_t>(address >> 8U),
+                                       static_cast<std::uint8_t>(address),
+                                   })
+        .to_string();
 }
 
 struct Ipv4Cidr final {
@@ -48,24 +51,8 @@ struct Ipv4Cidr final {
 };
 
 inline std::optional<std::uint32_t> parseIpv4(std::string_view input) noexcept {
-    std::uint32_t result{};
-    for (int part = 0; part < 4; ++part) {
-        const auto dot = input.find('.');
-        const auto token = input.substr(0, dot);
-        const auto value = ruvia::parse_integer<std::uint8_t>(token);
-        if (!value || (token.size() > 1 && token.front() == '0')) {
-            return std::nullopt;
-        }
-        result = (result << 8U) | *value;
-        if (part == 3) {
-            return dot == std::string_view::npos ? std::optional(result) : std::nullopt;
-        }
-        if (dot == std::string_view::npos) {
-            return std::nullopt;
-        }
-        input.remove_prefix(dot + 1);
-    }
-    return std::nullopt;
+    const auto address = ruvia::ip_address::try_parse(input);
+    return address ? address->ipv4_uint32() : std::nullopt;
 }
 
 inline std::optional<Ipv4Cidr> parseCidr(std::string_view input, std::uint8_t minPrefix = 1, std::uint8_t maxPrefix = 32) noexcept {

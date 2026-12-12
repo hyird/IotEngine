@@ -9,6 +9,7 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -108,7 +109,7 @@ class DispatcherRuntime final {
                 try {
                     if (expiresAt && std::chrono::steady_clock::now() >= *expiresAt) {
                         const auto delay = co_await EdgeControlService::expirePendingIo(context);
-                        expiresAt = delay ? std::optional(std::chrono::steady_clock::now() + std::max(std::chrono::milliseconds(1), *delay)) : std::nullopt;
+                        expiresAt = delay ? std::optional(ruvia::deadline_after(std::max(std::chrono::milliseconds(1), *delay))) : std::nullopt;
                     }
                     auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, message::edge::dispatch::kGroup, consumer, recovering, notifications, stop, expiresAt);
                     for (const auto& batch : batches) {

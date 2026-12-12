@@ -46,7 +46,7 @@ class AlertService final {
     ruvia::task<std::string> listRules(Context& c, const AlertListQuery& parameters) {
         const auto actor = co_await service::device::DeviceAccessService::instance().actor(c, c.userId);
         ruvia::db_query filtered;
-        filtered.select({ ruvia::db_selection::star("rule"), service::device::entities::DeviceEntity::column<"name">("device").to_expr().as("device_name") })
+        filtered.select({ ruvia::db_selection::star("rule"), service::device::entities::DeviceEntity::column<"name">("device").as("device_name") })
             .from(service::alert::entities::AlertRuleEntity::table_name(), "rule")
             .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), service::device::entities::DeviceEntity::column<"id">("device") == service::alert::entities::AlertRuleEntity::column<"device_id">("rule"))
             .and_where(service::alert::entities::AlertRuleEntity::column<"deleted_at">("rule").is_null());
@@ -163,7 +163,7 @@ class AlertService final {
     template <typename Context>
     ruvia::task<std::string> listTemplates(Context& c, const AlertListQuery& parameters) {
         ruvia::db_query filtered;
-        filtered.select({ ruvia::db_selection::star("template"), service::protocol::entities::ProtocolConfigEntity::column<"name">("config").to_expr().as("config_name"), service::protocol::entities::ProtocolConfigEntity::column<"protocol">("config").to_expr().as("protocol_type") })
+        filtered.select({ ruvia::db_selection::star("template"), service::protocol::entities::ProtocolConfigEntity::column<"name">("config").as("config_name"), service::protocol::entities::ProtocolConfigEntity::column<"protocol">("config").as("protocol_type") })
             .from(service::alert::entities::AlertRuleTemplateEntity::table_name(), "template")
             .join(ruvia::db_join_type::left, service::protocol::entities::ProtocolConfigEntity::table_name(), "config", service::protocol::entities::ProtocolConfigEntity::column<"id">("config") == service::alert::entities::AlertRuleTemplateEntity::column<"protocol_config_id">("template"))
             .and_where(service::alert::entities::AlertRuleTemplateEntity::column<"deleted_at">("template").is_null());
@@ -466,7 +466,7 @@ class AlertService final {
         using Record = service::alert::entities::OpenAlertRecordEntity;
         using Rule = service::alert::entities::AlertRuleEntity;
         Query listed;
-        listed.select({ ruvia::db_selection::star("page_rows"), Rule::column<"name">("rule").to_expr().as("rule_name"), service::device::entities::DeviceEntity::column<"name">("device").to_expr().as("device_name") })
+        listed.select({ ruvia::db_selection::star("page_rows"), Rule::column<"name">("rule").as("rule_name"), service::device::entities::DeviceEntity::column<"name">("device").as("device_name") })
             .from("page_rows")
             .join(ruvia::db_join_type::left, Rule::table_name(), "rule", Rule::column<"id">("rule") == Record::column<"rule_id">("page_rows"))
             .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), service::device::entities::DeviceEntity::column<"id">("device") == Record::column<"device_id">("page_rows"));

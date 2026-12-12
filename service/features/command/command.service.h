@@ -235,7 +235,7 @@ class CommandDispatchService final {
             .join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { service::command::persistence::CommandAttemptEntity::column<"payload">("a").to_expr() }), "p", {}, { .with_ordinality_ = true, .columns_ = sourceColumns })
             .builder()
             .and_where(service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").in(claimedOperationIds(claimed)))
-            .add_order_by(service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").to_expr())
+            .add_order_by(service::command::persistence::CommandAttemptEntity::column<"operation_id">("a").asc())
             .add_order_by(ruvia::db_expr::table_column("p", "idx"));
         return payloadBuilder;
     }
@@ -410,12 +410,12 @@ class CommandDispatchService final {
         using Operation = persistence::CommandOperationEntity;
         auto pendingBuilder = tx.template repository<Attempt>().query_builder("a");
         const std::array<ruvia::borrowed_text, 2> lockedTables{ { "a", "o" } };
-        pendingBuilder.select({ { "operation_id", Attempt::column<"operation_id">("a").to_expr().cast(ruvia::db_data_type::text) }, { "queue_key", Attempt::column<"queue_key">("a").to_expr() }, { "queue_kind", Attempt::column<"queue_kind">("a").to_expr() }, { "node_id", Attempt::column<"node_id">("a").to_expr() }, { "max_length", Attempt::column<"max_length">("a").to_expr() } })
+        pendingBuilder.select({ { "operation_id", Attempt::column<"operation_id">("a").to_expr().cast(ruvia::db_data_type::text) }, Attempt::column<"queue_key">("a").select(), Attempt::column<"queue_kind">("a").select(), Attempt::column<"node_id">("a").select(), Attempt::column<"max_length">("a").select() })
             .template join<Operation>(ruvia::db_join_type::inner, "o", Operation::column<"id">("o") == Attempt::column<"operation_id">("a"))
             .and_where(Attempt::column<"claimed_at">("a").is_null())
             .and_where(Attempt::column<"deadline">("a").to_expr() > ruvia::db_expr::now())
             .and_where(Operation::column<"status">("o") == "ACCEPTED")
-            .add_order_by(Operation::column<"created_at">("o").to_expr());
+            .add_order_by(Operation::column<"created_at">("o").asc());
         ruvia::pg_query_builder(pendingBuilder).lock({ .mode_ = ruvia::pg_row_lock::update, .skip_locked_ = true, .tables_ = lockedTables }).builder().limit(16);
         return pendingBuilder;
     }
@@ -434,9 +434,9 @@ class CommandDispatchService final {
     static ruvia::task<std::optional<std::chrono::milliseconds>>
     nextDispatchDelay(Context& context) {
         const auto claimable = ((service::command::persistence::CommandOperationEntity::column<"status">("o").to_expr() == "ACCEPTED") && service::command::persistence::CommandAttemptEntity::column<"claimed_at">("a").is_null()) && (service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() > ruvia::db_expr::now());
-        const auto deadlineMs = (ruvia::db_expr::call("ceil", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::aggregate("min", { service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr() }) - ruvia::db_expr::now())) * 1000 })).cast(ruvia::db_data_type::big_int);
+        const auto deadlineMs = (ruvia::db_expr::call("ceil", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ((ruvia::db_expr::min)(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").to_expr()) - ruvia::db_expr::now())) * 1000 })).cast(ruvia::db_data_type::big_int);
         auto delayQueryBuilder = db(context).template repository<service::command::persistence::CommandAttemptEntity>().query_builder("a");
-        delayQueryBuilder.select({ { "value0", ruvia::db_expr::case_when({ { ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }) == 0, ruvia::db_expr::null() }, { ruvia::pg_expr::bool_or(claimable), ruvia::db_expr::value(25) } }, ruvia::db_expr::greatest({ ruvia::db_expr::value(25), deadlineMs })) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", service::command::persistence::CommandOperationEntity::column<"id">("o") == service::command::persistence::CommandAttemptEntity::column<"operation_id">("a")).and_where(service::command::persistence::CommandOperationEntity::column<"status">("o").in({ "ACCEPTED", "DISPATCHING", "AWAITING_RESULT" })).and_where(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").is_not_null());
+        delayQueryBuilder.select({ { "value0", ruvia::db_expr::case_when({ { ruvia::db_expr::count() == 0, ruvia::db_expr::null() }, { ruvia::pg_expr::bool_or(claimable), ruvia::db_expr::value(25) } }, ruvia::db_expr::greatest({ ruvia::db_expr::value(25), deadlineMs })) } }).template join<service::command::persistence::CommandOperationEntity>(ruvia::db_join_type::inner, "o", service::command::persistence::CommandOperationEntity::column<"id">("o") == service::command::persistence::CommandAttemptEntity::column<"operation_id">("a")).and_where(service::command::persistence::CommandOperationEntity::column<"status">("o").in({ "ACCEPTED", "DISPATCHING", "AWAITING_RESULT" })).and_where(service::command::persistence::CommandAttemptEntity::column<"deadline">("a").is_not_null());
         const auto delay = co_await delayQueryBuilder.template get_scalar<std::int64_t>();
         if (!delay) {
             co_return std::nullopt;
@@ -535,7 +535,7 @@ class CommandResultService final {
                     .and_where(Operation::column<"device_id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "device_id"))
                     .and_where(
                         Operation::column<"status">("o").in(service::message::command::kResultAcceptingStatuses) ||
-                        (Operation::column<"status">("o").to_expr() == ruvia::db_expr::value("UNKNOWN") && ruvia::db_expr::table_column("incoming", "may_resolve_unknown").is_true())
+                        (Operation::column<"status">("o") == "UNKNOWN" && ruvia::db_expr::table_column("incoming", "may_resolve_unknown").is_true())
                     )
                     .returning({ { "id", (Operation::column<"id">("o").to_expr()).cast(Type::text) } });
                 for (auto updated = co_await outcomeBuilder.template get_scalars<std::string>(); auto& id : updated) {
@@ -724,13 +724,13 @@ class SubmissionService final {
             auto acceptedBuilder = transaction.template repository<Operation>().query_builder();
             acceptedBuilder.select({ { "id", (Operation::column<"id">().to_expr()).cast(Type::text) } })
                 .where(Operation::column<"request_id">().to_expr() == ruvia::db_expr::value(prior->template get<"id">()).cast(Type::uuid))
-                .order_by(Operation::column<"ordinal">().to_expr());
+                .order_by(Operation::column<"ordinal">().asc());
             co_return co_await acceptedBuilder.template get_scalars<std::string>();
         }
 
         // 设备共享锁与编译读取同属本事务：配置写入方的排他锁会等待命令提交完成。
         auto deviceLockBuilder = transaction.template repository<Device>().query_builder();
-        deviceLockBuilder.select({ { "id", Device::column<"id">().to_expr() } })
+        deviceLockBuilder.select({ Device::column<"id">().select() })
             .where(Device::column<"id">().to_expr() == (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid))
             .lock({ .mode_ = ruvia::db_row_lock::share });
         (void)co_await deviceLockBuilder.template get_scalar<ruvia::uuid>();
@@ -949,7 +949,7 @@ class SubmissionService final {
             ruvia::pg_column(Node::column<"status">("n")).json_path_text_equals({ "config", "state" }, "applied") &&
             (version("activeVersion") == version("desiredVersion"));
         auto routeQueryBuilder = transaction.template repository<Device>().query_builder("d");
-        routeQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ Link::column<"edge_node_id">("l").to_expr().cast(Type::text), ruvia::db_expr::value("") }) }, { "remote_control", ruvia::db_expr::case_when({ { ruvia::pg_expr::json_has_key(parameters, "remote_control"), boolean(ruvia::pg_expr::json_get_text(parameters, "remote_control")) } }, ruvia::db_expr::value(true)) }, { "applied", ruvia::db_expr::coalesce({ applied, ruvia::db_expr::value(false) }) } })
+        routeQueryBuilder.select({ Link::column<"edge_node_id">("l").coalesce_text(), { "remote_control", ruvia::db_expr::case_when({ { ruvia::pg_expr::json_has_key(parameters, "remote_control"), boolean(ruvia::pg_expr::json_get_text(parameters, "remote_control")) } }, ruvia::db_expr::value(true)) }, { "applied", ruvia::db_expr::coalesce({ applied, ruvia::db_expr::value(false) }) } })
             .template join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
             .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"device_id">("p") == Device::column<"id">("d"))
             .template join<Node>(ruvia::db_join_type::left, "n", Node::column<"id">("n") == Link::column<"edge_node_id">("l"))
@@ -1037,7 +1037,7 @@ class SubmissionService final {
         using Link = service::configuration::persistence::LinkEntity;
         auto query = service::configuration::deviceModelsQuery(transaction);
         query.and_where(Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(deviceId)).cast(ruvia::db_data_type::uuid))
-            .and_where(Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("edge"))
+            .and_where(Link::column<"execution">("l") == "edge")
             .and_where(Link::column<"edge_node_id">("l").to_expr() == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))
             .and_where(Link::column<"deleted_at">("l").is_null());
         auto models = co_await service::configuration::loadDeviceModels(transaction, query);
@@ -1070,7 +1070,7 @@ class SubmissionService final {
             }
             using Node = service::edge::persistence::EdgeNodeEntity;
             auto capabilityBuilder = transaction.template repository<Node>().query_builder();
-            capabilityBuilder.select({ { "capability", Node::column<"capability">().to_expr() } })
+            capabilityBuilder.select({ Node::column<"capability">().select() })
                 .where((Node::column<"id">() == nodeId));
             const auto capability = co_await capabilityBuilder.template get_scalar<std::string>();
             if (!capability) {

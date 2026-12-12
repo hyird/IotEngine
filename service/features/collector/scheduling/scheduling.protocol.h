@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include <ruvia/timeout_duration.h>
+
 namespace service::collector {
 
 // std::hash is not required to stay stable between builds. Keep the polling phase derived from
@@ -24,21 +26,26 @@ namespace service::collector {
 }
 
 [[nodiscard]] inline std::chrono::milliseconds staggeredPollDelay(
-    std::string_view deviceId, std::chrono::seconds interval,
-    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
+    std::string_view deviceId,
+    std::chrono::seconds interval,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+) noexcept {
     const auto intervalSeconds = interval.count();
-    if (intervalSeconds <= 1)
+    if (intervalSeconds <= 1) {
         return std::chrono::seconds(1);
+    }
 
     const auto epochSeconds =
         std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
     const auto currentPhase =
         ((epochSeconds % intervalSeconds) + intervalSeconds) % intervalSeconds;
     const auto targetPhase = static_cast<std::int64_t>(
-        stablePollHash(deviceId) % static_cast<std::uint64_t>(intervalSeconds));
+        stablePollHash(deviceId) % static_cast<std::uint64_t>(intervalSeconds)
+    );
     auto delaySeconds = targetPhase - currentPhase;
-    if (delaySeconds <= 0)
+    if (delaySeconds <= 0) {
         delaySeconds += intervalSeconds;
+    }
     return std::chrono::seconds(delaySeconds);
 }
 
@@ -47,7 +54,7 @@ namespace service::collector {
 class FastReadWindow {
   public:
     void open(std::int64_t durationSeconds, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
-        until_ = now + std::chrono::seconds(std::clamp<std::int64_t>(durationSeconds, 0, 3600));
+        until_ = ruvia::deadline_after(now, std::chrono::seconds(std::clamp<std::int64_t>(durationSeconds, 0, 3600)));
     }
 
     [[nodiscard]] bool active(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const noexcept {

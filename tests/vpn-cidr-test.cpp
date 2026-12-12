@@ -29,6 +29,13 @@ void require(bool condition, std::string_view message) {
 } // namespace
 
 int main() {
+    namespace network = service::utils::network;
+    require(network::parseIpv4("0.0.0.0") == 0U, "TCP wildcard address is valid IPv4");
+    require(network::parseIpv4("192.0.2.255") == 0xc00002ffU && network::formatIpv4(0xc00002ffU) == "192.0.2.255", "IPv4 network byte order");
+    require(!network::parseIpv4("::ffff:192.0.2.1") && !network::parseIpv4("::1"), "IPv6 is not native IPv4");
+    require(!network::parseIpv4("192.0.02.1") && !network::parseIpv4(std::string_view{ "192.0.2.1\0x", 11 }), "IPv4 must be a complete dotted-decimal literal");
+    require(!network::parseCidr("::ffff:192.0.2.0/24") && !network::parseCidr("192.0.02.0/24"), "IPv4 CIDRs reject mapped addresses and leading zeros");
+    require(!network::parseCidr("192.0.2.0") && !network::parseCidr("192.0.2.0/24/24"), "CIDRs require exactly one prefix");
     const auto overlay = service::utils::network::parseCidr("100.96.0.0/24", 16, 30);
     const auto virtualLan = service::utils::network::parseCidr("172.31.1.0/24", 1, 30);
     const auto realLan = service::utils::network::parseCidr("192.168.1.0/24", 1, 30);

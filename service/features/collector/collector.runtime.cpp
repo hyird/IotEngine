@@ -1,6 +1,7 @@
 #include "service/features/collector/collector.runtime.h"
 
 #include <ruvia/operation_options.h>
+#include <ruvia/timeout_duration.h>
 
 namespace service::collector {
 
@@ -15,15 +16,15 @@ auto CollectorWorker::initialize() -> ruvia::task<void> {
     desiredSnapshot_ = co_await config::load(redis_, desiredConfigVersion_);
     auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_);
     nextOwnershipRefresh_ = owned.nextLeaseWait
-        ? std::optional{ std::chrono::steady_clock::now() + *owned.nextLeaseWait }
+        ? std::optional{ ruvia::deadline_after(*owned.nextLeaseWait) }
         : std::nullopt;
     auto snapshot = makeRuntimeSnapshot(std::move(owned.snapshot));
     engine_.reload(snapshot);
     tcp_.reload(*snapshot);
     replaceLoadedSnapshot(std::move(snapshot));
     co_await CollectorStateService::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
-    nextStateRefresh_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    nextConfigRecovery_ = std::chrono::steady_clock::now() + kConfigRecoveryWindow;
+    nextStateRefresh_ = ruvia::deadline_after(std::chrono::seconds(5));
+    nextConfigRecovery_ = ruvia::deadline_after(kConfigRecoveryWindow);
     scheduleTick(std::chrono::milliseconds(0));
 }
 
@@ -79,11 +80,7 @@ auto CollectorWorker::shutdown() -> ruvia::task<void> {
     } catch (...) {
         logShutdownFailure("snapshot_cleanup");
     }
-    try {
-        scheduler_.stop();
-    } catch (...) {
-        logShutdownFailure("scheduler");
-    }
+    scheduler_.stop();
 }
 
 auto CollectorWorker::protocols() -> ProtocolSessionFactoryRegistry {
@@ -248,7 +245,7 @@ auto CollectorWorker::armTargetLeaseDeadline(const ClientTargetKey& target, cons
     if (const auto old = targetLeaseDeadlines_.find(connectionId); old != targetLeaseDeadlines_.end()) {
         scheduler_.cancel(old->second.token);
     }
-    const auto expiresAt = began + kTargetLeaseValidity;
+    const auto expiresAt = ruvia::deadline_after(began, kTargetLeaseValidity);
     const auto token = scheduler_.schedule(expiresAt, [this, target, connectionId] {
         targetLeaseDeadlines_.erase(connectionId);
         const auto current = targetLeases_.find(target);
@@ -318,7 +315,7 @@ auto CollectorWorker::consumeConfig() -> ruvia::task<bool> {
     const auto now = std::chrono::steady_clock::now();
     const bool recoverConfig = now >= nextConfigRecovery_;
     if (!messages.empty() || needsConfigSnapshot_ || recoverConfig) {
-        nextConfigRecovery_ = now + kConfigRecoveryWindow;
+        nextConfigRecovery_ = ruvia::deadline_after(now, kConfigRecoveryWindow);
     }
     const bool snapshotRequested = needsConfigSnapshot_;
     const bool changed = (!messages.empty() || snapshotRequested || recoverConfig ||
@@ -349,7 +346,7 @@ auto CollectorWorker::refreshConfigState(bool readSnapshot) -> ruvia::task<bool>
     }
     auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_);
     nextOwnershipRefresh_ = owned.nextLeaseWait
-        ? std::optional{ std::chrono::steady_clock::now() + *owned.nextLeaseWait }
+        ? std::optional{ ruvia::deadline_after(*owned.nextLeaseWait) }
         : std::nullopt;
     if (!readSnapshot && !owned.ownershipChanged) {
         co_return false;
@@ -400,7 +397,7 @@ auto CollectorWorker::refreshConfigState(bool readSnapshot) -> ruvia::task<bool>
 }
 
 auto CollectorWorker::renewWorkerState() -> ruvia::task<void> {
-    nextStateRefresh_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    nextStateRefresh_ = ruvia::deadline_after(std::chrono::seconds(5));
     co_await renewConnectionState();
     co_await CollectorStateService::renewWorkerSnapshot(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     std::vector<message::StreamMessage> snapshots;
@@ -898,7 +895,7 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
                 (void)co_await refreshConfigState(false);
             }
             if (now >= nextConfigRecovery_) {
-                nextConfigRecovery_ = now + kConfigRecoveryWindow;
+                nextConfigRecovery_ = ruvia::deadline_after(now, kConfigRecoveryWindow);
                 if (co_await refreshConfigState(true)) {
                     LOG_WARN << "[Collector] runtime config recovered without a notification: version=" << loadedConfigVersion_;
                 }

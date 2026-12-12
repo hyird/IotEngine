@@ -388,7 +388,7 @@ iot_engine_add_test(base64
 
 iot_engine_add_test(expression
     SOURCES tests/expression-test.cpp
-    LIBRARIES ruvia::http)
+    LIBRARIES ruvia::http ruvia::core)
 
 iot_engine_add_test(derived-point LARGE
     SOURCES tests/derived-point-test.cpp

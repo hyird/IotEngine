@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <ruvia/decimal_text.h>
+#include <ruvia/function_ref.h>
 
 namespace service::utils {
 
@@ -76,11 +77,11 @@ class Expression final {
         return names;
     }
 
-    double evaluate(const std::function<double(std::string_view)>& resolve) const {
+    double evaluate(ruvia::function_ref<double(std::string_view)> resolve) const {
         return value(root_, resolve);
     }
 
-    [[nodiscard]] ExprValue evaluateValue(const std::function<ExprValue(std::string_view)>& resolve) const {
+    [[nodiscard]] ExprValue evaluateValue(ruvia::function_ref<ExprValue(std::string_view)> resolve) const {
         return valueTyped(root_, resolve);
     }
 
@@ -622,7 +623,7 @@ class Expression final {
         throw std::logic_error("expression node is evaluated lazily");
     }
 
-    double value(std::size_t index, const std::function<double(std::string_view)>& resolve) const {
+    double value(std::size_t index, ruvia::function_ref<double(std::string_view)> resolve) const {
         const auto& node = nodes_[index];
         switch (node.operation) {
             case Operation::Number:
@@ -631,6 +632,9 @@ class Expression final {
             case Operation::String:
                 throw std::domain_error("数值表达式不支持字符串常量");
             case Operation::Variable: {
+                if (!resolve) {
+                    throw std::bad_function_call();
+                }
                 const auto result = resolve(variables_[node.variable]);
                 if (!std::isfinite(result)) {
                     throw std::domain_error("输入不是有限数值");
@@ -1247,7 +1251,7 @@ class Expression final {
         throw std::logic_error("expression node is evaluated lazily");
     }
 
-    ExprValue valueTyped(std::size_t index, const std::function<ExprValue(std::string_view)>& resolve) const {
+    ExprValue valueTyped(std::size_t index, ruvia::function_ref<ExprValue(std::string_view)> resolve) const {
         const auto& node = nodes_[index];
         switch (node.operation) {
             case Operation::Number:
@@ -1263,6 +1267,9 @@ class Expression final {
             case Operation::String:
                 return strings_[node.variable];
             case Operation::Variable: {
+                if (!resolve) {
+                    throw std::bad_function_call();
+                }
                 auto result = resolve(variables_[node.variable]);
                 if (const auto* d = std::get_if<double>(&result); d && !std::isfinite(*d)) {
                     throw std::domain_error("输入不是有限数值");

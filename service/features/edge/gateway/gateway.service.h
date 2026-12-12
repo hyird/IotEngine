@@ -27,6 +27,7 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
@@ -547,7 +548,7 @@ class GatewayService final {
         candidatesBuilder.select({ Firmware::column<"id">("firmware").to_expr().cast(Type::text).as("id"), Firmware::column<"storage_path">("firmware").select() })
             .where(Firmware::column<"created_at">("firmware").to_expr() < cutoff)
             .and_where(ruvia::db_predicate::not_exists(active))
-            .order_by(Firmware::column<"created_at">("firmware").to_expr());
+            .order_by(Firmware::column<"created_at">("firmware").asc());
         return candidatesBuilder;
     }
 
@@ -569,10 +570,10 @@ class GatewayService final {
         using Task = service::edge::persistence::EdgeTaskEntity;
         using Type = ruvia::db_data_type;
         const auto activeTasks = ruvia::pg_expr::filter(
-            ruvia::db_expr::aggregate("count", { Task::column<"id">("task").to_expr() }),
+            ruvia::db_expr::count(Task::column<"id">("task").to_expr()),
             Task::column<"status">("task").not_in({ "succeeded", "failed" })
         );
-        const auto lastUse = ruvia::db_expr::aggregate("max", { ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }) });
+        const auto lastUse = (ruvia::db_expr::max)(ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }));
         const auto collectableAt = ruvia::db_expr::greatest({ Firmware::column<"created_at">("firmware").to_expr(), lastUse }) + ruvia::pg_expr::interval(kRetentionInterval);
         const auto delayMilliseconds = (ruvia::db_expr::call("ceil", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (collectableAt - ruvia::db_expr::now())) * ruvia::db_expr::value(std::int64_t{ 1000 }) })).cast(Type::big_int);
         auto scheduleBuilder = database.template repository<Firmware>().query_builder("firmware");
@@ -747,8 +748,7 @@ class GatewayService final {
                     !std::filesystem::is_regular_file(entry.symlink_status())) {
                     continue;
                 }
-                auto candidate = std::chrono::ceil<std::chrono::milliseconds>(entry.last_write_time() + kFirmwareRetention - now);
-                candidate = (std::max)(candidate, std::chrono::milliseconds::zero());
+                const auto candidate = ruvia::ceil_milliseconds(entry.last_write_time() + kFirmwareRetention - now);
                 if (!earliest || candidate < *earliest) {
                     earliest = candidate;
                 }

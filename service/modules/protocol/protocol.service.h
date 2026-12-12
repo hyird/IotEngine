@@ -474,7 +474,7 @@ class ProtocolService {
                     if (!nodeIds.empty()) {
                         using Node = service::edge_node::entities::EdgeNodeEntity;
                         auto query = transaction.template repository<Node>().query_builder();
-                        query.select({ { "model", Node::column<"model">().to_expr() }, { "capability", Node::column<"capability">().to_expr() } })
+                        query.select({ Node::column<"model">().select(), Node::column<"capability">().select() })
                             .where(Node::column<"id">().in(nodeIds));
                         const auto fetchedNodes = co_await query.get_many();
                         if (fetchedNodes.size() != nodeIds.size()) {
@@ -491,19 +491,19 @@ class ProtocolService {
             const auto& remark = body.get<"remark">();
             const auto& config = body.get<"config">();
             const auto& enabled = body.get<"enabled">();
-            std::vector<ruvia::db_assignment> changes{ { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() } };
+            std::vector<ruvia::db_assignment> changes{ entities::ProtocolConfigEntity::column<"updated_at">().set_now() };
             if (name) {
-                changes.push_back({ entities::ProtocolConfigEntity::column_name<"name">(), ruvia::db_expr::value(name->view()) });
+                changes.push_back(entities::ProtocolConfigEntity::column<"name">().set(name->view()));
             }
             if (enabled) {
-                changes.push_back({ entities::ProtocolConfigEntity::column_name<"enabled">(), ruvia::db_expr::value(*enabled) });
+                changes.push_back(entities::ProtocolConfigEntity::column<"enabled">().set(*enabled));
             }
             if (config) {
                 const auto column = entities::ProtocolConfigEntity::column_name<"config">();
                 changes.push_back({ column, ruvia::pg_expr::json_concat(ruvia::db_expr::column(column), ruvia::db_expr::value(config->view()).cast(ruvia::db_data_type::jsonb)) });
             }
             if (body.is_present<"remark">()) {
-                changes.push_back({ entities::ProtocolConfigEntity::column_name<"remark">(), remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null() });
+                changes.push_back(entities::ProtocolConfigEntity::column<"remark">().set(remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null()));
             }
             (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
                 service::common::database::activeId<entities::ProtocolConfigEntity>(id),
@@ -614,8 +614,8 @@ class ProtocolService {
             validateConfig("DLT645", parsed, true);
             (void)validateDerivedPoints(parsed);
             const ruvia::db_assignment configurationChanges[]{
-                { entities::ProtocolConfigEntity::column_name<"config">(), ruvia::db_expr::value(merged).cast(ruvia::db_data_type::jsonb) },
-                { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
+                entities::ProtocolConfigEntity::column<"config">().set(ruvia::db_expr::value(merged).cast(ruvia::db_data_type::jsonb)),
+                entities::ProtocolConfigEntity::column<"updated_at">().set_now()
             };
             (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
                 service::common::database::activeId<entities::ProtocolConfigEntity>(id),
@@ -655,8 +655,8 @@ class ProtocolService {
                 service::common::fail(16008, "协议配置已被设备使用，请先删除关联设备", 409);
             }
             const ruvia::db_assignment deletionChanges[]{
-                { entities::ProtocolConfigEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
-                { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
+                entities::ProtocolConfigEntity::column<"deleted_at">().set_now(),
+                entities::ProtocolConfigEntity::column<"updated_at">().set_now()
             };
             (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
                 service::common::database::activeId<entities::ProtocolConfigEntity>(id),
@@ -709,7 +709,7 @@ class ProtocolService {
     static auto protocolSelect(Database&& database) {
         using Config = entities::ProtocolConfigEntity;
         auto queryBuilder = database.template repository<entities::ProtocolConfigEntity>().query_builder();
-        queryBuilder.select({ { "id", ruvia::db_expr::column(Config::column_name<"id">()).cast(ruvia::db_data_type::text) }, { "protocol", ruvia::db_expr::column(Config::column_name<"protocol">()) }, { "name", ruvia::db_expr::column(Config::column_name<"name">()) }, { "enabled", ruvia::db_expr::column(Config::column_name<"enabled">()) }, { "config", ruvia::db_expr::column(Config::column_name<"config">()) }, { "remark", service::common::database::emptyText(Config::column_name<"remark">()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"created_at">()) }).cast(ruvia::db_data_type::text) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"updated_at">()) }).cast(ruvia::db_data_type::text) } }).where(entities::ProtocolConfigEntity::column<"deleted_at">().is_null());
+        queryBuilder.select({ { "id", ruvia::db_expr::column(Config::column_name<"id">()).cast(ruvia::db_data_type::text) }, Config::column<"protocol">().select(), Config::column<"name">().select(), Config::column<"enabled">().select(), Config::column<"config">().select(), Config::column<"remark">().coalesce_text(), { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"created_at">()) }).cast(ruvia::db_data_type::text) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::column(Config::column_name<"updated_at">()) }).cast(ruvia::db_data_type::text) } }).where(entities::ProtocolConfigEntity::column<"deleted_at">().is_null());
         return queryBuilder;
     }
 

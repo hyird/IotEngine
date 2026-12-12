@@ -52,7 +52,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
             ruvia::db_expr::call(
                 "jsonb_array_elements",
                 { ruvia::db_expr::coalesce(
-                    { ruvia::pg_expr::json_get(ruvia::pg_expr::json_get(modbusLabelOneElement, "dictConfig"), "items"),
+                    { ruvia::pg_expr::json_path(modbusLabelOneElement, { "dictConfig", "items" }),
                       emptyArray() }
                 ) }
             ),
@@ -70,7 +70,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
             ruvia::db_expr::call(
                 "jsonb_array_elements",
                 { ruvia::db_expr::coalesce(
-                    { ruvia::pg_expr::json_get(ruvia::pg_expr::json_get(modbusLabelZeroElement, "dictConfig"), "items"),
+                    { ruvia::pg_expr::json_path(modbusLabelZeroElement, { "dictConfig", "items" }),
                       emptyArray() }
                 ) }
             ),
@@ -280,7 +280,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
         using Binding = service::device::entities::ExternalIoBindingEntity;
         using Model = service::protocol::entities::ProtocolConfigEntity;
         auto ioBuilder = database.template repository<Source>().query_builder("s");
-        ioBuilder.select({ { "point_id", sql::text(Binding::column<"point_id">("b").to_expr()) }, { "config", Model::column<"config">("p").to_expr() } })
+        ioBuilder.select({ { "point_id", sql::text(Binding::column<"point_id">("b").to_expr()) }, Model::column<"config">("p").select() })
             .template join_using<Binding>(ruvia::db_join_type::inner, "b", { Binding::column_name<"device_id">() })
             .template join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">("p") == Source::column<"protocol_config_id">("s"))
             .where(Source::column<"device_id">("s").to_expr() == sql::uuid(*onlyDevice))
@@ -359,7 +359,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
         item->second->template set<"commandOperations">(std::move(operationDtos));
     }
     auto mqttQueryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
-    mqttQueryBuilder.select({ { "device_id", service::device::entities::DeviceModelEntity::column<"device_id">("p").to_expr() }, { "config", service::device::entities::DeviceModelEntity::column<"config">("p").to_expr() } }).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", (service::device::entities::DeviceModelEntity::column<"device_id">("p") == service::device::entities::DeviceEntity::column<"id">("d")) && (service::device::entities::DeviceModelEntity::column<"protocol">("p").to_expr() == ruvia::db_expr::value("MQTT")));
+    mqttQueryBuilder.select({ service::device::entities::DeviceModelEntity::column<"device_id">("p").select(), service::device::entities::DeviceModelEntity::column<"config">("p").select() }).template join<service::device::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", (service::device::entities::DeviceModelEntity::column<"device_id">("p") == service::device::entities::DeviceEntity::column<"id">("d")) && (service::device::entities::DeviceModelEntity::column<"protocol">("p") == "MQTT"));
     addDeviceFilters(mqttQueryBuilder);
     const auto mqttRows = co_await mqttQueryBuilder.get_many<service::device::entities::DeviceModelEntity>();
     for (const auto& row : mqttRows) {

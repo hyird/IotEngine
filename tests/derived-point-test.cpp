@@ -123,19 +123,14 @@ int main() {
         } catch (const service::common::DerivedPointError& error) {
             require(error.code() == Code::sourceIdConflict, "UUID case variants must identify a source conflict");
         }
-        require(Expression("if(x > 10, x * 2, 1 / 0)").evaluate([](auto) {
-            return 12;
-        }) == 24,
-                "conditional must short circuit");
-        require(Expression("2 + 3 * 4 == 14 && !false").evaluate([](auto) {
-            return 0;
-        }) == 1,
-                "precedence");
+        const auto resolveX = [](std::string_view) {
+            return 12.0;
+        };
+        require(Expression("if(x > 10, x * 2, 1 / 0)").evaluate(resolveX) == 24, "conditional must short circuit");
+        require(Expression("2 + 3 * 4 == 14 && !false").evaluate({}) == 1, "precedence");
         bool failed = false;
         try {
-            (void)Expression("1 / 0").evaluate([](auto) {
-                return 0;
-            });
+            (void)Expression("1 / 0").evaluate({});
         } catch (const std::domain_error&) {
             failed = true;
         }

@@ -224,8 +224,8 @@ class TcpTransport final {
       public:
         using AcceptHandler = std::function<void(asio::ip::tcp::socket, std::string)>;
 
-        Listener(asio::io_context& ioContext, const LinkDefinition& link, AcceptHandler onAccept)
-            : acceptor_(ioContext), retryTimer_(ioContext), onAccept_(std::move(onAccept)) {
+        Listener(asio::io_context& ioContext, const TcpDeadlineCallbacks& deadlines, const LinkDefinition& link, AcceptHandler onAccept)
+            : acceptor_(ioContext), deadlines_(deadlines), onAccept_(std::move(onAccept)) {
             const auto bindIp = link.ip.empty() ? std::string_view("0.0.0.0") : std::string_view(link.ip);
             const auto address = asio::ip::make_address(bindIp);
             const asio::ip::tcp::endpoint endpoint(address, link.port);
@@ -245,7 +245,9 @@ class TcpTransport final {
 
         void stop() noexcept {
             std::error_code ignored;
-            retryTimer_.cancel();
+            if (retryToken_ != 0) {
+                deadlines_.cancel(std::exchange(retryToken_, 0));
+            }
             acceptor_.cancel(ignored);
             acceptor_.close(ignored);
         }
@@ -270,9 +272,9 @@ class TcpTransport final {
                 if (error == asio::error::operation_aborted || !self->acceptor_.is_open()) {
                     return;
                 }
-                self->retryTimer_.expires_after(std::chrono::milliseconds(50));
-                self->retryTimer_.async_wait([self](const std::error_code& retryError) {
-                    if (!retryError && self->acceptor_.is_open()) {
+                self->retryToken_ = self->deadlines_.scheduleAfter(std::chrono::milliseconds(50), [self] {
+                    self->retryToken_ = 0;
+                    if (self->acceptor_.is_open()) {
                         self->accept();
                     }
                 });
@@ -280,7 +282,8 @@ class TcpTransport final {
         }
 
         asio::ip::tcp::acceptor acceptor_;
-        asio::steady_timer retryTimer_;
+        const TcpDeadlineCallbacks& deadlines_;
+        TcpDeadlineCallbacks::Token retryToken_ = 0;
         AcceptHandler onAccept_;
     };
 
@@ -289,7 +292,7 @@ class TcpTransport final {
             std::string token;
             std::shared_ptr<asio::ip::tcp::socket> socket;
             std::shared_ptr<asio::ip::tcp::resolver> resolver;
-            std::shared_ptr<asio::steady_timer> connectTimer;
+            TcpDeadlineCallbacks::Token connectToken = 0;
             bool claimResponseReceived = false;
             bool leaseHeld = false;
             bool releaseRequested = false;
@@ -410,10 +413,9 @@ class TcpTransport final {
             reason.clear();
             error.clear();
             currentAttempt->socket = std::make_shared<asio::ip::tcp::socket>(owner.ioContext_);
-            currentAttempt->connectTimer = std::make_shared<asio::steady_timer>(owner.ioContext_);
-            currentAttempt->connectTimer->expires_after(std::chrono::seconds(10));
-            currentAttempt->connectTimer->async_wait([self = shared_from_this(), currentAttempt](const std::error_code& timerError) {
-                if (!timerError && self->attempt == currentAttempt && !self->stopped && !currentAttempt->cancelled) {
+            currentAttempt->connectToken = owner.deadlines_.scheduleAfter(std::chrono::seconds(10), [self = shared_from_this(), currentAttempt] {
+                currentAttempt->connectToken = 0;
+                if (self->attempt == currentAttempt && !self->stopped && !currentAttempt->cancelled) {
                     self->fail(currentAttempt, asio::error::timed_out);
                 }
             });
@@ -424,9 +426,7 @@ class TcpTransport final {
                 return;
             }
             const auto connected = [self = shared_from_this(), currentAttempt](const std::error_code& connectError) {
-                if (currentAttempt->connectTimer) {
-                    currentAttempt->connectTimer->cancel();
-                }
+                self->cancelConnectTimeout(*currentAttempt);
                 if (self->attempt != currentAttempt || self->connectionId != currentAttempt->token) {
                     self->closeSocket(currentAttempt);
                     if (currentAttempt->leaseHeld) {
@@ -519,14 +519,21 @@ class TcpTransport final {
         }
 
       private:
-        static void closeSocket(const std::shared_ptr<Attempt>& currentAttempt) noexcept {
-            if (currentAttempt && currentAttempt->connectTimer) {
-                currentAttempt->connectTimer->cancel();
+        void cancelConnectTimeout(Attempt& currentAttempt) noexcept {
+            if (currentAttempt.connectToken != 0) {
+                owner.deadlines_.cancel(std::exchange(currentAttempt.connectToken, 0));
             }
-            if (currentAttempt && currentAttempt->resolver) {
+        }
+
+        void closeSocket(const std::shared_ptr<Attempt>& currentAttempt) noexcept {
+            if (!currentAttempt) {
+                return;
+            }
+            cancelConnectTimeout(*currentAttempt);
+            if (currentAttempt->resolver) {
                 currentAttempt->resolver->cancel();
             }
-            if (!currentAttempt || !currentAttempt->socket) {
+            if (!currentAttempt->socket) {
                 return;
             }
             std::error_code ignored;

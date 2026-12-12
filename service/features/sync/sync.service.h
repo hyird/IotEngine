@@ -200,7 +200,7 @@ class SynchronizationService final {
         using Device = service::configuration::persistence::DeviceEntity;
         const std::vector<std::string_view> ids(sourceIds.begin(), sourceIds.end());
         auto builder = db(context, "background").template repository<RuleEntity>().query_builder("r");
-        builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, { "source_point_id", RuleEntity::column<"source_point_id">("r").to_expr() }, { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, { "target_point_id", RuleEntity::column<"target_point_id">("r").to_expr() } })
+        builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"source_point_id">("r").select(), { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"target_point_id">("r").select() })
             .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s") == RuleEntity::column<"source_device_id">("r"))
             .template join<Device>(ruvia::db_join_type::inner, "t", Device::column<"id">("t") == RuleEntity::column<"target_device_id">("r"))
             .and_where(RuleEntity::column<"source_device_id">("r").in(ids))
@@ -208,8 +208,8 @@ class SynchronizationService final {
             .and_where((RuleEntity::column<"status">("r").to_expr()).cast(Type::text) == ruvia::db_expr::value("enabled"))
             .and_where(Device::column<"deleted_at">("s").is_null())
             .and_where(Device::column<"deleted_at">("t").is_null())
-            .order_by(RuleEntity::column<"created_at">("r").to_expr())
-            .add_order_by(RuleEntity::column<"id">("r").to_expr());
+            .order_by(RuleEntity::column<"created_at">("r").asc())
+            .add_order_by(RuleEntity::column<"id">("r").asc());
         std::map<std::string, std::vector<Rule>, std::less<>> result;
         for (auto& row : co_await builder.get_many()) {
             Rule rule{ .id = std::move(row).template take<"id">(), .sourceDeviceId = std::move(row).template take<"source_device_id">(), .sourcePointId = std::move(row).template take<"source_point_id">(), .targetDeviceId = std::move(row).template take<"target_device_id">(), .targetPointId = std::move(row).template take<"target_point_id">() };
@@ -223,7 +223,7 @@ class SynchronizationService final {
         const auto active = RuleEntity::column<"deleted_at">().is_null() && ((RuleEntity::column<"status">().to_expr()).cast(Type::text) == "enabled");
         const auto revision = ((ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (RuleEntity::column<"updated_at">().to_expr())) * 1000000).cast(Type::big_int)).cast(Type::text);
         auto builder = transaction.template repository<RuleEntity>().query_builder();
-        builder.select({ { "expression", RuleEntity::column<"expression">().to_expr() }, { "deadband", RuleEntity::column<"deadband">().to_expr() }, { "revision", revision }, { "active", active }, { "lower_limit", RuleEntity::column<"lower_limit">().to_expr() }, { "upper_limit", RuleEntity::column<"upper_limit">().to_expr() } })
+        builder.select({ RuleEntity::column<"expression">().select(), RuleEntity::column<"deadband">().select(), { "revision", revision }, { "active", active }, RuleEntity::column<"lower_limit">().select(), RuleEntity::column<"upper_limit">().select() })
             .where(RuleEntity::column<"id">().to_expr() == (ruvia::db_expr::value(ruleId)).cast(Type::uuid))
             .lock({ .mode_ = ruvia::db_row_lock::share });
         // 非有限或无法转换的历史数值按字段忽略，严格实体映射会拒绝整行。
@@ -264,7 +264,7 @@ class SynchronizationService final {
         (void)co_await insertBuilder.execute();
 
         auto builder = transaction.template repository<StateEntity>().query_builder();
-        builder.select({ { "observed_at_ms", StateEntity::column<"observed_at_ms">().to_expr() }, { "message_id", ruvia::db_expr::coalesce({ (StateEntity::column<"message_id">().to_expr()).cast(Type::text), ruvia::db_expr::value("") }) }, { "source_value", StateEntity::column<"source_value">().to_expr() } })
+        builder.select({ StateEntity::column<"observed_at_ms">().select(), { "message_id", ruvia::db_expr::coalesce({ (StateEntity::column<"message_id">().to_expr()).cast(Type::text), ruvia::db_expr::value("") }) }, StateEntity::column<"source_value">().select() })
             .where(StateEntity::column<"rule_id">().to_expr() == (ruvia::db_expr::value(ruleId)).cast(Type::uuid))
             .lock({ .mode_ = ruvia::db_row_lock::update });
         auto state = co_await builder.get_first();

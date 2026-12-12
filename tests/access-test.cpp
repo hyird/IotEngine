@@ -1,5 +1,7 @@
 #include <chrono>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -41,6 +43,11 @@ int main() {
         require(service::common::utcTimestampFromMilliseconds(0) == "1970-01-01T00:00:00Z", "UTC timestamp contract changed");
         require(service::common::utcTimestampFromMilliseconds(999) == "1970-01-01T00:00:00Z", "UTC timestamp must use seconds precision");
         require(service::common::utcTimestampFromMilliseconds(-1) == "1969-12-31T23:59:59Z", "UTC timestamp must floor negative milliseconds");
+        require(service::common::utcTimestamp(std::chrono::system_clock::time_point{} - std::chrono::system_clock::duration{ 1 }) == "1969-12-31T23:59:59Z", "UTC timestamp must floor a tick before the epoch");
+        require(service::common::utcTimestampFromMilliseconds(-62167219200000LL) == "0000-01-01T00:00:00Z", "first RFC 3339 millisecond must not wrap");
+        require(service::common::utcTimestampFromMilliseconds(253402300799999LL) == "9999-12-31T23:59:59Z", "last RFC 3339 millisecond must not wrap");
+        require(service::common::utcTimestampFromMilliseconds(std::numeric_limits<std::int64_t>::min()).empty(), "minimum int64 milliseconds must not wrap");
+        require(service::common::utcTimestampFromMilliseconds(std::numeric_limits<std::int64_t>::max()).empty(), "maximum int64 milliseconds must not wrap");
         require(service::auth::AuthTokenService::duration("15m", std::chrono::seconds(1)) == std::chrono::minutes(15), "JWT duration suffix parsing changed");
         require(service::auth::AuthTokenService::duration("", std::chrono::hours(1)) == std::chrono::hours(1), "empty JWT duration must use fallback");
         bool invalidDurationRejected = false;

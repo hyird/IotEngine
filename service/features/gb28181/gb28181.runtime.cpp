@@ -5,11 +5,11 @@
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/asio_bridge.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/http_error.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/timeout_duration.h>
 
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
@@ -90,7 +90,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
                 try {
                     if (checkOwners || (ownerDeadline && std::chrono::steady_clock::now() >= *ownerDeadline)) {
                         const auto wait = co_await expireDueOwners(context);
-                        ownerDeadline = wait ? std::optional(std::chrono::steady_clock::now() + *wait) : std::nullopt;
+                        ownerDeadline = wait ? std::optional(ruvia::deadline_after(*wait)) : std::nullopt;
                         checkOwners = false;
                     }
                     const auto batches = co_await service::utils::redis::consumeGroup(
@@ -626,12 +626,15 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
         if (ownerLeases_.empty()) {
             ownerLeaseWake_.emplace();
             const ruvia::stop_group wakeStop{ scope_.token(), ownerLeaseWake_->token() };
-            (void)co_await ruvia::sleep_for(
+            const auto sleep = co_await ruvia::sleep_for(
                 worker_,
                 std::chrono::steady_clock::duration::max(),
                 wakeStop.token()
             );
             ownerLeaseWake_.reset();
+            if (sleep == ruvia::sleep_status::worker_stopping) {
+                break;
+            }
             continue;
         }
         const auto sleep = co_await ruvia::sleep_for(
@@ -639,8 +642,7 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
             std::chrono::seconds(5),
             scope_.token()
         );
-        if (sleep == ruvia::sleep_status::cancelled ||
-            scope_.stop_requested()) {
+        if (sleep != ruvia::sleep_status::elapsed || scope_.stop_requested()) {
             break;
         }
 
@@ -659,8 +661,8 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
                 toRenew.emplace_back(key, lease.token);
             }
         }
-        for (auto& [key, token] : expired) {
-            expireOwnerLease(std::move(key), std::move(token));
+        for (const auto& [key, token] : expired) {
+            expireOwnerLease(key, token);
         }
         for (auto& [key, token] : toRenew) {
             try {
@@ -683,11 +685,9 @@ ruvia::task<void> CollectorRuntime::clearOwnerLeases() {
     std::vector<std::pair<std::string, std::string>> leases;
     leases.reserve(ownerLeases_.size());
     for (auto& [key, lease] : ownerLeases_) {
-        if (lease.timer) {
-            lease.timer->cancel();
-        }
-        leases.emplace_back(key, lease.token);
+        leases.emplace_back(key, std::move(lease.token));
     }
+    // Destroy the registrations on the owning worker before cleanup can suspend.
     ownerLeases_.clear();
 
     for (auto& [key, token] : leases) {
@@ -718,11 +718,10 @@ ruvia::task<bool> CollectorRuntime::retainOwner(
         co_return false;
     }
     constexpr auto kLocalLease = std::chrono::seconds(12);
-    const auto operationStarted = std::chrono::steady_clock::now();
-    const auto localDeadline = operationStarted + kLocalLease;
+    const auto localDeadline = ruvia::deadline_after(kLocalLease);
     // Device and stream owners are tracked in the owner deadline set; preview
     // session owners have no durable aggregate.
-    const auto deadlineMember = key.starts_with(control_protocol::stream::kOwnerPrefix)
+    auto deadlineMember = key.starts_with(control_protocol::stream::kOwnerPrefix)
         ? control_protocol::stream::ownerDeadlineMember(
               deviceId.empty() ? control_protocol::stream::kStreamDeadlineKind : control_protocol::stream::kDeviceDeadlineKind,
               std::string_view(key).substr(control_protocol::stream::kOwnerPrefix.size())
@@ -787,45 +786,27 @@ ruvia::task<bool> CollectorRuntime::retainOwner(
         co_return false;
     }
 
-    const auto deadline = localDeadline;
-    if (deadline <= now) {
-        try {
-            co_await releaseOwner(key, token);
-        } catch (const std::exception& error) {
-            LOG_WARN << "[GB28181][Collector] late owner cleanup failed: " << error.what();
-        }
-        if (sip_ && !stopping_.load()) {
-            invalidateOwnerTarget(key, token, deviceId, streamId);
-        }
-        co_return false;
-    }
-
     if (current != ownerLeases_.end() && current->second.token != token) {
-        if (current->second.timer) {
-            current->second.timer->cancel();
-        }
         ownerLeases_.erase(current);
         current = ownerLeases_.end();
     }
     if (current == ownerLeases_.end()) {
-        OwnerLease lease;
-        lease.token = token;
-        lease.deviceId = std::move(deviceId);
-        lease.streamId = std::move(streamId);
-        lease.deadlineMember = deadlineMember;
-        lease.expiresAt = deadline;
-        current = ownerLeases_.emplace(std::move(key), std::move(lease)).first;
-    } else {
-        if (!deviceId.empty()) {
-            current->second.deviceId = std::move(deviceId);
-        }
-        if (!streamId.empty()) {
-            current->second.streamId = std::move(streamId);
-        }
-        current->second.expiresAt = deadline;
-        current->second.renewing = false;
+        current = ownerLeases_.try_emplace(std::move(key)).first;
+        current->second.token = std::move(token);
+        current->second.deadlineMember = std::move(deadlineMember);
     }
-    armOwnerLeaseTimer(current->first);
+    auto& lease = current->second;
+    if (!deviceId.empty()) {
+        lease.deviceId = std::move(deviceId);
+    }
+    if (!streamId.empty()) {
+        lease.streamId = std::move(streamId);
+    }
+    lease.renewing = false;
+    if (!armOwnerLeaseTimer(current->first, lease, localDeadline)) {
+        co_await expireAndReleaseOwner(current->first, lease.token);
+        co_return false;
+    }
     if (ownerLeaseWake_) {
         ownerLeaseWake_->request_stop();
     }
@@ -849,9 +830,6 @@ ruvia::task<void> CollectorRuntime::releaseOwner(std::string key, std::string to
 
     if (const auto found = ownerLeases_.find(key);
         found != ownerLeases_.end() && found->second.token == token) {
-        if (found->second.timer) {
-            found->second.timer->cancel();
-        }
         ownerLeases_.erase(found);
     }
 
@@ -867,14 +845,16 @@ ruvia::task<void> CollectorRuntime::renewOwnerLease(std::string key, std::string
     }
     const auto operationStarted = std::chrono::steady_clock::now();
     const auto previousDeadline = found->second.expiresAt;
-    if (previousDeadline <= std::chrono::steady_clock::now()) {
+    if (previousDeadline <= operationStarted) {
         expireOwnerLease(key, token);
         co_return;
     }
 
     bool renewed = false;
     try {
-        renewed = co_await GbControlService::renewOwnerLease(redis_, key, token, found->second.deadlineMember);
+        // Redis borrows the member across suspension; the timer may erase its lease.
+        const auto deadlineMember = found->second.deadlineMember;
+        renewed = co_await GbControlService::renewOwnerLease(redis_, key, token, deadlineMember);
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181][Collector] owner lease renewal failed: "
                  << error.what();
@@ -888,20 +868,17 @@ ruvia::task<void> CollectorRuntime::renewOwnerLease(std::string key, std::string
         co_return;
     }
     current->second.renewing = false;
-    if (!renewed || now >= previousDeadline) {
-        expireOwnerLease(key, token);
-        try {
-            co_await releaseOwner(key, token);
-        } catch (const std::exception& error) {
-            LOG_WARN << "[GB28181][Collector] expired owner cleanup failed: "
-                     << error.what();
-        } catch (...) {
-            LOG_WARN << "[GB28181][Collector] expired owner cleanup failed";
-        }
+    if (stopping_.load()) {
+        co_return;
+    }
+    // Rearm before the session mapping await: release or replacement can erase
+    // this lease while the mapping is being refreshed.
+    if (!renewed || now >= previousDeadline ||
+        !armOwnerLeaseTimer(key, current->second, ruvia::deadline_after(operationStarted, std::chrono::seconds(12)))) {
+        co_await expireAndReleaseOwner(std::move(key), std::move(token));
         co_return;
     }
 
-    current->second.expiresAt = operationStarted + std::chrono::seconds(12);
     if (key.starts_with(control_protocol::stream::kSessionOwnerPrefix)) {
         const auto sessionId = std::string_view(key).substr(control_protocol::stream::kSessionOwnerPrefix.size());
         try {
@@ -912,48 +889,57 @@ ruvia::task<void> CollectorRuntime::renewOwnerLease(std::string key, std::string
                      << error.what();
         }
     }
-    armOwnerLeaseTimer(current->first);
     co_return;
 }
 
-void CollectorRuntime::armOwnerLeaseTimer(std::string key) {
-    if (!loop_.valid() || !worker_.is_current()) {
-        return;
-    }
-    const auto found = ownerLeases_.find(key);
-    if (found == ownerLeases_.end()) {
-        return;
-    }
-    auto& lease = found->second;
-    if (!lease.timer) {
-        lease.timer = std::make_unique<asio::steady_timer>(ruvia::asio_context(loop_));
-    }
-    lease.timer->expires_at(lease.expiresAt);
-    const auto timerToken = lease.token;
-    lease.timer->async_wait(
-        [this, key = std::move(key), timerToken](const std::error_code& error) {
-            if (error) {
-                return;
+bool CollectorRuntime::armOwnerLeaseTimer(const std::string& key, OwnerLease& lease, std::chrono::steady_clock::time_point deadline) {
+    lease.timer.cancel();
+    try {
+        const bool armed = lease.timer.schedule(
+            worker_,
+            deadline,
+            [this, key, token = lease.token, deadline](ruvia::worker_timer_status status) noexcept {
+                if (status != ruvia::worker_timer_status::expired || stopping_.load()) {
+                    return;
+                }
+                try {
+                    expireOwnerLease(key, token, deadline);
+                } catch (...) {
+                    loop_.report_failure(std::current_exception());
+                }
             }
-            const auto current = ownerLeases_.find(key);
-            if (current == ownerLeases_.end() || current->second.token != timerToken) {
-                return;
-            }
-            if (current->second.expiresAt > std::chrono::steady_clock::now()) {
-                armOwnerLeaseTimer(key);
-            } else {
-                expireOwnerLease(key, timerToken);
-            }
+        );
+        if (armed) {
+            lease.expiresAt = deadline;
+            return true;
         }
-    );
+        LOG_WARN << "[GB28181][Collector] owner lease timer rejected: worker stopping";
+    } catch (const std::exception& error) {
+        LOG_WARN << "[GB28181][Collector] owner lease timer registration failed: " << error.what();
+    } catch (...) {
+        loop_.report_failure(std::current_exception());
+    }
+    return false;
 }
 
-void CollectorRuntime::expireOwnerLease(std::string key, std::string token) {
+ruvia::task<void> CollectorRuntime::expireAndReleaseOwner(std::string key, std::string token) {
+    expireOwnerLease(key, token);
+    try {
+        co_await releaseOwner(std::move(key), std::move(token));
+    } catch (const std::exception& error) {
+        LOG_WARN << "[GB28181][Collector] expired owner cleanup failed: " << error.what();
+    } catch (...) {
+        LOG_WARN << "[GB28181][Collector] expired owner cleanup failed";
+    }
+}
+
+void CollectorRuntime::expireOwnerLease(const std::string& key, const std::string& token, std::optional<std::chrono::steady_clock::time_point> timerDeadline) {
     if (!loop_.valid() || !worker_.is_current()) {
         return;
     }
     const auto found = ownerLeases_.find(key);
-    if (found == ownerLeases_.end() || found->second.token != token) {
+    if (found == ownerLeases_.end() || found->second.token != token ||
+        (timerDeadline && found->second.expiresAt != *timerDeadline)) {
         return;
     }
     if (key.starts_with(control_protocol::stream::kOwnerPrefix)) {

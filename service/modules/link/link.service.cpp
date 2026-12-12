@@ -75,10 +75,8 @@ void LinkService::validateEdgeEndpoint(const LinkEndpointBody& endpoint, std::st
     } else if (transport == "tcp") {
         const auto mode = required(endpoint.get<"mode">(), "请选择 TCP 模式");
         const auto ip = required(endpoint.get<"ip">(), "请输入 IP 地址");
-        std::error_code error;
-        (void)asio::ip::make_address_v4(ip, error);
         const auto port = endpoint.get<"port">().value_or(0);
-        if (error || port < 1 || port > 65535 || (mode != "TCP Client" && mode != "TCP Server")) {
+        if (!isIpv4(ip) || port < 1 || port > 65535 || (mode != "TCP Client" && mode != "TCP Server")) {
             service::common::fail(15002, "TCP 参数无效", 400);
         }
     } else {

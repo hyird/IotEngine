@@ -19,6 +19,7 @@
 #include <ruvia/model_value.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_orm.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
@@ -177,7 +178,7 @@ class OutboxService {
     ruvia::task<std::optional<Clock::time_point>> nextAvailable(ruvia::web_worker_context& context) {
         // No periodic empty-queue scan. A timer is armed only for a durable
         // retry, or for eligible rows currently locked by another dispatcher.
-        const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::aggregate("min", { ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"available_at">().name()) }) - ruvia::pg_expr::clock_timestamp())) * 1000;
+        const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ((ruvia::db_expr::min)(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"available_at">().name())) - ruvia::pg_expr::clock_timestamp())) * 1000;
         auto availableBuilder = ruvia::db(context).template repository<service::messaging::persistence::OutboxEventEntity>().query_builder();
         availableBuilder.select({ { "value0", ruvia::db_expr::call("ceil", { delayMs }).cast(ruvia::db_data_type::big_int) } }).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"published_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name()).is_null());
         const auto next = co_await availableBuilder.get_scalar<std::int64_t>();
@@ -185,7 +186,7 @@ class OutboxService {
             co_return std::nullopt;
         }
         const auto delay = std::chrono::milliseconds(std::max<std::int64_t>(25, *next));
-        co_return Clock::now() + delay;
+        co_return ruvia::deadline_after(delay);
     }
 
     // 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
@@ -196,19 +197,19 @@ class OutboxService {
         auto pendingBuilder = transaction.template repository<service::messaging::persistence::OutboxEventEntity>().query_builder();
         using Outbox = service::messaging::persistence::OutboxEventEntity;
         pendingBuilder.select({ { "id", Outbox::column<"id">().to_expr().cast(ruvia::db_data_type::text) } })
-            .add_select({ { "event_type", Outbox::column<"event_type">().to_expr() } })
-            .add_select({ { "aggregate_type", Outbox::column<"aggregate_type">().to_expr() } })
-            .add_select({ { "aggregate_id", Outbox::column<"aggregate_id">().to_expr() } })
-            .add_select({ { "action", Outbox::column<"action">().to_expr() } })
-            .add_select({ { "schema_version", Outbox::column<"schema_version">().to_expr() } })
+            .add_select({ Outbox::column<"event_type">().select() })
+            .add_select({ Outbox::column<"aggregate_type">().select() })
+            .add_select({ Outbox::column<"aggregate_id">().select() })
+            .add_select({ Outbox::column<"action">().select() })
+            .add_select({ Outbox::column<"schema_version">().select() })
             .add_select({ { "occurred_at_ms", occurredAtMs.cast(ruvia::db_data_type::big_int) } })
             .add_select({ { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(Outbox::column<"payload">().to_expr(), "device_code"), ruvia::db_expr::value("") }) } })
             .add_select({ { "data", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }).cast(ruvia::db_data_type::text) } })
             .and_where(Outbox::column<"published_at">().is_null())
             .and_where(Outbox::column<"dead_lettered_at">().is_null())
             .and_where(Outbox::column<"available_at">().to_expr() <= ruvia::db_expr::now())
-            .add_order_by(Outbox::column<"occurred_at">().to_expr())
-            .add_order_by(Outbox::column<"id">().to_expr())
+            .add_order_by(Outbox::column<"occurred_at">().asc())
+            .add_order_by(Outbox::column<"id">().asc())
             .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true })
             .limit(100);
         return pendingBuilder;
@@ -337,8 +338,8 @@ class OutboxService {
     ruvia::task<void> collectMetrics(ruvia::web_worker_context& context) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         const auto pending = ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name()).is_null();
-        const auto count = ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() });
-        const auto oldest = ruvia::pg_expr::filter(ruvia::db_expr::aggregate("min", { ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"occurred_at">().name()) }), pending);
+        const auto count = ruvia::db_expr::count();
+        const auto oldest = ruvia::pg_expr::filter((ruvia::db_expr::min)(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"occurred_at">().name())), pending);
         const auto ageMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::now() - oldest)) * 1000 });
         auto metricsBuilder = ruvia::db(context).template repository<service::messaging::persistence::OutboxEventEntity>().query_builder();
         metricsBuilder.select({ { "pending", ruvia::pg_expr::filter(count, pending) } }).add_select({ { "oldest_age_ms", ruvia::db_expr::coalesce({ ageMs, ruvia::db_expr::value(0) }).cast(ruvia::db_data_type::big_int) } }).add_select({ { "dead_lettered", ruvia::pg_expr::filter(count, ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"dead_lettered_at">().name()).is_not_null()) } }).and_where(ruvia::db_expr::column(service::messaging::persistence::OutboxEventEntity::column<"published_at">().name()).is_null());
@@ -443,7 +444,7 @@ class OutboxService {
             return std::nullopt;
         }
         const auto delay = oldestOutboxAtMs_ + policy_.oldestAgeAlertMs - service::message::utcNowMilliseconds();
-        return Clock::now() + std::chrono::milliseconds(std::max<std::int64_t>(0, delay));
+        return ruvia::deadline_after(std::chrono::milliseconds(delay));
     }
 
     void updateAgeAlert() {
@@ -465,7 +466,7 @@ class OutboxService {
             auto expiredBuilder = transaction.template repository<Receipt>().delete_builder();
             expiredBuilder.and_where(ruvia::db_expr::column(processedAt) <= ruvia::pg_expr::clock_timestamp() - ruvia::pg_expr::call("make_interval", {}, intervalArgs));
             (void)co_await expiredBuilder.execute();
-            const auto deadline = ruvia::db_expr::aggregate("min", { ruvia::db_expr::column(processedAt) }) + ruvia::pg_expr::call("make_interval", {}, intervalArgs);
+            const auto deadline = (ruvia::db_expr::min)(ruvia::db_expr::column(processedAt)) + ruvia::pg_expr::call("make_interval", {}, intervalArgs);
             const auto delay = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (deadline - ruvia::pg_expr::clock_timestamp())) * 1000;
             auto nextBuilder = transaction.template repository<Receipt>().query_builder();
             nextBuilder.select({ { "value0", ruvia::db_expr::call("ceil", { delay }).cast(ruvia::db_data_type::big_int) } });
@@ -475,7 +476,7 @@ class OutboxService {
             const auto lifetime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours(24 * policy_.receiptRetentionDays));
             co_return next ? std::chrono::milliseconds(std::clamp<std::int64_t>(*next, 1, lifetime.count())) : lifetime;
         });
-        co_return Clock::now() + wait;
+        co_return ruvia::deadline_after(wait);
     }
 
     void updateAlert(std::string name, std::int64_t value, std::int64_t threshold) {

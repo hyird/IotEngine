@@ -218,26 +218,23 @@ class UserService {
         }
         if (body.is_present<"departmentId">()) {
             if (body.is_null<"departmentId">() || !body.get<"departmentId">() || body.get<"departmentId">()->view().empty()) {
-                changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::null() });
+                changes.push_back(entities::UserEntity::column<"department_id">().set_null());
             } else {
-                changes.push_back({ entities::UserEntity::column_name<"department_id">(), ruvia::db_expr::value(body.get<"departmentId">()->view()).cast(ruvia::db_data_type::uuid) });
+                changes.push_back(entities::UserEntity::column<"department_id">().set(ruvia::db_expr::value(body.get<"departmentId">()->view()).cast(ruvia::db_data_type::uuid)));
             }
             changed = true;
         }
         const bool securityRelevantChange = body.get<"password">().has_value() ||
             (body.get<"status">().has_value() && body.get<"status">()->view() != "enabled");
         if (securityRelevantChange) {
-            changes.push_back({
-                entities::UserEntity::column_name<"token_version">(),
-                ruvia::db_expr::column(entities::UserEntity::column_name<"token_version">()) + ruvia::db_expr::value(std::int64_t{ 1 }),
-            });
+            changes.push_back(entities::UserEntity::column<"token_version">().increment());
             changed = true;
         }
         if (!changed && !body.get<"roleIds">()) {
             co_return;
         }
         if (changed) {
-            changes.push_back({ entities::UserEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
+            changes.push_back(entities::UserEntity::column<"updated_at">().set_now());
         }
         co_await db(c).in_transaction([&c, id, &changes, &body, securityRelevantChange](ruvia::db_transaction& tx) -> ruvia::task<void> {
             if (!changes.empty()) {
@@ -274,9 +271,9 @@ class UserService {
         co_await ensureTargetManageable(c, operatorId, id, username);
         co_await db(c).in_transaction([id](ruvia::db_transaction& tx) -> ruvia::task<void> {
             const ruvia::db_assignment deletionChanges[]{
-                { "token_version", ruvia::db_expr::column(entities::UserEntity::column_name<"token_version">()) + ruvia::db_expr::value(std::int64_t{ 1 }) },
-                { "deleted_at", ruvia::db_expr::now() },
-                { "updated_at", ruvia::db_expr::now() }
+                entities::UserEntity::column<"token_version">().increment(),
+                entities::UserEntity::column<"deleted_at">().set_now(),
+                entities::UserEntity::column<"updated_at">().set_now()
             };
             (void)co_await tx.repository<entities::UserEntity>().update(
                 entities::UserEntity::column<"id">() == id,
@@ -308,7 +305,7 @@ class UserService {
     static ruvia::db_query_builder<entities::UserEntity> userSelect(Context& c) {
         using entities::UserEntity;
         auto query = db(c).template repository<UserEntity>().query_builder("u");
-        query.select({ { "id", UserEntity::column<"id">("u").to_expr() }, { "username", UserEntity::column<"username">("u").to_expr() }, { "nickname", ruvia::db_expr::coalesce({ UserEntity::column<"nickname">("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "phone", ruvia::db_expr::coalesce({ UserEntity::column<"phone">("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "email", ruvia::db_expr::coalesce({ UserEntity::column<"email">("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "status", UserEntity::column<"status">("u").to_expr() }, { "department_id", ruvia::db_expr::coalesce({ UserEntity::column<"department_id">("u").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "department_name", ruvia::db_expr::coalesce({ service::dept::entities::DeptEntity::column<"name">("d").to_expr().cast(ruvia::db_data_type::text), ruvia::db_expr::value("") }) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"created_at">("u").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"updated_at">("u").to_expr() }) } });
+        query.select({ UserEntity::column<"id">("u").select(), UserEntity::column<"username">("u").select(), UserEntity::column<"nickname">("u").coalesce_text(), UserEntity::column<"phone">("u").coalesce_text(), UserEntity::column<"email">("u").coalesce_text(), UserEntity::column<"status">("u").select(), UserEntity::column<"department_id">("u").coalesce_text(), service::dept::entities::DeptEntity::column<"name">("d").coalesce_text("", "department_name"), { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"created_at">("u").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { UserEntity::column<"updated_at">("u").to_expr() }) } });
         query.template join<service::dept::entities::DeptEntity>(ruvia::db_join_type::left, "d", service::dept::entities::DeptEntity::column<"id">("d") == UserEntity::column<"department_id">("u"));
         return query;
     }
@@ -494,8 +491,8 @@ class UserService {
     static ruvia::task<void> revokeUserSessions(ruvia::db_transaction& tx, std::string_view userId) {
         using Session = service::auth::entities::AuthSessionEntity;
         const ruvia::db_assignment changes[]{
-            { Session::column_name<"revoked_at">(), ruvia::db_expr::now() },
-            { Session::column_name<"updated_at">(), ruvia::db_expr::now() },
+            Session::column<"revoked_at">().set_now(),
+            Session::column<"updated_at">().set_now(),
         };
         (void)co_await tx.repository<Session>().update(
             Session::column<"user_id">() == userId && Session::column<"revoked_at">().is_null(),

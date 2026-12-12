@@ -84,8 +84,8 @@ ruvia::task<std::string> AccessService::publicDevices(ruvia::context& c, const A
     queryBuilder.with("visible", visible).with("counted", counted).with("page", page);
     const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::device::entities::DeviceEntity::column<"id">("page").to_expr()), sql::text("code"), ruvia::db_expr::table_column("page", "code"), sql::text("name"), service::device::entities::DeviceEntity::column<"name">("page").to_expr() });
     const auto total = ruvia::db_expr::subquery(counted);
-    const std::array<ruvia::db_order_term, 2> deviceListOrder{ { ruvia::db_order_term{ service::device::entities::DeviceEntity::column<"name">("page").to_expr(), ruvia::order_direction::asc, ruvia::db_nulls_order::default_ },
-                                                                 ruvia::db_order_term{ service::device::entities::DeviceEntity::column<"id">("page").to_expr(), ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
+    const std::array<ruvia::db_order_term, 2> deviceListOrder{ { service::device::entities::DeviceEntity::column<"name">("page").asc(),
+                                                                 service::device::entities::DeviceEntity::column<"id">("page").asc() } };
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, deviceListOrder), emptyJsonArray() });
     const auto totalPages = ruvia::db_expr::call("ceil", { ruvia::db_expr(total).cast(ruvia::db_data_type::numeric) / ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::numeric) }).cast(ruvia::db_data_type::big_int);
     queryBuilder.select({ { "value0", ruvia::pg_expr::jsonb_build_object({ sql::text("list"), list, sql::text("total"), total, sql::text("page"), ruvia::db_expr::value(pagination.page).cast(ruvia::db_data_type::big_int), sql::text("pageSize"), ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::big_int), sql::text("totalPages"), totalPages }).cast(ruvia::db_data_type::text) } }).from_cte("page");
@@ -166,17 +166,15 @@ ruvia::task<std::string> AccessService::publicAlerts(ruvia::context& c, const Ac
         .limit(static_cast<std::uint64_t>(pagination.pageSize))
         .offset(static_cast<std::uint64_t>(pagination.offset));
     ruvia::db_query page;
-    page.select({ ruvia::db_selection::star("page_rows"), service::device::entities::DeviceEntity::column<"name">("device").to_expr().as("device_name"), ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("device").to_expr(), "device_code").as("device_code") })
+    page.select({ ruvia::db_selection::star("page_rows"), service::device::entities::DeviceEntity::column<"name">("device").as("device_name"), ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("device").to_expr(), "device_code").as("device_code") })
         .from(pageRows, "page_rows")
         .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), "device", service::device::entities::DeviceEntity::column<"id">("device") == service::alert::entities::OpenAlertRecordEntity::column<"device_id">("page_rows"));
     auto queryBuilder = db(c).template repository<service::alert::entities::OpenAlertRecordEntity>().query_builder("page");
     queryBuilder.with("counted", counted).with("page_rows", pageRows).with("page", page);
     const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::alert::entities::OpenAlertRecordEntity::column<"id">("page").to_expr()), sql::text("device"), ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::alert::entities::OpenAlertRecordEntity::column<"device_id">("page").to_expr()), sql::text("code"), ruvia::db_expr::table_column("page", "device_code"), sql::text("name"), ruvia::db_expr::table_column("page", "device_name") }), sql::text("ruleId"), sql::text(service::alert::entities::OpenAlertRecordEntity::column<"rule_id">("page").to_expr()), sql::text("severity"), service::alert::entities::OpenAlertRecordEntity::column<"severity">("page").to_expr(), sql::text("status"), service::alert::entities::OpenAlertRecordEntity::column<"status">("page").to_expr(), sql::text("message"), service::alert::entities::OpenAlertRecordEntity::column<"message">("page").to_expr(), sql::text("time"), ruvia::db_expr::call("iot_utc_timestamp", { service::alert::entities::OpenAlertRecordEntity::column<"triggered_at">("page").to_expr() }) });
     const auto total = ruvia::db_expr::subquery(counted);
-    const std::array<ruvia::db_order_term, 2> alertOrder{ { ruvia::db_order_term{ service::alert::entities::OpenAlertRecordEntity::column<"triggered_at">("page").to_expr(),
-                                                                                  ruvia::order_direction::desc,
-                                                                                  ruvia::db_nulls_order::default_ },
-                                                            ruvia::db_order_term{ service::alert::entities::OpenAlertRecordEntity::column<"id">("page").to_expr(), ruvia::order_direction::desc, ruvia::db_nulls_order::default_ } } };
+    const std::array<ruvia::db_order_term, 2> alertOrder{ { service::alert::entities::OpenAlertRecordEntity::column<"triggered_at">("page").desc(),
+                                                            service::alert::entities::OpenAlertRecordEntity::column<"id">("page").desc() } };
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, alertOrder), emptyJsonArray() });
     const auto totalPages = ruvia::db_expr::call("ceil", { ruvia::db_expr(total).cast(ruvia::db_data_type::numeric) / ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::numeric) }).cast(ruvia::db_data_type::big_int);
     queryBuilder.select({ { "value0", ruvia::pg_expr::jsonb_build_object({ sql::text("list"), list, sql::text("total"), total, sql::text("page"), ruvia::db_expr::value(pagination.page).cast(ruvia::db_data_type::big_int), sql::text("pageSize"), ruvia::db_expr::value(pagination.pageSize).cast(ruvia::db_data_type::big_int), sql::text("totalPages"), totalPages }).cast(ruvia::db_data_type::text) } }).from_cte("page");
