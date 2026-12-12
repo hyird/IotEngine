@@ -368,7 +368,8 @@ ClientViewState ClientViewModel::viewState() const {
     state.showRepairService = controller_->serviceRepairNeeded;
     state.repairButtonText = repairing_ ? "正在修复…" : "修复服务";
     state.username = controller_->username;
-    state.loginButtonText = controller_->busy ? "正在登录…" : "登录";
+    state.showRetrySession = controller_->restoringSession && !controller_->busy && !state.showRepairService;
+    state.loginButtonText = controller_->busy ? (controller_->restoringSession ? "正在验证登录…" : "正在登录…") : "登录";
     state.message = controller_->message;
     state.hasMessage = !state.message.empty();
     state.vpnEnabled = controller_->displayedVpnEnabled();

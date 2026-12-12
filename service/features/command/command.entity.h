@@ -10,12 +10,13 @@
 namespace service::command::persistence {
 
 // Redis 动态连接键使用完整身份和 TTL；命令读取不延长租约。
-// KEYS[1]=设备连接键，ARGV[1]=链路属主键前缀；属主实例不符或任一字段缺失时返回空数组。
+// KEYS[1]=设备连接键，ARGV[1]=链路属主键前缀，ARGV[2]=进程存活频道前缀。
 inline constexpr std::string_view kDeviceRouteReadScript = R"lua(
 if redis.call('PTTL', KEYS[1]) <= 0 then return {} end
 local route = redis.call('HMGET', KEYS[1], 'worker_id', 'instance_id', 'connection_id', 'session_epoch', 'worker_instance_id', 'link_id')
 for index = 1, 6 do if not route[index] or route[index] == '' then return {} end end
 if redis.call('GET', ARGV[1] .. route[6]) ~= route[2] then return {} end
+if redis.call('PUBSUB', 'NUMSUB', ARGV[2] .. route[2])[2] == 0 then return {} end
 return route
 )lua";
 

@@ -9,6 +9,8 @@
 
 #include <ruvia/model_json.h>
 
+#include "service/common/redis_scope.h"
+
 namespace service::message::configuration {
 
 inline std::string startupProjectionKey(std::string_view instance) {
@@ -40,6 +42,11 @@ inline constexpr std::int64_t kConnectionTtlMilliseconds = 15000;
 inline constexpr std::string_view kConnectionPrefix{ "iot:v3:device:connection:" };
 inline constexpr std::string_view kConnectionDeadlinesKey{ "iot:v3:device:connection:deadlines" };
 inline constexpr std::string_view kLinkOwnerPrefix{ "iot:v2:owner:link:" };
+
+// 进程退出后 Redis 会移除订阅，而连接和链路租约可能仍在有效期内。
+inline std::string presenceChannel(const RedisChannelScope& scope, std::string_view instance) {
+    return scope.name({ "collector:online:", instance });
+}
 
 inline std::string connectionKey(std::string_view deviceId) {
     return std::string(kConnectionPrefix) + std::string(deviceId);

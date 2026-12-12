@@ -85,7 +85,8 @@ ruvia::task<std::pair<std::string, std::string>> readConnection(
     const auto runtime = service::message::telemetry::runtimeKey(device);
     const auto route = service::message::collector::connectionKey(device);
     const std::string_view keys[]{ runtime, route };
-    const std::string_view args[]{ service::message::collector::kLinkOwnerPrefix };
+    const auto prefix = service::message::collector::presenceChannel(kChannels, {});
+    const std::string_view args[]{ service::message::collector::kLinkOwnerPrefix, prefix };
     const auto reply = co_await redis.eval(service::device::entities::kDeviceConnectionStateScript, keys, args);
     require(reply.kind() == ruvia::redis_value::kind_type::array && reply.array().size() == 4, "connection state reply contract changed");
     require(reply.array()[0].is_string() && reply.array()[1].is_string(), "connection state fields are not strings");
@@ -110,11 +111,16 @@ ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvi
     (void)co_await command(redis, { "HSET", runtime, "state", "offline", "state_reason", "data_stale" });
     {
         const std::string_view keys[]{ runtime, route };
-        const std::string_view args[]{ service::message::collector::kLinkOwnerPrefix };
+        const auto prefix = service::message::collector::presenceChannel(kChannels, {});
+        const std::string_view args[]{ service::message::collector::kLinkOwnerPrefix, prefix };
         const auto reply = co_await redis.eval(service::device::entities::kDeviceConnectionStateScript, keys, args);
         require(reply.kind() == ruvia::redis_value::kind_type::array && reply.array().size() == 4 && reply.array()[2].string() == "offline" && reply.array()[3].string() == "data_stale", "connection state omitted the server-computed runtime state");
     }
     co_await seedRoute(redis, device, "remote-connection");
+    state = co_await readConnection(redis, device);
+    require(state.first.empty() && state.second == "1700000000123", "dead process retained a route or lost its report");
+    auto remote = redis.subscription();
+    co_await subscribe(remote, service::message::collector::presenceChannel(kChannels, "healthy-remote"));
     const auto before = integer(co_await command(redis, { "PTTL", route }));
     state = co_await readConnection(redis, device);
     const auto after = integer(co_await command(redis, { "PTTL", route }));
@@ -659,6 +665,8 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop loop, ruvia::event_loop peer, s
             co_await verifyConsumerRecovery(redis, worker);
             co_await verifyDatabaseNotifications(loop, configuration, redis);
             co_await verifyReadLease(redis, worker);
+            auto presence = redis.subscription();
+            co_await subscribe(presence, service::message::collector::presenceChannel(kChannels, kInstanceId));
             co_await verifyRouteIdentity(redis);
             co_await verifyOwnershipDeadlines(redis, worker);
             co_await verifyExpiryAndSnapshots(redis, worker, peer, port);

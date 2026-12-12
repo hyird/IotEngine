@@ -19,7 +19,8 @@ inline std::set<std::string> selection(const Json& values) {
 }
 inline bool requiresLogin(const Json& status) {
     const auto state = text(status,"state");
-    return state.empty() || state == "LoggedOut" || state == "AuthorizationRequired";
+    return state.empty() || state == "LoggedOut" || state == "AuthorizationRequired" || state == "Stopped" ||
+           (state == "Error" && text(status,"username").empty());
 }
 struct EdgeDevice { std::string id, name, imei, subnet, address; bool online = false; };
 class ConnectionController {
@@ -36,7 +37,7 @@ public:
     ConnectionController(const ConnectionController&) = delete;
     ConnectionController& operator=(const ConnectionController&) = delete;
     bool loggedIn = false, busy = false, connected = false, serviceRepairNeeded = false;
-    bool vpnEnabled = false;
+    bool vpnEnabled = false, restoringSession = false;
     std::optional<bool> pendingVpnEnabled;
     std::string username, message;
     Json status = {{"state","LoggedOut"}};
@@ -77,6 +78,7 @@ public:
         if (command == "connect" || command == "disconnect") {
             pendingVpnEnabled = (command == "connect");
         }
+        if (command == "devices" || command == "login" || command == "logout") loadDevices_ = false;
         data["command"] = command;
         if (synchronous_) {
             Json response;
@@ -116,7 +118,7 @@ public:
         }
         if (!automatic || busy) return;
         const auto now = clock_();
-        if (loggedIn && loadDevices_) { loadDevices_ = false; request("devices"); }
+        if (loadDevices_) request("devices");
         else if (loggedIn && now >= nextStatus_) { nextStatus_ = now + std::chrono::seconds(5); request("status"); }
     }
 private:
@@ -133,26 +135,38 @@ private:
             queuedRequest_.reset();
         }
     }
-    void update(const Json& snapshot, bool reset, bool preserveSelection = false) {
+    void update(const Json& snapshot, const std::string& command, bool success, bool preserveSelection = false) {
         if (!snapshot.is_object()) return;
         status = snapshot; const auto user = text(snapshot,"username");
         const bool accountChanged = !user.empty() && !username.empty() && user != username;
         if (!user.empty()) username = user;
-        if (accountChanged) clearQueuedRequest();
-        if (requiresLogin(snapshot)) {
-            if (queuedRequest_ && queuedRequest_->first != "login") clearQueuedRequest();
-            loggedIn = connected = vpnEnabled = false; selected.clear(); applied.clear(); devices.clear(); loadDevices_ = false; return;
+        if (accountChanged) {
+            clearQueuedRequest();
+            pendingVpnEnabled.reset();
         }
+        // An idle service can outlive the platform session. Do not open the
+        // workspace until the first device request confirms this account.
+        const bool needsLogin = requiresLogin(snapshot);
+        restoringSession = !needsLogin && (!loggedIn || accountChanged) &&
+            (!success || (command == "status" && text(snapshot,"state") != "Connected"));
+        if (needsLogin || restoringSession) {
+            if (queuedRequest_ && queuedRequest_->first != "login") clearQueuedRequest();
+            pendingVpnEnabled.reset();
+            loggedIn = connected = vpnEnabled = false;
+            selected.clear(); applied.clear(); devices.clear();
+            loadDevices_ = restoringSession && success && command == "status";
+            return;
+        }
+        const bool reset = success && command == "login";
         const bool wasLoggedIn = loggedIn; loggedIn = true;
         const auto next = selection(snapshot.value("edgeNodeIds",Json::array()));
         if (reset || accountChanged || !wasLoggedIn || (!preserveSelection && selected == applied)) selected = next;
-        if (reset || accountChanged) { devices.clear(); loadDevices_ = true; }
+        if (reset || accountChanged) devices.clear();
         applied = next; connected = snapshot.value("tunnelRunning",text(snapshot,"state") == "Connected");
         vpnEnabled = snapshot.value("vpnEnabled", connected || text(snapshot,"state") == "Connecting" || text(snapshot,"state") == "Retrying");
-        if (!wasLoggedIn) loadDevices_ = true;
+        if (reset || accountChanged || !wasLoggedIn) loadDevices_ = command != "devices";
     }
     void loadDevices(const Json& snapshot) {
-        if (!snapshot.is_array()) throw std::runtime_error("Invalid device snapshot");
         std::vector<EdgeDevice> next; std::set<std::string> seen;
         for (const auto& entry : snapshot) {
             if (!entry.is_object()) continue;
@@ -172,21 +186,26 @@ private:
         }
         const bool success = response.is_object() && response.value("success",false);
         serviceRepairNeeded = !success && response.is_object() && response.value("serviceRepair", false);
-        if (response.contains("status")) update(response["status"],success && command == "login",requestSelectionRevision != selectionRevision_);
+        if (success && command == "devices" && (!response.contains("devices") || !response["devices"].is_array())) {
+            throw std::runtime_error("Invalid device snapshot");
+        }
+        if (response.contains("status")) update(response["status"],command,success,requestSelectionRevision != selectionRevision_);
+        else if (success && command == "devices" && restoringSession) update(status,command,true);
+        const bool expired = command != "login" && response.contains("status") && text(status,"state") == "AuthorizationRequired";
         if (!success) {
             clearQueuedRequest();
             pendingVpnEnabled.reset();
-            message = text(response,"message","操作未完成，请稍后重试。");
+            message = expired ? "登录已失效，请重新登录。" : text(response,"message","操作未完成，请稍后重试。");
             return;
         }
         if (command != "status") message = text(response,"message");
         const auto error = text(status,"error");
-        if (!error.empty()) message = error;
+        if (expired) message = "登录已失效，请重新登录。";
+        else if (!error.empty()) message = error;
         else if (command == "status" && text(status,"state") == "Connected") message.clear();
         if (message.size() > 1600) message.resize(1600);
-        if (command == "devices" && loggedIn) loadDevices(response.value("devices",Json::array()));
-        if (command == "login") loadDevices_ = true;
-        if (command == "logout") { clearQueuedRequest(); update({{"state","LoggedOut"}},true); message = text(response,"message"); }
+        if (command == "devices" && loggedIn) loadDevices(response.at("devices"));
+        if (command == "logout") { clearQueuedRequest(); update({{"state","LoggedOut"}},command,true); message = text(response,"message"); }
         nextStatus_ = clock_() + std::chrono::seconds(5);
     }
     Transport transport_; bool synchronous_ = false, loadDevices_ = false;

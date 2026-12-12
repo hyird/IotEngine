@@ -104,6 +104,7 @@ struct Api final : IPlatformVpnApi {
     std::string registeredPublicKey, registeredPeer;
     std::vector<std::string> removedPeers;
     std::function<void()> beforeRemove;
+    std::function<void(std::stop_token)> beforeDevices, beforeRefresh;
     std::function<void(const std::function<void(const Json&)>&, std::stop_token)> watch;
 
     Json login(std::string_view, std::string_view, std::stop_token) override {
@@ -111,9 +112,12 @@ struct Api final : IPlatformVpnApi {
         return loginData;
     }
 
-    Json refresh(std::string_view token, std::stop_token) override {
+    Json refresh(std::string_view token, std::stop_token stop) override {
         ++refreshCalls;
         lastRefresh = token;
+        if (beforeRefresh) {
+            beforeRefresh(stop);
+        }
         return refreshedData;
     }
 
@@ -125,10 +129,13 @@ struct Api final : IPlatformVpnApi {
         }
     }
 
-    Json devices(std::string_view token, std::stop_token) override {
+    Json devices(std::string_view token, std::stop_token stop) override {
         lastAccess = token;
         if (++deviceCalls == 1 && firstDeviceExpired) {
-            throw PlatformHttpError("expired", 401, 11006);
+            throw PlatformHttpError("expired", 401, 11005);
+        }
+        if (beforeDevices) {
+            beforeDevices(stop);
         }
         return Json::array({ { { "id", Edge } } });
     }
@@ -222,6 +229,12 @@ struct Fixture {
     }
 
     Json command(const char* name) { return connectionService->executeCommand({ { "command", name } }); }
+
+    std::jthread start() {
+        return std::jthread([this](std::stop_token stop) {
+            connectionService->run(stop);
+        });
+    }
 };
 
 void waitFor(const std::function<bool()>& condition) {
@@ -304,6 +317,98 @@ int main(int argc, char** argv) {
         state["session"]["serverUrl"] = "https://foreign.test";
         Fixture migrated(state);
         require(migrated.store->state.empty(), "foreign-origin state retained");
+    });
+    test("idle restart verifies and renews once before reporting authenticated", [] {
+        auto state = initialState(false);
+        state["edgeNodeIds"] = { Edge };
+        Fixture fixture(state);
+        require(fixture.command("status")["status"]["state"] == "Disconnected" && fixture.api->deviceCalls == 0, "cached login was trusted or constructor blocked on the platform");
+        fixture.api->firstDeviceExpired = true;
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "Authenticated"; });
+        const auto snapshot = fixture.command("status").at("status");
+        require(!snapshot.at("vpnEnabled").get<bool>() && !fixture.tunnel->on && snapshot["edgeNodeIds"] == state["edgeNodeIds"], "session check changed the saved VPN intent");
+        require(fixture.api->deviceCalls == 2 && fixture.api->refreshCalls == 1 && fixture.api->lastAccess == "new-access" &&
+            fixture.store->state["session"]["refreshToken"] == "new-refresh", "idle restore did not rotate and verify the session");
+        require(fixture.command("devices").value("success", false) && fixture.api->deviceCalls == 3, "later GUI used a stale startup device list");
+    });
+    test("invalid idle session requires login and never refreshes or re-enrolls", [] {
+        Fixture fixture;
+        fixture.api->beforeDevices = [](std::stop_token) {
+            throw PlatformHttpError("session revoked", 401, 11006);
+        };
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "AuthorizationRequired"; });
+        worker.request_stop();
+        worker.join();
+        require(fixture.api->refreshCalls == 0 && fixture.api->deviceCalls == 1 && fixture.api->postCalls == 0 &&
+            fixture.store->state["authenticationRequired"] == true && !fixture.store->state.contains("peerId") &&
+            fixture.store->state["pendingRevocations"][0]["peerId"] == Edge && fixture.store->state["edgeNodeIds"] == Json::array({ Edge }), "revoked session was retried or lost pending cleanup");
+        Fixture restarted(fixture.store->state);
+        auto next = restarted.start();
+        require(restarted.connectionService->status().state == "AuthorizationRequired" &&
+            !restarted.command("devices").value("success", true) && restarted.api->deviceCalls == 0, "persisted revocation was bypassed");
+    });
+    test("idle restore rejects rotated account mismatch and expired refresh", [] {
+        for (bool mismatch : { true, false }) {
+            Fixture fixture(initialState(false));
+            fixture.api->firstDeviceExpired = true;
+            if (mismatch) {
+                fixture.api->refreshedData["user"]["id"] = "different";
+            } else {
+                fixture.api->beforeRefresh = [](std::stop_token) {
+                    throw PlatformHttpError("refresh expired", 401, 11006);
+                };
+            }
+            auto worker = fixture.start();
+            waitFor([&] { return fixture.connectionService->status().state == "AuthorizationRequired"; });
+            worker.request_stop();
+            worker.join();
+            require(fixture.api->deviceCalls == 1 && fixture.api->refreshCalls == 1 && fixture.store->state["session"]["userId"] == "account" &&
+                fixture.store->state["authenticationRequired"] == true, "rejected refresh resumed the prior session or crossed accounts");
+        }
+    });
+    test("failed idle check keeps configuration until manual recovery", [] {
+        auto state = initialState();
+        state["lastConfig"] = config();
+        Fixture fixture(state);
+        fixture.api->beforeDevices = [&](std::stop_token) {
+            if (fixture.api->deviceCalls == 1) {
+                throw PlatformHttpError("devices unavailable", 404);
+            }
+        };
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "Error"; });
+        require(fixture.command("status")["status"]["error"] == "devices unavailable" && fixture.store->state == state && !fixture.tunnel->on, "device outage revoked the peer or destroyed saved configuration");
+        auto response = fixture.command("devices");
+        require(response.value("success", false) && response["status"]["state"] == "Authenticated" && response["status"]["error"] == "" &&
+            fixture.api->deviceCalls == 2 && fixture.api->refreshCalls == 0, "manual device request did not resolve the one-shot failure");
+    });
+    test("logout cancels pending validation and ignores a late rejection", [] {
+        Fixture fixture(initialState(false));
+        fixture.api->beforeDevices = [](std::stop_token stop) {
+            holdUntilCancelled(stop);
+            throw PlatformHttpError("stale rejection", 401, 11006);
+        };
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.api->deviceCalls == 1; });
+        require(fixture.command("status")["status"]["state"] == "Disconnected", "blocked validation exposed a logged-in session");
+        const auto result = fixture.command("logout");
+        worker.request_stop();
+        worker.join();
+        require(result.value("success", false) && fixture.connectionService->status().state == "LoggedOut" &&
+            fixture.store->state.empty() && fixture.api->refreshCalls == 0, "late validation overwrote logout");
+    });
+    test("service cancellation during idle token rotation cannot publish success", [] {
+        const auto state = initialState(false);
+        Fixture fixture(state);
+        fixture.api->firstDeviceExpired = true;
+        fixture.api->beforeRefresh = holdUntilCancelled;
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.api->refreshCalls == 1; });
+        worker.request_stop();
+        worker.join();
+        require(fixture.store->state == state && fixture.api->deviceCalls == 1 && fixture.connectionService->status().state != "Authenticated", "cancelled refresh saved or retried a session");
     });
     test("login and actual expired-token refresh", [] {
         Fixture fixture(Json::object());
@@ -479,6 +584,7 @@ int main(int argc, char** argv) {
         worker.request_stop();
         worker.join();
         require(fixture.tunnel->applies == 2, "unnecessary tunnel restart on revision change");
+        require(fixture.api->deviceCalls == 0 && fixture.api->refreshCalls == 0, "enabled VPN did not reuse its configuration subscription for recovery");
     });
     test("stale stream event cannot reconnect after disconnect", [] {
         auto state = initialState();
@@ -539,11 +645,11 @@ int main(int argc, char** argv) {
             receive(config("172.16.0.0/16", attempt));
             if (attempt == 1) {
                 fixture.api->refreshedData = loginResponse("access-two", "refresh-two");
-                throw PlatformHttpError("first token expired", 401, 11006);
+                throw PlatformHttpError("first token expired", 401, 11005);
             }
             if (attempt == 2) {
                 fixture.api->refreshedData = loginResponse("access-three", "refresh-three");
-                throw PlatformHttpError("second token expired", 401, 11006);
+                throw PlatformHttpError("second token expired", 401, 11005);
             }
             holdUntilCancelled(stop);
         };
@@ -556,6 +662,29 @@ int main(int argc, char** argv) {
         worker.request_stop();
         worker.join();
         require(fixture.api->refreshCalls == 2 && fixture.store->state["session"]["token"] == "access-three" && fixture.tunnel->on, "second token expiration did not refresh");
+    });
+    test("late SSE expiry reuses the token rotated by the device request", [] {
+        auto state = initialState();
+        state["connectRequested"] = true;
+        Fixture fixture(state);
+        fixture.api->firstDeviceExpired = true;
+        std::atomic<int> streams{ 0 };
+        std::stop_source release;
+        fixture.api->watch = [&](const auto& receive, std::stop_token stop) {
+            if (++streams == 1) {
+                std::stop_callback cancel(stop, [&] { release.request_stop(); });
+                holdUntilCancelled(release.get_token());
+                throw PlatformHttpError("expired stream", 401, 11005);
+            }
+            receive(config());
+            holdUntilCancelled(stop);
+        };
+        auto worker = fixture.start();
+        waitFor([&] { return streams == 1; });
+        require(fixture.command("devices").value("success", false), "foreground device refresh failed");
+        release.request_stop();
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
+        require(streams == 2 && fixture.api->refreshCalls == 1 && fixture.api->deviceCalls == 2, "subscription replayed a single-use refresh token");
     });
     test("reclaimed server peer re-enrolls with fresh key and includes Hub route", [] {
         Fixture fixture;
@@ -636,6 +765,11 @@ int main(int argc, char** argv) {
         require(fixture.command("connect").value("success", false) && fixture.tunnel->on, "setup connect");
         const auto badLogin = fixture.connectionService->executeCommand({ { "command", "login" }, { "username", "bob" }, { "password", "" } });
         require(!badLogin.value("success", true) && fixture.tunnel->on && fixture.connectionService->status().state == "Connected", "failed login tore down active tunnel");
+        fixture.api->beforeDevices = [](std::stop_token) {
+            throw PlatformHttpError("offline", 503);
+        };
+        const auto response = fixture.command("devices");
+        require(!response.value("success", true) && response["status"]["state"] == "Connected" && fixture.tunnel->on, "temporary device failure tore down active tunnel");
     });
     test("recoverPendingEnrollment clears stale enrollment on deterministic 400/21001", [] {
         Fixture fixture(initialState(false));

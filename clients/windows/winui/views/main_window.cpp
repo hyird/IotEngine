@@ -159,12 +159,14 @@ void MainWindow::bindEvents() {
         }
     });
     control<Button>(L"Logout").Click([this](auto const&, auto const&) { confirmLogout(); });
-    control<Button>(L"Refresh").Click([this](auto const&, auto const&) {
-        if (viewModel_) {
-            viewModel_->refreshDevices();
-            render();
-        }
-    });
+    for (const auto* name : {L"Refresh", L"RetrySession"}) {
+        control<Button>(name).Click([this](auto const&, auto const&) {
+            if (viewModel_) {
+                viewModel_->refreshDevices();
+                render();
+            }
+        });
+    }
     control<Button>(L"Sync").Click([this](auto const&, auto const&) {
         if (viewModel_) {
             viewModel_->syncConfig();
@@ -298,10 +300,11 @@ void MainWindow::render() {
     control<StackPanel>(L"Account").Visibility(state.loggedIn ? Visibility::Visible : Visibility::Collapsed);
     control<TextBlock>(L"AccountName").Text(to_hstring(state.username));
 
-    for (const auto* name : {L"Login", L"Logout", L"Refresh", L"Sync", L"Apply", L"RepairService"}) {
+    for (const auto* name : {L"Login", L"Logout", L"Refresh", L"Sync", L"Apply", L"RepairService", L"RetrySession"}) {
         control<Button>(name).IsEnabled(state.canInteract);
     }
     control<Button>(L"RepairService").Visibility(state.showRepairService ? Visibility::Visible : Visibility::Collapsed);
+    control<Button>(L"RetrySession").Visibility(state.showRetrySession ? Visibility::Visible : Visibility::Collapsed);
     control<Button>(L"RepairService").Content(box_value(to_hstring(state.repairButtonText)));
     control<TextBox>(L"Username").IsEnabled(state.canInteract);
     control<PasswordBox>(L"Password").IsEnabled(state.canInteract);

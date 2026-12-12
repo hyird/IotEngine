@@ -60,6 +60,88 @@ void testStatusRestore() {
     require(controller.applied == controller.selected, "restored selection is not applied");
 }
 
+void testIdleRestoreAndExpiry() {
+    auto now = std::chrono::steady_clock::time_point{};
+    auto cached = status("Authenticated", "alice", {"a"});
+    cached["tunnelRunning"] = false;
+    int deviceCalls = 0;
+    ConnectionController controller([&](const Json& request, std::stop_token) {
+        if (request["command"] == "status") return success({{"status", cached}});
+        require(request["command"] == "devices", "unexpected session operation");
+        ++deviceCalls;
+        return Json{{"success", false}, {"message", "Token invalid"}, {"status", status("AuthorizationRequired", "alice", {"a"})}};
+    }, true, [&] { return now; });
+    controller.request("status");
+    controller.tick(false);
+    require(!controller.loggedIn && controller.selected.empty() && deviceCalls == 0, "unverified account exposed its workspace or ignored suspended tick");
+    controller.tick();
+    require(!controller.loggedIn && !controller.restoringSession && controller.message.find("重新登录") != std::string::npos, "expired idle session did not prompt for re-login");
+    now += 1h;
+    controller.tick();
+    require(deviceCalls == 1, "expired session triggered device polling");
+}
+
+void testSessionRetryAndManualRefresh() {
+    auto now = std::chrono::steady_clock::time_point{};
+    auto snapshot = status("Authenticated", "alice", {"a"});
+    snapshot["tunnelRunning"] = false;
+    int deviceCalls = 0;
+    iotvpn::gui::ClientDependencies deps;
+    deps.synchronous = true;
+    deps.enableCredentials = false;
+    deps.clock = [&] { return now; };
+    deps.repairService = [] { return iotvpn::ServiceRepairResult{true, false, ""}; };
+    deps.transport = [&](const Json& request, std::stop_token) {
+        if (request["command"] == "status") return success({{"status", snapshot}});
+        require(request["command"] == "devices", "session recovery attempted a login");
+        ++deviceCalls;
+        if (deviceCalls == 1) return Json{{"success", false}, {"status", snapshot}, {"message", "offline"}};
+        if (deviceCalls == 2) return success({{"status", snapshot}, {"devices", devices({"a", "b"})}});
+        return Json{{"success", false}, {"status", status("AuthorizationRequired", "alice", {})}, {"message", "revoked"}};
+    };
+    iotvpn::gui::ClientViewModel vm(std::move(deps));
+    vm.repairService();
+    vm.tick();
+    auto failed = vm.viewState();
+    require(!failed.loggedIn && failed.showRetrySession && failed.message == "offline", "temporary restore failure did not offer a manual retry");
+    now += 1h;
+    vm.tick();
+    require(deviceCalls == 1, "temporary restore failure started a retry loop");
+    vm.refreshDevices();
+    vm.tick();
+    auto restored = vm.viewState();
+    require(restored.loggedIn && !restored.showRetrySession && restored.message.empty() && deviceCalls == 2 &&
+            restored.devices.size() == 2 && restored.devices.front().selected, "manual retry failed to restore the selection exactly once");
+    vm.setDeviceSelected("b", true);
+    vm.refreshDevices();
+    auto expired = vm.viewState();
+    require(!expired.loggedIn && !expired.showRetrySession && !expired.vpnEnabled && expired.devices.empty() &&
+            vm.selectedDeviceIds().empty() && expired.message.find("重新登录") != std::string::npos,
+            "manual refresh left an expired account visible");
+}
+
+void testPendingRestoreCancellation() {
+    std::atomic<bool> entered = false, cancelled = false;
+    {
+        ConnectionController controller([&](const Json& request, std::stop_token stop) {
+            if (request["command"] == "status") return success({{"status", status("Authenticated", "alice", {"a"})}});
+            entered = true;
+            std::mutex mutex;
+            std::condition_variable_any cv;
+            std::unique_lock lock(mutex);
+            cv.wait_for(lock, stop, 2s, [] { return false; });
+            cancelled = stop.stop_requested();
+            return success({{"devices", devices({"a"})}});
+        });
+        controller.request("status");
+        waitIdle(controller);
+        controller.tick();
+        for (int i = 0; i != 200 && !entered; ++i) std::this_thread::sleep_for(1ms);
+        require(entered && controller.busy && !controller.loggedIn && controller.devices.empty(), "pending initial load exposed the account");
+    }
+    require(cancelled, "closing the GUI did not cancel pending session recovery");
+}
+
 void testLoginAndDevices() {
     int calls = 0;
     ConnectionController controller([&](const Json& request, std::stop_token) {
@@ -269,6 +351,7 @@ void testVpnIntentAndSavedSelection() {
     bool enabled=false;
     ConnectionController controller([&](const Json& request,std::stop_token) {
         const auto command=request.value("command","");
+        if(command=="devices") return success({{"devices",devices({"a","b"})}});
         if(command=="apply") require(!request.value("vpnEnabled",true),"saving while off enabled VPN");
         if(command=="connect") enabled=true;
         auto snapshot=status(enabled?"Retrying":"Disconnected","alice",{"a"});
@@ -277,6 +360,7 @@ void testVpnIntentAndSavedSelection() {
         return success({{"status",snapshot}});
     },true);
     controller.request("status");
+    controller.tick();
     require(!controller.vpnEnabled && controller.selected==std::set<std::string>{"a"},"off status lost selection");
     controller.choose("b",true); controller.request("apply");
     require(!controller.vpnEnabled && controller.applied==std::set<std::string>{"a","b"},"off apply lost selection");
@@ -422,6 +506,22 @@ void testViewModelStateProjectionAndRepair() {
             "invalid timestamp fallback mismatch");
 }
 
+void testExpiredStatusCancelsPendingToggle() {
+    std::atomic<int> connects{0};
+    ConnectionController controller([&](const Json& request, std::stop_token) {
+        if (request["command"] == "connect") ++connects;
+        return success({{"status", status("AuthorizationRequired", "alice", {"a"})}});
+    });
+    controller.loggedIn = true;
+    controller.selected = controller.applied = {"a"};
+    controller.request("status");
+    controller.request("connect");
+    require(controller.displayedVpnEnabled(), "toggle was not queued");
+    waitIdle(controller);
+    require(connects == 0 && !controller.loggedIn && !controller.displayedVpnEnabled() && controller.selected.empty(),
+            "session expiry replayed a queued connect or left its switch on");
+}
+
 void testPendingVpnToggleAndQueuedRequestDuringStatus() {
     std::mutex mutex;
     std::condition_variable cv;
@@ -502,6 +602,8 @@ void testPendingVpnToggleAndQueuedRequestDuringStatus() {
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {
         {"status restore", testStatusRestore}, {"login and devices", testLoginAndDevices},
+        {"idle session expiry", testIdleRestoreAndExpiry}, {"session retry and manual refresh", testSessionRetryAndManualRefresh},
+        {"pending restore cancellation", testPendingRestoreCancellation},
         {"selection preservation", testSelectionAcrossFilterRefreshAndStatus}, {"apply snapshot", testApplySnapshotsSelection},
         {"apply selection revision", testApplyPreservesLatestEditWhenItMatchesOldApplied},
         {"logout and auth failure", testLogoutAndAuthFailures}, {"cross-account clear", testCrossAccountClear},
@@ -511,6 +613,7 @@ int main() {
         {"VPN intent and saved selection", testVpnIntentAndSavedSelection},
         {"viewmodel login and credentials", testViewModelLoginAndCredentials},
         {"viewmodel state projection and repair", testViewModelStateProjectionAndRepair},
+        {"expired status cancels pending toggle", testExpiredStatusCancelsPendingToggle},
         {"pending vpn toggle and queued request", testPendingVpnToggleAndQueuedRequestDuringStatus},
     };
     int passed = 0;

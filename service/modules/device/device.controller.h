@@ -474,7 +474,7 @@ class ModbusDeviceController final {
         auto ids = validatedIds(query.get<"deviceIds">().view(), 128);
         std::vector<service::middleware::LiveChannel> channels;
         const auto read = [](service::middleware::RequestContext& request, const std::vector<std::string>* scope) {
-            return DeviceService::instance().realtime(request, scope, true);
+            return DeviceService::instance().realtime(request, scope, DeviceService::RealtimeView::ModbusGateway);
         };
         channels.push_back(DeviceController::deviceRows<DeviceRealtimeResponse>("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, read, std::move(ids)));
         co_await serve(c, std::move(channels));

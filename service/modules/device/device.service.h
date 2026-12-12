@@ -36,6 +36,7 @@
 #include "service/common/message_rpc.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
+#include "service/common/worker.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.error.h"
 #include "service/modules/device/device.types.h"
@@ -394,8 +395,11 @@ class DeviceService {
         co_return result;
     }
 
+    enum class RealtimeView : std::uint8_t { Devices,
+                                             ModbusGateway };
+
     template <typename Context>
-    ruvia::task<DeviceRealtimePageDto> realtime(Context& c, const std::vector<std::string>* onlyIds = nullptr, bool onlyEnabled = false) {
+    ruvia::task<DeviceRealtimePageDto> realtime(Context& c, const std::vector<std::string>* onlyIds = nullptr, RealtimeView view = RealtimeView::Devices) {
         DeviceRealtimePageDto result{};
         const auto ids = onlyIds ? service::common::changeUuids(*onlyIds) : std::vector<ruvia::uuid>{};
         if (onlyIds && ids.empty()) {
@@ -407,11 +411,14 @@ class DeviceService {
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
         const auto executionIsEdge = service::link::entities::LinkEntity::column<"execution">("l").to_expr() == "edge";
 
-        queryBuilder.select({ { "id", sql::text(service::device::entities::DeviceEntity::column<"id">("d").to_expr()) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceAccessService::remoteControlEnabled(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr()) }, { "access_rank", ruvia::db_expr::table_column("d", kAccessRankColumn) }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, sql::text(service::link::entities::LinkEntity::column<"edge_node_id">("l").to_expr()) } }) }, { "edge_transport", ruvia::db_expr::case_when({ { executionIsEdge, ruvia::pg_expr::json_get_text(service::link::entities::LinkEntity::column<"endpoint">("l").to_expr(), "transport") } }) } }).from_cte("scoped_device").template join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", service::link::entities::LinkEntity::column<"id">("l") == service::device::entities::DeviceEntity::column<"link_id">("d")).where(ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)).order_by(service::device::entities::DeviceEntity::column<"id">("d").asc());
+        using Link = service::link::entities::LinkEntity;
+        const auto collectorModbus = (Link::column<"execution">("l").to_expr() == "collector") && (Link::column<"protocol">("l").to_expr() == "Modbus");
+        const auto requiresRoute = view == RealtimeView::ModbusGateway ? ruvia::db_expr::coalesce({ collectorModbus, ruvia::db_expr::value(false) }) : ruvia::db_expr::value(false);
+        queryBuilder.select({ { "id", sql::text(service::device::entities::DeviceEntity::column<"id">("d").to_expr()) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceAccessService::remoteControlEnabled(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr()) }, { "access_rank", ruvia::db_expr::table_column("d", kAccessRankColumn) }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, sql::text(Link::column<"edge_node_id">("l").to_expr()) } }) }, { "edge_transport", ruvia::db_expr::case_when({ { executionIsEdge, ruvia::pg_expr::json_get_text(Link::column<"endpoint">("l").to_expr(), "transport") } }) }, { "requires_route", requiresRoute } }).from_cte("scoped_device").template join<Link>(ruvia::db_join_type::left, "l", Link::column<"id">("l") == service::device::entities::DeviceEntity::column<"link_id">("d")).where(ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)).order_by(service::device::entities::DeviceEntity::column<"id">("d").asc());
         if (onlyIds) {
             queryBuilder.and_where(entities::DeviceEntity::column<"id">("d").in(ids));
         }
-        if (onlyEnabled) {
+        if (view == RealtimeView::ModbusGateway) {
             const auto status = service::device::entities::DeviceEntity::column<"status">("d").to_expr();
             queryBuilder.and_where(status == ruvia::db_expr::value("enabled"));
         }
@@ -445,6 +452,15 @@ class DeviceService {
             itemsById.emplace(row.template get<"id">(), &item);
         }
         co_await fillLatest(c, itemsById);
+        // 网关不能用上一个 Collector 的缓存宣告 Modbus 就绪；Edge 串口等仍按遥测窗口判断。
+        if (view == RealtimeView::ModbusGateway) {
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                auto& item = items[i];
+                if (rows[i].template get<"requires_route">() && !*item.template get<"connected">()) {
+                    item.template set<"runtimeState">("offline").template set<"runtimeReason">("no_connection");
+                }
+            }
+        }
         result.template set<"list">(std::move(items)).template set<"total">(static_cast<std::int64_t>(rows.size()));
         co_return result;
     }
@@ -1405,6 +1421,9 @@ class DeviceService {
             co_return;
         }
         auto pipeline = redis(c).pipeline();
+        const auto& scope = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        const auto presence = service::message::collector::presenceChannel(scope, {});
+        const std::array<std::string_view, 2> args{ service::message::collector::kLinkOwnerPrefix, presence };
 
         struct ReplyBinding {
             Item* item;
@@ -1421,7 +1440,6 @@ class DeviceService {
             const auto runtime = service::message::telemetry::runtimeKey(id);
             const auto connection = service::message::collector::connectionKey(id);
             const std::array<std::string_view, 2> keys{ runtime, connection };
-            constexpr std::array<std::string_view, 1> args{ service::message::collector::kLinkOwnerPrefix };
             pipeline.eval(entities::kDeviceConnectionStateScript, keys, args);
             pipeline.hget_all(service::message::telemetry::latestKey(id));
             const auto& node = item->template get<"edgeNodeId">();

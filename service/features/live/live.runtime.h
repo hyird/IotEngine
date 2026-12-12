@@ -18,6 +18,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/live_hub.h"
+#include "service/common/message_collector.h"
 #include "service/common/message_live.h"
 #include "service/common/worker.h"
 #include "service/features/live/live.service.h"
@@ -73,8 +74,10 @@ class LiveChangeRuntime final {
             }
             co_return;
         }
-        const auto& scope = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+        const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
+        const auto& scope = identity.channels;
         auto channels = service::message::live::allTopicChannels(scope);
+        channels.push_back(service::message::collector::presenceChannel(scope, identity.instanceId));
         const auto outboxChannel = service::message::live::outboxNotifyChannel(scope);
         const auto revokeChannel = service::message::live::authRevokeChannel(scope);
         const auto sessionPattern = service::message::live::sessionChannelPattern(scope);

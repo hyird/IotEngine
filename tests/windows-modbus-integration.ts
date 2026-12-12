@@ -142,7 +142,7 @@ let refreshed = false;
 let refreshCount = 0;
 let sessionRevoked = false;
 let refreshDenied = false;
-let commandDenied = false;
+let commandRejection: { status: number; code: number } | undefined;
 let expireNextCommandPost = false;
 let expiredCommandPosts = 0;
 let lastExpiredCommandKey = '';
@@ -214,11 +214,12 @@ const platform = Bun.serve({
                 lastExpiredCommandKey = body.idempotency_key;
                 return Response.json({ code: 11005, message: 'token expired' }, { status: 401 });
             }
-            if (!commandDenied) requests.push(body.elements);
-            if (commandDenied) {
+            if (commandRejection) {
                 rejectedPosts++;
-                return Response.json({ code: 11007 }, { status: 403 });
+                const { status, code } = commandRejection;
+                return Response.json({ code }, { status });
             }
+            requests.push(body.elements);
             assert.match(body.idempotency_key, /^[0-9a-f-]{36}$/i);
             if (lastExpiredCommandKey) {
                 assert.equal(
@@ -573,15 +574,20 @@ try {
         [0x86, 0x0b],
         'an unshared device cannot be written through a stale mapping'
     );
-    commandDenied = true;
-    assert.deepEqual(
-        await exchange(write),
-        [0x86, 4],
-        'the server can deny a write before the SSE permission update arrives'
-    );
-    assert.equal(rejectedPosts, 1);
+    // Command admission can change before an online SSE snapshot is updated.
+    for (const [status, code, exception] of [
+        [403, 11007, 4], // permission denied
+        [409, 24003, 0x0b], // unavailable target
+        [409, 24004, 4], // idempotency conflict
+        [409, 24005, 4], // unsupported capability
+    ] as const) {
+        commandRejection = { status, code };
+        const before = rejectedPosts;
+        assert.deepEqual(await exchange(write), [0x86, exception], `HTTP ${status}/${code}`);
+        assert.equal(rejectedPosts, before + 1, `must not retry rejected command ${code}`);
+    }
     assert.equal(requests.length, 0);
-    commandDenied = false;
+    commandRejection = undefined;
     const setpoint = [{ elementId: 'setpoint', value: '21' }];
     let reconnects = 0;
     let releaseFirstCommand: (() => void) | undefined;

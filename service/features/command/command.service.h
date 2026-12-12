@@ -33,6 +33,7 @@
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
+#include "service/common/worker.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/collector.types.h"
@@ -103,10 +104,11 @@ ruvia::task<bool> dispatchPendingBatch(const Redis& redis, const message::RedisC
 
 // 读取设备当前 Collector 路由；设备离线、租约失效或路由字段不完整时返回空。
 template <typename Redis>
-ruvia::task<std::optional<DeviceRoute>> deviceRoute(const Redis& redis, std::string_view deviceId) {
+ruvia::task<std::optional<DeviceRoute>> deviceRoute(const Redis& redis, const message::RedisChannelScope& scope, std::string_view deviceId) {
     const auto key = message::collector::connectionKey(deviceId);
+    const auto presence = message::collector::presenceChannel(scope, {});
     const std::string_view keys[]{ key };
-    const std::string_view args[]{ message::collector::kLinkOwnerPrefix };
+    const std::string_view args[]{ message::collector::kLinkOwnerPrefix, presence };
     static const ruvia::redis_script script{ persistence::kDeviceRouteReadScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
@@ -660,7 +662,8 @@ class SubmissionService final {
             result.edgeOnline = co_await ruvia::redis(context).get(service::message::edge::sessionKey(result.edgeNodeId)) != std::nullopt;
             co_return result;
         }
-        result.collectorRoute = co_await deviceRoute(ruvia::redis(context), deviceId);
+        const auto& scope = context.template worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+        result.collectorRoute = co_await deviceRoute(ruvia::redis(context), scope, deviceId);
         co_return result;
     }
 

@@ -48,6 +48,7 @@ struct ClientViewState {
     bool repairing = false;
     bool canInteract = true;
     bool showRepairService = false;
+    bool showRetrySession = false;
     std::string repairButtonText;
     std::string username;
     std::string loginButtonText;

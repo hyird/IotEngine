@@ -579,18 +579,26 @@ ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const Modb
         path += slave.deviceId;
         path += "/commands";
         Json accepted;
-        try {
-            accepted = this->request("POST", path, token, body, deadline.get_token());
-        } catch (const PlatformHttpError& error) {
-            if (!error.isTokenExpired()) {
-                throw;
+        for (bool refreshed = false;; refreshed = true) {
+            try {
+                accepted = this->request("POST", path, token, body, deadline.get_token());
+                break;
+            } catch (const PlatformHttpError& error) {
+                // Only command admission can establish target unavailability; other 409s include idempotency conflicts.
+                if (error.httpStatus == 409 && error.code == 24003) {
+                    std::lock_guard lock(mutex_);
+                    writeError_ = "平台拒绝写入：设备离线或命令通道不可用（24003）";
+                    return ModbusError::gatewayTimeout;
+                }
+                if (refreshed || !error.isTokenExpired()) {
+                    throw;
+                }
             }
             // Auth middleware rejected the expired token before command admission; safe to retry once with refreshed token.
             token = refreshAccessToken(token);
             if (deadline.stop_requested()) {
                 return ModbusError::gatewayTimeout;
             }
-            accepted = this->request("POST", path, token, body, deadline.get_token());
         }
         const bool succeeded = waitForExecution(accepted.at("command_ids"), slave.deviceId, token, executionFailure, deadline.get_token());
         if (succeeded && !deadline.stop_requested()) {

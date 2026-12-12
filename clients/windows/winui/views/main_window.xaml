@@ -29,6 +29,7 @@
             Spacing="12"
             VerticalAlignment="Center">
             <Button x:Name="RepairService" Content="修复服务" Visibility="Collapsed" />
+            <Button x:Name="RetrySession" Content="重试验证" Visibility="Collapsed" />
             <StackPanel
                 x:Name="Account"
                 Orientation="Horizontal"

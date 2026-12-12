@@ -6,6 +6,7 @@ import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fi
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
+const presence = new Bun.RedisClient(redisUrl);
 const base = apiBase;
 const admin = ADMIN_USER_ID;
 const id = () => crypto.randomUUID();
@@ -86,9 +87,8 @@ try {
     assert(duplicateBlocked, 'same-link station/address duplicate must be rejected');
     console.log('PASS same address across links; duplicate on same link rejected');
 
-    // Preserve the synthetic route across recovery projection, just as a fully
-    // initialized collector connection does: the connection lease plus the link
-    // owner that the command route lookup validates.
+    // A crashed process leaves both leases and the last online sample behind.
+    await redis.send('HSET', [`iot:v2:runtime:device:${device}`, 'state', 'online']);
     await redis.send('HSET', [
         `iot:v2:device:${device}:latest`,
         '_device_id',
@@ -116,6 +116,25 @@ try {
     ]);
     await redis.send('PEXPIRE', [`iot:v3:device:connection:${device}`, '120000']);
     const request = { idempotency_key: id(), elements: [{ elementId: point, value: '1' }] };
+    const gatewayRow = async () => {
+        const snapshot = await api(`/v1/modbus-server/events?deviceIds=${device}`);
+        assert.equal(snapshot.status, 200, JSON.stringify(snapshot));
+        const row = snapshot.body.data.list[0];
+        assert.equal(row.id, device);
+        return row;
+    };
+    const stale = await gatewayRow();
+    assert.equal(stale.connected, false);
+    assert.equal(stale.runtimeState, 'offline');
+    const rejected = await api(`/v1/devices/${device}/commands`, request);
+    assert.equal(rejected.status, 409, JSON.stringify(rejected));
+    assert.equal(rejected.body.code, 24003);
+    assert.equal((await db`SELECT id FROM command_request WHERE device_id=${device}`).length, 0);
+    await presence.subscribe(sharedChannel(redisUrl, `collector:online:${instance}`), () => {});
+    const recovered = await gatewayRow();
+    assert.equal(recovered.connected, true);
+    assert.equal(recovered.runtimeState, 'online');
+    console.log('PASS stale Collector leases rejected; live remote instance routable');
     const responses = await Promise.all(
         Array.from({ length: 8 }, () => api(`/v1/devices/${device}/commands`, request))
     );
@@ -344,11 +363,13 @@ try {
     await redis
         .send('DEL', [
             `iot:v2:device:${device}:latest`,
+            `iot:v2:runtime:device:${device}`,
             `iot:v2:owner:link:${link}`,
             `iot:v3:device:connection:${device}`,
             `iot:channel:command:worker:${instance}:0:high`,
         ])
         .catch(() => {});
+    presence.close();
     await db.close();
     redis.close();
 }

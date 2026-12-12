@@ -49,6 +49,8 @@ private:
     void requirePeer() const;
     Json authorized(const std::function<Json(std::string_view)>& request, std::stop_token stop);
     void refreshLocked(std::string_view expectedToken, std::stop_token stop);
+    void restoreSession(std::stop_token stop);
+    Json devicesLocked(std::unique_lock<std::mutex>& lock, std::stop_token stop, bool background);
     void loginLocked(const Json& request, std::stop_token stop);
     void applyLocked(const Json& request, std::stop_token stop);
     void rememberPendingRevocation(std::string_view peerId);
@@ -69,6 +71,9 @@ private:
     mutable std::mutex gate_, statusGate_, watchGate_;
     std::condition_variable_any changes_;
     std::shared_ptr<std::stop_source> watch_;
+    enum class SessionCheck { None, Pending, Failed };
+    SessionCheck sessionCheck_ = SessionCheck::None;
+    std::shared_ptr<Json> restoring_;
     std::uint64_t generation_ = 0;
     VpnServiceStatus status_;
 };
