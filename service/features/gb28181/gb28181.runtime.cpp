@@ -1,12 +1,12 @@
 #include "service/features/gb28181/gb28181.runtime.h"
 
 #include <algorithm>
-#include <charconv>
 #include <exception>
 #include <stdexcept>
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/http_error.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -93,9 +93,6 @@ ruvia::task<void> GbProjectionRuntime::consume(
                         ownerDeadline = wait ? std::optional(std::chrono::steady_clock::now() + *wait) : std::nullopt;
                         checkOwners = false;
                     }
-                    const auto timeout = ownerDeadline
-                        ? std::optional(std::max(std::chrono::milliseconds(0), std::chrono::ceil<std::chrono::milliseconds>(*ownerDeadline - std::chrono::steady_clock::now())))
-                        : std::nullopt;
                     const auto batches = co_await service::utils::redis::consumeGroup(
                         redis,
                         identity_.channels,
@@ -105,7 +102,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
                         recovering,
                         notifications,
                         stop,
-                        timeout,
+                        ownerDeadline,
                         kBatchSize
                     );
                     for (const auto& batch : batches) {
@@ -1067,7 +1064,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
                         recovering,
                         notifications,
                         stop,
-                        std::max(std::chrono::milliseconds(0), std::chrono::ceil<std::chrono::milliseconds>(refreshAt - std::chrono::steady_clock::now())),
+                        refreshAt,
                         32
                     );
                     for (const auto& batch : batches) {
@@ -1114,10 +1111,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
     const auto key = std::string(message.get("owner_key"));
     const auto token = std::string(message.get("owner_token"));
     const auto deadlineText = message.get("deadline_ms");
-    std::int64_t deadlineMs{};
-    const auto parsed = std::from_chars(deadlineText.data(), deadlineText.data() + deadlineText.size(), deadlineMs);
-    const bool validDeadline = !deadlineText.empty() && parsed.ec == std::errc{} &&
-        parsed.ptr == deadlineText.data() + deadlineText.size();
+    const auto deadlineMs = ruvia::parse_integer<std::int64_t>(deadlineText);
     const auto nowMs = [] {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch()
@@ -1134,9 +1128,9 @@ ruvia::task<void> CollectorRuntime::handleControl(
     if (cached) {
         status = cached->status;
         result = cached->payload;
-    } else if (!validDeadline || deadlineMs > nowMs() + 60000) {
+    } else if (!deadlineMs || *deadlineMs > nowMs() + 60000) {
         fail(400, "invalid command deadline");
-    } else if (deadlineMs <= nowMs()) {
+    } else if (*deadlineMs <= nowMs()) {
         fail(408, "GB28181 command expired");
     } else if (!ownsLocal(key, token)) {
         fail(409, "stale GB28181 connection owner");
@@ -1154,7 +1148,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
         } else {
             claimOwner = token;
             const auto cancelled = co_await GbControlService::controlCancelled(redis, cancelKey);
-            if (cancelled || scope_.stop_requested() || deadlineMs <= nowMs() || !ownsLocal(key, token)) {
+            if (cancelled || scope_.stop_requested() || *deadlineMs <= nowMs() || !ownsLocal(key, token)) {
                 fail(408, "GB28181 command cancelled or ownership expired while claiming");
             } else {
                 try {

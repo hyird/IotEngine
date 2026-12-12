@@ -2,13 +2,15 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <ruvia/decimal_text.h>
 
 namespace service::utils {
 
@@ -71,13 +73,11 @@ inline std::string sanitize(std::string_view value, std::size_t maximum = 1000) 
         throw invalid();
     }
     const auto number = hasSuffix ? value.substr(0, value.size() - 1) : value;
-    std::int64_t amount = 0;
-    const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), amount);
-    if (number.empty() || error != std::errc{} || end != number.data() + number.size() ||
-        amount <= 0 || amount > (std::numeric_limits<std::int64_t>::max)() / multiplier) {
+    const auto amount = ruvia::parse_integer<std::int64_t>(number);
+    if (!amount || *amount <= 0 || *amount > (std::numeric_limits<std::int64_t>::max)() / multiplier) {
         throw invalid();
     }
-    return std::chrono::seconds(amount * multiplier);
+    return std::chrono::seconds(*amount * multiplier);
 }
 
 } // namespace service::utils

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -19,6 +18,7 @@
 #include <vector>
 
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/operation_options.h>
 
 #include "service/common/message_envelope.h"
 #include "service/features/collector/collector.protocol.h"
@@ -342,15 +342,11 @@ class Session final : public ProtocolSession,
 
     [[nodiscard]] std::optional<std::chrono::milliseconds>
     remainingMultiPacketIdle(const MultiPacket& packet) const noexcept {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= packet.totalDeadline) {
+        const auto remaining = *ruvia::operation_deadline(packet.totalDeadline).remaining();
+        if (remaining == std::chrono::milliseconds::zero()) {
             return std::nullopt;
         }
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            packet.totalDeadline - now
-        );
-        return (std::min)(std::chrono::duration_cast<std::chrono::milliseconds>(kMultiPacketIdleTimeout),
-                          (std::max)(std::chrono::milliseconds(1), remaining));
+        return (std::min)(std::chrono::milliseconds(kMultiPacketIdleTimeout), remaining);
     }
 
     static constexpr std::array<std::uint8_t, 2> kHeader{ 0x7E, 0x7E };

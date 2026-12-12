@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
 
 #include "service/common/timestamp.h"
 #include "service/utils/json.h"
@@ -34,12 +35,11 @@ inline std::vector<std::string_view> splitPayload(std::string_view input, std::s
 }
 
 inline std::size_t payloadIndex(std::string_view input) {
-    std::size_t index = 0;
-    const auto parsed = std::from_chars(input.data(), input.data() + input.size(), index);
-    if (input.empty() || (input.size() > 1 && input.front() == '0') || parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size() || index > 1048576) {
+    const auto index = ruvia::parse_integer<std::size_t>(input);
+    if (!index || (input.size() > 1 && input.front() == '0') || *index > 1048576) {
         throw std::invalid_argument("字段索引或偏移无效");
     }
-    return index;
+    return *index;
 }
 
 struct BinaryPayloadField {
@@ -90,12 +90,7 @@ inline std::optional<double> payloadNumber(const PayloadScalar& value) {
         return std::isfinite(*number) ? std::optional(*number) : std::nullopt;
     }
     const auto* text = std::get_if<std::string>(&value);
-    if (!text) {
-        return std::nullopt;
-    }
-    double result = 0;
-    const auto parsed = std::from_chars(text->data(), text->data() + text->size(), result);
-    return parsed.ec == std::errc{} && parsed.ptr == text->data() + text->size() && std::isfinite(result) ? std::optional(result) : std::nullopt;
+    return text ? ruvia::parse_finite_float<double>(*text) : std::nullopt;
 }
 
 inline std::optional<PayloadScalar> convertPayloadValue(const PayloadScalar& input, std::string_view type) {
@@ -130,13 +125,12 @@ inline std::optional<std::int64_t> payloadTimestamp(const PayloadScalar& value, 
     }
     int zoneMinutes = 0;
     if (timezone.size() == 6 && (timezone[0] == '+' || timezone[0] == '-') && timezone[3] == ':') {
-        int hours = 0, minutes = 0;
-        const auto h = std::from_chars(timezone.data() + 1, timezone.data() + 3, hours);
-        const auto m = std::from_chars(timezone.data() + 4, timezone.data() + 6, minutes);
-        if (h.ec != std::errc{} || m.ec != std::errc{} || h.ptr != timezone.data() + 3 || m.ptr != timezone.data() + 6 || hours > 14 || minutes > 59) {
+        const auto hours = ruvia::parse_integer<int>(timezone.substr(1, 2));
+        const auto minutes = ruvia::parse_integer<int>(timezone.substr(4, 2));
+        if (!hours || !minutes || *hours > 14 || *minutes > 59) {
             return std::nullopt;
         }
-        zoneMinutes = (hours * 60 + minutes) * (timezone[0] == '-' ? -1 : 1);
+        zoneMinutes = (*hours * 60 + *minutes) * (timezone[0] == '-' ? -1 : 1);
     } else {
         return std::nullopt;
     }

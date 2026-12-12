@@ -1,5 +1,7 @@
 #include "service/modules/edge_node/edge_node.service.h"
 
+#include <ruvia/decimal_text.h>
+
 namespace service::edge_node {
 
 FirmwareUpload::StagedFileLock::StagedFileLock(const std::filesystem::path& path, bool create) : path_(path), created_(create) {
@@ -380,7 +382,7 @@ ruvia::task<debug::EventResult> EdgeService::openTerminal(debug::EventContext& c
     std::exception_ptr failure;
     try {
         auto queryBuilder = db(c).template repository<entities::EdgeNodeEntity>().query_builder();
-        queryBuilder.select({ { "enrollment_status", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "terminal")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid)).limit(1);
+        queryBuilder.select({ { "enrollment_status", ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"enrollment_status">()) }, { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "terminal")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid));
         const auto node = co_await queryBuilder.get_first<entities::NodeCapability>();
         if (!node) {
             service::common::fail(17001, "边缘节点不存在", 404);
@@ -537,28 +539,28 @@ ruvia::task<void> EdgeService::writeTerminalInput(debug::EventContext& c, debug:
 
 ruvia::task<void> EdgeService::writeTerminalChunk(debug::EventContext& c, debug::TerminalSession& session, const std::string& content, std::uint64_t next) {
     const auto topic = service::message::terminal::terminalAckTopic(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session.node, session.id);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    const ruvia::operation_deadline deadline{ std::chrono::seconds(15) };
     bool sent = false;
-    for (;;) {
-        if (c.stop_token().stop_requested()) {
-            service::common::fail(17022, "终端输入已取消", 409);
-        }
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-        if (remaining.count() <= 0) {
-            if (sent && co_await terminalInputAcknowledged(c, session, next)) {
-                co_return;
+    while (!c.stop_token().stop_requested() && !deadline.expired()) {
+        auto acknowledged = redis(c).with_options({ .timeout_ = deadline.timeout() }).subscription();
+        try {
+            co_await debug::confirmSubscription(acknowledged, topic);
+        } catch (const ruvia::redis_error& error) {
+            if (error.code() != ruvia::backend_error_code::timeout || !deadline.expired()) {
+                throw;
             }
-            service::common::fail(17024, "终端输入确认超时", 504);
+            break;
         }
-        auto acknowledged = redis(c).with_options({ .timeout_ = remaining }).subscription();
-        co_await debug::confirmSubscription(acknowledged, topic);
+        if (deadline.expired()) {
+            break;
+        }
         if (!sent) {
             (void)co_await terminalOperation(c, session.node, session.id, session.connection, "terminal-write", [&content, next](service::message::terminal::Request& request) {
                 request.set<"content">(content).set<"sequence">(static_cast<std::int64_t>(next));
             });
             sent = true;
         }
-        for (;;) {
+        while (!deadline.expired()) {
             if (co_await terminalInputAcknowledged(c, session, next)) {
                 co_return;
             }
@@ -576,6 +578,13 @@ ruvia::task<void> EdgeService::writeTerminalChunk(debug::EventContext& c, debug:
             }
         }
     }
+    if (c.stop_token().stop_requested()) {
+        service::common::fail(17022, "终端输入已取消", 409);
+    }
+    if (sent && co_await terminalInputAcknowledged(c, session, next)) {
+        co_return;
+    }
+    service::common::fail(17024, "终端输入确认超时", 504);
 }
 
 ruvia::task<bool> EdgeService::terminalInputAcknowledged(debug::EventContext& c, const debug::TerminalSession& session, std::uint64_t sequence) {
@@ -611,16 +620,6 @@ ruvia::task<void> EdgeService::releaseResource(debug::EventContext& c, const std
     }
 }
 
-std::vector<ruvia::db_expr> EdgeService::uuidList(const Ids& ids) {
-    std::vector<ruvia::db_expr> values;
-    for (const auto& id : ids) {
-        if (ruvia::uuid::try_parse(id)) {
-            values.push_back(ruvia::db_expr::value(id).cast(Type::uuid));
-        }
-    }
-    return values;
-}
-
 std::string EdgeService::binary(const std::uint8_t* data, std::size_t size) {
     return { reinterpret_cast<const char*>(data), size };
 }
@@ -637,7 +636,7 @@ ruvia::db_expr EdgeService::booleanText(const ruvia::db_expr& value) {
     const auto normalized = ruvia::db_expr::call("lower", { textDefault(value) });
     const auto trueValue = ruvia::db_expr::value(true).cast(Type::boolean);
     const auto falseValue = ruvia::db_expr::value(false).cast(Type::boolean);
-    return ruvia::db_expr::case_when({ { ruvia::db_expr::binary(normalized, Op::equal, ruvia::db_expr::value("true").cast(Type::text)), trueValue }, { ruvia::db_expr::binary(normalized, Op::equal, ruvia::db_expr::value("t").cast(Type::text)), trueValue }, { ruvia::db_expr::binary(normalized, Op::equal, ruvia::db_expr::value("1").cast(Type::text)), trueValue } }, falseValue);
+    return ruvia::db_expr::case_when({ { normalized == ruvia::db_expr::value("true").cast(Type::text), trueValue }, { normalized == ruvia::db_expr::value("t").cast(Type::text), trueValue }, { normalized == ruvia::db_expr::value("1").cast(Type::text), trueValue } }, falseValue);
 }
 
 ruvia::db_expr EdgeService::safeBigInt(const ruvia::db_expr& value, std::int64_t fallback) {
@@ -648,16 +647,16 @@ ruvia::db_expr EdgeService::safeBigInt(const ruvia::db_expr& value, std::int64_t
 
 ruvia::db_query EdgeService::selectedGroupIds(std::string_view rootId) {
     ruvia::db_query roots;
-    roots.select(ruvia::db_expr::table_column("root", entities::EdgeNodeGroupEntity::column_name<"id">()))
+    roots.select(entities::EdgeNodeGroupEntity::column<"id">("root").to_expr())
         .from(entities::EdgeNodeGroupEntity::table_name(), "root")
-        .where(ruvia::db_expr::table_column("root", entities::EdgeNodeGroupEntity::column_name<"id">()) == ruvia::db_expr::value(rootId).cast(Type::uuid))
-        .and_where(ruvia::db_expr::table_column("root", entities::EdgeNodeGroupEntity::column_name<"deleted_at">()).is_null());
+        .where(entities::EdgeNodeGroupEntity::column<"id">("root").to_expr() == ruvia::db_expr::value(rootId).cast(Type::uuid))
+        .and_where(entities::EdgeNodeGroupEntity::column<"deleted_at">("root").is_null());
 
     ruvia::db_query descendants;
-    descendants.select(ruvia::db_expr::table_column("child", entities::EdgeNodeGroupEntity::column_name<"id">()))
+    descendants.select(entities::EdgeNodeGroupEntity::column<"id">("child").to_expr())
         .from(entities::EdgeNodeGroupEntity::table_name(), "child")
-        .join(ruvia::db_join_type::inner, "selected_group", "parent", ruvia::db_expr::binary(ruvia::db_expr::table_column("child", entities::EdgeNodeGroupEntity::column_name<"parent_id">()), Op::equal, ruvia::db_expr::table_column("parent", entities::EdgeNodeGroupEntity::column_name<"id">())))
-        .and_where(ruvia::db_expr::table_column("child", entities::EdgeNodeGroupEntity::column_name<"deleted_at">()).is_null());
+        .join(ruvia::db_join_type::inner, "selected_group", "parent", entities::EdgeNodeGroupEntity::column<"parent_id">("child") == entities::EdgeNodeGroupEntity::column<"id">("parent"))
+        .and_where(entities::EdgeNodeGroupEntity::column<"deleted_at">("child").is_null());
     roots.combine(ruvia::db_set_operation::union_all, descendants);
 
     ruvia::db_query result;
@@ -685,14 +684,11 @@ bool EdgeService::ipv4(std::string_view input, std::uint32_t& output) {
     for (int part = 0; part < 4; ++part) {
         const auto dot = input.find('.');
         const auto token = input.substr(0, dot);
-        unsigned value{};
-        const auto [end, error] =
-            std::from_chars(token.data(), token.data() + token.size(), value);
-        if (token.empty() || error != std::errc{} || end != token.data() + token.size() ||
-            value > 255 || (token.size() > 1 && token.front() == '0')) {
+        const auto value = ruvia::parse_integer<unsigned>(token);
+        if (!value || *value > 255 || (token.size() > 1 && token.front() == '0')) {
             return false;
         }
-        output = (output << 8U) | value;
+        output = (output << 8U) | *value;
         if (part == 3) {
             return dot == std::string_view::npos;
         }

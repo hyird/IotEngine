@@ -16,6 +16,7 @@
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/crypto.h>
+#include <ruvia/decimal_text.h>
 
 namespace service::gb28181::sip {
 
@@ -250,12 +251,11 @@ std::optional<SipMessage> SipMessage::parse(const std::string& raw) {
         std::string version;
         std::string status;
         start >> version >> status;
-        const auto [end, error] =
-            std::from_chars(status.data(), status.data() + status.size(), message.statusCode);
-        if (version != "SIP/2.0" || error != std::errc{} || end != status.data() + status.size() ||
-            message.statusCode < 100 || message.statusCode > 699) {
+        const auto code = ruvia::parse_integer<int>(status);
+        if (version != "SIP/2.0" || !code || *code < 100 || *code > 699) {
             return std::nullopt;
         }
+        message.statusCode = *code;
         std::getline(start, message.reasonPhrase);
         message.reasonPhrase = trim(message.reasonPhrase);
     } else {
@@ -284,11 +284,8 @@ std::optional<SipMessage> SipMessage::parse(const std::string& raw) {
         auto name = lower(trim(line.substr(0, colon)));
         auto value = trim(line.substr(colon + 1));
         if (name == "content-length" || name == "l") {
-            std::size_t parsed{};
-            const auto [end, error] =
-                std::from_chars(value.data(), value.data() + value.size(), parsed);
-            if (value.empty() || error != std::errc{} || end != value.data() + value.size() ||
-                (contentLength && *contentLength != parsed)) {
+            const auto parsed = ruvia::parse_integer<std::size_t>(value);
+            if (!parsed || (contentLength && *contentLength != *parsed)) {
                 return std::nullopt;
             }
             contentLength = parsed;

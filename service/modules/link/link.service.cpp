@@ -97,23 +97,10 @@ DebugIdleKeys LinkService::debugKeys(std::string_view id) {
 ruvia::db_expr LinkService::displayName() {
     static constexpr std::string_view kNodeAlias = "edge_link_node";
     ruvia::db_query node;
-    node.select(ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"name">().with_alias(kNodeAlias).to_expr(), ruvia::db_expr::value("")), ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"hostname">().with_alias(kNodeAlias).to_expr(), ruvia::db_expr::value("")), service::edge_node::entities::EdgeNodeEntity::column<"imei">().with_alias(kNodeAlias).to_expr() }))
+    node.select(ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"name">(kNodeAlias).to_expr(), ruvia::db_expr::value("")), ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"hostname">(kNodeAlias).to_expr(), ruvia::db_expr::value("")), service::edge_node::entities::EdgeNodeEntity::column<"imei">(kNodeAlias).to_expr() }))
         .from(service::edge_node::entities::EdgeNodeEntity::table_name(), kNodeAlias)
-        .where(service::edge_node::entities::EdgeNodeEntity::column<"id">().with_alias(kNodeAlias).to_expr() == entities::LinkEntity::column<"edge_node_id">().to_expr());
+        .where(service::edge_node::entities::EdgeNodeEntity::column<"id">(kNodeAlias) == entities::LinkEntity::column<"edge_node_id">());
     return ruvia::db_expr::case_when({ { entities::LinkEntity::column<"execution">() == "edge", ruvia::db_expr::call("concat", { ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(node), ruvia::db_expr::value("边缘节点") }), sql::text(" · "), entities::LinkEntity::column<"protocol">().to_expr() }) } }, entities::LinkEntity::column<"name">().to_expr());
-}
-
-std::optional<ruvia::db_expr> LinkService::uuidList(const std::vector<std::string>& ids) {
-    std::vector<ruvia::db_expr> values;
-    for (const auto& id : ids) {
-        if (ruvia::uuid::try_parse(id)) {
-            values.push_back(ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
-        }
-    }
-    if (values.empty()) {
-        return std::nullopt;
-    }
-    return ruvia::db_expr::list(values);
 }
 
 std::string LinkService::jsonFieldText(const ruvia::json_value& object, std::string_view key, std::string_view fallback) {

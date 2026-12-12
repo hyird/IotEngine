@@ -10,12 +10,12 @@
 #include <unordered_set>
 #include <utility>
 
-#include <ruvia/binary_text_encoding.h>
 #include <ruvia/context.h>
 #include <ruvia/http_client.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/streaming.h>
+#include <ruvia/url_encoding.h>
 
 #include "service/common/feature_ports.h"
 #include "service/common/http.h"
@@ -327,7 +327,8 @@ class MediaProxyService final {
         const auto query = queryString(request);
         std::string target(upstreamPath);
         if (!query.empty()) {
-            target += '?' + query;
+            target.push_back('?');
+            target.append(query);
         }
         auto upstreamRequest = context.http_client("gb-media").request(request.method(), target);
         upstreamRequest.redirects(0);
@@ -402,32 +403,16 @@ class MediaProxyService final {
             name == "access-control-expose-headers" || name == "location";
     }
 
-    static std::string percentEncode(std::string_view value) {
-        std::string result;
-        result.reserve(value.size());
-        for (const auto ch : value) {
-            const auto byte = static_cast<unsigned char>(ch);
-            if (std::isalnum(byte) != 0 || ch == '-' || ch == '_' || ch == '.' ||
-                ch == '~') {
-                result.push_back(ch);
-            } else {
-                result.push_back('%');
-                result.push_back(ruvia::upper_hex_digit(byte >> 4U));
-                result.push_back(ruvia::upper_hex_digit(byte));
-            }
-        }
-        return result;
-    }
-
     static std::string queryString(const ruvia::context_request& request) {
         std::string result;
+        std::string storage;
         for (const auto& field : request.query_fields()) {
             if (!result.empty()) {
                 result.push_back('&');
             }
-            result.append(percentEncode(field.name()));
+            result.append(ruvia::percent_encode_url_component(field.name(), storage));
             result.push_back('=');
-            result.append(percentEncode(field.value()));
+            result.append(ruvia::percent_encode_url_component(field.value(), storage));
         }
         return result;
     }

@@ -2,17 +2,18 @@
 
 #include <algorithm>
 #include <array>
-#include <ruvia/binary_text_encoding.h>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
+#include <ruvia/model_json.h>
 
 #include "service/utils/json.h"
 
@@ -185,13 +186,12 @@ inline std::string streamSequence(std::string_view entryId) {
     std::string result(41, '0');
     result[20] = '-';
     const auto place = [&result, entryId](std::string_view part, std::size_t end) {
-        std::uint64_t value = 0;
-        const auto [last, error] = std::from_chars(part.data(), part.data() + part.size(), value);
-        if (part.empty() || error != std::errc{} || last != part.data() + part.size()) {
+        const auto value = ruvia::parse_integer<std::uint64_t>(part);
+        if (!value) {
             throw std::runtime_error("Invalid stream entry ID: " + std::string(entryId));
         }
-        for (auto position = end; value != 0; value /= 10) {
-            result[--position] = static_cast<char>('0' + value % 10);
+        for (auto remaining = *value; remaining != 0; remaining /= 10) {
+            result[--end] = static_cast<char>('0' + remaining % 10);
         }
     };
     place(entryId.substr(0, dash), 20);
@@ -298,14 +298,11 @@ inline EgressPacket egressFrom(const StreamMessage& message) {
         return value;
     };
     const auto integer = [&require](std::string_view name) {
-        const auto value = require(name);
-        std::int64_t result = 0;
-        const auto [end, error] =
-            std::from_chars(value.data(), value.data() + value.size(), result);
-        if (error != std::errc{} || end != value.data() + value.size() || result < 0) {
+        const auto result = ruvia::parse_integer<std::int64_t>(require(name));
+        if (!result || *result < 0) {
             throw std::runtime_error("Invalid egress integer field: " + std::string(name));
         }
-        return result;
+        return *result;
     };
     EgressPacket packet;
     packet.acquisitionId = std::string(require("acquisition_id"));
@@ -371,14 +368,11 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
         return value;
     };
     const auto integer = [&require](std::string_view name) {
-        const auto value = require(name);
-        std::int64_t result = 0;
-        const auto [end, error] =
-            std::from_chars(value.data(), value.data() + value.size(), result);
-        if (error != std::errc{} || end != value.data() + value.size()) {
+        const auto result = ruvia::parse_integer<std::int64_t>(require(name));
+        if (!result) {
             throw std::runtime_error("Invalid parsed packet integer: " + std::string(name));
         }
-        return result;
+        return *result;
     };
     ParsedDeviceMessage parsed;
     parsed.acquisitionId = std::string(require("acquisition_id"));
@@ -430,20 +424,19 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     }
     // 升级前写入流的条目没有该字段，按 0（不限）处理。
     if (const auto interval = message.get("storage_interval_seconds"); !interval.empty()) {
-        const auto [end, error] = std::from_chars(interval.data(), interval.data() + interval.size(), parsed.storageIntervalSeconds);
-        if (error != std::errc{} || end != interval.data() + interval.size() || parsed.storageIntervalSeconds < 0 || parsed.storageIntervalSeconds > kStorageIntervalSecondsMaximum) {
+        const auto seconds = ruvia::parse_integer<std::int64_t>(interval);
+        if (!seconds || *seconds < 0 || *seconds > kStorageIntervalSecondsMaximum) {
             throw std::runtime_error("Invalid parsed packet storage interval");
         }
+        parsed.storageIntervalSeconds = *seconds;
     }
     const auto onlineWindow = message.get("online_window_ms");
     if (!onlineWindow.empty()) {
-        std::int64_t result = 0;
-        const auto [end, error] =
-            std::from_chars(onlineWindow.data(), onlineWindow.data() + onlineWindow.size(), result);
-        if (error != std::errc{} || end != onlineWindow.data() + onlineWindow.size()) {
+        const auto result = ruvia::parse_integer<std::int64_t>(onlineWindow);
+        if (!result) {
             throw std::runtime_error("Invalid parsed packet online window");
         }
-        parsed.onlineWindowMs = std::clamp<std::int64_t>(result, 1000, 2592000000LL);
+        parsed.onlineWindowMs = std::clamp<std::int64_t>(*result, 1000, 2592000000LL);
     }
     parsed.source = std::string(require("source"));
     parsed.sequence = std::string(message.get("sequence"));
@@ -507,13 +500,11 @@ inline ProtocolTask protocolTaskFrom(const StreamMessage& message) {
             }
             return std::int64_t{ 0 };
         }
-        std::int64_t result = 0;
-        const auto [end, error] =
-            std::from_chars(value.data(), value.data() + value.size(), result);
-        if (error != std::errc{} || end != value.data() + value.size()) {
+        const auto result = ruvia::parse_integer<std::int64_t>(value);
+        if (!result) {
             throw std::runtime_error("Invalid protocol task integer field: " + std::string(name));
         }
-        return result;
+        return *result;
     };
     ProtocolTask task;
     task.messageId = std::string(require("message_id"));

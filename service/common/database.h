@@ -42,13 +42,4 @@ inline ruvia::db_expr uuid(std::string_view value) {
     return ruvia::db_expr::value(value).cast(ruvia::db_data_type::uuid);
 }
 
-inline ruvia::db_expr andAll(const ruvia::db_expr& first, const ruvia::db_expr& second) {
-    return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, second);
-}
-
-template <typename... Expressions>
-ruvia::db_expr andAll(const ruvia::db_expr& first, const ruvia::db_expr& second, const Expressions&... rest) {
-    return ruvia::db_expr::binary(first, ruvia::db_binary_operator::and_, andAll(second, rest...));
-}
-
 } // namespace service::common::database

@@ -14,6 +14,7 @@
 #include <ruvia/event_loop.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task_scope.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/message_collector.h"
@@ -336,13 +337,13 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         require(!fresh, "reading new entries implicitly claimed a pending entry");
 
         bool recovering = true;
-        auto claimed = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
+        auto claimed = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now(), 1);
         require(claimed.size() == 1 && claimed.front().messages.front().id == ownedId, "explicit consumer recovery lost pending work");
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, claimed.front().messages);
 
         (void)co_await redis.command("XADD", streams.front(), "*", "value", "new");
         recovering = true;
-        auto newEntries = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
+        auto newEntries = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now(), 1);
         require(newEntries.size() == 1 && newEntries.front().messages.front().get("value") == "new", "an empty pending claim hid newly published work");
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, newEntries.front().messages);
 
@@ -362,7 +363,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         (void)co_await redis.command("XGROUP", "DESTROY", streams.front(), group);
         (void)co_await redis.command("XADD", streams.front(), "*", "value", "restored");
         recovering = true;
-        auto restored = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
+        auto restored = co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now(), 1);
         require(restored.size() == 1 && restored.front().messages.front().get("value") == "restored", "deleted consumer group was not recreated and retried");
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, restored.front().messages);
 
@@ -371,7 +372,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         std::exception_ptr aclFailure;
         try {
             recovering = true;
-            (void)co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
+            (void)co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now(), 1);
         } catch (const ruvia::redis_error& error) {
             aclRejected = error.code() == ruvia::backend_error_code::command_failed;
         } catch (...) {
@@ -388,7 +389,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         recovering = true;
         bool rejected = false;
         try {
-            (void)co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0), 1);
+            (void)co_await consumeGroup(redis, kChannels, streams, group, "new-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now(), 1);
         } catch (const ruvia::redis_error& error) {
             rejected = error.code() == ruvia::backend_error_code::command_failed;
         }
@@ -401,11 +402,11 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         const std::vector<service::message::StreamField> crashFields{ { "value", "owner-crashed" } };
         (void)co_await add(redis, kChannels, streams.front(), crashFields);
         bool crashedRecovery = false;
-        const auto abandoned = co_await consumeGroup(redis, kChannels, streams, group, "crashed-owner", crashedRecovery, notifications, stop.token(), std::chrono::milliseconds(0), 1, std::chrono::milliseconds(80));
+        const auto abandoned = co_await consumeGroup(redis, kChannels, streams, group, "crashed-owner", crashedRecovery, notifications, stop.token(), std::chrono::steady_clock::now(), 1, std::chrono::milliseconds(80));
         require(abandoned.size() == 1, "crashing consumer did not acquire the last entry");
         bool peerRecovery = false;
         const auto claimStarted = std::chrono::steady_clock::now();
-        const auto recovered = co_await consumeGroup(redis, kChannels, streams, group, "surviving-peer", peerRecovery, notifications, stop.token(), std::chrono::seconds(2), 1, std::chrono::milliseconds(80));
+        const auto recovered = co_await consumeGroup(redis, kChannels, streams, group, "surviving-peer", peerRecovery, notifications, stop.token(), ruvia::deadline_after(std::chrono::seconds(2)), 1, std::chrono::milliseconds(80));
         require(recovered.size() == 1 && recovered.front().messages.front().id == abandoned.front().messages.front().id && std::chrono::steady_clock::now() - claimStarted < std::chrono::seconds(2), "owner crash without new input stranded durable pending work");
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, recovered.front().messages);
         require(integer(co_await redis.command("ZCARD", service::message::consumer::deadlineKey(streams.front(), group))) == 0, "acknowledging a recovered entry left a pending deadline");
@@ -418,7 +419,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
             const auto name = "idle-peer-" + std::to_string(index);
             co_await withConsumerNotifications(redis, kChannels, worker, streams, group, peerStop.token(), [&](ruvia::channel_receiver<std::uint8_t>& peerNotifications) -> ruvia::task<void> {
                 bool replay = true;
-                const auto empty = co_await consumeGroup(redis, kChannels, streams, group, name, replay, peerNotifications, peerStop.token(), std::chrono::milliseconds(20));
+                const auto empty = co_await consumeGroup(redis, kChannels, streams, group, name, replay, peerNotifications, peerStop.token(), ruvia::deadline_after(std::chrono::milliseconds(20)));
                 require(empty.empty(), "idle peer consumed an already acknowledged item");
                 completed[index] = true;
             });
@@ -445,7 +446,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         co_await withConsumerNotifications(redis, kChannels, worker, expiringStreams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& expiryNotifications) -> ruvia::task<void> {
             (void)co_await redis.del(expiringStreams.front());
             bool repair = true;
-            const auto empty = co_await consumeGroup(redis, kChannels, expiringStreams, group, "expiring-owner", repair, expiryNotifications, stop.token(), std::chrono::milliseconds(0), 32, std::chrono::minutes(1), false, streamTtl);
+            const auto empty = co_await consumeGroup(redis, kChannels, expiringStreams, group, "expiring-owner", repair, expiryNotifications, stop.token(), std::chrono::steady_clock::now(), 32, std::chrono::minutes(1), false, streamTtl);
             require(empty.empty(), "repaired empty stream returned unexpected work");
             const auto ttl = integer(co_await redis.command("PTTL", expiringStreams.front()));
             require(ttl > 0 && ttl <= 60000, "missing-group repair recreated an immortal consumer stream");
@@ -466,7 +467,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
             bool bootstrap = true;
             std::size_t recoveredCount = 0;
             while (recoveredCount < 300) {
-                const auto pending = co_await consumeGroup(redis, kChannels, backlogStreams, group, "backlog-peer", bootstrap, backlogNotifications, stop.token(), std::chrono::seconds(2), 32, std::chrono::milliseconds(0));
+                const auto pending = co_await consumeGroup(redis, kChannels, backlogStreams, group, "backlog-peer", bootstrap, backlogNotifications, stop.token(), ruvia::deadline_after(std::chrono::seconds(2)), 32, std::chrono::milliseconds(0));
                 require(!pending.empty(), "pending tail was stranded without a later input wake");
                 if (recoveredCount == 0) {
                     require(integer(co_await redis.command("ZCARD", service::message::consumer::deadlineKey(backlogStreams.front(), group))) == 300, "pending bootstrap registered only the first claim batch or XPENDING page");
@@ -608,7 +609,7 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
         ruvia::stop_source stop;
         co_await service::utils::redis::withConsumerNotifications(redis, localScope, loop.worker(), streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
             bool recovering = true;
-            const auto batches = co_await service::utils::redis::consumeGroup(redis, localScope, streams, group, "scope-owner", recovering, notifications, stop.token(), std::chrono::milliseconds(0));
+            const auto batches = co_await service::utils::redis::consumeGroup(redis, localScope, streams, group, "scope-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now());
             require(batches.size() == 1 && batches.front().messages.size() == 1 && batches.front().messages.front().id == id && batches.front().messages.front().get("value") == "owned-value", "scoped consumer lost its owned durable input");
             co_await service::utils::redis::acknowledgeAndDeleteMany(redis, localScope, stream, group, batches.front().messages);
         });

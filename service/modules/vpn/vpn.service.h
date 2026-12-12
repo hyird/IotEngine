@@ -75,14 +75,8 @@ ruvia::task<void> validateSelectedEdges(Db& db, std::string_view networkId, cons
     if (ids.empty()) {
         co_return;
     }
-    using Op = ruvia::db_binary_operator;
-    std::vector<ruvia::db_expr> selectedIds;
-    selectedIds.reserve(ids.size());
-    for (const auto& id : ids) {
-        selectedIds.push_back(ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
-    }
     auto queryBuilder = db.template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder("edge");
-    queryBuilder.select({ { "id", ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">()) } }).distinct().template join<service::vpn::entities::VpnPeerEntity>(ruvia::db_join_type::inner, "peer", ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">())).template join<service::vpn::entities::VpnNetworkEntity>(ruvia::db_join_type::inner, "network", ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"network_id">())).where(ruvia::db_expr::binary(ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">()), Op::in, ruvia::db_expr::list(selectedIds)).is_true()).and_where(ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"enrollment_status">()) == "approved").and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "active").and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"status">()) == "enabled").and_where(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null());
+    queryBuilder.select({ { "id", service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").to_expr() } }).distinct().template join<service::vpn::entities::VpnPeerEntity>(ruvia::db_join_type::inner, "peer", service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("peer") == service::edge_node::entities::EdgeNodeEntity::column<"id">("edge")).template join<service::vpn::entities::VpnNetworkEntity>(ruvia::db_join_type::inner, "network", service::vpn::entities::VpnNetworkEntity::column<"id">("network") == service::vpn::entities::VpnPeerEntity::column<"network_id">("peer")).where(service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").in(ids)).and_where(service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">("edge").to_expr() == "approved").and_where(service::vpn::entities::VpnPeerEntity::column<"peer_type">("peer").to_expr() == "edge").and_where(service::vpn::entities::VpnPeerEntity::column<"status">("peer").to_expr() == "active").and_where(service::vpn::entities::VpnPeerEntity::column<"network_id">("peer").to_expr() == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(service::vpn::entities::VpnNetworkEntity::column<"status">("network").to_expr() == "enabled").and_where(service::vpn::entities::VpnNetworkEntity::column<"deleted_at">("network").is_null());
     if (co_await queryBuilder.get_count() != ids.size()) {
         service::common::fail(21001, "所选 Edge 节点尚未批准或没有可用的 VPN 网络", 400);
     }
@@ -111,7 +105,6 @@ class VpnService final {
 
     template <typename Context>
     ruvia::task<std::string> networks(Context& c, std::int64_t page, std::int64_t pageSize, std::optional<std::string_view> keyword, std::optional<std::string_view> status) {
-        using Op = ruvia::db_binary_operator;
         page = std::max<std::int64_t>(1, page);
         pageSize = std::clamp<std::int64_t>(pageSize, 1, 100);
         if (page - 1 > std::numeric_limits<std::int64_t>::max() / pageSize) {
@@ -120,64 +113,68 @@ class VpnService final {
         const auto defaultNetworkId = co_await ensureDefaultNetwork(c);
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         auto listQueryBuilder = db(c).template repository<service::vpn::entities::VpnNetworkEntity>().query_builder("n");
-        listQueryBuilder.where(ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"id">()) == ruvia::db_expr::value(defaultNetworkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null());
+        listQueryBuilder.where(service::vpn::entities::VpnNetworkEntity::column<"id">("n").to_expr() == ruvia::db_expr::value(defaultNetworkId).cast(ruvia::db_data_type::uuid)).and_where(service::vpn::entities::VpnNetworkEntity::column<"deleted_at">("n").is_null());
         if (!actor.superadmin) {
-            const auto ownerMatch = ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"created_by">()) == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid);
-            const auto grantMatch = ruvia::db_expr::binary(
-                                        ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"id">()).cast(ruvia::db_data_type::text),
-                                        Op::in,
-                                        ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "vpn_network", "read"))
-            )
+            const auto ownerMatch = service::vpn::entities::VpnNetworkEntity::column<"created_by">("n").to_expr() == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid);
+            const auto grantMatch = ruvia::db_expr::binary(service::vpn::entities::VpnNetworkEntity::column<"id">("n").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "vpn_network", "read")))
                                         .is_true();
             listQueryBuilder.and_where(ownerMatch || grantMatch);
         }
         if (keyword && !keyword->empty()) {
             const auto pattern = "%" + std::string(*keyword) + "%";
-            listQueryBuilder.and_where(ruvia::pg_expr::ilike(ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"name">()), pattern));
+            listQueryBuilder.and_where(ruvia::pg_expr::ilike(service::vpn::entities::VpnNetworkEntity::column<"name">("n").to_expr(), pattern));
         }
         if (status && !status->empty()) {
-            listQueryBuilder.and_where(ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"status">()) == ruvia::db_expr::value(*status));
+            listQueryBuilder.and_where(service::vpn::entities::VpnNetworkEntity::column<"status">("n").to_expr() == ruvia::db_expr::value(*status));
         }
-        const auto total = static_cast<std::int64_t>(co_await listQueryBuilder.get_count());
         ruvia::db_query peerCount;
         peerCount.select(ruvia::db_expr::count())
             .from(service::vpn::entities::VpnPeerEntity::table_name(), "p")
-            .where(ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"id">()))
-            .and_where(ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"status">()) != "revoked");
+            .where(service::vpn::entities::VpnPeerEntity::column<"network_id">("p") == service::vpn::entities::VpnNetworkEntity::column<"id">("n"))
+            .and_where(service::vpn::entities::VpnPeerEntity::column<"status">("p").to_expr() != "revoked");
         ruvia::db_query routeCount;
         routeCount.select(ruvia::db_expr::count())
             .from(service::vpn::entities::VpnRouteEntity::table_name(), "r")
-            .where(ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"network_id">()) == ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"id">()))
-            .and_where(ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"enabled">()) == true);
-        listQueryBuilder.select({ { "id", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"id">()), detail::jsonKey("name"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"name">()), detail::jsonKey("overlayCidr"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"overlay_cidr">()), detail::jsonKey("hubPublicKey"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"hub_public_key">()), detail::jsonKey("hubEndpoint"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"hub_endpoint">()), detail::jsonKey("hubListenPort"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"hub_listen_port">()), detail::jsonKey("status"), ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"status">()), detail::jsonKey("peerCount"), ruvia::db_expr::subquery(peerCount), detail::jsonKey("routeCount"), ruvia::db_expr::subquery(routeCount), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"created_at">()) }), detail::jsonKey("updatedAt"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"updated_at">()) }) }) } });
-        listQueryBuilder.order_by(ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"created_at">()), ruvia::order_direction::desc).add_order_by(ruvia::db_expr::table_column("n", service::vpn::entities::VpnNetworkEntity::column_name<"id">()), ruvia::order_direction::desc).limit(static_cast<std::uint64_t>(pageSize)).offset(static_cast<std::uint64_t>((page - 1) * pageSize));
-        const auto list = detail::jsonObjectList(co_await listQueryBuilder.template get_scalars<std::string>());
-        co_return "{\"list\":" + list + ",\"total\":" + std::to_string(total) +
+            .where(service::vpn::entities::VpnRouteEntity::column<"network_id">("r") == service::vpn::entities::VpnNetworkEntity::column<"id">("n"))
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"enabled">("r").to_expr() == true);
+        listQueryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), service::vpn::entities::VpnNetworkEntity::column<"id">("n").to_expr(), detail::jsonKey("name"), service::vpn::entities::VpnNetworkEntity::column<"name">("n").to_expr(), detail::jsonKey("overlayCidr"), service::vpn::entities::VpnNetworkEntity::column<"overlay_cidr">("n").to_expr(), detail::jsonKey("hubPublicKey"), service::vpn::entities::VpnNetworkEntity::column<"hub_public_key">("n").to_expr(), detail::jsonKey("hubEndpoint"), service::vpn::entities::VpnNetworkEntity::column<"hub_endpoint">("n").to_expr(), detail::jsonKey("hubListenPort"), service::vpn::entities::VpnNetworkEntity::column<"hub_listen_port">("n").to_expr(), detail::jsonKey("status"), service::vpn::entities::VpnNetworkEntity::column<"status">("n").to_expr(), detail::jsonKey("peerCount"), ruvia::db_expr::subquery(peerCount), detail::jsonKey("routeCount"), ruvia::db_expr::subquery(routeCount), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnNetworkEntity::column<"created_at">("n").to_expr() }), detail::jsonKey("updatedAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnNetworkEntity::column<"updated_at">("n").to_expr() }) }) } });
+        listQueryBuilder.order_by(service::vpn::entities::VpnNetworkEntity::column<"created_at">("n").to_expr(), ruvia::order_direction::desc).add_order_by(service::vpn::entities::VpnNetworkEntity::column<"id">("n").to_expr(), ruvia::order_direction::desc).limit(static_cast<std::uint64_t>(pageSize)).offset(static_cast<std::uint64_t>((page - 1) * pageSize));
+        const auto [rows, total] = co_await listQueryBuilder.template get_many_and_count<entities::NetworkListItem>();
+        const auto totalPages = total == 0 ? 0 : 1 + (total - 1) / static_cast<std::uint64_t>(pageSize);
+        std::string result{ "{\"list\":[" };
+        for (std::size_t index = 0; index < rows.size(); ++index) {
+            if (index) {
+                result += ',';
+            }
+            result += rows[index].template get<"document">();
+        }
+        result += "],\"total\":" + std::to_string(total) +
             ",\"page\":" + std::to_string(page) + ",\"pageSize\":" +
             std::to_string(pageSize) + ",\"totalPages\":" +
-            std::to_string(total == 0 ? 0 : (total + pageSize - 1) / pageSize) + "}";
+            std::to_string(totalPages) + "}";
+        co_return result;
     }
 
     template <typename Context>
     ruvia::task<std::string> routes(Context& c, std::optional<std::string_view> networkId, std::optional<std::string_view> edgeNodeId = std::nullopt) {
         auto queryBuilder = db(c).template repository<service::vpn::entities::VpnRouteEntity>().query_builder("r");
-        queryBuilder.select({ { "id", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"id">()), detail::jsonKey("networkId"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"network_id">()), detail::jsonKey("edgePeerId"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"edge_peer_id">()), detail::jsonKey("edgeNodeId"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()), detail::jsonKey("lanInterface"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"lan_interface">()), detail::jsonKey("targetCidr"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"target_cidr">()), detail::jsonKey("virtualCidr"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"virtual_cidr">()), detail::jsonKey("mode"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"mode">()), detail::jsonKey("natMode"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"nat_mode">()), detail::jsonKey("status"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"status">()), detail::jsonKey("enabled"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"enabled">()), detail::jsonKey("lastError"), ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"last_error">()), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"created_at">()) }), detail::jsonKey("updatedAt"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"updated_at">()) }) }) } }).template join<service::vpn::entities::VpnPeerEntity>(ruvia::db_join_type::inner, "p", ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"edge_peer_id">()));
+        queryBuilder.select({ { "id", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), service::vpn::entities::VpnRouteEntity::column<"id">("r").to_expr(), detail::jsonKey("networkId"), service::vpn::entities::VpnRouteEntity::column<"network_id">("r").to_expr(), detail::jsonKey("edgePeerId"), service::vpn::entities::VpnRouteEntity::column<"edge_peer_id">("r").to_expr(), detail::jsonKey("edgeNodeId"), service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("p").to_expr(), detail::jsonKey("lanInterface"), service::vpn::entities::VpnRouteEntity::column<"lan_interface">("r").to_expr(), detail::jsonKey("targetCidr"), service::vpn::entities::VpnRouteEntity::column<"target_cidr">("r").to_expr(), detail::jsonKey("virtualCidr"), service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">("r").to_expr(), detail::jsonKey("mode"), service::vpn::entities::VpnRouteEntity::column<"mode">("r").to_expr(), detail::jsonKey("natMode"), service::vpn::entities::VpnRouteEntity::column<"nat_mode">("r").to_expr(), detail::jsonKey("status"), service::vpn::entities::VpnRouteEntity::column<"status">("r").to_expr(), detail::jsonKey("enabled"), service::vpn::entities::VpnRouteEntity::column<"enabled">("r").to_expr(), detail::jsonKey("lastError"), service::vpn::entities::VpnRouteEntity::column<"last_error">("r").to_expr(), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnRouteEntity::column<"created_at">("r").to_expr() }), detail::jsonKey("updatedAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnRouteEntity::column<"updated_at">("r").to_expr() }) }) } }).template join<service::vpn::entities::VpnPeerEntity>(ruvia::db_join_type::inner, "p", service::vpn::entities::VpnPeerEntity::column<"id">("p") == service::vpn::entities::VpnRouteEntity::column<"edge_peer_id">("r"));
         if (networkId && !networkId->empty()) {
             requireUuid(*networkId, "VPN 网络 ID 无效");
-            queryBuilder.where(ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"network_id">()) == ruvia::db_expr::value(*networkId).cast(ruvia::db_data_type::uuid));
+            queryBuilder.where(service::vpn::entities::VpnRouteEntity::column<"network_id">("r").to_expr() == ruvia::db_expr::value(*networkId).cast(ruvia::db_data_type::uuid));
         }
         if (edgeNodeId && !edgeNodeId->empty()) {
             requireUuid(*edgeNodeId, "Edge 节点 ID 无效");
-            queryBuilder.and_where(ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(*edgeNodeId).cast(ruvia::db_data_type::uuid));
+            queryBuilder.and_where(service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("p").to_expr() == ruvia::db_expr::value(*edgeNodeId).cast(ruvia::db_data_type::uuid));
         }
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         applyVpnReadScope(
             queryBuilder,
             actor,
-            ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"network_id">()),
-            ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">())
+            service::vpn::entities::VpnRouteEntity::column<"network_id">("r").to_expr(),
+            service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("p").to_expr()
         );
-        queryBuilder.order_by(ruvia::db_expr::table_column("r", service::vpn::entities::VpnRouteEntity::column_name<"created_at">()), ruvia::order_direction::desc).limit(1000);
+        queryBuilder.order_by(service::vpn::entities::VpnRouteEntity::column<"created_at">("r").to_expr(), ruvia::order_direction::desc).limit(1000);
         co_return detail::jsonObjectList(co_await queryBuilder.template get_scalars<std::string>());
     }
 
@@ -187,8 +184,7 @@ class VpnService final {
         {
             auto preBuilder = db(c).template repository<service::vpn::entities::VpnRouteEntity>().query_builder();
             preBuilder.select({ { "network_id", ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"network_id">()).cast(ruvia::db_data_type::text) } })
-                .where(ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
-                .limit(1);
+                .where(ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
             const auto networkId = co_await preBuilder.template get_scalar<std::string>();
             if (!networkId) {
                 service::common::fail(21004, "VPN 路由不存在", 404);
@@ -260,23 +256,23 @@ class VpnService final {
     template <typename Context>
     ruvia::task<std::string> peers(Context& c, std::optional<std::string_view> networkId, std::optional<std::string_view> edgeNodeId = std::nullopt) {
         auto queryBuilder = db(c).template repository<service::vpn::entities::VpnPeerEntity>().query_builder("p");
-        queryBuilder.select({ { "id", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"id">()), detail::jsonKey("networkId"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"network_id">()), detail::jsonKey("peerType"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()), detail::jsonKey("edgeNodeId"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()), detail::jsonKey("userId"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"user_id">()), detail::jsonKey("name"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"name">()), detail::jsonKey("publicKey"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"public_key">()), detail::jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"assigned_ipv4">()) }), detail::jsonKey("allowedRoutes"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"allowed_routes">()), detail::jsonKey("status"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"status">()), detail::jsonKey("configRevision"), ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"config_revision">()), detail::jsonKey("lastHandshakeAt"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"last_handshake_at">()) }), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"created_at">()) }) }) } });
+        queryBuilder.select({ { "id", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), service::vpn::entities::VpnPeerEntity::column<"id">("p").to_expr(), detail::jsonKey("networkId"), service::vpn::entities::VpnPeerEntity::column<"network_id">("p").to_expr(), detail::jsonKey("peerType"), service::vpn::entities::VpnPeerEntity::column<"peer_type">("p").to_expr(), detail::jsonKey("edgeNodeId"), service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("p").to_expr(), detail::jsonKey("userId"), service::vpn::entities::VpnPeerEntity::column<"user_id">("p").to_expr(), detail::jsonKey("name"), service::vpn::entities::VpnPeerEntity::column<"name">("p").to_expr(), detail::jsonKey("publicKey"), service::vpn::entities::VpnPeerEntity::column<"public_key">("p").to_expr(), detail::jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { service::vpn::entities::VpnPeerEntity::column<"assigned_ipv4">("p").to_expr() }), detail::jsonKey("allowedRoutes"), service::vpn::entities::VpnPeerEntity::column<"allowed_routes">("p").to_expr(), detail::jsonKey("status"), service::vpn::entities::VpnPeerEntity::column<"status">("p").to_expr(), detail::jsonKey("configRevision"), service::vpn::entities::VpnPeerEntity::column<"config_revision">("p").to_expr(), detail::jsonKey("lastHandshakeAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnPeerEntity::column<"last_handshake_at">("p").to_expr() }), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnPeerEntity::column<"created_at">("p").to_expr() }) }) } });
         if (networkId && !networkId->empty()) {
             requireUuid(*networkId, "VPN 网络 ID 无效");
-            queryBuilder.where(ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(*networkId).cast(ruvia::db_data_type::uuid));
+            queryBuilder.where(service::vpn::entities::VpnPeerEntity::column<"network_id">("p").to_expr() == ruvia::db_expr::value(*networkId).cast(ruvia::db_data_type::uuid));
         }
         if (edgeNodeId && !edgeNodeId->empty()) {
             requireUuid(*edgeNodeId, "Edge 节点 ID 无效");
-            queryBuilder.and_where(ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(*edgeNodeId).cast(ruvia::db_data_type::uuid));
+            queryBuilder.and_where(service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("p").to_expr() == ruvia::db_expr::value(*edgeNodeId).cast(ruvia::db_data_type::uuid));
         }
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         applyVpnReadScope(
             queryBuilder,
             actor,
-            ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"network_id">()),
-            ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">())
+            service::vpn::entities::VpnPeerEntity::column<"network_id">("p").to_expr(),
+            service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("p").to_expr()
         );
-        queryBuilder.order_by(ruvia::db_expr::table_column("p", service::vpn::entities::VpnPeerEntity::column_name<"created_at">()), ruvia::order_direction::desc).limit(1000);
+        queryBuilder.order_by(service::vpn::entities::VpnPeerEntity::column<"created_at">("p").to_expr(), ruvia::order_direction::desc).limit(1000);
         co_return detail::jsonObjectList(co_await queryBuilder.template get_scalars<std::string>());
     }
 
@@ -311,7 +307,6 @@ class VpnService final {
         } else if (publicKey.empty()) {
             service::common::fail(21001, "Windows Peer 必须提供公钥", 400);
         }
-        using Op = ruvia::db_binary_operator;
         auto networkQueryBuilder = db(c).template repository<service::vpn::entities::VpnNetworkEntity>().query_builder();
         networkQueryBuilder.select({ { "overlay_cidr", ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"overlay_cidr">()) }, { "status", ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"status">()) } }).where(ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null());
         const auto network = co_await networkQueryBuilder.get_first();
@@ -374,12 +369,12 @@ class VpnService final {
             co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
             if (edge) {
                 const auto revokedFirst = ruvia::db_expr::case_when(
-                    { { ruvia::db_expr::binary(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()), Op::equal, ruvia::db_expr::value("revoked")),
+                    { { ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "revoked",
                         ruvia::db_expr::value(1).cast(ruvia::db_data_type::integer) } },
                     ruvia::db_expr::value(0).cast(ruvia::db_data_type::integer)
                 );
                 auto existingQueryBuilder = transaction.template repository<service::vpn::entities::VpnPeerEntity>().query_builder();
-                existingQueryBuilder.select({ { "id", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()).cast(ruvia::db_data_type::text) }, { "status", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) } }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(edgeNodeId).cast(ruvia::db_data_type::uuid)).order_by(revokedFirst).add_order_by(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"created_at">()), ruvia::order_direction::desc).limit(1);
+                existingQueryBuilder.select({ { "id", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()).cast(ruvia::db_data_type::text) }, { "status", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) } }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(edgeNodeId).cast(ruvia::db_data_type::uuid)).order_by(revokedFirst).add_order_by(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"created_at">()), ruvia::order_direction::desc);
                 auto existing = co_await existingQueryBuilder.get_first();
                 if (existing) {
                     if (existing->template get<"status">() != "revoked") {
@@ -444,8 +439,7 @@ class VpnService final {
         {
             auto preBuilder = db(c).template repository<service::vpn::entities::VpnPeerEntity>().query_builder();
             preBuilder.select({ { "network_id", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"network_id">()).cast(ruvia::db_data_type::text) }, { "status", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) } })
-                .where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
-                .limit(1);
+                .where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
             const auto peer = co_await preBuilder.get_first();
             if (!peer || peer->template get<"status">() == "revoked") {
                 service::common::fail(21004, "VPN Peer 不存在或已撤销", 404);
@@ -499,38 +493,29 @@ class VpnService final {
     ruvia::task<std::string> desktopDevices(Context& c) {
         ruvia::db_query routeQuery;
         const std::array routeOrder{
-            ruvia::db_order_term{ ruvia::db_expr::table_column("route", service::vpn::entities::VpnRouteEntity::column_name<"virtual_cidr">()) }
+            ruvia::db_order_term{ service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">("route").to_expr() }
         };
         routeQuery
-            .select(ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("route", service::vpn::entities::VpnRouteEntity::column_name<"virtual_cidr">()), routeOrder))
+            .select(ruvia::pg_expr::jsonb_agg(service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">("route").to_expr(), routeOrder))
             .from(service::vpn::entities::VpnRouteEntity::table_name(), "route")
-            .where(ruvia::db_expr::table_column("route", service::vpn::entities::VpnRouteEntity::column_name<"edge_peer_id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()))
-            .and_where(ruvia::db_expr::table_column("route", service::vpn::entities::VpnRouteEntity::column_name<"network_id">()) == ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"id">()))
-            .and_where(ruvia::db_expr::table_column("route", service::vpn::entities::VpnRouteEntity::column_name<"enabled">()) == ruvia::db_expr::value(true))
-            .and_where(ruvia::db_expr::table_column("route", service::vpn::entities::VpnRouteEntity::column_name<"status">()) == ruvia::db_expr::value("active"));
+            .where(service::vpn::entities::VpnRouteEntity::column<"edge_peer_id">("route") == service::vpn::entities::VpnPeerEntity::column<"id">("peer"))
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"network_id">("route") == service::vpn::entities::VpnNetworkEntity::column<"id">("network"))
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"enabled">("route").to_expr() == ruvia::db_expr::value(true))
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"status">("route").to_expr() == ruvia::db_expr::value("active"));
         const auto emptyRoutes = ruvia::db_expr::value("[]").cast(ruvia::db_data_type::jsonb);
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         auto queryBuilder = db(c).template repository<service::edge_node::entities::EdgeNodeEntity>().query_builder("edge");
-        queryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">()), detail::jsonKey("name"), ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"name">()), ruvia::db_expr::value("") }), detail::jsonKey("imei"), ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"imei">()), detail::jsonKey("virtualCidrs"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(routeQuery), emptyRoutes }), detail::jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"assigned_ipv4">()) }) }) }, { "edge_node_id", ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">()).cast(ruvia::db_data_type::text) } }).template join<service::vpn::entities::VpnPeerEntity>(ruvia::db_join_type::inner, "peer", ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">())).template join<service::vpn::entities::VpnNetworkEntity>(ruvia::db_join_type::inner, "network", ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"network_id">())).where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "active").and_where(ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"enrollment_status">()) == "approved").and_where(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"name">()) == kDefaultNetworkName).and_where(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"status">()) == "enabled").and_where(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null());
+        queryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").to_expr(), detail::jsonKey("name"), ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeEntity::column<"name">("edge").to_expr(), ruvia::db_expr::value("") }), detail::jsonKey("imei"), service::edge_node::entities::EdgeNodeEntity::column<"imei">("edge").to_expr(), detail::jsonKey("virtualCidrs"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(routeQuery), emptyRoutes }), detail::jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { service::vpn::entities::VpnPeerEntity::column<"assigned_ipv4">("peer").to_expr() }) }) }, { "edge_node_id", service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text) } }).template join<service::vpn::entities::VpnPeerEntity>(ruvia::db_join_type::inner, "peer", service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("peer") == service::edge_node::entities::EdgeNodeEntity::column<"id">("edge")).template join<service::vpn::entities::VpnNetworkEntity>(ruvia::db_join_type::inner, "network", service::vpn::entities::VpnNetworkEntity::column<"id">("network") == service::vpn::entities::VpnPeerEntity::column<"network_id">("peer")).where(service::vpn::entities::VpnPeerEntity::column<"peer_type">("peer").to_expr() == "edge").and_where(service::vpn::entities::VpnPeerEntity::column<"status">("peer").to_expr() == "active").and_where(service::edge_node::entities::EdgeNodeEntity::column<"enrollment_status">("edge").to_expr() == "approved").and_where(service::vpn::entities::VpnNetworkEntity::column<"name">("network").to_expr() == kDefaultNetworkName).and_where(service::vpn::entities::VpnNetworkEntity::column<"status">("network").to_expr() == "enabled").and_where(service::vpn::entities::VpnNetworkEntity::column<"deleted_at">("network").is_null());
         if (!actor.superadmin) {
-            using Op = ruvia::db_binary_operator;
-            const auto netOwner = ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"created_by">()) == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid);
-            const auto netGrant = ruvia::db_expr::binary(
-                                      ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"id">()).cast(ruvia::db_data_type::text),
-                                      Op::in,
-                                      ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "vpn_network", "control"))
-            )
+            const auto netOwner = service::vpn::entities::VpnNetworkEntity::column<"created_by">("network").to_expr() == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid);
+            const auto netGrant = ruvia::db_expr::binary(service::vpn::entities::VpnNetworkEntity::column<"id">("network").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "vpn_network", "control")))
                                       .is_true();
-            const auto edgeOwner = ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"approved_by">()) == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid);
-            const auto edgeGrant = ruvia::db_expr::binary(
-                                       ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">()).cast(ruvia::db_data_type::text),
-                                       Op::in,
-                                       ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))
-            )
+            const auto edgeOwner = service::edge_node::entities::EdgeNodeEntity::column<"approved_by">("edge").to_expr() == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid);
+            const auto edgeGrant = ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read")))
                                        .is_true();
             queryBuilder.and_where(((netOwner || netGrant) || edgeOwner) || edgeGrant);
         }
-        queryBuilder.order_by(ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"name">()), ruvia::db_expr::value("") })).add_order_by(ruvia::db_expr::table_column("edge", service::edge_node::entities::EdgeNodeEntity::column_name<"id">()));
+        queryBuilder.order_by(ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeEntity::column<"name">("edge").to_expr(), ruvia::db_expr::value("") })).add_order_by(service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").to_expr());
         const auto rows = co_await queryBuilder.template get_many<entities::DesktopDevice>();
         std::vector<std::optional<std::string>> sessions;
         if (!rows.empty()) {
@@ -573,8 +558,7 @@ class VpnService final {
             preNetworkBuilder.select({ { "id", ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"id">()).cast(ruvia::db_data_type::text) } })
                 .where(ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"name">()) == kDefaultNetworkName)
                 .and_where(ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"status">()) == "enabled")
-                .and_where(ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null())
-                .limit(1);
+                .and_where(ruvia::db_expr::column(service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null());
             const auto networkId = co_await preNetworkBuilder.template get_scalar<std::string>();
             if (!networkId) {
                 service::common::fail(21004, "VPN 网络不存在或已停用", 404);
@@ -671,8 +655,7 @@ class VpnService final {
                 .and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"user_id">()) == ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid))
                 .and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()) == "windows")
                 .and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"client_managed">()) == true)
-                .and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "active")
-                .limit(1);
+                .and_where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "active");
             const auto networkId = co_await preParentBuilder.template get_scalar<std::string>();
             if (!networkId) {
                 service::common::fail(21004, "Windows VPN 配置不存在或不属于当前用户", 404);
@@ -716,33 +699,32 @@ class VpnService final {
 
     template <typename Context>
     ruvia::task<std::string> desktopPeerConfig(Context& c, std::string_view id) {
-        using Op = ruvia::db_binary_operator;
         requireUuid(id, "VPN Peer ID 无效");
         ruvia::db_query selectionQuery;
         const std::array selectionOrder{
-            ruvia::db_order_term{ ruvia::db_expr::table_column("selection", service::vpn::entities::VpnPeerEdgeSelectionEntity::column_name<"edge_node_id">()) }
+            ruvia::db_order_term{ service::vpn::entities::VpnPeerEdgeSelectionEntity::column<"edge_node_id">("selection").to_expr() }
         };
         selectionQuery
-            .select(ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("selection", service::vpn::entities::VpnPeerEdgeSelectionEntity::column_name<"edge_node_id">()), selectionOrder))
+            .select(ruvia::pg_expr::jsonb_agg(service::vpn::entities::VpnPeerEdgeSelectionEntity::column<"edge_node_id">("selection").to_expr(), selectionOrder))
             .from(service::vpn::entities::VpnPeerEdgeSelectionEntity::table_name(), "selection")
-            .where(ruvia::db_expr::table_column("selection", service::vpn::entities::VpnPeerEdgeSelectionEntity::column_name<"peer_id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()));
+            .where(service::vpn::entities::VpnPeerEdgeSelectionEntity::column<"peer_id">("selection") == service::vpn::entities::VpnPeerEntity::column<"id">("peer"));
 
         constexpr std::string_view kAllowedRouteColumn = "route";
         ruvia::db_query routeAccess;
         routeAccess
-            .select(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveRouteAccessEntity::column_name<"virtual_cidr">()).as(kAllowedRouteColumn))
+            .select(service::vpn::entities::VpnEffectiveRouteAccessEntity::column<"virtual_cidr">("access").to_expr().as(kAllowedRouteColumn))
             .from(service::vpn::entities::VpnEffectiveRouteAccessEntity::table_name(), "access")
-            .where(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveRouteAccessEntity::column_name<"peer_id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()));
+            .where(service::vpn::entities::VpnEffectiveRouteAccessEntity::column<"peer_id">("access") == service::vpn::entities::VpnPeerEntity::column<"id">("peer"));
         ruvia::db_query edgeAccess;
         edgeAccess
-            .select(ruvia::db_expr::binary(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveEdgeAccessEntity::column_name<"edge_address">()), Op::concat, ruvia::db_expr::value("/32").cast(ruvia::db_data_type::text)))
+            .select(service::vpn::entities::VpnEffectiveEdgeAccessEntity::column<"edge_address">("access").to_expr().concat(ruvia::db_expr::value("/32").cast(ruvia::db_data_type::text)))
             .from(service::vpn::entities::VpnEffectiveEdgeAccessEntity::table_name(), "access")
-            .where(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveEdgeAccessEntity::column_name<"peer_id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()));
+            .where(service::vpn::entities::VpnEffectiveEdgeAccessEntity::column<"peer_id">("access") == service::vpn::entities::VpnPeerEntity::column<"id">("peer"));
         ruvia::db_query hubAccess;
         hubAccess
             .select(ruvia::db_expr::value(service::message::vpn::kHubRoute).cast(ruvia::db_data_type::text))
             .from(service::vpn::entities::VpnEffectiveEdgeAccessEntity::table_name(), "access")
-            .where(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveEdgeAccessEntity::column_name<"peer_id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()));
+            .where(service::vpn::entities::VpnEffectiveEdgeAccessEntity::column<"peer_id">("access") == service::vpn::entities::VpnPeerEntity::column<"id">("peer"));
         routeAccess.combine(ruvia::db_set_operation::union_, edgeAccess);
         routeAccess.combine(ruvia::db_set_operation::union_, hubAccess);
 
@@ -756,15 +738,15 @@ class VpnService final {
 
         ruvia::db_query edgeAddressQuery;
         const std::array edgeAddressOrder{
-            ruvia::db_order_term{ ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveEdgeAccessEntity::column_name<"edge_address">()) }
+            ruvia::db_order_term{ service::vpn::entities::VpnEffectiveEdgeAccessEntity::column<"edge_address">("access").to_expr() }
         };
         edgeAddressQuery
-            .select(ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveEdgeAccessEntity::column_name<"edge_address">()), edgeAddressOrder))
+            .select(ruvia::pg_expr::jsonb_agg(service::vpn::entities::VpnEffectiveEdgeAccessEntity::column<"edge_address">("access").to_expr(), edgeAddressOrder))
             .from(service::vpn::entities::VpnEffectiveEdgeAccessEntity::table_name(), "access")
-            .where(ruvia::db_expr::table_column("access", service::vpn::entities::VpnEffectiveEdgeAccessEntity::column_name<"peer_id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()));
+            .where(service::vpn::entities::VpnEffectiveEdgeAccessEntity::column<"peer_id">("access") == service::vpn::entities::VpnPeerEntity::column<"id">("peer"));
 
         const auto emptyRoutes = ruvia::db_expr::value("[]").cast(ruvia::db_data_type::jsonb);
-        const auto networkEnabled = ruvia::db_expr::binary(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"status">()), Op::equal, ruvia::db_expr::value("enabled"));
+        const auto networkEnabled = service::vpn::entities::VpnNetworkEntity::column<"status">("network").to_expr() == "enabled";
         const auto allowedRoutes = ruvia::db_expr::case_when(
             { { networkEnabled,
                 ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(allowedQuery), emptyRoutes }) } },
@@ -776,7 +758,7 @@ class VpnService final {
             emptyRoutes
         );
         auto queryBuilder = db(c).template repository<service::vpn::entities::VpnPeerEntity>().query_builder("peer");
-        queryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("peerId"), ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()), detail::jsonKey("name"), ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"name">()), detail::jsonKey("publicKey"), ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"public_key">()), detail::jsonKey("networkEnabled"), networkEnabled, detail::jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"assigned_ipv4">()) }), detail::jsonKey("hubPublicKey"), ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"hub_public_key">()), detail::jsonKey("hubEndpoint"), ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"hub_endpoint">()), detail::jsonKey("hubListenPort"), ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"hub_listen_port">()), detail::jsonKey("mtu"), ruvia::db_expr::value(1280).cast(ruvia::db_data_type::integer), detail::jsonKey("persistentKeepalive"), ruvia::db_expr::value(30).cast(ruvia::db_data_type::integer), detail::jsonKey("configRevision"), ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"config_revision">()), detail::jsonKey("edgeNodeIds"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(selectionQuery), emptyRoutes }), detail::jsonKey("allowedRoutes"), allowedRoutes, detail::jsonKey("edgeAddresses"), edgeAddresses }) }, { "hub_public_key", ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"hub_public_key">()) }, { "hub_endpoint", ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"hub_endpoint">()) } }).template join<service::vpn::entities::VpnNetworkEntity>(ruvia::db_join_type::inner, "network", ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"id">()) == ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"network_id">())).where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"user_id">()) == ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()) == "windows").and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"client_managed">()) == true).and_where(ruvia::db_expr::table_column("peer", service::vpn::entities::VpnPeerEntity::column_name<"status">()) == "active").and_where(ruvia::db_expr::table_column("network", service::vpn::entities::VpnNetworkEntity::column_name<"deleted_at">()).is_null());
+        queryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("peerId"), service::vpn::entities::VpnPeerEntity::column<"id">("peer").to_expr(), detail::jsonKey("name"), service::vpn::entities::VpnPeerEntity::column<"name">("peer").to_expr(), detail::jsonKey("publicKey"), service::vpn::entities::VpnPeerEntity::column<"public_key">("peer").to_expr(), detail::jsonKey("networkEnabled"), networkEnabled, detail::jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { service::vpn::entities::VpnPeerEntity::column<"assigned_ipv4">("peer").to_expr() }), detail::jsonKey("hubPublicKey"), service::vpn::entities::VpnNetworkEntity::column<"hub_public_key">("network").to_expr(), detail::jsonKey("hubEndpoint"), service::vpn::entities::VpnNetworkEntity::column<"hub_endpoint">("network").to_expr(), detail::jsonKey("hubListenPort"), service::vpn::entities::VpnNetworkEntity::column<"hub_listen_port">("network").to_expr(), detail::jsonKey("mtu"), ruvia::db_expr::value(1280).cast(ruvia::db_data_type::integer), detail::jsonKey("persistentKeepalive"), ruvia::db_expr::value(30).cast(ruvia::db_data_type::integer), detail::jsonKey("configRevision"), service::vpn::entities::VpnPeerEntity::column<"config_revision">("peer").to_expr(), detail::jsonKey("edgeNodeIds"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(selectionQuery), emptyRoutes }), detail::jsonKey("allowedRoutes"), allowedRoutes, detail::jsonKey("edgeAddresses"), edgeAddresses }) }, { "hub_public_key", service::vpn::entities::VpnNetworkEntity::column<"hub_public_key">("network").to_expr() }, { "hub_endpoint", service::vpn::entities::VpnNetworkEntity::column<"hub_endpoint">("network").to_expr() } }).template join<service::vpn::entities::VpnNetworkEntity>(ruvia::db_join_type::inner, "network", service::vpn::entities::VpnNetworkEntity::column<"id">("network") == service::vpn::entities::VpnPeerEntity::column<"network_id">("peer")).where(service::vpn::entities::VpnPeerEntity::column<"id">("peer").to_expr() == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(service::vpn::entities::VpnPeerEntity::column<"user_id">("peer").to_expr() == ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid)).and_where(service::vpn::entities::VpnPeerEntity::column<"peer_type">("peer").to_expr() == "windows").and_where(service::vpn::entities::VpnPeerEntity::column<"client_managed">("peer").to_expr() == true).and_where(service::vpn::entities::VpnPeerEntity::column<"status">("peer").to_expr() == "active").and_where(service::vpn::entities::VpnNetworkEntity::column<"deleted_at">("network").is_null());
         auto config = co_await queryBuilder.template get_first<entities::DesktopPeerConfig>();
         if (!config) {
             service::common::fail(21004, "Windows VPN 配置不存在或不属于当前用户", 404);
@@ -922,8 +904,7 @@ return 1
         fastQuery
             .select({ { "id", ruvia::db_expr::column(Network::column_name<"id">()).cast(ruvia::db_data_type::text) }, { "overlay_cidr", ruvia::db_expr::column(Network::column_name<"overlay_cidr">()) }, { "status", ruvia::db_expr::column(Network::column_name<"status">()) } })
             .where(ruvia::db_expr::column(Network::column_name<"name">()) == kDefaultNetworkName)
-            .and_where(ruvia::db_expr::column(Network::column_name<"deleted_at">()).is_null())
-            .limit(1);
+            .and_where(ruvia::db_expr::column(Network::column_name<"deleted_at">()).is_null());
         auto current = co_await fastQuery.get_first();
         if (current && current->template get<"overlay_cidr">() == kDefaultOverlayCidr && current->template get<"status">() == "enabled") {
             co_return std::move(*current).template take<"id">();
@@ -940,8 +921,7 @@ return 1
             existingQueryBuilder
                 .select({ { "id", ruvia::db_expr::column(Network::column_name<"id">()).cast(ruvia::db_data_type::text) }, { "overlay_cidr", ruvia::db_expr::column(Network::column_name<"overlay_cidr">()) }, { "status", ruvia::db_expr::column(Network::column_name<"status">()) } })
                 .where(ruvia::db_expr::column(Network::column_name<"name">()) == kDefaultNetworkName)
-                .and_where(ruvia::db_expr::column(Network::column_name<"deleted_at">()).is_null())
-                .limit(1);
+                .and_where(ruvia::db_expr::column(Network::column_name<"deleted_at">()).is_null());
             auto existing = co_await existingQueryBuilder.get_first();
             std::string networkId;
             bool needsUpdate = false;
@@ -956,7 +936,7 @@ return 1
 
                 const std::array<ruvia::borrowed_text, 1> conflictColumns1{ { Network::column_name<"id">() } };
 
-                const std::array<ruvia::db_assignment, 4> conflictUpdates3{ { { Network::column_name<"name">(), ruvia::db_expr::excluded(Network::column_name<"name">()) }, { Network::column_name<"overlay_cidr">(), ruvia::db_expr::excluded(Network::column_name<"overlay_cidr">()) }, { Network::column_name<"deleted_at">(), ruvia::db_expr::null() }, { Network::column_name<"updated_at">(), ruvia::db_expr::now() } } };
+                const std::array<ruvia::db_assignment, 4> conflictUpdates3{ { { Network::column_name<"name">(), Network::column<"name">().excluded() }, { Network::column_name<"overlay_cidr">(), Network::column<"overlay_cidr">().excluded() }, { Network::column_name<"deleted_at">(), ruvia::db_expr::null() }, { Network::column_name<"updated_at">(), ruvia::db_expr::now() } } };
                 const std::array<ruvia::borrowed_text, 4> updatedColumns2{ { Network::column_name<"name">(), Network::column_name<"overlay_cidr">(), Network::column_name<"deleted_at">(), Network::column_name<"updated_at">() } };
                 insertBuilder.insert_from(insertColumns, insertValues.query()).on_conflict({ .conflict_target_ = conflictColumns1, .update_columns_ = updatedColumns2, .update_set_ = conflictUpdates3 }).returning({ { "id", ruvia::db_expr::column(Network::column_name<"id">()).cast(ruvia::db_data_type::text) } });
                 auto inserted = co_await insertBuilder.template get_scalar<std::string>();
@@ -999,7 +979,6 @@ return 1
         if (actor.superadmin) {
             return;
         }
-        using Op = ruvia::db_binary_operator;
         using Network = service::vpn::entities::VpnNetworkEntity;
         using Edge = service::edge_node::entities::EdgeNodeEntity;
 
@@ -1016,25 +995,25 @@ return 1
 
         const auto netGrant = ruvia::db_expr::binary(
                                   ruvia::db_expr(networkIdExpr).cast(ruvia::db_data_type::text),
-                                  Op::in,
+                                  ruvia::db_binary_operator::in,
                                   ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "vpn_network", "read"))
         )
                                   .is_true();
         const auto netOwner = ruvia::db_expr::binary(
                                   ruvia::db_expr(networkIdExpr).cast(ruvia::db_data_type::text),
-                                  Op::in,
+                                  ruvia::db_binary_operator::in,
                                   ruvia::db_expr::subquery(ownedNetworks)
         )
                                   .is_true();
         const auto edgeGrant = ruvia::db_expr::binary(
                                    ruvia::db_expr(edgeNodeIdExpr).cast(ruvia::db_data_type::text),
-                                   Op::in,
+                                   ruvia::db_binary_operator::in,
                                    ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))
         )
                                    .is_true();
         const auto edgeOwner = ruvia::db_expr::binary(
                                    ruvia::db_expr(edgeNodeIdExpr).cast(ruvia::db_data_type::text),
-                                   Op::in,
+                                   ruvia::db_binary_operator::in,
                                    ruvia::db_expr::subquery(ownedEdges)
         )
                                    .is_true();
@@ -1071,7 +1050,6 @@ return 1
     ) {
         using Network = service::vpn::entities::VpnNetworkEntity;
         using Edge = service::edge_node::entities::EdgeNodeEntity;
-        using Op = ruvia::db_binary_operator;
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         if (actor.superadmin) {
             co_return;
@@ -1088,20 +1066,15 @@ return 1
         }
         if (edgeNodeIds.empty()) {
             auto anyEdgeBuilder = db(c).template repository<Edge>().query_builder("edge");
-            anyEdgeBuilder.where((ruvia::db_expr::table_column("edge", Edge::column_name<"approved_by">()) == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(ruvia::db_expr::table_column("edge", Edge::column_name<"id">()).cast(ruvia::db_data_type::text), Op::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))).is_true());
+            anyEdgeBuilder.where((Edge::column<"approved_by">("edge").to_expr() == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(Edge::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))).is_true());
             if (!co_await anyEdgeBuilder.get_exists()) {
                 service::common::fail(kPermissionDeniedErrorCode, "没有可用的桌面 VPN 权限", 403);
             }
             co_return;
         }
-        std::vector<ruvia::db_expr> selectedIds;
-        selectedIds.reserve(edgeNodeIds.size());
-        for (const auto& edgeId : edgeNodeIds) {
-            selectedIds.push_back(ruvia::db_expr::value(edgeId).cast(ruvia::db_data_type::uuid));
-        }
         auto authorizedBuilder = db(c).template repository<Edge>().query_builder("edge");
-        authorizedBuilder.where(ruvia::db_expr::binary(ruvia::db_expr::table_column("edge", Edge::column_name<"id">()), Op::in, ruvia::db_expr::list(selectedIds)).is_true())
-            .and_where((ruvia::db_expr::table_column("edge", Edge::column_name<"approved_by">()) == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(ruvia::db_expr::table_column("edge", Edge::column_name<"id">()).cast(ruvia::db_data_type::text), Op::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))).is_true());
+        authorizedBuilder.where(Edge::column<"id">("edge").in(edgeNodeIds))
+            .and_where((Edge::column<"approved_by">("edge").to_expr() == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(Edge::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))).is_true());
         if (co_await authorizedBuilder.get_count() != edgeNodeIds.size()) {
             service::common::fail(kPermissionDeniedErrorCode, "包含无权访问的 Edge 节点", 403);
         }
@@ -1112,15 +1085,10 @@ return 1
         Context& c,
         std::optional<std::string_view> networkId
     ) {
-        using Op = ruvia::db_binary_operator;
         using Peer = service::vpn::entities::VpnPeerEntity;
-        const auto updatedIdleMs = ruvia::db_expr::call("floor", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::binary(ruvia::db_expr::now(), Op::subtract, ruvia::db_expr::column(Peer::column_name<"updated_at">()))), Op::multiply, ruvia::db_expr::value(1000)) }).cast(ruvia::db_data_type::big_int);
-        const auto handshakeIdleMs = ruvia::db_expr::call("floor", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::binary(ruvia::db_expr::now(), Op::subtract, ruvia::db_expr::coalesce({ ruvia::db_expr::column(Peer::column_name<"last_handshake_at">()), ruvia::db_expr::column(Peer::column_name<"updated_at">()) }))), Op::multiply, ruvia::db_expr::value(1000)) }).cast(ruvia::db_data_type::big_int);
-        const auto handshakeExpired = ruvia::db_expr::binary(
-            ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(Peer::column_name<"last_handshake_at">())),
-            Op::or_,
-            ruvia::db_expr::binary(handshakeIdleMs, Op::greater_equal, ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs * 4))
-        );
+        const auto updatedIdleMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::now() - ruvia::db_expr::column(Peer::column_name<"updated_at">())) * 1000 }).cast(ruvia::db_data_type::big_int);
+        const auto handshakeIdleMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::now() - ruvia::db_expr::coalesce({ ruvia::db_expr::column(Peer::column_name<"last_handshake_at">()), ruvia::db_expr::column(Peer::column_name<"updated_at">()) })) * 1000 }).cast(ruvia::db_data_type::big_int);
+        const auto handshakeExpired = ruvia::db_expr::column(Peer::column_name<"last_handshake_at">()).is_null() || (handshakeIdleMs >= service::message::vpn::kDesktopSessionLeaseMs * 4);
         auto candidatesBuilder = db(c).template repository<Peer>().query_builder();
         candidatesBuilder
             .select({ { "id", ruvia::db_expr::column(Peer::column_name<"id">()).cast(ruvia::db_data_type::text) } })
@@ -1128,7 +1096,7 @@ return 1
             .and_where(ruvia::db_expr::column(Peer::column_name<"client_managed">()).is_true())
             .and_where(ruvia::db_expr::column(Peer::column_name<"status">()) != "revoked")
             .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs))
-            .and_where(handshakeExpired.is_true());
+            .and_where(handshakeExpired);
         if (networkId && !networkId->empty()) {
             candidatesBuilder.and_where(ruvia::db_expr::column(Peer::column_name<"network_id">()) == ruvia::db_expr::value(*networkId).cast(ruvia::db_data_type::uuid));
         }
@@ -1170,9 +1138,8 @@ return 1
         const service::utils::network::Ipv4Cidr& overlay,
         const std::vector<std::string>& expiredDesktopPeers
     ) {
-        using Op = ruvia::db_binary_operator;
         using Peer = service::vpn::entities::VpnPeerEntity;
-        const auto edgeRevokedIdleMs = ruvia::db_expr::call("floor", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::binary(ruvia::db_expr::now(), Op::subtract, ruvia::db_expr::column(Peer::column_name<"updated_at">()))), Op::multiply, ruvia::db_expr::value(1000)) }).cast(ruvia::db_data_type::big_int);
+        const auto edgeRevokedIdleMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::now() - ruvia::db_expr::column(Peer::column_name<"updated_at">())) * 1000 }).cast(ruvia::db_data_type::big_int);
         auto staleEdgeBuilder = db.template repository<Peer>().delete_builder();
         staleEdgeBuilder
             .where(ruvia::db_expr::column(Peer::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid))
@@ -1182,13 +1149,9 @@ return 1
         (void)co_await staleEdgeBuilder.execute();
 
         if (!expiredDesktopPeers.empty()) {
-            const auto updatedIdleMs = ruvia::db_expr::call("floor", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::binary(ruvia::db_expr::now(), Op::subtract, ruvia::db_expr::column(Peer::column_name<"updated_at">()))), Op::multiply, ruvia::db_expr::value(1000)) }).cast(ruvia::db_data_type::big_int);
-            const auto handshakeIdleMs = ruvia::db_expr::call("floor", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::binary(ruvia::db_expr::now(), Op::subtract, ruvia::db_expr::coalesce({ ruvia::db_expr::column(Peer::column_name<"last_handshake_at">()), ruvia::db_expr::column(Peer::column_name<"updated_at">()) }))), Op::multiply, ruvia::db_expr::value(1000)) }).cast(ruvia::db_data_type::big_int);
-            const auto handshakeExpired = ruvia::db_expr::binary(
-                ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::column(Peer::column_name<"last_handshake_at">())),
-                Op::or_,
-                ruvia::db_expr::binary(handshakeIdleMs, Op::greater_equal, ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs * 4))
-            );
+            const auto updatedIdleMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::now() - ruvia::db_expr::column(Peer::column_name<"updated_at">())) * 1000 }).cast(ruvia::db_data_type::big_int);
+            const auto handshakeIdleMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::now() - ruvia::db_expr::coalesce({ ruvia::db_expr::column(Peer::column_name<"last_handshake_at">()), ruvia::db_expr::column(Peer::column_name<"updated_at">()) })) * 1000 }).cast(ruvia::db_data_type::big_int);
+            const auto handshakeExpired = ruvia::db_expr::column(Peer::column_name<"last_handshake_at">()).is_null() || (handshakeIdleMs >= service::message::vpn::kDesktopSessionLeaseMs * 4);
             auto revokeBuilder = db.template repository<Peer>().update_builder();
             revokeBuilder
                 .set(Peer::column<"status">().set("revoked"))
@@ -1198,16 +1161,12 @@ return 1
                 .and_where(Peer::column<"id">().in(std::span<const std::string>(expiredDesktopPeers)))
                 .and_where(ruvia::db_expr::column(Peer::column_name<"status">()) != "revoked")
                 .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs))
-                .and_where(handshakeExpired.is_true());
+                .and_where(handshakeExpired);
             (void)co_await revokeBuilder.execute();
         }
-        const auto reusable = ruvia::db_expr::binary(
-            ruvia::db_expr::binary(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()), Op::not_equal, ruvia::db_expr::value("windows")),
-            Op::or_,
-            ruvia::db_expr::binary(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()), Op::not_equal, ruvia::db_expr::value("revoked"))
-        );
+        const auto reusable = (ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"peer_type">()) != "windows") || (ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"status">()) != "revoked");
         auto queryBuilder = db.template repository<service::vpn::entities::VpnPeerEntity>().query_builder();
-        queryBuilder.select({ { "assigned_ipv4", ruvia::db_expr::call("host", { ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"assigned_ipv4">()) }) } }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(reusable.is_true());
+        queryBuilder.select({ { "assigned_ipv4", ruvia::db_expr::call("host", { ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"assigned_ipv4">()) }) } }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(reusable);
         std::unordered_set<std::uint32_t> used;
         for (const auto& address : co_await queryBuilder.template get_scalars<std::string>()) {
             if (const auto value = service::utils::network::parseIpv4(address)) {

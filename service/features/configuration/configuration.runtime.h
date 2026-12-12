@@ -10,8 +10,9 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/worker_timer.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -74,11 +75,11 @@ class Reconciler final {
                     if (cleanupAt && message::utcNowMilliseconds() >= *cleanupAt) {
                         cleanupAt = co_await ConfigurationService::retireSnapshots(context);
                     }
-                    const auto wait = cleanupAt
-                        ? std::optional(std::chrono::milliseconds(std::max<std::int64_t>(0, *cleanupAt - message::utcNowMilliseconds())))
+                    const auto wakeAt = cleanupAt
+                        ? std::optional(ruvia::deadline_after(std::chrono::milliseconds(*cleanupAt - message::utcNowMilliseconds())))
                         : std::nullopt;
                     const auto replaying = recovering;
-                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, wait, kBatchSize);
+                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, wakeAt, kBatchSize);
                     if (batches.empty()) {
                         continue;
                     }
@@ -90,7 +91,7 @@ class Reconciler final {
                         messageCount += batch.messages.size();
                     }
                     while (!replaying && messageCount < kCoalesceLimit && !stop.stop_requested()) {
-                        auto next = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::milliseconds(0), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
+                        auto next = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::steady_clock::now(), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
                         if (next.empty()) {
                             break;
                         }

@@ -25,6 +25,7 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 #include <ruvia/task_scope.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -139,14 +140,14 @@ class DeliveryRuntime final {
                     }
                     continue;
                 }
-                std::optional<std::chrono::milliseconds> retryWait;
+                std::optional<std::chrono::steady_clock::time_point> retryAt;
                 if (nextRetryMs) {
-                    retryWait = std::chrono::milliseconds(*nextRetryMs - service::message::utcNowMilliseconds());
+                    retryAt = ruvia::deadline_after(std::chrono::milliseconds(*nextRetryMs - service::message::utcNowMilliseconds()));
                 }
                 std::vector<utils::redis::StreamBatch> batches;
                 bool readFailed = false;
                 try {
-                    batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, retryWait, kBatchSize);
+                    batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, retryAt, kBatchSize);
                 } catch (const std::exception& error) {
                     if (stop.stop_requested()) {
                         break;

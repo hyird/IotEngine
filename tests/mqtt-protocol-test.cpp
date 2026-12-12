@@ -165,6 +165,13 @@ void testFailuresAndKeepAlive() {
         require(rejected.receive(malformed).back().kind == ProtocolActionKind::Close, "malformed MQTT accepted");
     }
     require(!mqtt::validText(std::string("a\0b", 3)) && !mqtt::validText("\xed\xa0\x80"), "invalid UTF-8 accepted");
+    const auto longText = std::string(65531, 'a') + "\xf0\x90\x80\x80"
+                                                    "b";
+    require(mqtt::validText(std::string_view(longText).substr(0, 65535)) && !mqtt::validText(longText), "MQTT text limit must count encoded bytes");
+    const std::string_view truncated = "中\xf0\x9f\x8c";
+    require(!mqtt::validText(truncated), "MQTT accepted truncated UTF-8");
+    require(service::utils::jsonEscape(truncated) == R"(中\u00f0\u009f\u008c)", "escaped JSON lost bytes of a truncated UTF-8 sequence");
+    require(service::utils::sanitizeJsonUtf8("{\"x\":\"\xe2\x82中\"}") == R"({"x":"\u00e2\u0082中"})", "JSON repair lost invalid bytes or consumed the next character");
     require(mqtt::Factory{}.packetForLogging({ mqtt::Bytes{ 0x10, 3, 'x', 'y', 'z' } }) == mqtt::Bytes({ 0x10, 0 }), "CONNECT credentials leaked");
 }
 
@@ -201,6 +208,8 @@ void testBatchPathsAndRetries() {
     require(literal.field("a/b~1~x") == service::utils::PayloadScalar{ std::string("literal") }, "bare key was split or unescaped");
     const service::utils::PayloadRecord numbers("[0,42]", "json", ",");
     require(numbers.field("1") == service::utils::PayloadScalar{ 42.0 } && !numbers.field("01") && !numbers.field("2"), "bare array index handling changed");
+    const service::utils::PayloadRecord nested(R"([{"x":42}])", "json", ",");
+    require(!nested.field("0/x") && nested.field("/0/x") == service::utils::PayloadScalar{ 42.0 }, "bare array index accepted a nested path");
     const auto reject = [&](std::string_view path, std::string_view message) {
         try {
             (void)service::utils::jsonField(object, path);

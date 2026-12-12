@@ -11,6 +11,7 @@
 
 #include <ruvia/context.h>
 #include <ruvia/crypto.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/http_client_ip.h>
 #include <ruvia/http_error.h>
 #include <ruvia/model_schema.h>
@@ -109,15 +110,11 @@ inline Page page(const ruvia::context_request& request) {
 }
 
 inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
-    if (!code.empty()) {
-        std::int64_t value{};
-        const auto [ptr, ec] = std::from_chars(code.data(), code.data() + code.size(), value);
-        if (ec == std::errc{} && ptr == code.data() + code.size()) {
-            return value;
-        }
-        if (code == "validation_failed") {
-            return kValidationErrorCode;
-        }
+    if (const auto value = ruvia::parse_integer<std::int64_t>(code)) {
+        return *value;
+    }
+    if (code == "validation_failed") {
+        return kValidationErrorCode;
     }
     if (status == 401) {
         return kUnauthorizedErrorCode;

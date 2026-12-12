@@ -128,7 +128,7 @@ class Origin final {
                 if (stop.stop_requested()) {
                     break;
                 }
-                if (request.find("/rtp/playlist.m3u8?token=test") != std::string::npos) {
+                if (request.starts_with("GET /rtp/playlist.m3u8?token=test&key%26id=%2B%2F%25%20%3D&token=~ HTTP/1.1\r\n")) {
                     const std::string body = "#EXTM3U\nsegment.ts\n";
                     (void)send(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body, stop);
                 } else if (request.find("/rtp/large.live.flv") != std::string::npos) {
@@ -212,7 +212,7 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
     {
         const auto http = client.ref();
         {
-            auto responseResult = co_await http.get("/media/rtp/playlist.m3u8?token=test").send();
+            auto responseResult = co_await http.get("/media/rtp/playlist.m3u8?token=test&key%26id=%2b%2f%25%20%3d&token=%7e").send();
             require(responseResult.has_value(), "HLS proxy request failed");
             auto response = std::move(*responseResult);
             require(response.status().value() == 200, "HLS proxy status failed");
@@ -220,7 +220,7 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
             auto bodyResult = co_await response.bytes();
             require(bodyResult.has_value(), "HLS proxy response read failed");
             const auto& body = *bodyResult;
-            require(body.text() == "#EXTM3U\nsegment.ts?token=test\n", "HLS child URL did not retain authorization");
+            require(body.text() == "#EXTM3U\nsegment.ts?token=test&key%26id=%2B%2F%25%20%3D&token=~\n", "HLS child URL did not retain encoded authorization fields");
         }
         {
             auto responseResult = co_await http.get("/media/rtp/large.live.flv").send();

@@ -302,7 +302,7 @@ class GatewayService final {
             auto claim = ruvia::db(c).repository<Task>().update_builder();
             const auto id = service::common::uuidText(result.envelope.command_request().command_id());
             const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);
-            const auto now = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
+            const auto now = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()) * ruvia::db_expr::value(std::int64_t{ 1000 });
             claim.set(Task::column<"status">().set("running")).set(Task::column<"updated_at">().set_now()).where((Task::column<"id">() == id && Task::column<"node_id">() == identity.nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"))).and_where(deadline > now);
             if (!(co_await claim.execute()).affected_rows()) {
                 co_return result;
@@ -446,7 +446,7 @@ class GatewayService final {
         using Operation = service::command::persistence::CommandOperationEntity;
         const auto deadlineMs = epochMilliseconds(Attempt::column<"deadline">("a").to_expr());
         auto claimBuilder = db(context).template repository<Attempt>().update_builder("a");
-        ruvia::pg_write_query_builder(claimBuilder.set(Attempt::column<"sent_at">().set_now())).template update_from<Operation>("o").builder().and_where(Attempt::column<"operation_id">("a").to_expr() == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(Operation::column<"id">("o").to_expr() == Attempt::column<"operation_id">("a").to_expr()).and_where(Attempt::column<"node_id">("a").to_expr() == ruvia::db_expr::value(nodeId)).and_where(Attempt::column<"sent_at">("a").is_null()).and_where(Attempt::column<"deadline">("a").to_expr() > ruvia::db_expr::call("now")).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "deadline_ms", deadlineMs } });
+        ruvia::pg_write_query_builder(claimBuilder.set(Attempt::column<"sent_at">().set_now())).template update_from<Operation>("o").builder().and_where(Attempt::column<"operation_id">("a").to_expr() == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(Operation::column<"id">("o") == Attempt::column<"operation_id">("a")).and_where(Attempt::column<"node_id">("a").to_expr() == ruvia::db_expr::value(nodeId)).and_where(Attempt::column<"sent_at">("a").is_null()).and_where(Attempt::column<"deadline">("a").to_expr() > ruvia::db_expr::now()).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "deadline_ms", deadlineMs } });
         // get_scalars rejects a NULL deadline after sent_at commits. Only a
         // missing row means no claim; the sweep resolves a bad claim to UNKNOWN.
         const auto claimed = co_await claimBuilder.template get_scalars<std::int64_t>();
@@ -539,10 +539,9 @@ class GatewayService final {
     static auto expiredFirmwareQuery(Database&& database) {
         using Firmware = service::edge::persistence::EdgeFirmwareEntity;
         using Task = service::edge::persistence::EdgeTaskEntity;
-        using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
         ruvia::db_query active;
-        const auto cutoff = ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, ruvia::pg_expr::interval(kRetentionInterval));
+        const auto cutoff = ruvia::db_expr::now() - ruvia::pg_expr::interval(kRetentionInterval);
         active.select(ruvia::db_expr::value(1)).from(Task::table_name(), "task").where(Task::column<"task_type">("task") == "firmware").and_where(ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)).and_where(Task::column<"status">("task").not_in({ "succeeded", "failed" }) || (ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }) >= cutoff));
         auto candidatesBuilder = database.template repository<Firmware>().query_builder("firmware");
         candidatesBuilder.select({ Firmware::column<"id">("firmware").to_expr().cast(Type::text).as("id"), Firmware::column<"storage_path">("firmware").select() })
@@ -568,19 +567,14 @@ class GatewayService final {
     static auto firmwareCleanupScheduleQuery(Database&& database) {
         using Firmware = service::edge::persistence::EdgeFirmwareEntity;
         using Task = service::edge::persistence::EdgeTaskEntity;
-        using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
         const auto activeTasks = ruvia::pg_expr::filter(
             ruvia::db_expr::aggregate("count", { Task::column<"id">("task").to_expr() }),
             Task::column<"status">("task").not_in({ "succeeded", "failed" })
         );
-        const auto lastUse = ruvia::db_expr::aggregate("max", { ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("task", Task::column<"completed_at">().name()), ruvia::db_expr::table_column("task", Task::column<"updated_at">().name()), ruvia::db_expr::table_column("task", Task::column<"created_at">().name()) }) });
-        const auto collectableAt = ruvia::db_expr::binary(
-            ruvia::db_expr::greatest({ ruvia::db_expr::table_column("firmware", Firmware::column<"created_at">().name()), lastUse }),
-            Op::add,
-            ruvia::pg_expr::interval(kRetentionInterval)
-        );
-        const auto delayMilliseconds = (ruvia::db_expr::call("ceil", { ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::binary(collectableAt, Op::subtract, ruvia::db_expr::call("now")))), Op::multiply, ruvia::db_expr::value(std::int64_t{ 1000 })) })).cast(Type::big_int);
+        const auto lastUse = ruvia::db_expr::aggregate("max", { ruvia::db_expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }) });
+        const auto collectableAt = ruvia::db_expr::greatest({ Firmware::column<"created_at">("firmware").to_expr(), lastUse }) + ruvia::pg_expr::interval(kRetentionInterval);
+        const auto delayMilliseconds = (ruvia::db_expr::call("ceil", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (collectableAt - ruvia::db_expr::now())) * ruvia::db_expr::value(std::int64_t{ 1000 }) })).cast(Type::big_int);
         auto scheduleBuilder = database.template repository<Firmware>().query_builder("firmware");
         scheduleBuilder.select({ Firmware::column<"storage_path">("firmware").select(), { "active_tasks", activeTasks }, { "delay_ms", delayMilliseconds } })
             .template join<Task>(ruvia::db_join_type::left, "task", (Task::column<"task_type">("task") == "firmware") && (ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == Firmware::column<"id">("firmware").to_expr().cast(Type::text)))
@@ -815,7 +809,7 @@ class GatewayService final {
 
     static ruvia::db_expr epochMilliseconds(const ruvia::db_expr& timestamp) {
         const auto seconds = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, timestamp);
-        const auto milliseconds = ruvia::db_expr::binary(seconds, ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
+        const auto milliseconds = seconds * ruvia::db_expr::value(std::int64_t{ 1000 });
         return ruvia::db_expr::call("floor", { milliseconds }).cast(ruvia::db_data_type::big_int);
     }
 

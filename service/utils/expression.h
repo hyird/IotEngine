@@ -17,6 +17,8 @@
 #include <variant>
 #include <vector>
 
+#include <ruvia/decimal_text.h>
+
 namespace service::utils {
 
 using ExprValue = std::variant<bool, std::int64_t, std::uint64_t, double, std::string>;
@@ -406,22 +408,16 @@ class Expression final {
         }
         const std::string_view token(text_.data() + position_, static_cast<std::size_t>(end - (text_.data() + position_)));
         position_ = static_cast<std::size_t>(end - text_.data());
-        if (!token.empty() && std::all_of(token.begin(), token.end(), [](char c) {
-                return c >= '0' && c <= '9';
-            })) {
-            std::uint64_t integerVal = 0;
-            const auto [uEnd, uErr] = std::from_chars(token.data(), token.data() + token.size(), integerVal);
-            if (uErr == std::errc{} && uEnd == token.data() + token.size()) {
-                const auto kind = integerVal <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())
-                    ? LiteralKind::Int64
-                    : LiteralKind::Uint64;
-                return add({
-                    .operation = Operation::Number,
-                    .literalKind = kind,
-                    .number = number,
-                    .unsignedValue = integerVal,
-                });
-            }
+        if (const auto integerVal = ruvia::parse_integer<std::uint64_t>(token)) {
+            const auto kind = *integerVal <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())
+                ? LiteralKind::Int64
+                : LiteralKind::Uint64;
+            return add({
+                .operation = Operation::Number,
+                .literalKind = kind,
+                .number = number,
+                .unsignedValue = *integerVal,
+            });
         }
         return add({ .operation = Operation::Number, .literalKind = LiteralKind::Double, .number = number });
     }

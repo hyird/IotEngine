@@ -384,6 +384,13 @@ try {
     check(await request('POST', '/v1/vpn/peers', {}), 11007);
     console.log('PASS ordinary HTTP snapshots, typed query/path validation and write permissions');
     assert.equal(check(await request('GET', '/v1/vpn/networks')).list[0]?.id, network);
+    assert.deepEqual(check(await request('GET', '/v1/vpn/networks?page=2&pageSize=1')), {
+        list: [],
+        total: 1,
+        page: 2,
+        pageSize: 1,
+        totalPages: 1,
+    });
     console.log('PASS default network HTTP read');
 
     assert.equal(initialDevices.find((d: DesktopDevice) => d.id === edgeA).online, false);

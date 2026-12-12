@@ -5,7 +5,6 @@
 #include <asio/write.hpp>
 #include <cctype>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -20,6 +19,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
 
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/utils/log.h"
@@ -123,14 +123,11 @@ std::optional<CSeqValue> parseCSeq(const std::string& value) {
     if (!(input >> numberText >> method) || (input >> extra)) {
         return std::nullopt;
     }
-    unsigned int number = 0;
-    const auto [end, error] =
-        std::from_chars(numberText.data(), numberText.data() + numberText.size(), number);
-    if (numberText.empty() || error != std::errc{} ||
-        end != numberText.data() + numberText.size()) {
+    const auto number = ruvia::parse_integer<unsigned int>(numberText);
+    if (!number) {
         return std::nullopt;
     }
-    return CSeqValue{ .number = number, .method = std::move(method) };
+    return CSeqValue{ .number = *number, .method = std::move(method) };
 }
 
 std::string peerToString(const SipServer::SipPeer& peer) {
@@ -182,14 +179,7 @@ std::string trim(std::string value) {
 }
 
 std::optional<unsigned int> parseUnsigned(std::string value) {
-    value = trim(std::move(value));
-    unsigned int parsed = 0;
-    const auto [end, error] =
-        std::from_chars(value.data(), value.data() + value.size(), parsed);
-    if (value.empty() || error != std::errc{} || end != value.data() + value.size()) {
-        return std::nullopt;
-    }
-    return parsed;
+    return ruvia::parse_integer<unsigned int>(trim(std::move(value)));
 }
 
 std::optional<std::size_t> contentLengthOf(const std::string& headerText) {
@@ -207,12 +197,8 @@ std::optional<std::size_t> contentLengthOf(const std::string& headerText) {
         const auto name = lower(trim(line.substr(0, colon)));
         if (name == "content-length" || name == "l") {
             const auto value = trim(line.substr(colon + 1));
-            std::size_t parsed{};
-            const auto [end, error] =
-                std::from_chars(value.data(), value.data() + value.size(), parsed);
-            if (value.empty() || error != std::errc{} ||
-                end != value.data() + value.size() ||
-                (contentLength && *contentLength != parsed)) {
+            const auto parsed = ruvia::parse_integer<std::size_t>(value);
+            if (!parsed || (contentLength && *contentLength != *parsed)) {
                 return std::nullopt;
             }
             contentLength = parsed;
@@ -325,17 +311,7 @@ int xmlInt(const pugi::xml_node& node, const char* name, int fallback = -1) {
     if (text.empty()) {
         text = xmlText(node.child("Info"), name);
     }
-    text = trim(std::move(text));
-    if (text.empty()) {
-        return fallback;
-    }
-    int parsed = 0;
-    const auto [end, error] =
-        std::from_chars(text.data(), text.data() + text.size(), parsed);
-    if (error != std::errc{} || end != text.data() + text.size()) {
-        return fallback;
-    }
-    return parsed;
+    return ruvia::parse_integer<int>(trim(std::move(text))).value_or(fallback);
 }
 
 bool statusOnline(const std::string& status) {

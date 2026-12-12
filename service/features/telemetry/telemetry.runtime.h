@@ -12,6 +12,7 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -135,10 +136,10 @@ class PersistenceRuntime final {
                         changed = false;
                         redisNowMs = deadline ? std::optional(co_await service::utils::redis::clockMilliseconds(redis)) : std::nullopt;
                     }
-                    const auto wait = deadline
-                        ? std::optional(std::chrono::milliseconds(std::max<std::int64_t>(0, *deadline - *redisNowMs)))
+                    const auto wakeAt = deadline
+                        ? std::optional(ruvia::deadline_after(std::chrono::milliseconds(*deadline - *redisNowMs)))
                         : std::nullopt;
-                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop, wait);
+                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop, wakeAt);
                     for (const auto& batch : batches) {
                         for (const auto& item : batch.messages) {
                             changed = changed || item.get("task") == message::workerStreamTaskName(message::WorkerStreamTask::Freshness);

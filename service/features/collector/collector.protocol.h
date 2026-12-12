@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/message_collector.h"
@@ -278,12 +278,11 @@ inline std::string_view trim(std::string_view value) {
 
 template <typename Number>
 Number integer(std::string_view value, std::string_view name) {
-    Number result{};
-    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (error != std::errc{} || end != value.data() + value.size()) {
+    const auto result = ruvia::parse_integer<Number>(value);
+    if (!result) {
         throw std::invalid_argument("command_invalid: " + std::string(name) + " must be an integer");
     }
-    return result;
+    return *result;
 }
 
 inline double decimal(std::string_view value, std::string_view name) {

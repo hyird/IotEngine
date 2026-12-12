@@ -112,8 +112,8 @@ class CommandService final {
             offset = end + 1;
         }
 
-        const auto createdAtMs = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"created_at">())), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
-        const auto completedAtMs = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"completed_at">())), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
+        const auto createdAtMs = (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"created_at">())) * 1000).cast(ruvia::db_data_type::big_int);
+        const auto completedAtMs = (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"completed_at">())) * 1000).cast(ruvia::db_data_type::big_int);
         auto statusQueryBuilder = db(context).template repository<Operation>().query_builder();
         statusQueryBuilder
             .select({

@@ -165,12 +165,7 @@ auto ProjectionRuntime::consume(ruvia::web_worker_context& context, ReadSet& rea
 auto ProjectionRuntime::read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<std::optional<std::vector<service::utils::redis::StreamBatch>>> {
     std::optional<std::vector<service::utils::redis::StreamBatch>> batches;
     try {
-        std::optional<std::chrono::milliseconds> delay;
-        if (reads.dead.empty()) {
-            delay = std::max(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(reads.nextDiscovery - std::chrono::steady_clock::now()));
-        } else {
-            delay = std::chrono::milliseconds(0);
-        }
+        const auto deadline = reads.dead.empty() ? reads.nextDiscovery : std::chrono::steady_clock::now();
         batches = co_await service::utils::redis::consumeGroup(
             ruvia::redis(context),
             context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
@@ -180,7 +175,7 @@ auto ProjectionRuntime::read(ruvia::web_worker_context& context, ReadSet& reads,
             reads.recovering,
             notifications,
             stop_,
-            delay,
+            deadline,
             kBatchSize,
             std::chrono::milliseconds(0)
         );

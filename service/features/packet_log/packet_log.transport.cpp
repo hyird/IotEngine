@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <ruvia/binary_text_encoding.h>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -16,6 +15,9 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
 
 #include "service/utils/log.h"
 
@@ -114,7 +116,7 @@ void appendInteger(std::string& output, std::string_view name, std::uint64_t val
     output.push_back(' ');
     output.append(name);
     output.push_back('=');
-    output += std::to_string(value);
+    ruvia::append_decimal(output, value);
 }
 
 [[nodiscard]] std::string hex(std::span<const std::uint8_t> bytes, std::size_t limit) {

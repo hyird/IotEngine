@@ -3,13 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/device_parameter.h"
@@ -83,16 +83,11 @@ class JsonNumericText final {
             while (position < token.size() && isDigit(token[position])) {
                 ++position;
             }
-            if (position == exponentStart) {
+            const auto parsed = ruvia::parse_integer<std::int64_t>(token.substr(exponentStart, position - exponentStart));
+            if (!parsed || (exponentNegative && *parsed == (std::numeric_limits<std::int64_t>::max)())) {
                 return std::nullopt;
             }
-            std::int64_t parsed = 0;
-            const auto [end, error] = std::from_chars(token.data() + exponentStart, token.data() + position, parsed);
-            if (error != std::errc{} || end != token.data() + position ||
-                (exponentNegative && parsed == (std::numeric_limits<std::int64_t>::max)())) {
-                return std::nullopt;
-            }
-            exponent = exponentNegative ? -parsed : parsed;
+            exponent = exponentNegative ? -*parsed : *parsed;
         }
         if (position != token.size() || integerDigits > maximum || fractionDigits > maximum ||
             integerDigits + fractionDigits > maximum) {
@@ -230,9 +225,8 @@ struct JsonInteger {
             })) {
             return std::nullopt;
         }
-        std::int64_t result{};
-        const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), result);
-        if (error != std::errc{} || end != text->data() + text->size() || result < minimum || result > maximum) {
+        const auto result = ruvia::parse_integer<std::int64_t>(*text);
+        if (!result || *result < minimum || *result > maximum) {
             return std::nullopt;
         }
         return result;

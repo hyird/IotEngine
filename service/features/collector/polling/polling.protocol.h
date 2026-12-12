@@ -2,6 +2,8 @@
 
 #include <deque>
 
+#include <ruvia/operation_options.h>
+
 #include "service/common/message_envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/polling/polling.types.h"
@@ -285,15 +287,16 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         const auto stepTimeout = operation.command.id.empty()
             ? std::chrono::milliseconds(5000)
             : std::clamp(operation.command.timeout, std::chrono::milliseconds(100), std::chrono::milliseconds(60000));
-        const auto now = std::chrono::steady_clock::now();
+        auto deadlineAfter = stepTimeout;
         if (!operation.totalDeadline) {
-            operation.totalDeadline = now + (std::min)(stepTimeout * 4, std::chrono::milliseconds(180000));
+            operation.totalDeadline = std::chrono::steady_clock::now() + (std::min)(stepTimeout * 4, std::chrono::milliseconds(180000));
+        } else {
+            const auto remaining = *ruvia::operation_deadline(*operation.totalDeadline).remaining();
+            if (remaining == std::chrono::milliseconds::zero()) {
+                throw std::invalid_argument(operation.phase == Phase::Readback ? "polling_readback_timeout" : "polling_response_timeout");
+            }
+            deadlineAfter = (std::min)(stepTimeout, remaining);
         }
-        if (now >= *operation.totalDeadline) {
-            throw std::invalid_argument(operation.phase == Phase::Readback ? "polling_readback_timeout" : "polling_response_timeout");
-        }
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(*operation.totalDeadline - now);
-        const auto deadlineAfter = (std::min)(stepTimeout, (std::max)(std::chrono::milliseconds(1), remaining));
         actions.push_back({ .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .commandId = operation.command.id, .bytes = std::move(bytes), .acquisitionId = operation.command.id.empty() ? devices_[operation.device].cycle.id(connectionId_ + devices_[operation.device].device->id) : operation.command.id });
         requestDeadline_ = nextToken_++;
         actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .deviceId = device.id, .commandId = operation.command.id, .deadlineToken = requestDeadline_, .deadlineAfter = deadlineAfter });

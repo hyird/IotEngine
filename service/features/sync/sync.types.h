@@ -13,6 +13,7 @@
 #include <system_error>
 #include <utility>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/json_value.h>
 
 #include "service/features/collector/collector.protocol.h"
@@ -79,16 +80,11 @@ inline std::optional<double> parseNumber(std::string_view raw) {
     if (text == "false") {
         return 0.0;
     }
-    double value{};
-    const auto* begin = text.data();
-    if (*begin == '+') {
-        ++begin;
+    auto number = std::string_view(text);
+    if (number.starts_with('+')) {
+        number.remove_prefix(1);
     }
-    const auto [end, error] = std::from_chars(begin, text.data() + text.size(), value);
-    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value)) {
-        return std::nullopt;
-    }
-    return value;
+    return ruvia::parse_finite_float<double>(number);
 }
 
 inline SourceValue sourceValueFromText(std::string_view text) {

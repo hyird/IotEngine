@@ -9,8 +9,9 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/worker_timer.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
@@ -75,12 +76,9 @@ class CommandProcessingRuntime final {
                     if (dispatchAt && std::chrono::steady_clock::now() >= *dispatchAt) {
                         co_await CommandDispatchService::dispatch(context);
                         const auto delay = co_await CommandDispatchService::nextDispatchDelay(context);
-                        dispatchAt = delay ? std::optional(std::chrono::steady_clock::now() + *delay) : std::nullopt;
+                        dispatchAt = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
                     }
-                    const auto wait = dispatchAt
-                        ? std::optional(std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(*dispatchAt - std::chrono::steady_clock::now())))
-                        : std::nullopt;
-                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, wait);
+                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, dispatchAt);
                     for (const auto& batch : batches) {
                         if (batch.stream == results) {
                             co_await CommandResultService::project(context, batch.messages);

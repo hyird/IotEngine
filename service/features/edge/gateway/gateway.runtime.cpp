@@ -627,10 +627,8 @@ auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::ut
                 }
             }
             wake_ = std::make_unique<ruvia::stop_source>();
-            const auto wait = due ? std::max(*due - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero())
-                                  : std::chrono::steady_clock::duration::max();
             const ruvia::stop_group wakeStop{ stop, wake_->token() };
-            (void)co_await ruvia::sleep_for(context.worker(), wait, wakeStop.token());
+            (void)co_await ruvia::sleep_until(context.worker(), due.value_or(std::chrono::steady_clock::time_point::max()), wakeStop.token());
             wake_.reset();
             if (stop.stop_requested()) {
                 break;

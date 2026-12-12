@@ -1,5 +1,7 @@
 #include "service/features/collector/s7/s7.protocol.h"
 
+#include <ruvia/operation_options.h>
+
 namespace service::collector::s7 {
 
 auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> std::string {
@@ -732,16 +734,15 @@ auto Session::consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t>
             finishCompletedOperation(failed.command, actions);
             return actions;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= inflight_->totalDeadline) {
+        const auto remaining = *ruvia::operation_deadline(inflight_->totalDeadline).remaining();
+        if (remaining == std::chrono::milliseconds::zero()) {
             auto failed = std::move(*inflight_);
             inflight_.reset();
             actions.push_back(failAction(failed, "s7_response_timeout"));
             finishCompletedOperation(failed.command, actions);
             return actions;
         }
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(inflight_->totalDeadline - now);
-        const auto deadlineAfter = (std::min)(inflight_->command.timeout, (std::max)(std::chrono::milliseconds(1), remaining));
+        const auto deadlineAfter = (std::min)(inflight_->command.timeout, remaining);
         inflight_->command.payload = std::move(write);
         inflight_->request = *descriptor;
         inflight_->phase = Phase::Write;
@@ -1224,16 +1225,15 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
         finishCompletedOperation(failed.command, actions);
         return actions;
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= inflight_->totalDeadline) {
+    const auto remaining = *ruvia::operation_deadline(inflight_->totalDeadline).remaining();
+    if (remaining == std::chrono::milliseconds::zero()) {
         auto failed = std::move(*inflight_);
         inflight_.reset();
         std::vector<ProtocolAction> actions{ failAction(failed, failed.writeAckMissing ? "write_ack_missing:s7_readback_timeout" : "s7_readback_timeout") };
         finishCompletedOperation(failed.command, actions);
         return actions;
     }
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(inflight_->totalDeadline - now);
-    const auto deadlineAfter = (std::min)(inflight_->command.timeout, (std::max)(std::chrono::milliseconds(1), remaining));
+    const auto deadlineAfter = (std::min)(inflight_->command.timeout, remaining);
     inflight_->request = *descriptor;
     inflight_->phase = Phase::Readback;
     deadlineToken_ = nextDeadlineToken_++;

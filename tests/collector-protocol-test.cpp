@@ -57,6 +57,7 @@
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.service.h"
 #include "service/utils/log.h"
+#include "service/utils/number.h"
 #include "service/utils/uuid.h"
 
 #include "tests/redis_reply.fixture.h"
@@ -2590,6 +2591,13 @@ void testAlertScheduleSkipsInvalidStoredDuration() {
     });
 }
 
+void testDecimalSigns() {
+    require(service::utils::decimal("+.5e+2") == 50.0, "decimal parser rejected a leading plus");
+    for (const auto value : { "+", "+-1", "++1", "-+1", "--1" }) {
+        require(!service::utils::decimal(value), "decimal parser accepted an invalid sign");
+    }
+}
+
 void testCommandValueDecimalParsing() {
     namespace command = service::collector::command;
     require(command::decimal("1.5", "value") == 1.5, "command decimal parser rejected a finite value");
@@ -3903,6 +3911,7 @@ int main() {
         run("latest projection Redis errors", testLatestProjectionRejectsRedisErrors);
         run("alert schedule invalid stored duration",
             testAlertScheduleSkipsInvalidStoredDuration);
+        run("decimal signs", testDecimalSigns);
         run("command value decimal parsing", testCommandValueDecimalParsing);
         run("external IO current unit", testExternalIoCurrentUnit);
         run("edge parsed message contract", testEdgeParsedMessageContract);

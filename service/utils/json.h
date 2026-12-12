@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <map>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -12,52 +11,17 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
+#include <ruvia/model_json.h>
+#include <ruvia/utf8.h>
+
 namespace service::utils {
 
-// 返回 index 处合法 UTF-8 序列（RFC 3629，拒绝过长编码与代理区）的字节数；非法时返回 0。
-inline std::size_t utf8SequenceLength(std::string_view value, std::size_t index) noexcept {
-    const auto at = [value](std::size_t position) {
-        return static_cast<unsigned char>(value[position]);
-    };
-    const auto continuation = [&](std::size_t position) {
-        return position < value.size() && (at(position) & 0xC0U) == 0x80U;
-    };
-    const auto between = [&](std::size_t position, unsigned char low, unsigned char high) {
-        return position < value.size() && at(position) >= low && at(position) <= high;
-    };
-    const auto byte = at(index);
-    if (byte < 0x80) {
-        return 1;
-    }
-    if (byte >= 0xC2 && byte <= 0xDF) {
-        return continuation(index + 1) ? 2 : 0;
-    }
-    if (byte == 0xE0) {
-        return between(index + 1, 0xA0, 0xBF) && continuation(index + 2) ? 3 : 0;
-    }
-    if ((byte >= 0xE1 && byte <= 0xEC) || byte == 0xEE || byte == 0xEF) {
-        return continuation(index + 1) && continuation(index + 2) ? 3 : 0;
-    }
-    if (byte == 0xED) {
-        return between(index + 1, 0x80, 0x9F) && continuation(index + 2) ? 3 : 0;
-    }
-    if (byte == 0xF0) {
-        return between(index + 1, 0x90, 0xBF) && continuation(index + 2) && continuation(index + 3) ? 4 : 0;
-    }
-    if (byte >= 0xF1 && byte <= 0xF3) {
-        return continuation(index + 1) && continuation(index + 2) && continuation(index + 3) ? 4 : 0;
-    }
-    if (byte == 0xF4) {
-        return between(index + 1, 0x80, 0x8F) && continuation(index + 2) && continuation(index + 3) ? 4 : 0;
-    }
-    return 0;
-}
-
 inline void appendJsonUnicodeEscape(std::string& output, unsigned char byte) {
-    static constexpr std::array<char, 16> hex{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f' };
     output += "\\u00";
-    output.push_back(hex[byte >> 4U]);
-    output.push_back(hex[byte & 0x0FU]);
+    output.push_back(ruvia::lower_hex_digit(byte >> 4U));
+    output.push_back(ruvia::lower_hex_digit(byte));
 }
 
 // 按 JSON 规范转义字符串内容：引号、反斜杠与 \b \f \n \r \t 用短转义，其余控制字符用 \u00xx；
@@ -66,13 +30,16 @@ inline void appendJsonEscaped(std::string& output, std::string_view value) {
     for (std::size_t index = 0; index < value.size();) {
         const auto ch = static_cast<unsigned char>(value[index]);
         if (ch >= 0x80) {
-            if (const auto length = utf8SequenceLength(value, index); length != 0) {
-                output.append(value.substr(index, length));
-                index += length;
+            const auto sequence = ruvia::scan_utf8_sequence(value, index);
+            const auto bytes = value.substr(index, sequence.length_);
+            if (sequence.well_formed_) {
+                output.append(bytes);
             } else {
-                appendJsonUnicodeEscape(output, ch);
-                ++index;
+                for (const auto byte : bytes) {
+                    appendJsonUnicodeEscape(output, static_cast<unsigned char>(byte));
+                }
             }
+            index += sequence.length_;
             continue;
         }
         ++index;
@@ -128,13 +95,13 @@ inline std::string jsonQuoted(std::string_view value) {
 inline std::string sanitizeJsonUtf8(std::string_view json) {
     std::string output;
     output.reserve(json.size());
-    for (std::size_t index = 0; index < json.size();) {
-        if (const auto length = utf8SequenceLength(json, index); length != 0) {
-            output.append(json.substr(index, length));
-            index += length;
-        } else {
-            appendJsonUnicodeEscape(output, static_cast<unsigned char>(json[index]));
-            ++index;
+    while (!json.empty()) {
+        const auto valid = ruvia::utf8_prefix(json, json.size());
+        output.append(valid);
+        json.remove_prefix(valid.size());
+        if (!json.empty()) {
+            appendJsonUnicodeEscape(output, static_cast<unsigned char>(json.front()));
+            json.remove_prefix(1);
         }
     }
     return output;
@@ -190,24 +157,29 @@ inline bool visitJsonField(const ruvia::json_value& root, std::string_view path,
         parseJsonFieldPath(path, nullptr);
         return false;
     }
-    // 裸字段是一个未转义的键，而不是指针片段。
-    std::string pointer;
-    pointer.reserve(1 + path.size() + std::count_if(path.begin(), path.end(), [](char ch) { return ch == '~' || ch == '/'; }));
-    pointer.push_back('/');
-    for (char ch : path) {
-        if (ch == '~' || ch == '/') {
-            pointer.push_back('~');
-            pointer.push_back(ch == '~' ? '0' : '1');
-        } else {
-            pointer.push_back(ch);
+    if (!root.is_array()) {
+        // 裸字段是一个未转义的键，而不是指针片段。
+        const auto field = root.get<ruvia::json_value>(path).take_value();
+        if (!field) {
+            return false;
         }
+        std::forward<Visitor>(visitor)(*field);
+        return true;
     }
-    return root.visit_pointer(pointer, std::forward<Visitor>(visitor));
+    // 裸数组索引只能有一段，具体索引格式与越界检查交给 visit_pointer。
+    std::array<char, 1 + ruvia::max_decimal_size> pointer{ '/' };
+    if (path.size() >= pointer.size() || path.find('/') != std::string_view::npos) {
+        return false;
+    }
+    std::copy(path.begin(), path.end(), pointer.begin() + 1);
+    return root.visit_pointer({ pointer.data(), path.size() + 1 }, std::forward<Visitor>(visitor));
 }
 
 inline std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root, std::string_view path) {
     std::optional<ruvia::json_value> result;
-    visitJsonField(root, path, [&](const ruvia::json_value& value) { result.emplace(value.clone()); });
+    visitJsonField(root, path, [&](const ruvia::json_value& value) {
+        result.emplace(value.clone());
+    });
     return result;
 }
 

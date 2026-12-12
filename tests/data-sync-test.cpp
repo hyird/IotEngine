@@ -61,6 +61,12 @@ void testSourceValues() {
     require(sourceValue(values, "number")->text == "2500" && *sourceValue(values, "number")->number == 2500, "numeric sample was not parsed");
     require(sourceValue(values, "fraction")->text == "2.5", "numeric text was not canonicalized");
     require(*sourceValue(values, "text")->number == 12.5, "numeric string sample was not treated as a number");
+    const auto positive = service::sync::sourceValueFromText(" \t+1.25e2 ");
+    require(positive.number == 125 && positive.text == "125", "signed exponential sample lost its numeric value");
+    for (const auto text : { "+", "12.5V", "inf", "NaN", "1e999" }) {
+        const auto sample = service::sync::sourceValueFromText(text);
+        require(!sample.number && sample.text == text, "invalid numeric sample was not preserved as text");
+    }
     require(!sourceValue(values, "word")->number && sourceValue(values, "word")->text == "RUN", "text sample lost its value");
     require(sourceValue(values, "flag")->text == "1" && *sourceValue(values, "flag")->number == 1, "boolean sample was not mapped to 1");
     require(!sourceValue(values, "stale"), "null value must not be a sample");

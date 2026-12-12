@@ -9,8 +9,8 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_edge.h"
 #include "service/common/redis_scope.h"
@@ -110,8 +110,7 @@ class DispatcherRuntime final {
                         const auto delay = co_await EdgeControlService::expirePendingIo(context);
                         expiresAt = delay ? std::optional(std::chrono::steady_clock::now() + std::max(std::chrono::milliseconds(1), *delay)) : std::nullopt;
                     }
-                    const auto wait = expiresAt ? std::optional(std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(*expiresAt - std::chrono::steady_clock::now()))) : std::nullopt;
-                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, message::edge::dispatch::kGroup, consumer, recovering, notifications, stop, wait);
+                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, message::edge::dispatch::kGroup, consumer, recovering, notifications, stop, expiresAt);
                     for (const auto& batch : batches) {
                         for (const auto& item : batch.messages) {
                             if (batch.stream != streams.front()) {

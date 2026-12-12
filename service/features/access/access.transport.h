@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <ruvia/asio_bridge.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
@@ -357,15 +358,9 @@ class DeliveryClient final {
             }
         }
         if (const auto contentLengthHeader = findHeaderValue(headersView, "Content-Length")) {
-            std::size_t contentLength = 0;
-            const auto [ptr, ec] = std::from_chars(
-                contentLengthHeader->data(),
-                contentLengthHeader->data() + contentLengthHeader->size(),
-                contentLength
-            );
-            if (ec == std::errc{} && ptr == contentLengthHeader->data() + contentLengthHeader->size()) {
+            if (const auto contentLength = ruvia::parse_integer<std::size_t>(*contentLengthHeader)) {
                 const std::size_t remainingBudget = kMaxResponseBytes > bodyStart ? kMaxResponseBytes - bodyStart : 0;
-                const std::size_t targetSize = bodyStart + (std::min)(remainingBudget, contentLength);
+                const std::size_t targetSize = bodyStart + (std::min)(remainingBudget, *contentLength);
                 while (response.size() < targetSize) {
                     if (!co_await readChunkMore(stream, response)) {
                         break;

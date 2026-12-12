@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -210,13 +211,13 @@ class LinkService {
     ruvia::task<ruvia::boxed_array<LinkItemDto>> listByIds(Context& c, const std::vector<std::string>& ids, std::optional<std::string> keyword, std::optional<std::string> mode, std::optional<std::string> protocol, std::optional<std::string> status) {
         ruvia::boxed_array<LinkItemDto> links{};
         auto query = linkSelect(db(c));
-        const auto values = uuidList(ids);
-        if (!values) {
+        const auto values = service::common::changeUuids(ids);
+        if (values.empty()) {
             co_return links;
         }
         applyFilters(query, keyword, mode, protocol, status);
         co_await applyLinkScope(c, query);
-        query.and_where(ruvia::db_expr::binary(ruvia::db_expr::column(entities::LinkEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values).is_true());
+        query.and_where(entities::LinkEntity::column<"id">().in(values));
         const auto rows = co_await query.template get_many<entities::LinkDetails>();
         co_await fillMany(c, links, rows);
         co_return links;
@@ -226,26 +227,25 @@ class LinkService {
     // listed only while a device uses them, so device changes alter their visibility.
     template <typename Context>
     ruvia::task<std::vector<std::string>> linksOfDevices(Context& c, const std::vector<std::string>& deviceIds) {
-        const auto values = uuidList(deviceIds);
-        if (!values) {
+        const auto values = service::common::changeUuids(deviceIds);
+        if (values.empty()) {
             co_return std::vector<std::string>{};
         }
         auto queryBuilder = db(c).template repository<service::device::entities::DeviceEntity>().query_builder();
-        queryBuilder.select({ { "link_id", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">()).cast(ruvia::db_data_type::text) } }).distinct().where(ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::db_binary_operator::in, *values).is_true());
+        queryBuilder.select({ { "link_id", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">()).cast(ruvia::db_data_type::text) } }).distinct().where(service::device::entities::DeviceEntity::column<"id">().in(values));
         co_return co_await queryBuilder.template get_scalars<std::string>();
     }
 
     template <typename Context>
     ruvia::task<LinkItemDto> detail(Context& c, std::string_view id) {
         auto query = linkSelect(db(c));
-        query.where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null())
-            .limit(1);
-        const auto rows = co_await query.template get_many<entities::LinkDetails>();
-        if (rows.empty()) {
+        query.where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null());
+        const auto row = co_await query.template get_first<entities::LinkDetails>();
+        if (!row) {
             service::common::fail(15001, "链路不存在", 404);
         }
         ruvia::boxed_array<LinkItemDto> items{};
-        co_await fillMany(c, items, rows);
+        co_await fillMany(c, items, std::span(&*row, 1));
         if (!c.userId.empty()) {
             const auto ownerId = items.front().template get<"createdBy">() ? items.front().template get<"createdBy">()->view() : std::string_view{};
             const auto edgeNodeId = items.front().template get<"edgeNodeId">() ? items.front().template get<"edgeNodeId">()->view() : std::string_view{};
@@ -655,13 +655,13 @@ return result
         }
         if (transport == "serial") {
             auto serialQueryBuilder = tx.template repository<service::edge_node::entities::EdgeNodeSerialEntity>().query_builder();
-            serialQueryBuilder.select({ { "value0", sql::integer(1) } }).where(service::edge_node::entities::EdgeNodeSerialEntity::column<"node_id">().to_expr() == sql::uuid(nodeId)).and_where(service::edge_node::entities::EdgeNodeSerialEntity::column<"path">().to_expr() == interfaceName).and_where(service::edge_node::entities::EdgeNodeSerialEntity::column<"available">().to_expr().is_true());
+            serialQueryBuilder.select({ { "value0", sql::integer(1) } }).where(service::edge_node::entities::EdgeNodeSerialEntity::column<"node_id">().to_expr() == sql::uuid(nodeId)).and_where(service::edge_node::entities::EdgeNodeSerialEntity::column<"path">().to_expr() == interfaceName).and_where(service::edge_node::entities::EdgeNodeSerialEntity::column<"available">().is_true());
             if (!co_await serialQueryBuilder.get_exists()) {
                 service::common::fail(15009, "所选串口不存在或当前不可用", 409);
             }
         } else if (transport == "tcp") {
             auto networkQueryBuilder = tx.template repository<service::edge_node::entities::EdgeNodeInterfaceEntity>().query_builder();
-            networkQueryBuilder.select({ { "ipv4", service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr() } }).where(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"node_id">().to_expr() == sql::uuid(nodeId)).and_where(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"name">().to_expr() == interfaceName).and_where(ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr(), ruvia::db_expr::value("") }) != "").limit(1);
+            networkQueryBuilder.select({ { "ipv4", service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr() } }).where(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"node_id">().to_expr() == sql::uuid(nodeId)).and_where(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"name">().to_expr() == interfaceName).and_where(ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr(), ruvia::db_expr::value("") }) != "");
             const auto network = co_await networkQueryBuilder.template get_scalar<std::string>();
             if (!network) {
                 service::common::fail(15009, "所选网口不存在或未上报 IPv4", 409);
@@ -704,9 +704,9 @@ return result
         nodeLockBuilder.lock({ .mode_ = ruvia::db_row_lock::update });
         (void)co_await nodeLockBuilder.template get_scalar<std::string>();
         const auto existingEndpoint = entities::LinkEntity::column<"endpoint">().to_expr();
-        ruvia::db_expr sameSettings = (entities::LinkEntity::column<"protocol">() == protocol);
+        auto sameSettings = (entities::LinkEntity::column<"protocol">() == protocol);
         auto compareSetting = [&](std::string_view key, std::string_view value, std::string_view fallback = "") {
-            sameSettings = ruvia::db_expr::binary(sameSettings, ruvia::db_binary_operator::and_, ruvia::db_expr::binary(ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(existingEndpoint, key), ruvia::db_expr::value(fallback) }), ruvia::db_binary_operator::equal, ruvia::db_expr::value(value)));
+            sameSettings.and_where((ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(existingEndpoint, key), ruvia::db_expr::value(fallback) }) == value));
         };
         if (transport == "serial") {
             compareSetting("baud_rate", std::to_string(endpoint.get<"baudRate">().value_or(9600)), "9600");
@@ -731,7 +731,7 @@ return result
                 existingBuilder.and_where(ruvia::db_expr::value(false).is_true());
             } else {
                 ruvia::db_query device;
-                device.select(ruvia::db_expr::value(1)).from(service::device::entities::DeviceEntity::table_name(), "io_device").where(service::device::entities::DeviceEntity::column<"id">().with_alias("io_device").to_expr() == sql::uuid(deviceId)).and_where(service::device::entities::DeviceEntity::column<"link_id">().with_alias("io_device").to_expr() == entities::LinkEntity::column<"id">().with_alias("link").to_expr());
+                device.select(ruvia::db_expr::value(1)).from(service::device::entities::DeviceEntity::table_name(), "io_device").where(service::device::entities::DeviceEntity::column<"id">("io_device").to_expr() == sql::uuid(deviceId)).and_where(service::device::entities::DeviceEntity::column<"link_id">("io_device") == entities::LinkEntity::column<"id">("link"));
                 existingBuilder.and_where(ruvia::db_predicate::exists(device));
             }
         }
@@ -921,10 +921,6 @@ return result
         }
     }
 
-    // Change-feed ids come from producers outside this request; only UUIDs reach
-    // SQL casts. nullopt when no valid id remains.
-    static std::optional<ruvia::db_expr> uuidList(const std::vector<std::string>& ids);
-
     template <typename Database>
     static auto linkSelect(Database&& database) {
         const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();
@@ -938,7 +934,7 @@ return result
         target.where(entities::LinkEntity::column<"deleted_at">().is_null());
         static constexpr std::string_view kDeviceAlias = "linked_device";
         ruvia::db_query devices;
-        devices.select(ruvia::db_expr::value(1)).from(service::device::entities::DeviceEntity::table_name(), kDeviceAlias).where(service::device::entities::DeviceEntity::column<"link_id">().with_alias(kDeviceAlias).to_expr() == entities::LinkEntity::column<"id">().to_expr()).and_where(service::device::entities::DeviceEntity::column<"deleted_at">().with_alias(kDeviceAlias).to_expr().is_null());
+        devices.select(ruvia::db_expr::value(1)).from(service::device::entities::DeviceEntity::table_name(), kDeviceAlias).where(service::device::entities::DeviceEntity::column<"link_id">(kDeviceAlias) == entities::LinkEntity::column<"id">()).and_where(service::device::entities::DeviceEntity::column<"deleted_at">(kDeviceAlias).to_expr().is_null());
         target.and_where((entities::LinkEntity::column<"execution">() == "collector") || ruvia::db_predicate::exists(devices));
 
         if (keyword && !keyword->empty()) {
@@ -960,7 +956,7 @@ return result
     static void fillEndpointFromJson(LinkEndpointDto& endpoint, const ruvia::json_value& parsed);
 
     template <typename Context>
-    ruvia::task<void> fillMany(Context& c, ruvia::boxed_array<LinkItemDto>& out, const ruvia::entity_rows<entities::LinkDetails>& rows) {
+    ruvia::task<void> fillMany(Context& c, ruvia::boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
         if (rows.empty()) {
             co_return;
         }
@@ -1033,7 +1029,7 @@ return result
     static std::string parsePublicIp(std::string_view body);
 
     template <typename Context>
-    static ruvia::task<std::vector<entities::LinkRuntimeRecord>> loadRuntimeStatusBatch(Context& c, const ruvia::entity_rows<entities::LinkDetails>& rows) {
+    static ruvia::task<std::vector<entities::LinkRuntimeRecord>> loadRuntimeStatusBatch(Context& c, std::span<const entities::LinkDetails> rows) {
         std::vector<entities::LinkRuntimeRecord> statuses(rows.size());
         static const ruvia::redis_script script{ R"lua(
 local slots = tonumber(ARGV[1])

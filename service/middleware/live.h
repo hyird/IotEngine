@@ -21,6 +21,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/model_json.h>
 #include <ruvia/one_shot.h>
+#include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/streaming.h>
 #include <ruvia/task_scope.h>
@@ -246,7 +247,7 @@ class LiveSubscription final {
 
     [[nodiscard]] auto generation() const { return authorization.generation(); }
 
-    ruvia::task<LiveWait> wait(std::chrono::milliseconds timeout) {
+    ruvia::task<LiveWait> wait(ruvia::operation_timeout timeout) {
         syncFromHub();
         if (subscriber_ && subscriber_->revoked()) {
             co_return LiveWait::Stopped;
@@ -611,11 +612,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 const bool scopeUpdated = subscription.takeScopeChanged();
                 if (!subscription.ready()) {
                     refresh = true;
-                    const auto now = Clock::now();
-                    const auto waitDuration = now >= nextKeepalive
-                        ? std::chrono::milliseconds(1)
-                        : (std::max)(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(nextKeepalive - now));
-                    const auto woke = co_await subscription.wait(waitDuration);
+                    const auto woke = co_await subscription.wait(ruvia::operation_timeout(nextKeepalive));
                     if (woke == LiveWait::Stopped) {
                         co_return;
                     }
@@ -761,11 +758,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 }
                 recoveryPending = false;
                 initial = false;
-                const auto now = Clock::now();
-                const auto waitDuration = now >= nextKeepalive
-                    ? std::chrono::milliseconds(1)
-                    : (std::max)(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(nextKeepalive - now));
-                const auto woke = co_await subscription.wait(waitDuration);
+                const auto woke = co_await subscription.wait(ruvia::operation_timeout(nextKeepalive));
                 if (woke == LiveWait::Stopped) {
                     co_return;
                 }

@@ -293,9 +293,9 @@ inline auto refreshQuery(Database&& database) {
     duration.select((ruvia::db_expr::least({ ruvia::db_expr::greatest({ (text).cast(Type::big_int), ruvia::db_expr::value(1) }), ruvia::db_expr::value(86400) })).as("duration_seconds"))
         .and_where(ruvia::pg_expr::regex(text, "^[0-9]{1,10}$"));
     auto queryBuilder = database.template repository<service::alert::persistence::AlertRuleEntity>().query_builder("rule");
-    const auto deviceId = (ruvia::db_expr::table_column("rule", service::alert::persistence::AlertRuleEntity::column<"device_id">().name())).cast(Type::text);
-    const auto ruleId = (ruvia::db_expr::table_column("rule", service::alert::persistence::AlertRuleEntity::column<"id">().name())).cast(Type::text);
-    const auto durationSeconds = ruvia::db_expr::case_when({ { ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::table_column("condition", "value")), ruvia::db_expr::null() } }, ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("offline_duration", "duration_seconds"), ruvia::db_expr::value(300) }));
+    const auto deviceId = (service::alert::persistence::AlertRuleEntity::column<"device_id">("rule").to_expr()).cast(Type::text);
+    const auto ruleId = (service::alert::persistence::AlertRuleEntity::column<"id">("rule").to_expr()).cast(Type::text);
+    const auto durationSeconds = ruvia::db_expr::case_when({ { ruvia::db_expr::table_column("condition", "value").is_null(), ruvia::db_expr::null() } }, ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("offline_duration", "duration_seconds"), ruvia::db_expr::value(300) }));
     const std::array<ruvia::pg_source_column, 1> sourceColumns1{ { { .name_ = "value" } } };
     ruvia::pg_query_builder(queryBuilder.select({ { "device_id", deviceId }, { "rule_id", ruleId }, { "duration_seconds", durationSeconds }, { "observed_at_ms", persistence::AlertInputStateEntity::column<"observed_at_ms">("state").to_expr() } })
                                 .distinct()
@@ -453,7 +453,7 @@ class AlertEvaluationService final {
         if (values.empty()) {
             co_return previous;
         }
-        const auto newer = ruvia::db_expr::binary(ruvia::db_tuple({ ruvia::db_expr::excluded(State::column<"observed_at_ms">().name()), ruvia::db_expr::excluded(State::column<"message_id">().name()) }), Op::greater, ruvia::db_tuple({ State::column<"observed_at_ms">().to_expr(), State::column<"message_id">().to_expr() }));
+        const auto newer = ruvia::db_tuple({ State::column<"observed_at_ms">().excluded(), State::column<"message_id">().excluded() }) > ruvia::db_tuple({ State::column<"observed_at_ms">().to_expr(), State::column<"message_id">().to_expr() });
         const std::array<std::string_view, 5> stateColumns{ State::column<"device_id">().name(), State::column<"observed_at_ms">().name(), State::column<"message_id">().name(), State::column<"data">().name(), State::column<"previous_data">().name() };
         auto stateBuilder = ruvia::db(context, "background").template repository<State>().insert_builder();
         ruvia::db_values_builder stateValues(stateColumns);
@@ -463,7 +463,7 @@ class AlertEvaluationService final {
 
         const std::array<ruvia::borrowed_text, 1> conflictColumns2{ { State::column<"device_id">().name() } };
 
-        const std::array<ruvia::db_assignment, 4> conflictUpdates4{ { { State::column<"previous_data">().name(), ruvia::db_expr::case_when({ { newer, State::column<"data">().to_expr() } }, State::column<"previous_data">().to_expr()) }, { State::column<"data">().name(), ruvia::db_expr::case_when({ { newer, ruvia::db_expr::excluded(State::column<"data">().name()) } }, State::column<"data">().to_expr()) }, { State::column<"observed_at_ms">().name(), ruvia::db_expr::greatest({ ruvia::db_expr::excluded(State::column<"observed_at_ms">().name()), State::column<"observed_at_ms">().to_expr() }) }, { State::column<"message_id">().name(), ruvia::db_expr::case_when({ { newer, ruvia::db_expr::excluded(State::column<"message_id">().name()) } }, State::column<"message_id">().to_expr()) } } };
+        const std::array<ruvia::db_assignment, 4> conflictUpdates4{ { { State::column<"previous_data">().name(), ruvia::db_expr::case_when({ { newer, State::column<"data">().to_expr() } }, State::column<"previous_data">().to_expr()) }, { State::column<"data">().name(), ruvia::db_expr::case_when({ { newer, State::column<"data">().excluded() } }, State::column<"data">().to_expr()) }, { State::column<"observed_at_ms">().name(), ruvia::db_expr::greatest({ State::column<"observed_at_ms">().excluded(), State::column<"observed_at_ms">().to_expr() }) }, { State::column<"message_id">().name(), ruvia::db_expr::case_when({ { newer, State::column<"message_id">().excluded() } }, State::column<"message_id">().to_expr()) } } };
         stateBuilder
             .insert_from(stateColumns, stateValues.query())
             .on_conflict({ .conflict_target_ = conflictColumns2, .update_set_ = conflictUpdates4 })
@@ -651,22 +651,22 @@ class AlertEvaluationService final {
         ruvia::db_query stateRows;
         const auto initialRecovery = ruvia::db_expr::case_when(
             { { ruvia::db_expr::table_column("incoming", "matched"), ruvia::db_expr::null() } },
-            ruvia::db_expr::call("now")
+            ruvia::db_expr::now()
         );
         stateRows
-            .select({ ruvia::db_expr::table_column("incoming", "rule_id"), ruvia::db_expr::table_column("incoming", "matched"), initialRecovery, ruvia::db_expr::call("now"), ruvia::db_expr::call("now") })
+            .select({ ruvia::db_expr::table_column("incoming", "rule_id"), ruvia::db_expr::table_column("incoming", "matched"), initialRecovery, ruvia::db_expr::now(), ruvia::db_expr::now() })
             .from("incoming", "incoming");
 
         using RuleState = persistence::AlertRuleStateEntity;
         auto statesBuilder = ruvia::db(context, "background").template repository<RuleState>().insert_builder();
         const std::array<std::string_view, 5> statesColumns{ RuleState::column<"rule_id">().name(), RuleState::column<"matched">().name(), RuleState::column<"recovery_started_at">().name(), RuleState::column<"last_evaluated_at">().name(), RuleState::column<"updated_at">().name() };
         const auto recoveryStarted = ruvia::db_expr::case_when(
-            { { ruvia::db_expr::excluded(service::alert::persistence::AlertRuleStateEntity::column<"matched">().name()), ruvia::db_expr::null() },
-              { ruvia::db_expr::table_column("alert_rule_state", service::alert::persistence::AlertRuleStateEntity::column<"matched">().name()), ruvia::db_expr::call("now") } },
-            ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("alert_rule_state", service::alert::persistence::AlertRuleStateEntity::column<"recovery_started_at">().name()), ruvia::db_expr::call("now") })
+            { { service::alert::persistence::AlertRuleStateEntity::column<"matched">().excluded(), ruvia::db_expr::null() },
+              { service::alert::persistence::AlertRuleStateEntity::column<"matched">("alert_rule_state").to_expr(), ruvia::db_expr::now() } },
+            ruvia::db_expr::coalesce({ service::alert::persistence::AlertRuleStateEntity::column<"recovery_started_at">("alert_rule_state").to_expr(), ruvia::db_expr::now() })
         );
         const std::array<ruvia::borrowed_text, 1> sourceColumns5{ { RuleState::column<"rule_id">().name() } };
-        const std::array<ruvia::db_assignment, 4> conflictUpdates6{ { { RuleState::column<"recovery_started_at">().name(), recoveryStarted }, { RuleState::column<"matched">().name(), ruvia::db_expr::excluded(RuleState::column<"matched">().name()) }, { RuleState::column<"last_evaluated_at">().name(), ruvia::db_expr::call("now") }, { RuleState::column<"updated_at">().name(), ruvia::db_expr::call("now") } } };
+        const std::array<ruvia::db_assignment, 4> conflictUpdates6{ { { RuleState::column<"recovery_started_at">().name(), recoveryStarted }, { RuleState::column<"matched">().name(), RuleState::column<"matched">().excluded() }, { RuleState::column<"last_evaluated_at">().name(), ruvia::db_expr::now() }, { RuleState::column<"updated_at">().name(), ruvia::db_expr::now() } } };
 
         statesBuilder.insert_from(statesColumns, stateRows).on_conflict({ .conflict_target_ = sourceColumns5, .update_set_ = conflictUpdates6 }).returning({ { "rule_id", ruvia::db_expr::column(service::alert::persistence::AlertRuleStateEntity::column<"rule_id">().name()) }, { "recovery_started_at", ruvia::db_expr::column(service::alert::persistence::AlertRuleStateEntity::column<"recovery_started_at">().name()) } });
 
@@ -674,23 +674,19 @@ class AlertEvaluationService final {
         activeRecord
             .select((ruvia::db_expr::value(std::int64_t{ 1 })).cast(Type::integer))
             .from(service::alert::persistence::OpenAlertRecordEntity::table_name(), "record")
-            .and_where(ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">().name()) == ruvia::db_expr::table_column("incoming", "rule_id"))
-            .and_where(ruvia::db_expr::binary(ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"status">().name()), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("active"), ruvia::db_expr::value("acknowledged") })));
+            .and_where(service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">("record").to_expr() == ruvia::db_expr::table_column("incoming", "rule_id"))
+            .and_where(service::alert::persistence::OpenAlertRecordEntity::column<"status">("record").in({ "active", "acknowledged" }));
         ruvia::db_query recentRecord;
-        const auto silenceWindow = ruvia::db_expr::binary(
-            ruvia::db_expr::table_column("incoming", "silence_duration"),
-            Op::multiply,
-            ruvia::pg_expr::interval("1 second")
-        );
+        const auto silenceWindow = ruvia::db_expr::table_column("incoming", "silence_duration") * ruvia::pg_expr::interval("1 second");
         recentRecord
             .select((ruvia::db_expr::value(std::int64_t{ 1 })).cast(Type::integer))
             .from(service::alert::persistence::OpenAlertRecordEntity::table_name(), "record")
-            .and_where(ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">().name()) == ruvia::db_expr::table_column("incoming", "rule_id"))
-            .and_where(ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"triggered_at">().name()) > ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, silenceWindow));
+            .and_where(service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">("record").to_expr() == ruvia::db_expr::table_column("incoming", "rule_id"))
+            .and_where(service::alert::persistence::OpenAlertRecordEntity::column<"triggered_at">("record").to_expr() > (ruvia::db_expr::now() - silenceWindow));
 
         ruvia::db_query createdRows;
         createdRows
-            .select({ ruvia::db_expr::table_column("incoming", "record_id"), ruvia::db_expr::table_column("incoming", "rule_id"), ruvia::db_expr::table_column("incoming", "device_id"), ruvia::db_expr::table_column("incoming", "severity"), (ruvia::db_expr::value("active")).cast(Type::text), ruvia::db_expr::table_column("incoming", "message"), ruvia::db_expr::table_column("incoming", "detail"), ruvia::db_expr::call("now") })
+            .select({ ruvia::db_expr::table_column("incoming", "record_id"), ruvia::db_expr::table_column("incoming", "rule_id"), ruvia::db_expr::table_column("incoming", "device_id"), ruvia::db_expr::table_column("incoming", "severity"), (ruvia::db_expr::value("active")).cast(Type::text), ruvia::db_expr::table_column("incoming", "message"), ruvia::db_expr::table_column("incoming", "detail"), ruvia::db_expr::now() })
             .from("incoming", "incoming")
             .and_where(ruvia::db_expr::table_column("incoming", "matched"))
             .and_where(ruvia::db_predicate::not_exists(activeRecord))
@@ -701,27 +697,7 @@ class AlertEvaluationService final {
         createdBuilder.insert_from(createdColumns, createdRows).on_conflict({ .do_nothing_ = true }).returning({ { "id", ruvia::db_expr::column(service::alert::persistence::OpenAlertRecordEntity::column<"id">().name()) }, { "rule_id", ruvia::db_expr::column(service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">().name()) } });
 
         auto resolvedBuilder = ruvia::db(context, "background").template repository<service::alert::persistence::OpenAlertRecordEntity>().update_builder("record");
-        const auto reverseReady = ruvia::db_expr::binary(
-            ruvia::db_expr::binary(ruvia::db_expr::table_column("incoming", "recovery_condition"), Op::equal, ruvia::db_expr::value("reverse")),
-            Op::and_,
-            ruvia::db_expr::binary(
-                ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, ruvia::db_expr::table_column("states", "recovery_started_at")),
-                Op::and_,
-                ruvia::db_expr::binary(
-                    ruvia::db_expr::table_column("states", "recovery_started_at"),
-                    Op::less_equal,
-                    ruvia::db_expr::binary(
-                        ruvia::db_expr::call("now"),
-                        Op::subtract,
-                        ruvia::db_expr::binary(
-                            ruvia::db_expr::table_column("incoming", "recovery_wait_seconds"),
-                            Op::multiply,
-                            ruvia::pg_expr::interval("1 second")
-                        )
-                    )
-                )
-            )
-        );
+        const auto reverseReady = (ruvia::db_expr::table_column("incoming", "recovery_condition") == "reverse") && (ruvia::db_expr::table_column("states", "recovery_started_at").is_not_null() && (ruvia::db_expr::table_column("states", "recovery_started_at") <= (ruvia::db_expr::now() - (ruvia::db_expr::table_column("incoming", "recovery_wait_seconds") * ruvia::pg_expr::interval("1 second")))));
         const auto autoSuffix = ruvia::db_expr::call(
             "substring",
             { ruvia::db_expr::table_column("incoming", "recovery_condition"),
@@ -729,21 +705,9 @@ class AlertEvaluationService final {
         );
         const auto autoSeconds = (ruvia::db_expr::null_if(autoSuffix, (ruvia::db_expr::value("")).cast(Type::text))).cast(Type::integer);
         const auto autoWait = ruvia::db_expr::coalesce({ autoSeconds, (ruvia::db_expr::value(0)).cast(Type::integer) });
-        const auto autoWindow = ruvia::db_expr::binary(
-            ruvia::db_expr::greatest({ (ruvia::db_expr::value(0)).cast(Type::integer), autoWait }),
-            Op::multiply,
-            ruvia::pg_expr::interval("1 second")
-        );
-        const auto autoReady = ruvia::db_expr::binary(
-            ruvia::db_expr::binary(ruvia::db_expr::table_column("incoming", "recovery_condition"), Op::like, ruvia::db_expr::value("auto_%")),
-            Op::and_,
-            ruvia::db_expr::binary(
-                ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"triggered_at">().name()),
-                Op::less_equal,
-                ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, autoWindow)
-            )
-        );
-        ruvia::pg_write_query_builder(resolvedBuilder.set(service::alert::persistence::OpenAlertRecordEntity::column<"status">().set((ruvia::db_expr::value("resolved")).cast(Type::text))).set(service::alert::persistence::OpenAlertRecordEntity::column<"resolved_at">().set_now()).set(service::alert::persistence::OpenAlertRecordEntity::column<"updated_at">().set_now())).update_from_cte("incoming", "incoming").builder().join_cte(ruvia::db_join_type::inner, "states", "states", ruvia::db_expr::table_column("states", "rule_id") == ruvia::db_expr::table_column("incoming", "rule_id")).and_where(ruvia::db_expr::table_column("incoming", "matched").is_false()).and_where(ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">().name()) == ruvia::db_expr::table_column("incoming", "rule_id")).and_where(ruvia::db_expr::binary(ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"status">().name()), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("active"), ruvia::db_expr::value("acknowledged") })).is_true()).and_where(reverseReady.is_true() || autoReady.is_true()).returning({ { "id", ruvia::db_expr::table_column("record", service::alert::persistence::OpenAlertRecordEntity::column<"id">().name()) }, { "rule_id", ruvia::db_expr::table_column("incoming", "rule_id") } });
+        const auto autoWindow = ruvia::db_expr::greatest({ (ruvia::db_expr::value(0)).cast(Type::integer), autoWait }) * ruvia::pg_expr::interval("1 second");
+        const auto autoReady = ruvia::db_expr::table_column("incoming", "recovery_condition").like("auto_%") && (service::alert::persistence::OpenAlertRecordEntity::column<"triggered_at">("record").to_expr() <= (ruvia::db_expr::now() - autoWindow));
+        ruvia::pg_write_query_builder(resolvedBuilder.set(service::alert::persistence::OpenAlertRecordEntity::column<"status">().set((ruvia::db_expr::value("resolved")).cast(Type::text))).set(service::alert::persistence::OpenAlertRecordEntity::column<"resolved_at">().set_now()).set(service::alert::persistence::OpenAlertRecordEntity::column<"updated_at">().set_now())).update_from_cte("incoming", "incoming").builder().join_cte(ruvia::db_join_type::inner, "states", "states", ruvia::db_expr::table_column("states", "rule_id") == ruvia::db_expr::table_column("incoming", "rule_id")).and_where(ruvia::db_expr::table_column("incoming", "matched").is_false()).and_where(service::alert::persistence::OpenAlertRecordEntity::column<"rule_id">("record").to_expr() == ruvia::db_expr::table_column("incoming", "rule_id")).and_where(service::alert::persistence::OpenAlertRecordEntity::column<"status">("record").in({ "active", "acknowledged" })).and_where(reverseReady || autoReady).returning({ { "id", service::alert::persistence::OpenAlertRecordEntity::column<"id">("record").to_expr() }, { "rule_id", ruvia::db_expr::table_column("incoming", "rule_id") } });
 
         ruvia::db_query changes;
         changes
@@ -794,7 +758,7 @@ class AlertEvaluationService final {
             .select(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }))
             .from("receipted");
         auto prunedBuilder = ruvia::db(context, "background").template repository<service::alert::persistence::AlertEvaluationReceiptEntity>().delete_builder();
-        prunedBuilder.and_where(ruvia::db_expr::column(service::alert::persistence::AlertEvaluationReceiptEntity::column<"created_at">().name()) < ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, ruvia::pg_expr::interval("7 days")))
+        prunedBuilder.and_where(ruvia::db_expr::column(service::alert::persistence::AlertEvaluationReceiptEntity::column<"created_at">().name()) < (ruvia::db_expr::now() - ruvia::pg_expr::interval("7 days")))
             .and_where(ruvia::db_expr::subquery(receiptedCount) >= (ruvia::db_expr::value(std::int64_t{ 0 })).cast(Type::big_int))
             .returning({ { "message_id", ruvia::db_expr::column(service::alert::persistence::AlertEvaluationReceiptEntity::column<"message_id">().name()) } });
 
@@ -809,7 +773,7 @@ class AlertEvaluationService final {
             .from("queued", "queued");
         ruvia::db_query existingDeliverable;
         existingDeliverable
-            .select({ ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"event_id">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"event_type">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"rule_id">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"device_id">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"device_code">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"occurred_at_ms">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"data">().name()), ruvia::db_expr::table_column("outbox", service::alert::persistence::AlertEventOutboxEntity::column<"created_at">().name()) })
+            .select({ service::alert::persistence::AlertEventOutboxEntity::column<"event_id">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"event_type">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"rule_id">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"device_id">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"device_code">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"occurred_at_ms">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"data">("outbox").to_expr(), service::alert::persistence::AlertEventOutboxEntity::column<"created_at">("outbox").to_expr() })
             .from(service::alert::persistence::AlertEventOutboxEntity::table_name(), "outbox")
             .join_using(ruvia::db_join_type::inner, "relevant", { Outbox::column_name<"rule_id">() });
         deliverable.combine(ruvia::db_set_operation::union_all, existingDeliverable);
@@ -865,13 +829,14 @@ class AlertEvaluationService final {
                 );
             }
         );
-        std::vector<ruvia::db_expr> keys;
+        std::vector<ruvia::db_tuple> keys;
         keys.reserve(events.size());
         for (const auto& event : events) {
             keys.push_back(ruvia::db_tuple({ ruvia::db_expr::value(event.get<"event_id">()).cast(Type::uuid), ruvia::db_expr::value(event.get<"event_type">()).cast(Type::text) }));
         }
-        auto removeBuilder = database.template repository<service::alert::persistence::AlertEventOutboxEntity>().delete_builder();
-        removeBuilder.and_where(ruvia::db_expr::binary(ruvia::db_tuple({ ruvia::db_expr::column(service::alert::persistence::AlertEventOutboxEntity::column<"event_id">().name()), ruvia::db_expr::column(service::alert::persistence::AlertEventOutboxEntity::column<"event_type">().name()) }), Op::in, ruvia::db_expr::list(keys)).is_true());
+        using Outbox = service::alert::persistence::AlertEventOutboxEntity;
+        auto removeBuilder = database.template repository<Outbox>().delete_builder();
+        removeBuilder.and_where(ruvia::db_tuple({ Outbox::column<"event_id">().to_expr(), Outbox::column<"event_type">().to_expr() }).in(keys));
         (void)co_await removeBuilder.execute();
     }
 
@@ -912,13 +877,13 @@ class AlertEvaluationService final {
             requested.values({ (ruvia::db_expr::value(id)).cast(Type::uuid) });
         }
         ruvia::db_query rules;
-        rules.select({ ((ruvia::db_expr::value(0)).cast(Type::big_int)).as("input_sequence"), ruvia::db_expr::star("rule"), (ruvia::db_expr::table_column("device", service::configuration::persistence::DeviceEntity::column<"name">().name())).as("device_name"), (ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("device", service::configuration::persistence::DeviceEntity::column<"protocol_params">().name()), "device_code")).as("device_code") })
+        rules.select({ ((ruvia::db_expr::value(0)).cast(Type::big_int)).as("input_sequence"), ruvia::db_expr::star("rule"), (service::configuration::persistence::DeviceEntity::column<"name">("device").to_expr()).as("device_name"), (ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("device").to_expr(), "device_code")).as("device_code") })
             .from("requested")
-            .join(ruvia::db_join_type::inner, service::alert::persistence::AlertRuleEntity::table_name(), "rule", ruvia::db_expr::table_column("rule", service::alert::persistence::AlertRuleEntity::column<"id">().name()) == ruvia::db_expr::table_column("requested", "rule_id"))
-            .join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceEntity::table_name(), ruvia::db_expr::table_column("device", service::configuration::persistence::DeviceEntity::column<"id">().name()) == ruvia::db_expr::table_column("rule", service::alert::persistence::AlertRuleEntity::column<"device_id">().name()));
+            .join(ruvia::db_join_type::inner, service::alert::persistence::AlertRuleEntity::table_name(), "rule", service::alert::persistence::AlertRuleEntity::column<"id">("rule").to_expr() == ruvia::db_expr::table_column("requested", "rule_id"))
+            .join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceEntity::table_name(), service::configuration::persistence::DeviceEntity::column<"id">("device") == service::alert::persistence::AlertRuleEntity::column<"device_id">("rule"));
         activeRules(rules);
         ruvia::db_query samples;
-        samples.select({ ruvia::db_expr::star("rules"), ruvia::db_expr::table_column("state", service::alert::persistence::AlertInputStateEntity::column<"data">().name()), (ruvia::db_expr::call("to_timestamp", { ruvia::db_expr::binary((ruvia::db_expr::table_column("state", service::alert::persistence::AlertInputStateEntity::column<"observed_at_ms">().name())).cast(Type::double_), Op::divide, ruvia::db_expr::value(1000.0)) })).as("observed_at"), ruvia::db_expr::table_column("state", service::alert::persistence::AlertInputStateEntity::column<"previous_data">().name()) })
+        samples.select({ ruvia::db_expr::star("rules"), service::alert::persistence::AlertInputStateEntity::column<"data">("state").to_expr(), (ruvia::db_expr::call("to_timestamp", { (service::alert::persistence::AlertInputStateEntity::column<"observed_at_ms">("state").to_expr()).cast(Type::double_) / 1000.0 })).as("observed_at"), service::alert::persistence::AlertInputStateEntity::column<"previous_data">("state").to_expr() })
             .from("rules")
             .join_using(ruvia::db_join_type::left, persistence::AlertInputStateEntity::table_name(), "state", { persistence::AlertInputStateEntity::column_name<"device_id">() });
         ruvia::db_query query;
@@ -935,15 +900,15 @@ class AlertEvaluationService final {
             input.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(i))).cast(Type::big_int), (ruvia::db_expr::value(messages[i]->messageId)).cast(Type::uuid), (ruvia::db_expr::value(messages[i]->deviceId)).cast(Type::uuid), (ruvia::db_expr::value(messages[i]->valuesJson)).cast(Type::jsonb), (ruvia::db_expr::value(previousData[i])).cast(Type::jsonb), (ruvia::db_expr::value(messages[i]->observedAtMs)).cast(Type::big_int) });
         }
         ruvia::db_query rules;
-        rules.select({ ruvia::db_expr::table_column("input", "input_sequence"), ruvia::db_expr::star("rule"), (ruvia::db_expr::table_column("device", service::configuration::persistence::DeviceEntity::column<"name">().name())).as("device_name"), (ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("device", service::configuration::persistence::DeviceEntity::column<"protocol_params">().name()), "device_code")).as("device_code"), (ruvia::db_expr::table_column("input", service::alert::persistence::AlertInputStateEntity::column<"data">().name())).as("input_data"), ruvia::db_expr::table_column("input", service::alert::persistence::AlertInputStateEntity::column<"observed_at_ms">().name()), ruvia::db_expr::table_column("input", service::alert::persistence::AlertInputStateEntity::column<"previous_data">().name()) })
+        rules.select({ ruvia::db_expr::table_column("input", "input_sequence"), ruvia::db_expr::star("rule"), (service::configuration::persistence::DeviceEntity::column<"name">("device").to_expr()).as("device_name"), (ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("device").to_expr(), "device_code")).as("device_code"), (service::alert::persistence::AlertInputStateEntity::column<"data">("input").to_expr()).as("input_data"), service::alert::persistence::AlertInputStateEntity::column<"observed_at_ms">("input").to_expr(), service::alert::persistence::AlertInputStateEntity::column<"previous_data">("input").to_expr() })
             .from("input")
             .join_using(ruvia::db_join_type::inner, persistence::AlertRuleEntity::table_name(), "rule", { persistence::AlertRuleEntity::column_name<"device_id">() })
-            .join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceEntity::table_name(), ruvia::db_expr::table_column("device", service::configuration::persistence::DeviceEntity::column<"id">().name()) == ruvia::db_expr::table_column("rule", service::alert::persistence::AlertRuleEntity::column<"device_id">().name()))
+            .join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceEntity::table_name(), service::configuration::persistence::DeviceEntity::column<"id">("device") == service::alert::persistence::AlertRuleEntity::column<"device_id">("rule"))
             .join_using(ruvia::db_join_type::left, persistence::AlertEvaluationReceiptEntity::table_name(), "receipt", { persistence::AlertEvaluationReceiptEntity::column_name<"message_id">() })
-            .and_where(ruvia::db_expr::table_column("receipt", service::alert::persistence::AlertEvaluationReceiptEntity::column<"message_id">().name()).is_null());
+            .and_where(service::alert::persistence::AlertEvaluationReceiptEntity::column<"message_id">("receipt").is_null());
         activeRules(rules);
         ruvia::db_query samples;
-        samples.select({ ruvia::db_expr::star("rules"), (ruvia::db_expr::table_column("rules", "input_data")).as("data"), (ruvia::db_expr::call("to_timestamp", { ruvia::db_expr::binary((ruvia::db_expr::table_column("rules", "observed_at_ms")).cast(Type::double_), Op::divide, ruvia::db_expr::value(1000.0)) })).as("observed_at") }).from("rules");
+        samples.select({ ruvia::db_expr::star("rules"), (ruvia::db_expr::table_column("rules", "input_data")).as("data"), (ruvia::db_expr::call("to_timestamp", { (ruvia::db_expr::table_column("rules", "observed_at_ms")).cast(Type::double_) / 1000.0 })).as("observed_at") }).from("rules");
         ruvia::db_query query;
 
         const std::array<ruvia::borrowed_text, 6> sourceColumns11{ { "input_sequence", service::alert::persistence::AlertInputStateEntity::column<"message_id">().name(), service::alert::persistence::AlertInputStateEntity::column<"device_id">().name(), service::alert::persistence::AlertInputStateEntity::column<"data">().name(), service::alert::persistence::AlertInputStateEntity::column<"previous_data">().name(), service::alert::persistence::AlertInputStateEntity::column<"observed_at_ms">().name() } };
@@ -955,10 +920,10 @@ class AlertEvaluationService final {
     static void activeRules(auto& target) {
         using Rule = service::alert::persistence::AlertRuleEntity;
         using Device = service::configuration::persistence::DeviceEntity;
-        target.and_where(ruvia::db_expr::table_column("rule", Rule::column<"deleted_at">().name()).is_null())
-            .and_where(ruvia::db_expr::table_column("rule", Rule::column<"status">().name()) == ruvia::db_expr::value("enabled"))
-            .and_where(ruvia::db_expr::table_column("device", Device::column<"deleted_at">().name()).is_null())
-            .and_where(ruvia::db_expr::table_column("device", Device::column<"status">().name()) == ruvia::db_expr::value("enabled"));
+        target.and_where(Rule::column<"deleted_at">("rule").is_null())
+            .and_where(Rule::column<"status">("rule").to_expr() == ruvia::db_expr::value("enabled"))
+            .and_where(Device::column<"deleted_at">("device").is_null())
+            .and_where(Device::column<"status">("device").to_expr() == ruvia::db_expr::value("enabled"));
     }
 
     static ruvia::db_expr conditionText(std::string_view key) {
@@ -976,12 +941,12 @@ class AlertEvaluationService final {
         const auto threshold = conditionText("value");
         const auto rate = conditionText("changeRate");
         const auto bit = conditionText("bitIndex");
-        numbers.select({ (ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(duration, "^[0-9]{1,10}$"), (ruvia::db_expr::least({ ruvia::db_expr::greatest({ (duration).cast(Type::big_int), ruvia::db_expr::value(1) }), ruvia::db_expr::value(86400) })).cast(Type::integer) } })).as("duration_seconds"), (ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::call("length", { ruvia::db_expr::coalesce({ threshold, ruvia::db_expr::value("") }) }), Op::less_equal, ruvia::db_expr::value(64)), Op::and_, ruvia::pg_expr::regex(threshold, "^-?[0-9]+([.][0-9]+)?$")), (threshold).cast(Type::numeric) } })).as("threshold_value"), (ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, rate), Op::or_, ruvia::db_expr::binary(rate, Op::equal, ruvia::db_expr::value(""))), (ruvia::db_expr::value(0)).cast(Type::numeric) }, { ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::call("length", { rate }), Op::less_equal, ruvia::db_expr::value(64)), Op::and_, ruvia::pg_expr::regex(rate, "^[0-9]+([.][0-9]+)?$")), (rate).cast(Type::numeric) } })).as("change_rate"), (ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(bit, "^([0-9]|[1-5][0-9]|6[0-2])$"), (bit).cast(Type::integer) } })).as("bit_index") });
+        numbers.select({ (ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(duration, "^[0-9]{1,10}$"), (ruvia::db_expr::least({ ruvia::db_expr::greatest({ (duration).cast(Type::big_int), ruvia::db_expr::value(1) }), ruvia::db_expr::value(86400) })).cast(Type::integer) } })).as("duration_seconds"), (ruvia::db_expr::case_when({ { (ruvia::db_expr::call("length", { ruvia::db_expr::coalesce({ threshold, ruvia::db_expr::value("") }) }) <= 64) && ruvia::pg_expr::regex(threshold, "^-?[0-9]+([.][0-9]+)?$"), (threshold).cast(Type::numeric) } })).as("threshold_value"), (ruvia::db_expr::case_when({ { rate.is_null() || (rate == ""), (ruvia::db_expr::value(0)).cast(Type::numeric) }, { (ruvia::db_expr::call("length", { rate }) <= 64) && ruvia::pg_expr::regex(rate, "^[0-9]+([.][0-9]+)?$"), (rate).cast(Type::numeric) } })).as("change_rate"), (ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(bit, "^([0-9]|[1-5][0-9]|6[0-2])$"), (bit).cast(Type::integer) } })).as("bit_index") });
         Query current;
         const auto raw = sampleValue("data");
         const auto hasBit = ruvia::pg_expr::json_has_key(ruvia::db_expr::table_column("condition", "value"), "bitIndex");
-        const auto validBit = ruvia::db_expr::binary(ruvia::db_expr::binary(hasBit, Op::and_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_not_null, ruvia::db_expr::table_column("condition_number", "bit_index"))), Op::and_, ruvia::pg_expr::regex(raw, "^-?[0-9]+$"));
-        current.select({ (ruvia::db_expr::case_when({ { validBit, (ruvia::db_expr::binary(ruvia::db_expr::call("int8shr", { (raw).cast(Type::big_int), ruvia::db_expr::table_column("condition_number", "bit_index") }), Op::bit_and, (ruvia::db_expr::value(1)).cast(Type::big_int))).cast(Type::text) }, { hasBit, ruvia::db_expr::null() } }, raw)).as("text_value"), (ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(raw, "^-?[0-9]+([.][0-9]+)?$"), (raw).cast(Type::numeric) } })).as("numeric_value") });
+        const auto validBit = (hasBit && ruvia::db_expr::table_column("condition_number", "bit_index").is_not_null()) && ruvia::pg_expr::regex(raw, "^-?[0-9]+$");
+        current.select({ (ruvia::db_expr::case_when({ { validBit, (ruvia::db_expr::call("int8shr", { (raw).cast(Type::big_int), ruvia::db_expr::table_column("condition_number", "bit_index") }) & (ruvia::db_expr::value(1)).cast(Type::big_int)).cast(Type::text) }, { hasBit, ruvia::db_expr::null() } }, raw)).as("text_value"), (ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(raw, "^-?[0-9]+([.][0-9]+)?$"), (raw).cast(Type::numeric) } })).as("numeric_value") });
         Query previous;
         const auto priorRaw = sampleValue("previous_data");
         previous.select((ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(priorRaw, "^-?[0-9]+([.][0-9]+)?$"), (priorRaw).cast(Type::numeric) } })).as("numeric_value"));
@@ -998,11 +963,11 @@ class AlertEvaluationService final {
         for (const auto& [name, op] : std::array<std::pair<std::string_view, Op>, 2>{ { { "==", Op::equal }, { "!=", Op::not_equal } } }) {
             thresholdCases.push_back({ ruvia::pg_expr::json_text_equals(condition, "operator", name), ruvia::db_expr::binary(ruvia::db_expr::table_column("current_value", "text_value"), op, conditionText("value")) });
         }
-        const auto delta = ruvia::db_expr::binary(ruvia::db_expr::call("abs", { ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::binary(numeric, Op::subtract, priorNumeric), Op::divide, priorNumeric), Op::multiply, ruvia::db_expr::value(100)) }), Op::greater_equal, changeRate);
-        const auto missingRate = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, priorNumeric), Op::or_, ruvia::db_expr::binary(priorNumeric, Op::equal, ruvia::db_expr::value(0))), Op::or_, ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, numeric), Op::or_, ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, changeRate)));
+        const auto delta = ruvia::db_expr::call("abs", { ((numeric - priorNumeric) / priorNumeric) * 100 }) >= changeRate;
+        const auto missingRate = (priorNumeric.is_null() || (priorNumeric == 0)) || (numeric.is_null() || changeRate.is_null());
         const auto direction = ruvia::db_expr::coalesce({ conditionText("changeDirection"), ruvia::db_expr::value("any") });
-        const auto rateMatched = ruvia::db_expr::case_when({ { missingRate, ruvia::db_expr::value(false) }, { ruvia::db_expr::binary(direction, Op::equal, ruvia::db_expr::value("rise")), ruvia::db_expr::binary(ruvia::db_expr::binary(numeric, Op::greater, priorNumeric), Op::and_, delta) }, { ruvia::db_expr::binary(direction, Op::equal, ruvia::db_expr::value("fall")), ruvia::db_expr::binary(ruvia::db_expr::binary(numeric, Op::less, priorNumeric), Op::and_, delta) } }, delta);
-        const auto offline = ruvia::db_expr::binary(ruvia::db_expr::unary(ruvia::db_unary_operator::is_null, ruvia::db_expr::table_column("samples", "observed_at")), Op::or_, ruvia::db_expr::binary(ruvia::db_expr::table_column("samples", "observed_at"), Op::less, ruvia::db_expr::binary(ruvia::db_expr::call("now"), Op::subtract, ruvia::db_expr::binary(ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("condition_number", "duration_seconds"), ruvia::db_expr::value(300) }), Op::multiply, ruvia::pg_expr::interval("1 second")))));
+        const auto rateMatched = ruvia::db_expr::case_when({ { missingRate, ruvia::db_expr::value(false) }, { direction == "rise", (numeric > priorNumeric) && delta }, { direction == "fall", (numeric < priorNumeric) && delta } }, delta);
+        const auto offline = ruvia::db_expr::table_column("samples", "observed_at").is_null() || (ruvia::db_expr::table_column("samples", "observed_at") < (ruvia::db_expr::now() - (ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("condition_number", "duration_seconds"), ruvia::db_expr::value(300) }) * ruvia::pg_expr::interval("1 second"))));
         const std::array<ruvia::pg_source_column, 1> sourceColumns12{ { { .name_ = "value" } } };
         conditions.select({ ruvia::db_expr::star("samples"), (ruvia::db_expr::table_column("condition", "value")).as("condition"), (ruvia::db_expr::case_when({ { ruvia::pg_expr::json_text_equals(condition, "type", "offline"), offline }, { ruvia::pg_expr::json_text_equals(condition, "type", "threshold"), ruvia::db_expr::case_when(thresholdCases, ruvia::db_expr::value(false)) }, { ruvia::pg_expr::json_text_equals(condition, "type", "rate_of_change"), rateMatched } }, ruvia::db_expr::value(false))).as("condition_matched") })
             .from("samples")
@@ -1015,7 +980,7 @@ class AlertEvaluationService final {
         for (const auto name : { std::string_view{ "input_sequence" }, Rule::column<"id">().name(), Rule::column<"name">().name(), Rule::column<"severity">().name(), Rule::column<"device_id">().name(), std::string_view{ "device_code" }, Rule::column<"silence_duration">().name(), Rule::column<"recovery_condition">().name(), Rule::column<"recovery_wait_seconds">().name(), std::string_view{ "data" } }) {
             evaluated.add_select(ruvia::db_expr::column(name)).add_group_by(ruvia::db_expr::column(name));
         }
-        evaluated.add_select((ruvia::db_expr::case_when({ { ruvia::db_expr::binary(ruvia::db_expr::column(Rule::column<"logic">().name()), Op::equal, ruvia::db_expr::value("and")), ruvia::pg_expr::bool_and(ruvia::db_expr::column("condition_matched")) } }, ruvia::pg_expr::bool_or(ruvia::db_expr::column("condition_matched")))).as("matched"))
+        evaluated.add_select((ruvia::db_expr::case_when({ { ruvia::db_expr::column(Rule::column<"logic">().name()) == "and", ruvia::pg_expr::bool_and(ruvia::db_expr::column("condition_matched")) } }, ruvia::pg_expr::bool_or(ruvia::db_expr::column("condition_matched")))).as("matched"))
             .from("conditions")
             .add_group_by(ruvia::db_expr::column(Rule::column<"logic">().name()));
         query.with("conditions", conditions).with("evaluated", evaluated).select({ ruvia::db_expr::column("input_sequence"), (ruvia::db_expr::column(Rule::column<"id">().name())).cast(Type::text).as("id"), ruvia::db_expr::column(Rule::column<"name">().name()), ruvia::db_expr::column(Rule::column<"severity">().name()), (ruvia::db_expr::column(Rule::column<"device_id">().name())).cast(Type::text).as("device_id"), ruvia::db_expr::coalesce({ ruvia::db_expr::column("device_code"), ruvia::db_expr::value("") }).as("device_code"), ruvia::db_expr::column("matched"), ruvia::db_expr::column(Rule::column<"silence_duration">().name()), ruvia::db_expr::column(Rule::column<"recovery_condition">().name()), ruvia::db_expr::column(Rule::column<"recovery_wait_seconds">().name()), (ruvia::db_expr::coalesce({ ruvia::db_expr::column("data"), (ruvia::db_expr::value("{}")).cast(Type::jsonb) })).cast(Type::text).as("data") }).from("evaluated").add_order_by(ruvia::db_expr::column("input_sequence")).add_order_by(ruvia::db_expr::column(Rule::column<"id">().name()));

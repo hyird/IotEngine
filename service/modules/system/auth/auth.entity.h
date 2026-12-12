@@ -1,11 +1,11 @@
 #pragma once
 
-#include <charconv>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
 #include <ruvia/db_entity.h>
+#include <ruvia/decimal_text.h>
 
 namespace service::auth::entities {
 
@@ -48,13 +48,7 @@ struct LoginFailureCounter final {
     std::int64_t failures{};
 
     static LoginFailureCounter decode(std::string_view value) {
-        std::int64_t failures{};
-        const auto [end, error] =
-            std::from_chars(value.data(), value.data() + value.size(), failures);
-        if (value.empty() || error != std::errc{} || end != value.data() + value.size()) {
-            return {};
-        }
-        return { failures };
+        return { ruvia::parse_integer<std::int64_t>(value).value_or(0) };
     }
 
     static std::string key(std::string_view scope) {

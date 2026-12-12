@@ -17,6 +17,7 @@
 
 #include <ruvia/channel.h>
 #include <ruvia/one_shot.h>
+#include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -404,15 +405,13 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
     bool& recovering,
     ruvia::channel_receiver<std::uint8_t>& notifications,
     ruvia::stop_token stop,
-    std::optional<std::chrono::milliseconds> timeout = std::nullopt,
+    std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt,
     std::size_t count = 256,
     std::chrono::milliseconds minIdle = std::chrono::minutes(1),
     bool newOnly = false,
     std::optional<std::chrono::seconds> streamTtl = std::nullopt
 ) {
-    const auto businessDeadline = timeout
-        ? std::optional(std::chrono::steady_clock::now() + *timeout)
-        : std::nullopt;
+    const auto businessDeadline = deadline ? ruvia::operation_deadline(*deadline) : ruvia::operation_deadline{};
     std::vector<std::string> storage;
     storage.reserve(streams.size() * 2);
     for (const auto& stream : streams) {
@@ -452,21 +451,13 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
                 }
                 wait = std::chrono::milliseconds(std::max<std::int64_t>(0, reply.array()[1].integer() - reply.array()[2].integer()));
             }
-            if (businessDeadline) {
-                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(*businessDeadline - std::chrono::steady_clock::now());
-                if (remaining <= std::chrono::milliseconds(0)) {
-                    co_return batches;
-                }
-                wait = wait ? std::min(*wait, remaining) : remaining;
+            if (businessDeadline.expired()) {
+                co_return batches;
             }
             if (wait && *wait <= std::chrono::milliseconds(0)) {
                 continue;
             }
-            ruvia::operation_options options{ .stop_token_ = stop };
-            if (wait) {
-                options.timeout_ = *wait;
-            }
-            const auto wake = co_await notifications.receive(std::move(options));
+            const auto wake = co_await notifications.receive({ .timeout_ = businessDeadline.constrained_by(wait).timeout(), .stop_token_ = stop });
             if (!wake.has_value() && !stop.stop_requested() &&
                 wake.status() != ruvia::wait_status::timed_out) {
                 throw std::runtime_error("consumer notification reader closed");

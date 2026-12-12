@@ -1,19 +1,20 @@
 #include "service/features/gb28181/media/media.transport.h"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/crypto.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 #include <ruvia/worker_ref.h>
 
@@ -106,12 +107,6 @@ const char* safe(const char* value) {
     return value == nullptr ? "" : value;
 }
 
-std::uint32_t parseSsrc(std::string_view value) {
-    std::uint32_t result = 0;
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
-    return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() ? result : 0;
-}
-
 std::string queryParameter(std::string_view query, std::string_view name) {
     if (query.starts_with('?')) {
         query.remove_prefix(1);
@@ -131,15 +126,6 @@ std::string queryParameter(std::string_view query, std::string_view name) {
         query.remove_prefix(separator + 1);
     }
     return {};
-}
-
-std::optional<std::int64_t> parseExpiry(std::string_view value) {
-    std::int64_t result{};
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
-        return std::nullopt;
-    }
-    return result;
 }
 
 std::int64_t unixSecondsNow() {
@@ -683,7 +669,7 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
             }
 
             RtpServerPtr server(raw);
-            const auto parsedSsrc = parseSsrc(ssrc);
+            const auto parsedSsrc = ruvia::parse_integer<std::uint32_t>(ssrc).value_or(0);
             if (parsedSsrc != 0) {
                 mk_rtp_server_update_ssrc(server.get(), parsedSsrc);
             }
@@ -909,7 +895,7 @@ void API_CALL ZlmSdk::handleMediaPlay(const mk_media_info media, const mk_auth_i
         const auto app = std::string_view(safe(mk_media_info_get_app(media)));
         const auto stream = std::string_view(safe(mk_media_info_get_stream(media)));
         const auto query = std::string_view(safe(mk_media_info_get_params(media)));
-        const auto expires = parseExpiry(queryParameter(query, "expires"));
+        const auto expires = ruvia::parse_integer<std::int64_t>(queryParameter(query, "expires"));
         const auto token = queryParameter(query, "token");
         const auto allowed =
             app == kRtpApp && expires &&
@@ -977,7 +963,7 @@ void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_re
         const auto stream = std::string(safe(mk_parser_get_url_param(parser, "stream")));
         const auto type = std::string(safe(mk_parser_get_url_param(parser, "type")));
         const auto token = std::string(safe(mk_parser_get_url_param(parser, "token")));
-        const auto expires = parseExpiry(safe(mk_parser_get_url_param(parser, "expires")));
+        const auto expires = ruvia::parse_integer<std::int64_t>(safe(mk_parser_get_url_param(parser, "expires")));
         std::size_t contentLength = 0;
         const auto* offer = mk_parser_get_content(parser, &contentLength);
         if (!state || app != kRtpApp || type != "play" || !expires ||

@@ -21,6 +21,8 @@ RUVIA_DB_ENTITY(VpnRouteEntity, "vpn_route", RUVIA_DB_COLUMN(id, std::string, ru
 
 RUVIA_DB_PROJECTION(EdgeVpnRegistration, RUVIA_DB_COLUMN(public_key, std::string), RUVIA_DB_COLUMN(approved_by, std::string, ruvia::db_column_options{ .nullable_ = true }));
 
+RUVIA_DB_PROJECTION(NetworkListItem, RUVIA_DB_COLUMN(document, std::string));
+
 RUVIA_DB_PROJECTION(DesktopDevice, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string));
 
 RUVIA_DB_PROJECTION(DesktopPeerConfig, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(hub_public_key, std::string), RUVIA_DB_COLUMN(hub_endpoint, std::string));

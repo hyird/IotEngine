@@ -1,6 +1,6 @@
 #pragma once
 
-#include <charconv>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <ruvia/db_entity.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_schema.h>
 
 #include "service/common/message_edge.h"
@@ -104,7 +105,7 @@ using NodeSnapshot = std::unordered_map<std::string, Device>;
 using Catalog = std::unordered_map<std::string, NodeSnapshot>;
 
 inline void appendField(std::string& output, std::string_view value) {
-    output += std::to_string(value.size());
+    ruvia::append_decimal(output, value.size());
     output.push_back(':');
     output.append(value);
 }
@@ -116,8 +117,9 @@ inline std::string encode(const Device& device) {
     appendField(output, device.deviceCode);
     appendField(output, device.protocol);
     appendField(output, device.storagePolicy);
-    appendField(output, std::to_string(device.onlineWindowMs));
-    appendField(output, std::to_string(device.storageIntervalSeconds));
+    std::array<char, ruvia::max_decimal_size> digits;
+    appendField(output, ruvia::format_decimal(digits, device.onlineWindowMs));
+    appendField(output, ruvia::format_decimal(digits, device.storageIntervalSeconds));
     return output;
 }
 
@@ -126,25 +128,13 @@ inline std::optional<std::string_view> takeField(std::string_view value, std::si
     if (colon == std::string_view::npos) {
         return std::nullopt;
     }
-    std::size_t size{};
-    const auto [end, error] =
-        std::from_chars(value.data() + offset, value.data() + colon, size);
-    if (error != std::errc{} || end != value.data() + colon || size > value.size() - colon - 1) {
-        return std::nullopt;
-    }
+    const auto size = ruvia::parse_integer<std::size_t>(value.substr(offset, colon - offset));
     const auto begin = colon + 1;
-    offset = begin + size;
-    return value.substr(begin, size);
-}
-
-inline std::optional<std::int64_t> integer(std::string_view value) noexcept {
-    std::int64_t result{};
-    const auto [end, error] =
-        std::from_chars(value.data(), value.data() + value.size(), result);
-    if (error != std::errc{} || end != value.data() + value.size()) {
+    if (!size || *size > value.size() - begin) {
         return std::nullopt;
     }
-    return result;
+    offset = begin + *size;
+    return value.substr(begin, *size);
 }
 
 inline bool validStoragePolicy(std::string_view value) noexcept {
@@ -164,9 +154,9 @@ inline std::optional<Device> decode(std::string_view value) {
     std::optional<std::int64_t> storageInterval = 0;
     if (offset != value.size()) {
         const auto field = takeField(value, offset);
-        storageInterval = field ? integer(*field) : std::nullopt;
+        storageInterval = field ? ruvia::parse_integer<std::int64_t>(*field) : std::nullopt;
     }
-    const auto online = integer(*onlineWindowMs);
+    const auto online = ruvia::parse_integer<std::int64_t>(*onlineWindowMs);
     if (offset != value.size() || !validStoragePolicy(*storagePolicy) || !online || *online < 1000 || !storageInterval ||
         *storageInterval < 0 || *storageInterval > service::message::kStorageIntervalSecondsMaximum) {
         return std::nullopt;

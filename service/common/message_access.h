@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/redis_scope.h"
@@ -100,12 +101,11 @@ inline Entry decode(std::string_view encoded) {
     result.id.assign(fields[0]);
     result.name.assign(fields[1]);
     result.status.assign(fields[2]);
-    const auto expiration = fields[3];
-    const auto [end, error] =
-        std::from_chars(expiration.data(), expiration.data() + expiration.size(), result.expiresAtMs);
-    if (expiration.empty() || error != std::errc{} || end != expiration.data() + expiration.size()) {
+    const auto expiration = ruvia::parse_integer<std::int64_t>(fields[3]);
+    if (!expiration) {
         throw std::runtime_error("invalid projected access-session expiration");
     }
+    result.expiresAtMs = *expiration;
     for (auto& scope : parseStringArray(fields[4])) {
         result.scopes.emplace(std::move(scope));
     }

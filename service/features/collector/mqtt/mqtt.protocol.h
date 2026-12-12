@@ -3,6 +3,7 @@
 #include <deque>
 #include <set>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/mqtt_report.h"
@@ -113,16 +114,15 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             std::map<std::size_t, const PayloadObject*> indexes;
             if (!object && !fields.empty()) {
                 for (const auto& [key, child] : fields) {
-                    std::size_t index = 0;
-                    const auto parsed = std::from_chars(key.data(), key.data() + key.size(), index);
-                    if (key.empty() || (key.size() > 1 && key.front() == '0') || parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size()) {
+                    const auto index = ruvia::parse_integer<std::size_t>(key);
+                    if (!index || (key.size() > 1 && key.front() == '0')) {
                         object = true;
                         break;
                     }
-                    if (index > 4096) {
+                    if (*index > 4096) {
                         throw std::invalid_argument("MQTT command array index too large");
                     }
-                    indexes.emplace(index, &child);
+                    indexes.emplace(*index, &child);
                 }
             }
             if (!object && !indexes.empty()) {

@@ -1,5 +1,7 @@
 #include "service/features/collector/collector.runtime.h"
 
+#include <ruvia/operation_options.h>
+
 namespace service::collector {
 
 auto CollectorWorker::initialize() -> ruvia::task<void> {
@@ -246,8 +248,8 @@ auto CollectorWorker::armTargetLeaseDeadline(const ClientTargetKey& target, cons
     if (const auto old = targetLeaseDeadlines_.find(connectionId); old != targetLeaseDeadlines_.end()) {
         scheduler_.cancel(old->second.token);
     }
-    const auto delay = std::max(std::chrono::milliseconds(1), std::chrono::duration_cast<std::chrono::milliseconds>(began + kTargetLeaseValidity - std::chrono::steady_clock::now()));
-    const auto token = scheduler_.scheduleAfter(delay, [this, target, connectionId] {
+    const auto expiresAt = began + kTargetLeaseValidity;
+    const auto token = scheduler_.schedule(expiresAt, [this, target, connectionId] {
         targetLeaseDeadlines_.erase(connectionId);
         const auto current = targetLeases_.find(target);
         if (current != targetLeases_.end() && current->second == connectionId) {
@@ -256,7 +258,7 @@ auto CollectorWorker::armTargetLeaseDeadline(const ClientTargetKey& target, cons
             tcp_.revokeTarget(connectionId, "target_ownership_expired");
         }
     });
-    targetLeaseDeadlines_.insert_or_assign(connectionId, TargetLeaseDeadline{ token, began + kTargetLeaseValidity });
+    targetLeaseDeadlines_.insert_or_assign(connectionId, TargetLeaseDeadline{ token, expiresAt });
 }
 
 auto CollectorWorker::scheduleTick(std::chrono::milliseconds delay) -> void {
@@ -862,10 +864,8 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
             if (nextOwnershipRefresh_) {
                 deadline = (std::min)(deadline, *nextOwnershipRefresh_);
             }
-            const auto until = (std::max)(std::chrono::milliseconds(1),
-                                          std::chrono::duration_cast<std::chrono::milliseconds>(
-                                              deadline - std::chrono::steady_clock::now()
-                                          ));
+            // Redis BLOCK 0 waits indefinitely, even when the refresh is already due.
+            const auto until = (std::max)(std::chrono::milliseconds(1), *ruvia::operation_deadline(deadline).remaining());
             const auto batches = co_await redisBlocking_.with_options({ .stop_token_ = scope_.token() }).xread_group(collectorGroup(), consumer_, reads, { .count_ = 1, .block_ = ruvia::redis_block_wait::for_duration(until) });
             if (stopping_) {
                 co_return;

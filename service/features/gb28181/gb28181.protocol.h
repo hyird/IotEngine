@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_value.h>
 
 #include "service/common/http.h"
@@ -147,16 +147,7 @@ inline std::optional<std::size_t> ownerIndex(std::string_view token) {
         separator != std::string_view::npos) {
         indexText = indexText.substr(0, separator);
     }
-    if (indexText.empty()) {
-        return std::nullopt;
-    }
-    std::size_t index{};
-    const auto [end, error] =
-        std::from_chars(indexText.data(), indexText.data() + indexText.size(), index);
-    if (error != std::errc{} || end != indexText.data() + indexText.size()) {
-        return std::nullopt;
-    }
-    return index;
+    return ruvia::parse_integer<std::size_t>(indexText);
 }
 
 inline std::optional<std::string_view> ownerInstance(std::string_view token) {
@@ -193,19 +184,7 @@ inline bool completeOwnerToken(std::string_view token) {
     if (kind != "session" && kind != "stream") {
         return false;
     }
-    const auto generationText = suffix.substr(generationSeparator + 1);
-    if (generationText.empty()) {
-        return false;
-    }
-    std::uint64_t generation{};
-    const auto [end, error] = std::from_chars(
-        generationText.data(),
-        generationText.data() + generationText.size(),
-        generation
-    );
-    return error == std::errc{} &&
-        end == generationText.data() + generationText.size() &&
-        generation != 0;
+    return ruvia::parse_integer<std::uint64_t>(suffix.substr(generationSeparator + 1)).value_or(0) != 0;
 }
 
 } // namespace stream
@@ -233,22 +212,9 @@ namespace service::gb28181::control_protocol {
 
 inline bool validProjectionStreamId(std::string_view value) {
     const auto separator = value.find('-');
-    if (separator == std::string_view::npos || separator == 0 ||
-        separator + 1 == value.size() ||
-        value.find('-', separator + 1) != std::string_view::npos) {
-        return false;
-    }
-    const auto unsignedInteger = [](std::string_view part) {
-        std::uint64_t parsed{};
-        const auto [end, error] = std::from_chars(
-            part.data(),
-            part.data() + part.size(),
-            parsed
-        );
-        return error == std::errc{} && end == part.data() + part.size();
-    };
-    return unsignedInteger(value.substr(0, separator)) &&
-        unsignedInteger(value.substr(separator + 1)) && value != "0-0";
+    return separator != std::string_view::npos && value != "0-0" &&
+        ruvia::parse_integer<std::uint64_t>(value.substr(0, separator)) &&
+        ruvia::parse_integer<std::uint64_t>(value.substr(separator + 1));
 }
 
 } // namespace service::gb28181::control_protocol
@@ -328,16 +294,6 @@ streamProjectionFields(const media::StreamStatus& stream, std::size_t owner, std
     };
 }
 
-inline std::optional<std::int64_t> projectionInteger(std::string_view value) {
-    std::int64_t parsed{};
-    const auto [end, error] =
-        std::from_chars(value.data(), value.data() + value.size(), parsed);
-    if (error != std::errc{} || end != value.data() + value.size()) {
-        return std::nullopt;
-    }
-    return parsed;
-}
-
 inline bool projectionBoolean(std::string_view value) {
     return value == "t" || value == "true" || value == "1";
 }
@@ -378,7 +334,7 @@ inline std::optional<media::StreamStatus> streamFromIdentity(std::string_view id
 }
 
 inline std::size_t projectionCount(std::string_view value, std::string_view field) {
-    const auto parsed = projectionInteger(value);
+    const auto parsed = ruvia::parse_integer<std::int64_t>(value);
     if (!parsed || *parsed < 0 || *parsed > 100000) {
         throw std::runtime_error("invalid GB28181 projection " + std::string(field));
     }
@@ -406,7 +362,7 @@ inline device::Device deviceFromProjection(const service::message::StreamMessage
         )) {
         device.lastSeen = *lastSeen;
     }
-    if (const auto generation = projectionInteger(message.get("session_generation"))) {
+    if (const auto generation = ruvia::parse_integer<std::int64_t>(message.get("session_generation"))) {
         device.sessionGeneration = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, *generation)
         );
@@ -423,10 +379,7 @@ inline device::Device deviceFromProjection(const service::message::StreamMessage
         channel.manufacturer =
             std::string(message.get(prefix + "manufacturer"));
         channel.online = projectionBoolean(message.get(prefix + "online"));
-        channel.ptzType = static_cast<int>(projectionInteger(
-                                               message.get(prefix + "ptz_type")
-        )
-                                               .value_or(-1));
+        channel.ptzType = static_cast<int>(ruvia::parse_integer<std::int64_t>(message.get(prefix + "ptz_type")).value_or(-1));
         if (channel.id.empty()) {
             throw std::runtime_error("GB28181 projection channel has no id");
         }
@@ -448,10 +401,7 @@ inline media::StreamStatus streamFromProjection(const service::message::StreamMe
         throw std::runtime_error("GB28181 stream projection is incomplete");
     }
     stream.online = projectionBoolean(message.get("online"));
-    stream.readerCount = static_cast<int>(projectionInteger(
-                                              message.get("reader_count")
-    )
-                                              .value_or(0));
+    stream.readerCount = static_cast<int>(ruvia::parse_integer<std::int64_t>(message.get("reader_count")).value_or(0));
     stream.readerCount = std::max(0, stream.readerCount);
     return stream;
 }

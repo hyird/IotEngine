@@ -1,11 +1,11 @@
 #pragma once
 
-#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/ip_address.h>
 
 namespace service::utils::network {
@@ -52,14 +52,11 @@ inline std::optional<std::uint32_t> parseIpv4(std::string_view input) noexcept {
     for (int part = 0; part < 4; ++part) {
         const auto dot = input.find('.');
         const auto token = input.substr(0, dot);
-        unsigned value{};
-        const auto [end, error] =
-            std::from_chars(token.data(), token.data() + token.size(), value);
-        if (token.empty() || error != std::errc{} || end != token.data() + token.size() ||
-            value > 255U || (token.size() > 1 && token.front() == '0')) {
+        const auto value = ruvia::parse_integer<std::uint8_t>(token);
+        if (!value || (token.size() > 1 && token.front() == '0')) {
             return std::nullopt;
         }
-        result = (result << 8U) | value;
+        result = (result << 8U) | *value;
         if (part == 3) {
             return dot == std::string_view::npos ? std::optional(result) : std::nullopt;
         }
@@ -80,20 +77,15 @@ inline std::optional<Ipv4Cidr> parseCidr(std::string_view input, std::uint8_t mi
     if (!address) {
         return std::nullopt;
     }
-    unsigned prefix{};
-    const auto prefixText = input.substr(slash + 1);
-    const auto [end, error] =
-        std::from_chars(prefixText.data(), prefixText.data() + prefixText.size(), prefix);
-    if (prefixText.empty() || error != std::errc{} ||
-        end != prefixText.data() + prefixText.size() || prefix < minPrefix ||
-        prefix > maxPrefix) {
+    const auto prefix = ruvia::parse_integer<std::uint8_t>(input.substr(slash + 1));
+    if (!prefix || *prefix < minPrefix || *prefix > maxPrefix) {
         return std::nullopt;
     }
-    const auto mask = prefix == 0 ? 0U : (0xffffffffU << (32U - prefix));
+    const auto mask = *prefix == 0 ? 0U : (0xffffffffU << (32U - *prefix));
     if ((*address & mask) != *address) {
         return std::nullopt;
     }
-    return Ipv4Cidr{ *address, static_cast<std::uint8_t>(prefix) };
+    return Ipv4Cidr{ *address, *prefix };
 }
 
 inline std::optional<Ipv4Cidr> networkCidr(std::string_view address, std::uint8_t prefix) noexcept {
@@ -179,13 +171,11 @@ struct HostPort final {
         return AuthorityError::EmptyHost;
     }
     if (!explicitPort.empty()) {
-        unsigned value = 0;
-        const auto [end, error] =
-            std::from_chars(explicitPort.data(), explicitPort.data() + explicitPort.size(), value);
-        if (error != std::errc{} || end != explicitPort.data() + explicitPort.size() || value == 0 || value > 65535) {
+        const auto value = ruvia::parse_integer<std::uint16_t>(explicitPort);
+        if (!value || *value == 0) {
             return AuthorityError::InvalidPort;
         }
-        output.port = std::to_string(value);
+        output.port = std::to_string(*value);
     }
     return AuthorityError::None;
 }

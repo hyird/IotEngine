@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include <ruvia/json_value.h>
+#include <ruvia/utf8.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -17,14 +18,8 @@ namespace service::telemetry::contract {
 // 只在 valuesJson 含非法 UTF-8 字节时复制修复（sanitizeJsonUtf8）；合法文本只扫描、不复制。
 // Dispatch 复制前调用；消费者对升级前写入、未经修复的副本再调用一次，避免毒消息无限重试。
 inline void repairInvalidUtf8(message::ParsedDeviceMessage& input) {
-    const std::string_view json = input.valuesJson;
-    for (std::size_t index = 0; index < json.size();) {
-        const auto length = service::utils::utf8SequenceLength(json, index);
-        if (length == 0) {
-            input.valuesJson = service::utils::sanitizeJsonUtf8(json);
-            return;
-        }
-        index += length;
+    if (!ruvia::is_valid_utf8(input.valuesJson)) {
+        input.valuesJson = service::utils::sanitizeJsonUtf8(input.valuesJson);
     }
 }
 

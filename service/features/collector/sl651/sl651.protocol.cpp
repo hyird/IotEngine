@@ -1,5 +1,7 @@
 #include "service/features/collector/sl651/sl651.protocol.h"
 
+#include <ruvia/decimal_text.h>
+
 namespace service::collector::sl651 {
 
 Session::Session(LinkDefinition link, std::string connectionId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
@@ -926,9 +928,8 @@ auto SessionFactory::packetMatchesDevice(const DeviceDefinition& device, std::st
     const auto normalized = nonzero == std::string::npos ? std::string_view("0")
                                                          : std::string_view(device.code).substr(nonzero);
     // 不分配内存；完整帧和 BCD 合法性由会话解析验证。
-    std::array<char, 20> address{};
-    const auto result = std::to_chars(address.data(), address.data() + address.size(), station);
-    return result.ec == std::errc{} && std::string_view(address.data(), result.ptr) == normalized;
+    std::array<char, ruvia::max_decimal_size> address;
+    return ruvia::format_decimal(address, station) == normalized;
 }
 
 } // namespace service::collector::sl651

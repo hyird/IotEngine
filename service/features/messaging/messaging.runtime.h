@@ -212,11 +212,9 @@ class OutboxRuntime final : private OutboxService {
                     deadline = (std::min)(deadline, *age);
                 }
             }
-            const auto delay = (std::max)(std::chrono::milliseconds(1),
-                                          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
-            wakeSource_ = std::make_unique<ruvia::stop_source>();
+            wakeSource_.emplace();
             const ruvia::stop_group sleepStop({ stop, wakeSource_->token() });
-            (void)co_await ruvia::sleep_for(context.worker(), delay, sleepStop.token());
+            (void)co_await ruvia::sleep_until(context.worker(), deadline, sleepStop.token());
             wakeSource_.reset();
         }
 
@@ -239,7 +237,7 @@ class OutboxRuntime final : private OutboxService {
     }
 
     std::shared_ptr<service::common::LiveHub> hub_;
-    std::unique_ptr<ruvia::stop_source> wakeSource_;
+    std::optional<ruvia::stop_source> wakeSource_;
     std::unique_ptr<ruvia::stop_source> stopSource_;
     std::optional<ruvia::root_task<void>> stopped_;
     std::atomic_bool running_{ false };

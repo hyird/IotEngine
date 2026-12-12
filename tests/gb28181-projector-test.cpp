@@ -10,7 +10,6 @@
 #include "service/common/message_gb28181.h"
 #include "service/features/gb28181/device/device.protocol.h"
 #include "service/features/gb28181/gb28181.protocol.h"
-#include "service/features/gb28181/gb28181.service.h"
 #include "service/features/gb28181/gb28181.types.h"
 #include "service/features/gb28181/media/media.runtime.h"
 
@@ -171,8 +170,6 @@ int main() {
         testProjectionQueueCoalescing();
         testProjectionQueueBarriers();
         testProjectionChangeWire();
-        require(service::gb28181::GbProjectionService::integerForTest("12", -1) == 12, "GB28181 projector integer parser changed valid integer");
-        require(service::gb28181::GbProjectionService::integerForTest("12x", -1) == -1, "GB28181 projector integer parser accepted trailing garbage");
 
         Device device;
         device.id = "camera-1";
@@ -217,6 +214,12 @@ int main() {
         encodedStream.fields = projection::streamProjectionFields(streamProjection, 2, "owner-token");
         const auto decodedStream = projection::streamFromProjection(encodedStream);
         require(decodedStream.online && decodedStream.readerCount == 3 && decodedStream.stream == "preview-stream", "stream projection lost viewer or identity fields");
+        for (auto& field : encodedStream.fields) {
+            if (field.name == "reader_count") {
+                field.value = "12x";
+            }
+        }
+        require(projection::streamFromProjection(encodedStream).readerCount == 0, "stream projection accepted trailing garbage in viewer count");
         DeviceRegistry registry;
         registry.replace({ device });
         registry.updateCatalog(

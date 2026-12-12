@@ -13,8 +13,9 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/worker_timer.h>
+#include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -167,9 +168,9 @@ class AlertRuntime final {
                             deadline = co_await metadata::nextOfflineDeadline(redis);
                             continue;
                         }
-                        std::optional<std::chrono::milliseconds> wait;
+                        std::optional<std::chrono::steady_clock::time_point> wakeAt;
                         if (deadline) {
-                            wait = std::chrono::milliseconds(std::max<std::int64_t>(0, *deadline - service::message::utcNowMilliseconds()));
+                            wakeAt = ruvia::deadline_after(std::chrono::milliseconds(*deadline - service::message::utcNowMilliseconds()));
                         }
                         const auto batches = co_await service::utils::redis::consumeGroup(
                             redis,
@@ -180,7 +181,7 @@ class AlertRuntime final {
                             recovering,
                             notifications,
                             stop,
-                            wait
+                            wakeAt
                         );
                         for (const auto& batch : batches) {
                             if (stop.stop_requested()) {

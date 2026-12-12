@@ -1,18 +1,19 @@
 #pragma once
 
 #include <array>
-#include <ruvia/blocking_pool.h>
-#include <charconv>
-#include <ruvia/binary_text_encoding.h>
-#include <ruvia/crypto.h>
 #include <openssl/evp.h>
 #include <span>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <vector>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/crypto.h>
+#include <ruvia/decimal_text.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
 
 namespace service::utils::password_detail {
@@ -61,11 +62,8 @@ inline bool comparePassword(std::string_view plain, std::string_view encoded) {
         return false;
     }
 
-    int iterations{};
-    const auto iterationText = rest.substr(0, first);
-    const auto [ptr, ec] = std::from_chars(iterationText.data(), iterationText.data() + iterationText.size(), iterations);
-    if (ec != std::errc{} || ptr != iterationText.data() + iterationText.size() ||
-        iterations <= 0) {
+    const auto iterations = ruvia::parse_integer<int>(rest.substr(0, first));
+    if (!iterations || *iterations <= 0) {
         return false;
     }
 
@@ -75,7 +73,7 @@ inline bool comparePassword(std::string_view plain, std::string_view encoded) {
         return false;
     }
     std::vector<unsigned char> actual(expected.size());
-    if (!password_detail::derive(plain, salt.data(), salt.size(), iterations, actual.data(), actual.size())) {
+    if (!password_detail::derive(plain, salt.data(), salt.size(), *iterations, actual.data(), actual.size())) {
         return false;
     }
     return ruvia::constant_time_bytes_equal(std::as_bytes(std::span(actual)), std::as_bytes(std::span(expected)));

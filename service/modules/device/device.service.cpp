@@ -3,14 +3,13 @@
 namespace service::device {
 
 ruvia::db_expr DeviceAccessService::accessLevelRank(const ruvia::db_expr& level) {
-    using Op = ruvia::db_binary_operator;
     const auto has = [&](std::string_view action) {
         return ruvia::pg_expr::json_has_key(level, action);
     };
     return ruvia::db_expr::case_when(
         {
             { has("manage"), sql::integer(4) },
-            { ruvia::db_expr::binary(has("control"), Op::or_, has("write")), sql::integer(2) },
+            { has("control") || has("write"), sql::integer(2) },
             { has("read"), sql::integer(1) },
         },
         sql::integer(0)
@@ -21,7 +20,7 @@ ruvia::db_expr DeviceAccessService::remoteControlEnabled(const ruvia::db_expr& p
     const std::string_view key = "remote_control";
     const auto hasKey = ruvia::pg_expr::json_has_key(params, key);
     const auto value = ruvia::db_expr::call("lower", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(params, "remote_control"), ruvia::db_expr::value("") }) });
-    return ruvia::db_expr::case_when({ { hasKey, ruvia::db_expr::case_when({ { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("true")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("t")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("1")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("yes")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("y")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("on")), sql::boolean(true) } }, sql::boolean(false)) } }, sql::boolean(true));
+    return ruvia::db_expr::case_when({ { hasKey, ruvia::db_expr::case_when({ { value == "true", sql::boolean(true) }, { value == "t", sql::boolean(true) }, { value == "1", sql::boolean(true) }, { value == "yes", sql::boolean(true) }, { value == "y", sql::boolean(true) }, { value == "on", sql::boolean(true) } }, sql::boolean(false)) } }, sql::boolean(true));
 }
 
 DeviceAccessCapabilities DeviceAccessService::capabilities(const DeviceActor& actor, DeviceAccessLevel level, bool remoteControl) {
@@ -273,22 +272,11 @@ std::pair<ruvia::db_expr, ruvia::db_expr> DeviceService::registrationIdentityExp
     const auto mode = ruvia::db_expr::call("upper", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(registration, "mode"), ruvia::db_expr::value("OFF") }) });
     const auto content = ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(registration, "content"), ruvia::db_expr::value("") });
     const auto key = ruvia::db_expr::case_when(
-        { { ruvia::db_expr::binary(mode, ruvia::db_binary_operator::equal, ruvia::db_expr::value("OFF")), ruvia::db_expr::value("OFF:") },
-          { ruvia::db_expr::binary(mode, ruvia::db_binary_operator::equal, ruvia::db_expr::value("HEX")), ruvia::db_expr::binary(sql::text("HEX:"), ruvia::db_binary_operator::concat, ruvia::db_expr::call("upper", { ruvia::db_expr::call("regexp_replace", { content, ruvia::db_expr::value("\\s"), ruvia::db_expr::value(""), ruvia::db_expr::value("g") }) })) } },
-        ruvia::db_expr::binary(sql::text("ASCII:"), ruvia::db_binary_operator::concat, content)
+        { { mode == "OFF", ruvia::db_expr::value("OFF:") },
+          { mode == "HEX", sql::text("HEX:").concat(ruvia::db_expr::call("upper", { ruvia::db_expr::call("regexp_replace", { content, ruvia::db_expr::value("\\s"), ruvia::db_expr::value(""), ruvia::db_expr::value("g") }) })) } },
+        sql::text("ASCII:").concat(content)
     );
     return { mode, key };
-}
-
-std::vector<std::string> DeviceService::validIds(const std::vector<std::string>& ids) {
-    std::vector<std::string> result;
-    result.reserve(ids.size());
-    for (const auto& id : ids) {
-        if (ruvia::uuid::try_parse(id)) {
-            result.push_back(id);
-        }
-    }
-    return result;
 }
 
 std::vector<DeviceShareService::NormalizedShare> DeviceShareService::normalize(const ReplaceDeviceSharesBody& body) {

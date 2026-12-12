@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/decimal_text.h>
+#include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
@@ -348,12 +349,11 @@ inline std::int64_t integer(const std::vector<message::StreamField>& fields, std
     if (value.empty()) {
         return fallback;
     }
-    std::int64_t result = 0;
-    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (error != std::errc{} || end != value.data() + value.size()) {
+    const auto result = ruvia::parse_integer<std::int64_t>(value);
+    if (!result) {
         throw std::runtime_error("invalid runtime integer: " + std::string(name));
     }
-    return result;
+    return *result;
 }
 
 inline std::int64_t integerInRange(const std::vector<message::StreamField>& fields, std::string_view name, std::int64_t minimum, std::int64_t maximum, std::int64_t fallback = 0) {
@@ -905,8 +905,7 @@ ruvia::task<OwnedSnapshot> retain(const Redis& redis, RuntimeSnapshot snapshot, 
         return lease == leases.end() || !lease->second.owned;
     });
     const auto wait = nextAttempt
-        ? std::optional{ (std::max)(std::chrono::milliseconds(1),
-                                    std::chrono::duration_cast<std::chrono::milliseconds>(*nextAttempt - std::chrono::steady_clock::now())) }
+        ? std::optional{ (std::max)(std::chrono::milliseconds(1), *ruvia::operation_deadline(*nextAttempt).remaining()) }
         : std::nullopt;
     snapshot.buildIndexes();
     co_return OwnedSnapshot{ std::move(snapshot), wait, ownershipChanged };

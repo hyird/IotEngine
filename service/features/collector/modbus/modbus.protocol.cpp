@@ -1,5 +1,7 @@
 #include "service/features/collector/modbus/modbus.protocol.h"
 
+#include <ruvia/operation_options.h>
+
 namespace service::collector::modbus {
 
 auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> std::string {
@@ -809,8 +811,8 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
         finishCompletedOperation(failed.command, *failed.device, actions);
         return actions;
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= inflight_->totalDeadline) {
+    const auto remaining = *ruvia::operation_deadline(inflight_->totalDeadline).remaining();
+    if (remaining == std::chrono::milliseconds::zero()) {
         auto failed = std::move(*inflight_);
         inflight_.reset();
         std::vector<ProtocolAction> actions{ { .kind = ProtocolActionKind::FailCommand,
@@ -822,8 +824,7 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
         finishCompletedOperation(failed.command, *failed.device, actions);
         return actions;
     }
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(inflight_->totalDeadline - now);
-    const auto deadlineAfter = (std::min)(inflight_->command.timeout, (std::max)(std::chrono::milliseconds(1), remaining));
+    const auto deadlineAfter = (std::min)(inflight_->command.timeout, remaining);
     inflight_->phase = Phase::Readback;
     inflight_->request = *descriptor;
     inflight_->deadlineToken = nextDeadlineToken_++;

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -11,6 +10,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/features/collector/mqtt/mqtt.types.h"
@@ -32,10 +32,8 @@ inline std::int64_t configIntegerText(std::string_view value, std::int64_t fallb
     if (value.empty()) {
         return fallback;
     }
-    std::int64_t result{};
-    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (error == std::errc{} && end == value.data() + value.size()) {
-        return result;
+    if (const auto result = ruvia::parse_integer<std::int64_t>(value)) {
+        return *result;
     }
     // 配置允许整数形式的十进制/指数 token；不经 double 舍入把小数误认成整数。
     const bool negative = value.front() == '-';
@@ -49,11 +47,11 @@ inline std::int64_t configIntegerText(std::string_view value, std::int64_t fallb
         if (!text.empty() && text.front() == '+') {
             text.remove_prefix(1);
         }
-        const auto [parsedEnd, parsedError] = std::from_chars(text.data(), text.data() + text.size(), exponent);
-        if (text.empty() || parsedError != std::errc{} || parsedEnd != text.data() + text.size() ||
-            exponent < -4096 || exponent > 4096) {
+        const auto parsed = ruvia::parse_integer<std::int64_t>(text);
+        if (!parsed || *parsed < -4096 || *parsed > 4096) {
             return fallback;
         }
+        exponent = *parsed;
         value = value.substr(0, exponentPosition);
     }
     std::int64_t digits{};

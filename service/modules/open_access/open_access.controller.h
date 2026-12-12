@@ -11,6 +11,8 @@
 
 #include <ruvia/controller.h>
 #include <ruvia/model_binding.h>
+#include <ruvia/operation_options.h>
+#include <ruvia/timeout_duration.h>
 
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
@@ -272,11 +274,12 @@ class AccessController final {
                     refresh = false;
                     heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(15);
                 }
-                auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(heartbeat - std::chrono::steady_clock::now());
+                auto deadline = (std::min)(heartbeat, expires);
                 if (expiresAtMs > 0) {
-                    remaining = (std::min)(remaining, std::chrono::milliseconds(expiresAtMs - service::message::utcNowMilliseconds()));
+                    const auto keyLifetime = std::chrono::milliseconds(expiresAtMs - service::message::utcNowMilliseconds());
+                    deadline = (std::min)(deadline, ruvia::deadline_after(keyLifetime));
                 }
-                const auto woke = co_await subscription.wait((std::max)(remaining, std::chrono::milliseconds(0)));
+                const auto woke = co_await subscription.wait(ruvia::operation_timeout(deadline));
                 if (woke == service::middleware::LiveWait::Stopped) {
                     co_return;
                 }
