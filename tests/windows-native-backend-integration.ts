@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID, pbkdf2Sync } from 'node:crypto';
+import { pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { apiBase, databaseUrl } from './architecture-fixture';
 import { ADMIN_USER_ID } from './integration-helpers-fixture';
+
 const probe = process.argv[2];
 assert(probe, 'usage: windows-native-backend-integration.ts <vpn_platform_http_probe.exe>');
 const db = new Bun.SQL(databaseUrl);
@@ -23,7 +24,10 @@ try {
     await db`INSERT INTO sys_user(id,username,password_hash,nickname,status) VALUES(${user},${username},${hash},'Native fixture','enabled')`;
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${randomUUID()},${user},${role})`;
     await db`UPDATE vpn_network SET hub_public_key=${publicKey()},hub_endpoint='127.0.0.1',hub_listen_port=51820,status='enabled' WHERE id=${network}`;
-    await db`INSERT INTO edge_node(id,platform_id,imei,name,model,enrollment_status,approved_by,approved_at) VALUES(${edge},${platform},'900000000000001','Native fixture','test','approved',${admin},NOW())`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES (${randomUUID()},'user',${user},'vpn_network',${network},'["control"]'::jsonb,${admin})`;
+    await db`INSERT INTO edge_node(id,platform_id,imei,name,model,enrollment_status,approved_by,approved_at,capability)
+        VALUES(${edge},${platform},'900000000000001','Native fixture','test','approved',${admin},NOW(),'{"vpn":{"supportsVpn":true}}'::jsonb)`;
     await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,public_key,assigned_ipv4,status) VALUES(${edge},${network},'edge',${edge},'Native fixture',${publicKey()},'100.96.0.20'::inet,'active')`;
     await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr,created_by,status) VALUES(${route},${network},${edge},'lan','192.168.1.0/24','172.31.10.0/24',${admin},'active')`;
     const child = Bun.spawn([resolve(probe), new URL(apiBase).port, 'backend'], {

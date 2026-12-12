@@ -4,8 +4,10 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <ruvia/app.h>
@@ -150,14 +152,20 @@ class PublicIpTestController final {
     }
 };
 
-ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Origin& origin) {
+ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Origin* origin) {
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s });
     {
         const auto http = client.ref();
-        for (int scenario = 0; scenario != 8; ++scenario) {
-            origin.scenario = scenario;
-            const auto before = origin.requests.load();
+        if (!origin) {
+            auto response = co_await http.get("/test/ip").send();
+            require(response && response->status().value() == 200, "disabled public IP lookup must succeed");
+            auto body = co_await response->bytes();
+            require(body && body->text().empty(), "disabled public IP lookup must return an empty address");
+        }
+        for (int scenario = 0; origin && scenario != 8; ++scenario) {
+            origin->scenario = scenario;
+            const auto before = origin->requests.load();
             auto responseResult = co_await http.get("/test/ip").send();
             require(responseResult.has_value(), "public IP handler request failed");
             auto response = std::move(*responseResult);
@@ -168,26 +176,35 @@ ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Ori
             const std::string_view expected = scenario == 0 ? "203.0.113.7" : scenario == 4 ? "2001:db8::1"
                                                                                             : "";
             require(body.text() == expected, "public IP response validation failed");
-            require(origin.requests.load() == before + 1, "public IP query repeated upstream or followed a redirect");
+            require(origin->requests.load() == before + 1, "public IP query repeated upstream or followed a redirect");
         }
     }
     co_await client.shutdown();
 }
 
-int main() {
+int main(int argc, char** argv) {
     auto& app = ruvia::app();
     std::thread serving;
     std::exception_ptr serverError;
     try {
-        Origin origin;
+        std::optional<Origin> origin;
+        if (argc == 1) {
+            origin.emplace();
+        } else {
+            require(argc == 2 && std::string_view(argv[1]) == "--disabled", "unexpected test option");
+        }
         asio::io_context reserveIo;
         asio::ip::tcp::acceptor reservation(reserveIo, { asio::ip::address_v4::loopback(), 0 });
         const auto port = reservation.local_endpoint().port();
         reservation.close();
         std::promise<void> ready;
         auto started = ready.get_future();
-        const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }).on_start([&] {
+        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
+        if (origin) {
+            const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin->port());
+            app.http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" });
+        }
+        app.on_start([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -205,10 +222,10 @@ int main() {
         started.get();
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
-        pool.loop(0).submit(verifyPublicIp(pool.loop(0), port, origin)).take_value().take_value();
+        pool.loop(0).submit(verifyPublicIp(pool.loop(0), port, origin ? &*origin : nullptr)).take_value().take_value();
         pool.request_stop();
         pool.join();
-        require(!origin.failed.load(), "local HTTP origin failed");
+        require(!origin || !origin->failed.load(), "local HTTP origin failed");
         app.request_stop();
         serving.join();
         if (serverError) {

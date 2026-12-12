@@ -554,6 +554,7 @@ iot_engine_add_test(link-service LARGE
 iot_engine_add_test(link-public-ip LARGE
     SOURCES tests/link-public-ip-test.cpp
     LIBRARIES iot-engine-runtime)
+add_test(NAME link-public-ip-disabled COMMAND link-public-ip-test --disabled)
 
 iot_engine_add_test(device-service LARGE
     SOURCES tests/device-service-test.cpp

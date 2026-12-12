@@ -277,8 +277,11 @@ class LinkService {
                 }
             }
             // 查询失败保留旧值；首次查询失败仍返回空字符串。
-        } catch (const std::logic_error&) {
-            // 未配置 PUBLIC_IP_ENDPOINT 时禁用外部公网 IP 探测。
+        } catch (const ruvia::http_client_error& error) {
+            // 未配置 PUBLIC_IP_ENDPOINT 时不注册此客户端。
+            if (error.code() != ruvia::http_client_errc::not_configured) {
+                throw;
+            }
         }
         co_return cachedPublicIp_;
     }
