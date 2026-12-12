@@ -663,6 +663,23 @@ int main(int argc, char** argv) {
         worker.join();
         require(fixture.api->refreshCalls == 2 && fixture.store->state["session"]["token"] == "access-three" && fixture.tunnel->on, "second token expiration did not refresh");
     });
+    test("manual sync keeps the active Edge lease while applying a new route", [] {
+        auto state = initialState();
+        state["connectRequested"] = true;
+        Fixture fixture(state);
+        std::stop_source dropped;
+        fixture.api->watch = [&](const auto& receive, std::stop_token stop) {
+            std::stop_callback cancel(stop, [&] { dropped.request_stop(); });
+            receive(config());
+            holdUntilCancelled(stop);
+        };
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
+        fixture.api->current = config("172.17.0.0/16", 2);
+        require(fixture.command("sync").value("success", false), "sync failed");
+        const auto routes = fixture.connectionService->status().allowedRoutes;
+        require(!dropped.stop_requested() && fixture.tunnel->on && std::find(routes.begin(), routes.end(), "172.17.0.0/16") != routes.end(), "sync dropped the live lease or ignored new routes");
+    });
     test("late SSE expiry reuses the token rotated by the device request", [] {
         auto state = initialState();
         state["connectRequested"] = true;

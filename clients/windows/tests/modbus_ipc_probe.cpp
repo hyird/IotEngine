@@ -3,6 +3,7 @@
 #include <iostream>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "../common/data_protection.h"
 #include "../common/text.h"
@@ -101,7 +102,7 @@ void seedLoginForRestart() {
     auto plain = iotvpn::utf8(modbus_server::installedOwner()) + '\n' + std::string(modbus_server::kPlatformOrigin) + "\nfixture-session-not-for-network";
     const auto encrypted = iotvpn::protectData(
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size()),
-        "IotEngineModbus.Session.v1",
+        {},
         L"IotEngine Modbus"
     );
     SecureZeroMemory(plain.data(), plain.size());
@@ -114,6 +115,12 @@ void seedLoginForRestart() {
 void verifySessionRestart() {
     const auto status = request({ { "command", "status" } });
     require(status.at("state").at("loggedIn").get<bool>() && !status.at("state").at("running").get<bool>() && status.at("settings") == modbus_server::defaultSettings(), "Service lost the stored login after restart before the first configuration save");
+    DWORD size = 0;
+    require(RegGetValueW(HKEY_LOCAL_MACHINE, modbus_server::kRegistryPath, L"Session", RRF_RT_REG_BINARY, nullptr, nullptr, &size) == ERROR_SUCCESS, "Migrated session missing");
+    std::vector<std::uint8_t> bytes(size);
+    require(RegGetValueW(HKEY_LOCAL_MACHINE, modbus_server::kRegistryPath, L"Session", RRF_RT_REG_BINARY, nullptr, bytes.data(), &size) == ERROR_SUCCESS, "Migrated session unreadable");
+    const auto migrated = iotvpn::unprotectData(bytes, "IotEngineModbus.Session.v1");
+    require(std::string_view(reinterpret_cast<const char*>(migrated.data()), migrated.size()).ends_with("\nfixture-session-not-for-network"), "Upgrade did not migrate the fixture to the current session format");
     const auto logout = request({ { "command", "logout" } });
     require(logout.at("success").get<bool>() && !logout.at("state").at("loggedIn").get<bool>(), "Logout did not clear the session");
     const auto settings = configuredSettings();

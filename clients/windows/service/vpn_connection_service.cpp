@@ -875,11 +875,15 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
         return { { "success", false }, { "message", "操作已取消。" }, { "status", status().toJson() } };
     }
     const bool mutates = command == "login" || command == "apply" || command == "connect" || command == "sync" || command == "disconnect" || command == "logout";
-    if (mutates) {
+    // The live SSE lease keeps the Edge tunnel enabled. A read-only sync of
+    // the current peer must not close it between the GET and the next snapshot.
+    const bool sync = command == "sync";
+    if (mutates && !sync) {
         cancelActiveWatch();
     }
     std::unique_lock lock(gate_);
-    if (mutates) {
+    const bool keepWatch = sync && shouldWatch() && status_.state == "Connected";
+    if (mutates && !keepWatch) {
         invalidateWatch();
     }
     try {
@@ -921,6 +925,9 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
                 } catch (const PlatformHttpError& error) {
                     if (!vpnPeerUnavailable(error) || !flag(state_, "connectRequested")) {
                         throw;
+                    }
+                    if (keepWatch) {
+                        invalidateWatch();
                     }
                     const auto selected = strings(state_, "edgeNodeIds");
                     clearLocalPeer(value(state_, "peerId"));

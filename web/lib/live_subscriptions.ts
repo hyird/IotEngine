@@ -39,7 +39,7 @@ export interface LiveConnection<Target = unknown> {
 export interface LiveTransport<Target> {
     /** Source identity; targets with the same key share one source. `undefined` rejects the target. */
     key(target: Target): string | undefined;
-    /** Optional per-target scope identity; used to clear channel state when scope changes. */
+    /** Empty for channels carried for the entire source lifetime; otherwise identifies a dynamic scope. */
     scopeKey?(target: Target): string;
     /** Opens a source; returns a closer or controllable connection. */
     open(
@@ -242,14 +242,6 @@ export class LiveSubscriptions<Target> {
                     queueMicrotask(() => this.syncShared());
                     return;
                 }
-                const hasChannelObserver = [...subscribed.observers.values()].some(
-                    (item) => item.channel === channel
-                );
-                if (!hasChannelObserver) {
-                    subscribed.values.delete(channel);
-                    subscribed.errors.delete(channel);
-                    subscribed.channelScopes.delete(channel);
-                }
                 this.scheduleSync(subscribed);
             };
         });
@@ -262,6 +254,23 @@ export class LiveSubscriptions<Target> {
             entry.syncQueued = false;
             this.syncShared();
             if (this.entries.get(entry.key) !== entry || !entry.observers.size) return;
+            // A one-shot read can release before React attaches its lasting observer.
+            // Only scopes removed from the wire lose their baseline. Fixed channels
+            // keep receiving deltas until the shared source closes.
+            for (const [channel, scope] of entry.channelScopes) {
+                if (!scope) continue;
+                let active = false;
+                for (const observer of entry.observers.values()) {
+                    if (observer.channel === channel) {
+                        active = true;
+                        break;
+                    }
+                }
+                if (active) continue;
+                entry.values.delete(channel);
+                entry.errors.delete(channel);
+                entry.channelScopes.delete(channel);
+            }
             if (!entry.run) {
                 this.start(entry);
                 return;

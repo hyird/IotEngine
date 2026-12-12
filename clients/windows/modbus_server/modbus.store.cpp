@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 // clang-format off
@@ -115,7 +116,19 @@ std::string loadRefresh() {
     if (bytes.empty()) {
         return {};
     }
-    auto plain = iotvpn::unprotectData(bytes, kSessionEntropy);
+    // Older LocalSystem installations used user-scoped DPAPI without entropy.
+    // Migrate only a valid record bound to this installation and platform.
+    bool migrate = false;
+    std::vector<std::uint8_t> plain;
+    try {
+        plain = iotvpn::unprotectData(bytes, kSessionEntropy);
+    } catch (const std::system_error& error) {
+        if (error.code() != std::error_code(ERROR_INVALID_DATA, std::system_category())) {
+            throw;
+        }
+        plain = iotvpn::unprotectData(bytes);
+        migrate = true;
+    }
 
     struct Clear {
         std::vector<std::uint8_t>& buffer;
@@ -137,7 +150,11 @@ std::string loadRefresh() {
     if (originEnd == scoped.npos || !isPlatformOrigin(scoped.substr(0, originEnd))) {
         return {};
     }
-    return std::string(scoped.substr(originEnd + 1));
+    const auto refresh = scoped.substr(originEnd + 1);
+    if (migrate && !refresh.empty()) {
+        saveRefresh(refresh);
+    }
+    return std::string(refresh);
 }
 
 void saveRefresh(std::string_view refresh) {

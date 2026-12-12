@@ -425,6 +425,63 @@ test('entity deltas merge into the page value, keep untouched rows and leave the
     expect(wire.cancelled()).toBe(true);
 });
 
+test('device snapshot survives the gap between a one-shot query and the live observer', async () => {
+    const wire = connection();
+    let calls = 0;
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async () => {
+            ++calls;
+            return wire.response;
+        }) as typeof fetch,
+    });
+    const target = { path: '/v1/devices/events' };
+    const errors: Error[] = [];
+    const keepPage = subscriptions.create(target, 'groups').subscribe({
+        next: () => {},
+        error: (error) => errors.push(error),
+    });
+    const realtime = subscriptions.create(target, 'realtime');
+    const first = realtime.first(undefined, { fresh: true });
+    await tick();
+    const initial = {
+        list: [
+            { id: 'a', value: 1 },
+            { id: 'b', value: 2 },
+        ],
+        total: 2,
+    };
+    wire.send('realtime', { code: 0, data: initial });
+    expect(await first).toEqual(initial);
+    await tick();
+    wire.send('realtime', { code: 0, delta: { upsert: [{ id: 'b', value: 3 }], remove: [] } });
+    await tick();
+    const values: unknown[] = [];
+    const release = realtime.subscribe({
+        next: (value) => values.push(value),
+        error: (error) => errors.push(error),
+    });
+    wire.send('realtime', { code: 0, delta: { upsert: [], remove: ['a'] } });
+    await tick();
+    expect(errors).toEqual([]);
+    expect(values).toEqual([
+        {
+            list: [
+                { id: 'a', value: 1 },
+                { id: 'b', value: 3 },
+            ],
+            total: 2,
+        },
+        { list: [{ id: 'b', value: 3 }], total: 1 },
+    ]);
+    expect(calls).toBe(1);
+    release();
+    keepPage();
+    await tick();
+    expect(wire.cancelled()).toBe(true);
+});
+
 test('a delta without a base snapshot rejects only its channel, while a malformed delta ends the source', async () => {
     const wires = [connection(), connection()];
     let calls = 0;

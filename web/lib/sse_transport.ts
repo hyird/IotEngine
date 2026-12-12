@@ -58,7 +58,9 @@ export class SseTransport implements LiveTransport<SseTarget> {
     }
 
     scopeKey(target: SseTarget) {
-        return typeof target === 'string' ? '' : canonicalScopeKey(target.scope ?? {});
+        if (typeof target === 'string' || !target.scope) return '';
+        const key = canonicalScopeKey(target.scope);
+        return key === '{}' ? '' : key;
     }
 
     open(
