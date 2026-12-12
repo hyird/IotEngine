@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <ruvia/app.h>
@@ -194,7 +195,7 @@ class AuthTokenService final {
     static std::string sign(Context& c, const JwtPayload& payload, std::string_view secretName, std::string_view type, std::string_view durationName, std::chrono::seconds fallback) {
         const auto secret = requiredSecret(c.env(), secretName);
         ruvia::jwt_sign_options options;
-        options.secret_ = secret;
+        options.key_ = ruvia::jwt_signing_key::hs256(secret);
         options.issuer_ = "iot-engine";
         options.audience_ = "iot-engine-web";
         options.subject_ = payload.userId;
@@ -208,7 +209,7 @@ class AuthTokenService final {
             { .name_ = "ver", .value_ = versionText },
         } };
         options.claims_ = claims;
-        return ruvia::sign_jwt(options);
+        return ruvia::sign_jwt(options).value();
     }
 
     template <typename Context>
@@ -217,7 +218,7 @@ class AuthTokenService final {
             const auto secret = requiredSecret(c.env(), secretName);
             ruvia::jwt_verify_options options;
             options.token_ = token;
-            options.secret_ = secret;
+            options.key_ = ruvia::jwt_verifier::hs256(secret);
             options.issuer_ = "iot-engine";
             options.audience_ = "iot-engine-web";
             options.leeway_ = std::chrono::seconds(15);
@@ -334,6 +335,15 @@ return failures
     }
 };
 
+template <typename Entity, typename Source>
+ruvia::db_repository<Entity> authorizationRepository(Source& source) {
+    if constexpr (requires { source.template repository<Entity>(); }) {
+        return source.template repository<Entity>();
+    } else {
+        return db(source).template repository<Entity>();
+    }
+}
+
 struct AclActor final {
     std::string userId;
     std::string departmentId;
@@ -400,7 +410,7 @@ class ResourceAcl final {
     [[nodiscard]] static ruvia::db_expr actionsMatchExpr(const ruvia::db_expr& actionsCol, std::string_view requiredAction) {
         using Op = ruvia::db_binary_operator;
         const auto has = [&](std::string_view name) {
-            return ruvia::db_expr::binary(actionsCol, Op::json_has_key, ruvia::db_expr::value(name));
+            return ruvia::pg_expr::json_has_key(actionsCol, name);
         };
         if (requiredAction == "manage") {
             return has("manage");
@@ -421,8 +431,8 @@ class ResourceAcl final {
         return ruvia::db_expr::binary(any, Op::or_, has("manage"));
     }
 
-    template <typename Context>
-    static ruvia::task<AclActor> loadActor(Context& c, std::string_view userId) {
+    template <typename Source>
+    static ruvia::task<AclActor> loadActor(Source& source, std::string_view userId) {
         service::common::requireUuid(service::common::kUnauthorizedErrorCode, userId, "未登录");
         using User = service::user::entities::UserEntity;
         using Dept = service::dept::entities::DeptEntity;
@@ -431,9 +441,9 @@ class ResourceAcl final {
         using Op = ruvia::db_binary_operator;
         using Type = ruvia::db_data_type;
 
-        auto query = db(c).template repository<User>().query_builder("u");
+        auto query = authorizationRepository<User>(source).query_builder("u");
         const auto isAdminExpr = ruvia::db_expr::coalesce({
-            ruvia::pg_expr::bool_or(ruvia::db_expr::binary(ruvia::db_expr::binary(Role::column<"code">("r").to_expr(), Op::equal, ruvia::db_expr::value("superadmin")), Op::or_, ruvia::db_expr::binary(Role::column<"permissions">("r").to_expr(), Op::json_has_key, ruvia::db_expr::value("*")))),
+            ruvia::pg_expr::bool_or(ruvia::db_expr::binary(ruvia::db_expr::binary(Role::column<"code">("r").to_expr(), Op::equal, ruvia::db_expr::value("superadmin")), Op::or_, ruvia::pg_expr::json_has_key(Role::column<"permissions">("r").to_expr(), "*"))),
             ruvia::db_expr::value(false),
         });
         query.select({
@@ -454,9 +464,9 @@ class ResourceAcl final {
         }
         AclActor actor;
         actor.userId = std::string(userId);
-        actor.departmentId = std::string(rows.front()[0].value().value_or(std::string_view{}));
-        actor.departmentPath = std::string(rows.front()[1].value().value_or(std::string_view{}));
-        actor.superadmin = rows.front()[2].value().value_or(std::string_view{}) == "t";
+        actor.departmentId = rows.front()[0].template as<std::string>().value_or(std::string{});
+        actor.departmentPath = rows.front()[1].template as<std::string>().value_or(std::string{});
+        actor.superadmin = rows.front()[2].template as<bool>().value_or(false);
         co_return actor;
     }
 
@@ -490,16 +500,16 @@ class ResourceAcl final {
         ruvia::db_query ids;
         ids.select({ (Grant::column<"resource_id">("g").to_expr()).cast(ruvia::db_data_type::text) })
             .from(Grant::table_name(), "g")
-            .join(ruvia::db_join_type::left, Dept::table_name(), Grant::column<"subject_type">("g").to_expr() == ruvia::db_expr::value("dept") && Dept::column<"id">("d").to_expr() == Grant::column<"subject_id">("g").to_expr() && Dept::column<"deleted_at">("d").is_null(), "d")
+            .join(ruvia::db_join_type::left, Dept::table_name(), "d", Grant::column<"subject_type">("g").to_expr() == ruvia::db_expr::value("dept") && Dept::column<"id">("d").to_expr() == Grant::column<"subject_id">("g").to_expr() && Dept::column<"deleted_at">("d").is_null())
             .where(Grant::column<"resource_type">("g").to_expr() == ruvia::db_expr::value(resourceType))
             .and_where(actionsMatchExpr(Grant::column<"actions">("g").to_expr(), requiredAction).is_true())
             .and_where(subjectMatch.is_true());
         return ids;
     }
 
-    template <typename Context>
+    template <typename Source>
     static ruvia::task<bool> hasAccess(
-        Context& c,
+        Source& source,
         const AclActor& actor,
         std::string_view resourceType,
         std::string_view resourceId,
@@ -515,7 +525,7 @@ class ResourceAcl final {
         using Dept = service::dept::entities::DeptEntity;
         using Op = ruvia::db_binary_operator;
 
-        auto query = db(c).template repository<Grant>().query_builder("g");
+        auto query = authorizationRepository<Grant>(source).query_builder("g");
         query.select({ { "id", Grant::column<"id">("g").to_expr() } })
             .template join<Dept>(ruvia::db_join_type::left, "d", Grant::column<"subject_type">("g").to_expr() == ruvia::db_expr::value("dept") && Dept::column<"id">("d").to_expr() == Grant::column<"subject_id">("g").to_expr() && Dept::column<"deleted_at">("d").is_null())
             .where(Grant::column<"resource_type">("g").to_expr() == ruvia::db_expr::value(resourceType))
@@ -557,9 +567,8 @@ class ResourceAcl final {
         }
     }
 
-    template <typename Transaction>
     static ruvia::task<void> grantCreatorManage(
-        Transaction& tx,
+        ruvia::db_transaction& tx,
         service::common::UuidV7State& uuidState,
         std::string_view actorUserId,
         std::string_view resourceType,
@@ -636,17 +645,17 @@ class ResourceAcl final {
         ruvia::array<ResourceGrantItemDto> items;
         for (const auto& row : rows) {
             ResourceGrantItemDto dto;
-            dto.template set<"id">(row[0].value().value_or(std::string_view{}))
-                .template set<"subjectType">(row[1].value().value_or(std::string_view{}))
-                .template set<"subjectId">(row[2].value().value_or(std::string_view{}))
-                .template set<"resourceType">(row[3].value().value_or(std::string_view{}))
-                .template set<"resourceId">(row[4].value().value_or(std::string_view{}))
-                .template set<"createdBy">(row[6].value().value_or(std::string_view{}))
-                .template set<"createdAt">(row[7].value().value_or(std::string_view{}))
-                .template set<"updatedAt">(row[8].value().value_or(std::string_view{}));
-            auto parsedActions = ruvia::parse_json<ruvia::array<ruvia::string>>(row[5].value().value_or("[]"));
+            dto.template set<"id">(row[0].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"subjectType">(row[1].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"subjectId">(row[2].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"resourceType">(row[3].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"resourceId">(row[4].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"createdBy">(row[6].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"createdAt">(row[7].template as<std::string_view>().value_or(std::string_view{}))
+                .template set<"updatedAt">(row[8].template as<std::string_view>().value_or(std::string_view{}));
+            auto parsedActions = ruvia::parse_json<ruvia::array<ruvia::string>>(row[5].template as<std::string_view>().value_or("[]"));
             if (parsedActions.has_value()) {
-                dto.template set<"actions">(std::move(parsedActions).take_value());
+                dto.template set<"actions">(std::move(parsedActions).value());
             } else {
                 dto.template set<"actions">(ruvia::array<ruvia::string>{});
             }
@@ -811,7 +820,7 @@ class AuthService {
             auto query = enabledRoles(c, userId);
             query.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", service::user::entities::UserEntity::column<"id">().with_alias("u").to_expr() == service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr())
                 .and_where(service::user::entities::UserEntity::column<"status">().with_alias("u") == "enabled" && service::user::entities::UserEntity::column<"deleted_at">().with_alias("u").is_null())
-                .and_where(service::role::entities::RoleEntity::column<"code">().with_alias("r") == "superadmin" || service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key("*") || service::role::entities::RoleEntity::column<"permissions">().with_alias("r").json_has_key(permission));
+                .and_where(service::role::entities::RoleEntity::column<"code">().with_alias("r") == "superadmin" || ruvia::pg_expr::json_has_key(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), "*") || ruvia::pg_expr::json_has_key(service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr(), permission));
             co_return co_await query.get_exists();
         };
         bool allowed = false;
@@ -944,82 +953,110 @@ class AuthService {
         using User = service::user::entities::UserEntity;
         using Type = ruvia::db_data_type;
 
-        auto tx = co_await db(c).begin_transaction();
-        auto sessionBuilder = tx.template repository<Session>().query_builder("s");
-        sessionBuilder.select({
-                                  { "user_id", Session::column<"user_id">("s").to_expr().cast(Type::text) },
-                                  { "refresh_token_hash", Session::column<"refresh_token_hash">("s").to_expr() },
-                                  { "token_version", Session::column<"token_version">("s").to_expr() },
-                                  { "revoked", Session::column<"revoked_at">("s").is_not_null() },
-                                  { "expired", Session::column<"expires_at">("s").to_expr() <= ruvia::pg_expr::clock_timestamp() },
-                              })
-            .where(Session::column<"id">("s").to_expr() == sql::uuid(payload.sessionId))
-            .lock({ .mode_ = ruvia::db_row_lock::update });
-        const auto sessionRows = co_await sessionBuilder.get_raw_many();
-        if (sessionRows.empty()) {
-            co_await tx.commit();
-            (void)co_await limiter_.incrementKey(c, rateKey, LoginRateLimiter::refreshWindowMilliseconds);
-            service::common::fail(service::common::kTokenInvalidErrorCode, "刷新令牌无效", 401);
-        }
-
-        const auto& sessionRow = sessionRows.front();
-        const auto sessionUserId = sessionRow[0].value().value_or(std::string_view{});
-        const auto storedHash = sessionRow[1].value().value_or(std::string_view{});
-        const bool isRevoked = sessionRow[3].value().value_or(std::string_view{}) == "t";
-        const bool isExpired = sessionRow[4].value().value_or(std::string_view{}) == "t";
-
-        ruvia::db_find_options userOptions;
-        userOptions.where_ = sql::activeId<User>(payload.userId);
-        const auto user = co_await tx.template repository<User>().find_first(userOptions);
-
-        const bool validUser = user && user->template get<"status">() == "enabled" &&
-            user->template get<"token_version">() == payload.tokenVersion;
-        if (isRevoked || isExpired || !validUser ||
-            sessionUserId != payload.userId || storedHash != presentedHash) {
-            co_await revokeSessionOnRefreshFailure(c, tx, limiter_, payload.sessionId, rateKey, "刷新令牌无效或已失效");
-        }
-
-        const std::string userId(user->template get<"id">());
-        const std::string username(user->template get<"username">());
-        const std::string nickname(user->template is_null<"nickname">() ? std::string_view{} : user->template get<"nickname">());
-        const std::string status(user->template get<"status">());
-        const std::int64_t tokenVersion = user->template get<"token_version">();
-
-        const JwtPayload next{ userId, username, {}, payload.sessionId, tokenVersion };
-        const auto nextAccess = AuthTokenService::signAccessToken(c, next);
-        const auto nextRefresh = AuthTokenService::signRefreshToken(c, next);
-        const auto nextHash = service::utils::sha256Hex(nextRefresh);
-        const auto refreshDuration = AuthTokenService::duration(
-            c.env().get("JWT_REFRESH_EXPIRES_IN").value_or(""),
-            std::chrono::hours(24 * 30),
-            "JWT_REFRESH_EXPIRES_IN"
-        );
-        const std::vector<ruvia::pg_named_argument> secsArg{
-            { "secs", (ruvia::db_expr::value(static_cast<double>(refreshDuration.count()))).cast(Type::double_) }
+        struct RotatedSession {
+            JwtPayload claims;
+            std::string nickname;
+            std::string status;
+            std::string accessToken;
+            std::string refreshToken;
         };
-        const auto expiresExpr = ruvia::db_expr::binary(ruvia::pg_expr::clock_timestamp(), ruvia::db_binary_operator::add, ruvia::pg_expr::call("make_interval", {}, secsArg));
+        enum class RefreshFailure { Missing,
+                                    Invalid,
+                                    Conflict };
+        using RefreshResult = std::variant<RotatedSession, RefreshFailure>;
 
-        auto casUpdate = tx.template repository<Session>().update_builder();
-        casUpdate
-            .set({ Session::column_name<"refresh_token_hash">(), ruvia::db_expr::value(nextHash) })
-            .set({ Session::column_name<"expires_at">(), expiresExpr })
-            .set({ Session::column_name<"updated_at">(), ruvia::db_expr::now() })
-            .where(Session::column<"id">().to_expr() == sql::uuid(payload.sessionId))
-            .and_where(Session::column<"refresh_token_hash">() == presentedHash)
-            .and_where(Session::column<"revoked_at">().is_null());
-        if ((co_await casUpdate.execute()).affected_rows() != 1) {
-            co_await revokeSessionOnRefreshFailure(c, tx, limiter_, payload.sessionId, rateKey, "刷新令牌并发冲突，会话已注销");
+        // Return rejections rather than throwing so any revocation commits before the 401.
+        const auto rotation = co_await db(c).in_transaction([&c, &payload, &presentedHash](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
+            auto sessionBuilder = tx.repository<Session>().query_builder("s");
+            sessionBuilder.select({
+                                      { "user_id", Session::column<"user_id">("s").to_expr().cast(Type::text) },
+                                      { "refresh_token_hash", Session::column<"refresh_token_hash">("s").to_expr() },
+                                      { "revoked", Session::column<"revoked_at">("s").is_not_null() },
+                                      { "expired", Session::column<"expires_at">("s").to_expr() <= ruvia::pg_expr::clock_timestamp() },
+                                  })
+                .where(Session::column<"id">("s").to_expr() == sql::uuid(payload.sessionId))
+                .lock({ .mode_ = ruvia::db_row_lock::update });
+            const auto sessionRows = co_await sessionBuilder.get_raw_many();
+            if (sessionRows.empty()) {
+                co_return RefreshFailure::Missing;
+            }
+
+            const auto& sessionRow = sessionRows.front();
+            const auto sessionUserId = sessionRow[0].template as<std::string_view>().value_or(std::string_view{});
+            const auto storedHash = sessionRow[1].template as<std::string_view>().value_or(std::string_view{});
+            const bool isRevoked = sessionRow[2].template as<bool>().value_or(false);
+            const bool isExpired = sessionRow[3].template as<bool>().value_or(false);
+
+            ruvia::db_find_options userOptions;
+            userOptions.where_ = sql::activeId<User>(payload.userId);
+            const auto user = co_await tx.repository<User>().find_first(userOptions);
+
+            const bool validUser = user && user->template get<"status">() == "enabled" &&
+                user->template get<"token_version">() == payload.tokenVersion;
+            if (isRevoked || isExpired || !validUser ||
+                sessionUserId != payload.userId || storedHash != presentedHash) {
+                co_await revokeSessionOnRefreshFailure(tx, payload.sessionId);
+                co_return RefreshFailure::Invalid;
+            }
+
+            JwtPayload next{ user->template get<"id">(), user->template get<"username">(), {}, payload.sessionId, user->template get<"token_version">() };
+            auto nextAccess = AuthTokenService::signAccessToken(c, next);
+            auto nextRefresh = AuthTokenService::signRefreshToken(c, next);
+            const auto nextHash = service::utils::sha256Hex(nextRefresh);
+            const auto refreshDuration = AuthTokenService::duration(
+                c.env().get("JWT_REFRESH_EXPIRES_IN").value_or(""),
+                std::chrono::hours(24 * 30),
+                "JWT_REFRESH_EXPIRES_IN"
+            );
+            const std::vector<ruvia::pg_named_argument> secsArg{
+                { "secs", (ruvia::db_expr::value(static_cast<double>(refreshDuration.count()))).cast(Type::double_) }
+            };
+            const auto expiresExpr = ruvia::db_expr::binary(ruvia::pg_expr::clock_timestamp(), ruvia::db_binary_operator::add, ruvia::pg_expr::call("make_interval", {}, secsArg));
+
+            auto casUpdate = tx.repository<Session>().update_builder();
+            casUpdate
+                .set(Session::column<"refresh_token_hash">().set(nextHash))
+                .set(Session::column<"expires_at">().set(expiresExpr))
+                .set(Session::column<"updated_at">().set_now())
+                .where(Session::column<"id">().to_expr() == sql::uuid(payload.sessionId))
+                .and_where(Session::column<"refresh_token_hash">() == presentedHash)
+                .and_where(Session::column<"revoked_at">().is_null());
+            if ((co_await casUpdate.execute()).affected_rows() != 1) {
+                co_await revokeSessionOnRefreshFailure(tx, payload.sessionId);
+                co_return RefreshFailure::Conflict;
+            }
+            co_return RotatedSession{
+                std::move(next),
+                user->template is_null<"nickname">() ? std::string{} : user->template get<"nickname">(),
+                user->template get<"status">(),
+                std::move(nextAccess),
+                std::move(nextRefresh),
+            };
+        });
+
+        if (const auto* failure = std::get_if<RefreshFailure>(&rotation)) {
+            std::string_view message = "刷新令牌无效";
+            if (*failure != RefreshFailure::Missing) {
+                if (const auto cache = sessionCache(c)) {
+                    cache->applyRevocation("session", payload.sessionId);
+                }
+                co_await publishSessionRevocation(c, payload.sessionId);
+                message = *failure == RefreshFailure::Conflict ? "刷新令牌并发冲突，会话已注销" : "刷新令牌无效或已失效";
+            }
+            (void)co_await limiter_.incrementKey(c, rateKey, LoginRateLimiter::refreshWindowMilliseconds);
+            service::common::fail(service::common::kTokenInvalidErrorCode, message, 401);
         }
-        co_await tx.commit();
 
+        const auto& session = std::get<RotatedSession>(rotation);
+        const auto& claims = session.claims;
         if (const auto cache = sessionCache(c)) {
-            cache->storeVerified(payload.sessionId, userId, tokenVersion);
+            cache->storeVerified(claims.sessionId, claims.userId, claims.tokenVersion);
         }
 
         LoginResultDto result;
-        result.set<"token">(nextAccess)
-            .template set<"refreshToken">(nextRefresh)
-            .template set<"user">(co_await buildUser(c, userId, username, nickname, status));
+        result.set<"token">(session.accessToken)
+            .template set<"refreshToken">(session.refreshToken)
+            .template set<"user">(co_await buildUser(c, claims.userId, claims.username, session.nickname, session.status));
         co_return result;
     }
 
@@ -1066,42 +1103,27 @@ class AuthService {
         co_return co_await buildUser(c, userId, user->template get<"username">(), user->template is_null<"nickname">() ? std::string_view{} : std::string_view(user->template get<"nickname">()), user->template get<"status">());
     }
 
-    template <typename Context>
-    static ruvia::task<bool> isSuperAdmin(Context& c, std::string_view userId) {
+    template <typename Source>
+    static ruvia::task<bool> isSuperAdmin(Source& source, std::string_view userId) {
         if (userId.empty()) {
             co_return false;
         }
-        auto query = enabledRoles(c, userId);
+        auto query = enabledRoles(source, userId);
         query.and_where(service::role::entities::RoleEntity::column<"code">() == service::role::kSuperAdminRoleCode);
         co_return co_await query.get_exists();
     }
 
   private:
-    template <typename Context>
-    static ruvia::task<void> revokeSessionOnRefreshFailure(
-        Context& c,
-        ruvia::db_transaction& tx,
-        LoginRateLimiter& limiter,
-        std::string sessionId,
-        std::string rateKey,
-        std::string_view message
-    ) {
+    static ruvia::task<void> revokeSessionOnRefreshFailure(ruvia::db_transaction& tx, std::string_view sessionId) {
         using Session = entities::AuthSessionEntity;
         const ruvia::db_assignment revokeCols[]{
             { Session::column_name<"revoked_at">(), ruvia::db_expr::now() },
             { Session::column_name<"updated_at">(), ruvia::db_expr::now() },
         };
-        (void)co_await tx.template repository<Session>().update(
+        (void)co_await tx.repository<Session>().update(
             Session::column<"id">() == sessionId && Session::column<"revoked_at">().is_null(),
             revokeCols
         );
-        co_await tx.commit();
-        if (const auto cache = sessionCache(c)) {
-            cache->applyRevocation("session", sessionId);
-        }
-        co_await publishSessionRevocation(c, sessionId);
-        (void)co_await limiter.incrementKey(c, rateKey, LoginRateLimiter::refreshWindowMilliseconds);
-        service::common::fail(service::common::kTokenInvalidErrorCode, message, 401);
     }
 
     template <typename Context>
@@ -1134,10 +1156,10 @@ class AuthService {
         }
     }
 
-    template <typename Context>
+    template <typename Source>
     static ruvia::db_query_builder<service::role::entities::RoleEntity>
-    enabledRoles(Context& c, std::string_view userId) {
-        auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
+    enabledRoles(Source& source, std::string_view userId) {
+        auto query = authorizationRepository<service::role::entities::RoleEntity>(source).query_builder("r");
         query.template join<service::user::entities::UserRoleEntity>(ruvia::db_join_type::inner, "ur", service::user::entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() == service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr())
             .where(service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
             .and_where(service::role::entities::RoleEntity::column<"status">() == "enabled" && service::role::entities::RoleEntity::column<"deleted_at">().is_null());
@@ -1164,11 +1186,12 @@ class AuthService {
 
         constexpr char kPermissionColumn[] = "permission";
         auto permissionQuery = enabledRoles(c, userId);
-        const std::array<ruvia::db_source_column, 1> sourceColumns1{ { { .name_ = kPermissionColumn } } };
-        permissionQuery.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p") } })
-            .distinct()
-            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }), "p", {}, { .lateral_ = true, .columns_ = sourceColumns1 })
-            .order_by(ruvia::db_expr::column(kPermissionColumn, "p"));
+        const std::array<ruvia::pg_source_column, 1> sourceColumns1{ { { .name_ = kPermissionColumn } } };
+        ruvia::pg_query_builder(permissionQuery.select({ { kPermissionColumn, ruvia::db_expr::table_column("p", kPermissionColumn) } })
+                                    .distinct())
+            .join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }), "p", {}, { .lateral_ = true, .columns_ = sourceColumns1 })
+            .builder()
+            .order_by(ruvia::db_expr::table_column("p", kPermissionColumn));
         const auto permissions = co_await permissionQuery.template get_many<service::role::entities::RolePermission>();
         auto& permissionItems = user.ensure<"permissions">();
         for (const auto& row : permissions) {

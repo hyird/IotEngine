@@ -6,19 +6,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
 #include <utility>
 #include <vector>
 
-#include "service/common/uuid.h"
-#include "service/common/message_live.h"
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
+
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
+#include "service/common/uuid.h"
 #include "service/features/edge/session/session.entity.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/utils/number.h"
@@ -99,7 +100,7 @@ ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
     if (reply.array().empty()) {
         co_return std::nullopt;
     }
-    if (reply.array().size() != 2 || reply.array()[1].kind() != ruvia::redis_value::kind_type::string) {
+    if (reply.array().size() != 2 || !reply.array()[1].is_string()) {
         service::utils::redis::throwValue("parse next edge session deadline", reply);
     }
     const auto text = reply.array()[1].string();
@@ -125,8 +126,8 @@ ruvia::task<std::chrono::milliseconds> expireDueSessions(const Redis& redis, con
     const std::string_view args[]{ "TIME" };
     const auto clock = co_await redis.command(args);
     if (clock.kind() != ruvia::redis_value::kind_type::array || clock.array().size() != 2 ||
-        clock.array()[0].kind() != ruvia::redis_value::kind_type::string ||
-        clock.array()[1].kind() != ruvia::redis_value::kind_type::string) {
+        !clock.array()[0].is_string() ||
+        !clock.array()[1].is_string()) {
         service::utils::redis::throwValue("read Redis clock", clock);
     }
     const auto seconds = service::utils::parseInt64(std::optional<std::string_view>{ clock.array()[0].string() });

@@ -49,6 +49,9 @@ struct AuthPort final {
     ruvia::task<void> (*verifySession)(ruvia::context&, AccessTokenCheck&) = nullptr;
     // 同步检查当前 Worker 是否已收到该用户/会话撤销广播。
     bool (*isRevoked)(ruvia::context&, const AuthenticatedUser&) = nullptr;
+    // 升级后每次调试操作仍在原 Worker 复核令牌和会话。
+    AccessTokenCheck (*verifyUpgradedAccessToken)(ruvia::upgraded_context&, std::string_view token) = nullptr;
+    ruvia::task<void> (*verifyUpgradedSession)(ruvia::upgraded_context&, AccessTokenCheck&) = nullptr;
 };
 
 template <typename Context>
@@ -90,7 +93,7 @@ inline AuthenticatedUser verifyAuth(ruvia::context& c) {
 
 inline AuthenticatedUser requireAuth(ruvia::context& c) {
     try {
-        const auto& cached = c.request_state<AuthenticatedUser>();
+        const auto& cached = c.state().get<AuthenticatedUser>();
         if (cached.expiresAt || !cached.userId.empty()) {
             if (cached.expiresAt && std::chrono::system_clock::now() >= *cached.expiresAt) {
                 service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
@@ -123,11 +126,11 @@ class AuthMiddleware final {
             co_await port.verifySession(c, check);
             user.authEpoch = check.authEpoch;
         }
-        const auto userBinding = c.bind_request_state(user);
+        const auto userBinding = c.state().bind(user);
         const AuthenticatedUserSnapshot snapshot{
             c.request().header("X-SSE-User").value_or("") == "1" ? port.currentUserSnapshot : nullptr
         };
-        const auto binding = c.bind_request_state(snapshot);
+        const auto binding = c.state().bind(snapshot);
         co_await next();
     }
 };

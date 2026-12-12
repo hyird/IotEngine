@@ -126,7 +126,7 @@ class DeviceController final {
         try {
             co_await service::middleware::requirePermission(request, "iot:device:query");
             co_return;
-        } catch (const ruvia::http_error& error) {
+        } catch (const service::common::HttpError& error) {
             if (error.status().value() != 403) {
                 throw;
             }

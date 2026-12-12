@@ -19,6 +19,8 @@ void require(bool condition, const char* message) {
 }
 
 struct TransmissionRedis {
+    const ruvia::redis_value success = test::redisString("OK");
+    const ruvia::redis_value failure = test::redisError("injected transmission failure");
     mutable std::vector<std::string> arguments;
     enum class Reply { Success,
                        Duplicate,
@@ -27,19 +29,18 @@ struct TransmissionRedis {
     ruvia::task<ruvia::redis_value> command(std::span<const std::string_view> values) const {
         arguments.assign(values.begin(), values.end());
         if (reply == Reply::Duplicate) {
-            co_return test::redisNull();
+            co_return ruvia::redis_value{};
         }
         if (reply == Reply::Error) {
-            co_return test::redisError("injected transmission failure");
+            co_return failure;
         }
-        co_return test::redisString("OK");
+        co_return success;
     }
 };
 
-ruvia::task<void> verifyTransmissionReservation() {
+ruvia::task<void> verifyTransmissionReservation(TransmissionRedis redis) {
     using service::collector::CollectorCommandService;
     using service::collector::TransmissionReservation;
-    TransmissionRedis redis;
     service::message::ProtocolTask task;
     task.messageId = "command-a";
     task.createdAtMs = 100000;
@@ -148,7 +149,7 @@ int main() {
     try {
         ruvia::event_loop_pool pool({ .loop_count_ = 1 });
         pool.start();
-        pool.loop(0).submit(verifyTransmissionReservation()).take_value().take_value();
+        pool.loop(0).submit(verifyTransmissionReservation(TransmissionRedis{})).take_value().take_value();
         pool.request_stop();
         pool.join();
         const service::message::StreamMessage event{

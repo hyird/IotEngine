@@ -57,11 +57,11 @@ class EdgeController final {
         registry.add("edge.terminal.close", handlers, &invokeEvent<EdgeService, &EdgeService::closeTerminal, TerminalSessionInput>);
     }
 
-    ruvia::task<void> debugConnection(ruvia::context& context) {
+    ruvia::task<void> debugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket) {
         Registry registry;
         registerDebugOperations(registry);
         registry.seal();
-        DebugConnection session(context, registry);
+        DebugConnection session(context, socket, registry);
         co_await session.run();
     }
 };
@@ -90,7 +90,7 @@ class EdgeManagementController final {
     RUVIA_PUT("/:id/dtu", saveDtuChannel, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<EdgeIdParams>, ruvia::json_body<DtuChannelBody>);
     RUVIA_DELETE("/:id/dtu/:channelId", deleteDtuChannel, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<DtuChannelParams>);
     RUVIA_POST("/:id/sync", sync, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<EdgeIdParams>);
-    RUVIA_POST("/:id/firmware", uploadFirmware, service::middleware::PermissionMiddleware<"iot:edge:firmware">, ruvia::path_model<EdgeIdParams>, ruvia::query_model<FirmwareUploadBody>, ruvia::stream_body);
+    RUVIA_POST("/:id/firmware", uploadFirmware, service::middleware::PermissionMiddleware<"iot:edge:firmware">, ruvia::path_model<EdgeIdParams>, ruvia::query_model<FirmwareUploadBody>);
     RUVIA_POST("/:id/firmware/reuse", reuseFirmware, service::middleware::PermissionMiddleware<"iot:edge:firmware">, ruvia::path_model<EdgeIdParams>, ruvia::json_body<FirmwareReuseBody>);
     RUVIA_POST("/:id/logs/capture", captureLogs, service::middleware::PermissionMiddleware<"iot:edge:query">, ruvia::path_model<EdgeIdParams>);
     RUVIA_PUT("/:id/logs/level", logLevel, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<EdgeIdParams>, ruvia::json_body<LogLevelBody>);
@@ -572,13 +572,13 @@ class EdgeManagementController final {
                 request,
                 id,
                 configuration,
-                c.request_body(),
+                c.body_stream(),
                 [&]() -> ruvia::task<void> {
                     (void)service::middleware::requireAuth(c);
                     co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:firmware");
                 }
             );
-        } catch (const ruvia::http_error&) {
+        } catch (const service::common::HttpError&) {
             throw;
         } catch (const std::exception& error) {
             // 业务错误已映射为 http_error；其余异常以 500 返回，在请求边界记录原因。

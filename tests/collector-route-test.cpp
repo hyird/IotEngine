@@ -1,8 +1,4 @@
 #include <array>
-#include "service/common/message_collector.h"
-#include "service/common/message_envelope.h"
-#include "service/common/message_live.h"
-#include "service/common/redis_scope.h"
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
@@ -16,10 +12,14 @@
 #include <utility>
 
 #include <ruvia/event_loop.h>
+#include <ruvia/redis_executor.h>
 #include <ruvia/task_scope.h>
 #include <ruvia/worker_timer.h>
-#include <ruvia/redis_executor.h>
 
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/features/collector/collector.service.h"
 #include "service/features/live/live.service.h"
 #include "service/features/telemetry/latest/latest.service.h"
@@ -52,7 +52,7 @@ ruvia::task<std::string> field(const ruvia::redis_executor& redis, std::string_v
     if (reply.kind() == ruvia::redis_value::kind_type::null) {
         co_return std::string{};
     }
-    require(reply.kind() == ruvia::redis_value::kind_type::string, "Redis hash reply expected");
+    require(reply.is_string(), "Redis hash reply expected");
     co_return std::string(reply.string());
 }
 
@@ -87,7 +87,7 @@ ruvia::task<std::pair<std::string, std::string>> readConnection(
     const std::string_view args[]{ service::message::collector::kLinkOwnerPrefix };
     const auto reply = co_await redis.eval(service::device::entities::kDeviceConnectionStateScript, keys, args);
     require(reply.kind() == ruvia::redis_value::kind_type::array && reply.array().size() == 4, "connection state reply contract changed");
-    require(reply.array()[0].kind() == ruvia::redis_value::kind_type::string && reply.array()[1].kind() == ruvia::redis_value::kind_type::string, "connection state fields are not strings");
+    require(reply.array()[0].is_string() && reply.array()[1].is_string(), "connection state fields are not strings");
     co_return std::pair{ std::string(reply.array()[0].string()), std::string(reply.array()[1].string()) };
 }
 
@@ -232,24 +232,13 @@ ruvia::task<void> expireOnWorker(ruvia::event_loop loop, std::uint16_t port) {
     ruvia::redis_client client(loop, configuration);
     co_await client.connect();
     {
-        const auto redis = client.redis();
+        const auto redis = client.executor();
         co_await service::telemetry::latest::expireConnections(redis, kChannels);
     }
     co_await client.shutdown();
 }
 
-void expireFromTwoWorkers(std::uint16_t port) {
-    ruvia::event_loop_pool workers({ .loop_count_ = 2 });
-    workers.start();
-    auto first = workers.loop(0).submit(expireOnWorker(workers.loop(0), port)).take_value();
-    auto second = workers.loop(1).submit(expireOnWorker(workers.loop(1), port)).take_value();
-    std::move(first).take_value();
-    std::move(second).take_value();
-    workers.request_stop();
-    workers.join();
-}
-
-ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker, std::uint16_t port) {
+ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker, ruvia::event_loop peer, std::uint16_t port) {
     constexpr std::string_view device = "natural-expiry-device";
     constexpr std::string_view link = "natural-expiry-link";
     constexpr std::size_t index = 9;
@@ -309,7 +298,9 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
     std::cout << "waiting for the actual 15 second Redis lease expiry\n";
     (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(service::message::collector::kConnectionTtlMilliseconds + 100));
     require(integer(co_await command(redis, { "EXISTS", route, workerKey, linkKey })) == 0, "abnormal worker exit retained a route or diagnostic snapshot beyond its lease");
-    expireFromTwoWorkers(port);
+    auto concurrentExpiry = peer.submit(expireOnWorker(peer, port)).take_value();
+    co_await service::telemetry::latest::expireConnections(redis, kChannels);
+    co_await std::move(concurrentExpiry).await(worker);
     co_await expectMessage(subscription, channel, device);
     co_await expectQuiet(redis, subscription, channel);
     co_await service::telemetry::latest::expireConnections(redis, kChannels);
@@ -336,7 +327,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
     ruvia::stop_source stop;
     co_await withConsumerNotifications(redis, kChannels, worker, streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
         const auto first = co_await redis.command("XADD", streams.front(), "*", "value", "pending");
-        require(first.kind() == ruvia::redis_value::kind_type::string, "cannot seed pending stream entry");
+        require(first.is_string(), "cannot seed pending stream entry");
         const auto owned = co_await redis.xread_group(group, "old-owner", reads, { .count_ = 1 });
         require(owned && owned->size() == 1 && owned->front().entries().size() == 1, "initial consumer did not own entry");
         const auto ownedId = owned->front().entries().front().id();
@@ -356,23 +347,17 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         co_await acknowledgeAndDeleteMany(redis, kChannels, streams.front(), group, newEntries.front().messages);
 
         const auto deleted = co_await redis.command("XADD", streams.front(), "*", "value", "deleted");
-        require(deleted.kind() == ruvia::redis_value::kind_type::string, "cannot seed a deleted pending entry");
+        require(deleted.is_string(), "cannot seed a deleted pending entry");
         const auto deletedId = deleted.string();
         const auto delivered = co_await redis.xread_group(group, "new-owner", reads, { .count_ = 1 });
-        require(delivered && delivered->size() == 1 && delivered->front().entries().size() == 1 &&
-                    delivered->front().entries().front().id() == deletedId,
-                "cannot make the deleted entry pending");
+        require(delivered && delivered->size() == 1 && delivered->front().entries().size() == 1 && delivered->front().entries().front().id() == deletedId, "cannot make the deleted entry pending");
         (void)co_await redis.command("XDEL", streams.front(), deletedId);
         const ruvia::redis_stream_read_view pendingReads[]{ { .stream_ = streams.front(), .id_ = "0" } };
         const auto deletedPending = co_await redis.xread_group(group, "new-owner", pendingReads, { .count_ = 1 });
-        require(deletedPending && deletedPending->size() == 1 && deletedPending->front().entries().size() == 1 &&
-                    deletedPending->front().entries().front().id() == deletedId &&
-                    deletedPending->front().entries().front().fields().empty(),
-                "pending read discarded the deleted entry's ID");
+        require(deletedPending && deletedPending->size() == 1 && deletedPending->front().entries().size() == 1 && deletedPending->front().entries().front().id() == deletedId && deletedPending->front().entries().front().fields().empty(), "pending read discarded the deleted entry's ID");
         require(integer(co_await redis.command("XACK", streams.front(), group, deletedId)) == 1, "cannot acknowledge the deleted pending entry");
         const auto emptyPending = co_await redis.xread_group(group, "new-owner", pendingReads, { .count_ = 1 });
-        require(emptyPending && emptyPending->size() == 1 && emptyPending->front().entries().empty(),
-                "drained pending read returned work");
+        require(emptyPending && emptyPending->size() == 1 && emptyPending->front().entries().empty(), "drained pending read returned work");
 
         (void)co_await redis.command("XGROUP", "DESTROY", streams.front(), group);
         (void)co_await redis.command("XADD", streams.front(), "*", "value", "restored");
@@ -581,8 +566,8 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
     try {
         co_await sameDatabase.connect();
         co_await otherDatabase.connect();
-        const auto same = sameDatabase.redis();
-        const auto other = otherDatabase.redis();
+        const auto same = sameDatabase.executor();
+        const auto other = otherDatabase.executor();
         const service::message::RedisChannelScope localScope{ configuration.database_ };
         const service::message::RedisChannelScope otherScope{ otherConfiguration.database_ };
         const std::array<std::string, 1> streams{ "database-scope-input" };
@@ -656,7 +641,7 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
     }
 }
 
-ruvia::task<void> verifyRoutes(ruvia::event_loop loop, std::uint16_t port) {
+ruvia::task<void> verifyRoutes(ruvia::event_loop loop, ruvia::event_loop peer, std::uint16_t port) {
     ruvia::redis_config configuration;
     configuration.host_ = "127.0.0.1";
     configuration.port_ = port;
@@ -667,7 +652,7 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop loop, std::uint16_t port) {
     co_await client.connect();
     std::exception_ptr error;
     {
-        const auto redis = client.redis();
+        const auto redis = client.executor();
         const auto worker = loop.worker();
         try {
             co_await verifyConsumerRecovery(redis, worker);
@@ -675,7 +660,7 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop loop, std::uint16_t port) {
             co_await verifyReadLease(redis, worker);
             co_await verifyRouteIdentity(redis);
             co_await verifyOwnershipDeadlines(redis, worker);
-            co_await verifyExpiryAndSnapshots(redis, worker, port);
+            co_await verifyExpiryAndSnapshots(redis, worker, peer, port);
         } catch (...) {
             error = std::current_exception();
         }
@@ -694,9 +679,9 @@ int main() {
     }
     try {
         test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
-        ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+        ruvia::event_loop_pool pool({ .loop_count_ = 2 });
         pool.start();
-        pool.loop(0).submit(verifyRoutes(pool.loop(0), redis.port())).take_value().take_value();
+        pool.loop(0).submit(verifyRoutes(pool.loop(0), pool.loop(1), redis.port())).take_value().take_value();
         pool.request_stop();
         pool.join();
         std::cout << "collector connection lease Redis integration passed\n";

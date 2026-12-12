@@ -31,16 +31,19 @@ class AuthController final {
     // 由应用入口注入 service::middleware::AuthPort。
     static service::middleware::AuthPort port() {
         return service::middleware::AuthPort{
-            &verifyAccessToken,
-            &AuthService::requirePermission<service::middleware::RequestContext>,
-            &currentUserSnapshot,
-            &verifySession,
-            &isRevoked,
+            .verifyAccessToken = &verifyAccessToken<ruvia::context>,
+            .requirePermission = &AuthService::requirePermission<service::middleware::RequestContext>,
+            .currentUserSnapshot = &currentUserSnapshot,
+            .verifySession = &verifySession<ruvia::context>,
+            .isRevoked = &isRevoked,
+            .verifyUpgradedAccessToken = &verifyAccessToken<ruvia::upgraded_context>,
+            .verifyUpgradedSession = &verifySession<ruvia::upgraded_context>,
         };
     }
 
   private:
-    static service::middleware::AccessTokenCheck verifyAccessToken(ruvia::context& c, std::string_view token) {
+    template <typename Context>
+    static service::middleware::AccessTokenCheck verifyAccessToken(Context& c, std::string_view token) {
         try {
             auto payload = AuthTokenService::verifyAccessToken(c, token);
             return {
@@ -53,13 +56,14 @@ class AuthController final {
             };
         } catch (const JwtExpiredError&) {
             return { service::middleware::AccessTokenState::expired, {} };
-        } catch (...) {
+        } catch (const JwtInvalidError&) {
             return { service::middleware::AccessTokenState::invalid, {} };
         }
     }
 
-    static ruvia::task<void> verifySession(ruvia::context& c, service::middleware::AccessTokenCheck& check) {
-        co_await AuthService::instance().verifyActiveSession(c, check);
+    template <typename Context>
+    static ruvia::task<void> verifySession(Context& c, service::middleware::AccessTokenCheck& check) {
+        return AuthService::instance().verifyActiveSession(c, check);
     }
 
     static bool isRevoked(ruvia::context& c, const service::middleware::AuthenticatedUser& user) {

@@ -62,10 +62,10 @@ ruvia::task<std::string> probeUserSnapshot(service::middleware::RequestContext& 
     co_return "{\"user\":\"" + request.userId + "\"}";
 }
 
-ruvia::task<ruvia::http_response> renderError(ruvia::context& c, ruvia::http_error_info info) {
-
-    const auto body = std::string(info.code()) + ":" + std::string(info.message());
-    co_return c.text(std::string_view(body), { .status_ = info.status() });
+ruvia::task<ruvia::http_response> renderError(ruvia::context& c, ruvia::http_error_view info) {
+    const auto resolved = service::common::errorView(c, info);
+    const auto body = std::string(resolved.code()) + ":" + std::string(resolved.message());
+    co_return c.text(std::string_view(body), { .status_ = resolved.status() });
 }
 
 class AuthProbeController final {
@@ -85,7 +85,7 @@ class AuthProbeController final {
     }
 
     ruvia::task<ruvia::http_response> snapshot(ruvia::context& c) {
-        const auto* user = &c.request_state<service::middleware::AuthenticatedUserSnapshot>();
+        const auto* user = &c.state().get<service::middleware::AuthenticatedUserSnapshot>();
         if (user->query == nullptr) {
             co_return c.text(std::string_view("none"));
         }
@@ -98,7 +98,7 @@ class AuthProbeController final {
 ruvia::test_request probe(std::string_view path, std::optional<std::string_view> token) {
     auto request = ruvia::test_request::get(path);
     if (token) {
-        request.header("Authorization", "Bearer " + std::string(*token));
+        request.set_header("Authorization", "Bearer " + std::string(*token));
     }
     return request;
 }
@@ -134,7 +134,7 @@ void requireInjectedAuthentication() {
 
     requireResponse(app, probe("/probe/snapshot", "valid"), 200, "none", "user snapshot bound without X-SSE-User");
     auto sse = probe("/probe/snapshot", "valid");
-    sse.header("X-SSE-User", "1");
+    sse.set_header("X-SSE-User", "1");
     requireResponse(app, sse, 200, "{\"user\":\"user-1\"}", "X-SSE-User did not bind the injected user snapshot");
 }
 
@@ -159,8 +159,8 @@ ruvia::array<ruvia::string> permissionList(std::initializer_list<std::string_vie
 void requirePermissionRejected(std::initializer_list<std::string_view> values, std::string_view message) {
     try {
         (void)service::role::permissionsJson(permissionList(values));
-    } catch (const ruvia::http_error& error) {
-        const auto info = error.info();
+    } catch (const service::common::HttpError& error) {
+        const auto info = error.view();
         require(info.status().value() == 400 && info.code() == "13005" && info.message() == message, "role permission rejection changed code or message");
         return;
     }
@@ -324,17 +324,17 @@ void requireInternalEndpointGuard() {
     requireResponse(app, ruvia::test_request::get("/internal/health/live").remote("127.0.0.1"), 200, "{\"status\":\"alive\"}", "direct loopback live check failed");
 
     auto proxiedExternal = ruvia::test_request::get("/internal/health/live").remote("127.0.0.1");
-    proxiedExternal.header("X-Forwarded-For", "203.0.113.9");
+    proxiedExternal.set_header("X-Forwarded-For", "203.0.113.9");
     require(app.dispatch(proxiedExternal).status().value() == 403, "proxied external /internal request without token must be forbidden");
 
     require(app.dispatch(ruvia::test_request::get("/internal/health/live").remote("203.0.113.9")).status().value() == 403, "direct external /internal request without token must be forbidden");
 
     auto wrongToken = ruvia::test_request::get("/internal/health/live").remote("127.0.0.1");
-    wrongToken.header("Authorization", "Bearer wrong-token");
+    wrongToken.set_header("Authorization", "Bearer wrong-token");
     require(app.dispatch(wrongToken).status().value() == 401, "invalid internal token must be rejected with 401");
 
     auto validToken = ruvia::test_request::get("/internal/health/live").remote("203.0.113.9");
-    validToken.header("Authorization", "Bearer metrics-token-123456");
+    validToken.set_header("Authorization", "Bearer metrics-token-123456");
     requireResponse(app, validToken, 200, "{\"status\":\"alive\"}", "valid internal bearer token must be permitted");
 }
 
@@ -389,7 +389,7 @@ void requireJwtSessionRoundtrip() {
     require(rejectedWrongType, "refresh token must not verify as access token");
 
     ruvia::jwt_sign_options missingSid;
-    missingSid.secret_ = "01234567890123456789012345678901";
+    missingSid.key_ = ruvia::jwt_signing_key::hs256("01234567890123456789012345678901");
     missingSid.issuer_ = "iot-engine";
     missingSid.audience_ = "iot-engine-web";
     missingSid.subject_ = payload.userId;
@@ -401,7 +401,7 @@ void requireJwtSessionRoundtrip() {
         { .name_ = "ver", .value_ = "3" },
     } };
     missingSid.claims_ = noSidClaims;
-    const auto withoutSid = ruvia::sign_jwt(missingSid);
+    const auto withoutSid = ruvia::sign_jwt(missingSid).value();
     bool rejectedMissingSid = false;
     try {
         (void)service::auth::AuthTokenService::verifyAccessToken(ctx, withoutSid);
@@ -530,7 +530,7 @@ void requireResourceAclContracts() {
     try {
         ruvia::array<ruvia::string> emptyActions;
         (void)service::auth::ResourceAcl::normalizeActionsJson(emptyActions);
-    } catch (const ruvia::http_error&) {
+    } catch (const service::common::HttpError&) {
         rejectedEmpty = true;
     }
     require(rejectedEmpty, "empty actions must be rejected");
@@ -540,7 +540,7 @@ void requireResourceAclContracts() {
         ruvia::array<ruvia::string> badActions;
         badActions.emplace_back("delete");
         (void)service::auth::ResourceAcl::normalizeActionsJson(badActions);
-    } catch (const ruvia::http_error&) {
+    } catch (const service::common::HttpError&) {
         rejectedInvalidAction = true;
     }
     require(rejectedInvalidAction, "unsupported action must be rejected");

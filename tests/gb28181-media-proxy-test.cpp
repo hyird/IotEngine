@@ -1,19 +1,20 @@
 #include <algorithm>
-#include <ruvia/app.h>
 #include <array>
 #include <asio/ip/tcp.hpp>
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <ruvia/controller.h>
-#include <ruvia/event_loop.h>
 #include <future>
-#include <ruvia/http_client.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/http_client.h>
 
 #include "service/modules/gb28181/gb28181.service.h"
 
@@ -211,40 +212,63 @@ ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin
     {
         const auto http = client.ref();
         {
-            auto response = co_await http.get("/media/rtp/playlist.m3u8?token=test").send();
+            auto responseResult = co_await http.get("/media/rtp/playlist.m3u8?token=test").send();
+            require(responseResult.has_value(), "HLS proxy request failed");
+            auto response = std::move(*responseResult);
             require(response.status().value() == 200, "HLS proxy status failed");
             require(response.header("Cache-Control") == "no-cache", "media response headers were lost");
-            const auto body = co_await response.collect_body();
+            auto bodyResult = co_await response.bytes();
+            require(bodyResult.has_value(), "HLS proxy response read failed");
+            const auto& body = *bodyResult;
             require(body.text() == "#EXTM3U\nsegment.ts?token=test\n", "HLS child URL did not retain authorization");
         }
         {
-            auto response = co_await http.get("/media/rtp/large.live.flv").send();
-            const auto body = co_await response.collect_body(4U * 1024U * 1024U);
+            auto responseResult = co_await http.get("/media/rtp/large.live.flv").send();
+            require(responseResult.has_value(), "large media request failed");
+            auto response = std::move(*responseResult);
+            auto bodyResult = co_await response.bytes(4U * 1024U * 1024U);
+            require(bodyResult.has_value(), "large media response read failed");
+            const auto& body = *bodyResult;
             require(body.size() == 3U * 1024U * 1024U && body.bytes().front() == std::byte{ 'm' } && body.bytes().back() == std::byte{ 'm' }, "media stream was truncated at the proxy buffering limit");
         }
         {
-            auto response = co_await http.post("/media/index/api/webrtc?app=rtp&stream=test").header("Content-Type", "application/sdp").header("Accept", "application/json").body(kOffer).send();
+            auto responseResult = co_await http.post("/media/index/api/webrtc?app=rtp&stream=test").set_header("Content-Type", "application/sdp").set_header("Accept", "application/json").body(kOffer).send();
+            require(responseResult.has_value(), "WebRTC request failed");
+            auto response = std::move(*responseResult);
             require(response.status().value() == 200 && response.header("Content-Type") == "application/json", "WebRTC response metadata was lost");
-            const auto body = co_await response.collect_body();
+            auto bodyResult = co_await response.bytes();
+            require(bodyResult.has_value(), "WebRTC response read failed");
+            const auto& body = *bodyResult;
             require(body.text() == R"({"code":0,"sdp":"answer"})", "WebRTC response body was changed");
         }
         {
-            auto response = co_await http.get("/media/rtp/segment.ts").header("Range", "bytes=2-5").send();
+            auto responseResult = co_await http.get("/media/rtp/segment.ts").set_header("Range", "bytes=2-5").send();
+            require(responseResult.has_value(), "media range request failed");
+            auto response = std::move(*responseResult);
             require(response.status().value() == 206, "media partial response status was lost");
             require(response.header("Content-Range") == "bytes 2-5/10" && response.header("Accept-Ranges") == "bytes", "media partial response headers were lost");
-            const auto body = co_await response.collect_body();
+            auto bodyResult = co_await response.bytes();
+            require(bodyResult.has_value(), "media partial response read failed");
+            const auto& body = *bodyResult;
             require(body.text() == std::string_view("a\0bc", 4), "media partial response binary body was changed");
         }
         {
-            auto response = co_await http.get("/media/rtp/redirect.live.flv").redirects(0).send();
+            auto responseResult = co_await http.get("/media/rtp/redirect.live.flv").redirects(0).send();
+            require(responseResult.has_value(), "media redirect request failed");
+            auto response = std::move(*responseResult);
             require(response.status().value() == 302, "media proxy followed an upstream redirect");
             require(response.header("Location") == "/rtp/redirected.live.flv", "media redirect Location was lost");
-            const auto body = co_await response.collect_body();
+            auto bodyResult = co_await response.bytes();
+            require(bodyResult.has_value(), "media redirect response read failed");
+            const auto& body = *bodyResult;
             require(body.text() == "moved" && origin.redirectRequests.load() == 1, "media redirect body changed or upstream was followed");
         }
         {
-            auto response = co_await http.get("/media/rtp/cancel.live.flv").send();
-            require((co_await response.body().read()).has_value(), "cancellable media stream did not start");
+            auto responseResult = co_await http.get("/media/rtp/cancel.live.flv").send();
+            require(responseResult.has_value(), "cancellable media request failed");
+            auto response = std::move(*responseResult);
+            auto chunk = co_await response.body().read();
+            require(chunk.has_value() && chunk->has_value(), "cancellable media stream did not start");
         }
     }
     co_await client.shutdown();

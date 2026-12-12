@@ -1,11 +1,12 @@
 #pragma once
 #include <algorithm>
 #include <array>
-#include <ruvia/binary_text_encoding.h>
 #include <edge.pb.h>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <string>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
@@ -41,7 +42,7 @@ inline std::optional<wire::SerialDebugRequest> decodeRequest(
     if (json.size() > 4096) {
         return std::nullopt;
     }
-    const auto parsed = ruvia::parse_json_borrowed<service::message::serial_debug::Command>(json);
+    const auto parsed = ruvia::parse_json<service::message::serial_debug::Command>(json);
     if (!parsed.has_value()) {
         return std::nullopt;
     }

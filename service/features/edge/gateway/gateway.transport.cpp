@@ -24,7 +24,9 @@ static_assert(
 
 } // namespace
 
-Connection::Connection(ruvia::websocket& socket) : socket_(socket), probeInterval_(kProbeInterval) {}
+std::chrono::milliseconds probeInterval() noexcept {
+    return kProbeInterval;
+}
 
 ruvia::websocket_route_config webSocketOptions() {
     return {

@@ -5,7 +5,7 @@ namespace service::device {
 ruvia::db_expr DeviceAccessService::accessLevelRank(const ruvia::db_expr& level) {
     using Op = ruvia::db_binary_operator;
     const auto has = [&](std::string_view action) {
-        return ruvia::db_expr::binary(level, Op::json_has_key, ruvia::db_expr::value(action));
+        return ruvia::pg_expr::json_has_key(level, action);
     };
     return ruvia::db_expr::case_when(
         {
@@ -18,8 +18,8 @@ ruvia::db_expr DeviceAccessService::accessLevelRank(const ruvia::db_expr& level)
 }
 
 ruvia::db_expr DeviceAccessService::remoteControlEnabled(const ruvia::db_expr& params) {
-    const auto key = sql::text("remote_control");
-    const auto hasKey = ruvia::db_expr::binary(params, ruvia::db_binary_operator::json_has_key, key);
+    const std::string_view key = "remote_control";
+    const auto hasKey = ruvia::pg_expr::json_has_key(params, key);
     const auto value = ruvia::db_expr::call("lower", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(params, "remote_control"), ruvia::db_expr::value("") }) });
     return ruvia::db_expr::case_when({ { hasKey, ruvia::db_expr::case_when({ { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("true")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("t")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("1")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("yes")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("y")), sql::boolean(true) }, { ruvia::db_expr::binary(value, ruvia::db_binary_operator::equal, ruvia::db_expr::value("on")), sql::boolean(true) } }, sql::boolean(false)) } }, sql::boolean(true));
 }
@@ -37,8 +37,10 @@ DeviceAccessCapabilities DeviceAccessService::capabilities(const DeviceActor& ac
 }
 
 DeviceAccessLevel DeviceAccessService::rank(std::string_view value) {
-    const auto parsed =
-        service::utils::parseInt64(std::optional<std::string_view>{ value }).value_or(0);
+    return rank(service::utils::parseInt64(std::optional<std::string_view>{ value }).value_or(0));
+}
+
+DeviceAccessLevel DeviceAccessService::rank(std::int64_t parsed) {
     if (parsed >= rankValueOf(DeviceAccessLevel::owner)) {
         return DeviceAccessLevel::owner;
     }
@@ -137,7 +139,7 @@ ruvia::db_expr DeviceService::sortOrderExpression(const ruvia::db_expr& protocol
 }
 
 std::vector<std::string> DeviceService::mqttCardPointIds(std::string_view wire, MqttUnreportedPoints* unreported, bool canCommand) {
-    const auto config = std::move(ruvia::parse_json<DeviceMqttCardConfiguration>(wire)).take_value();
+    const auto config = std::move(ruvia::parse_json<DeviceMqttCardConfiguration>(wire)).value();
 
     std::set<std::string, std::less<>> reported;
     const auto& reports = config.get<"reports">();
@@ -209,7 +211,7 @@ std::string DeviceService::redisArrayField(const ruvia::redis_value& value, std:
         return {};
     }
     const auto entries = value.array();
-    if (index >= entries.size() || entries[index].kind() != ruvia::redis_value::kind_type::string) {
+    if (index >= entries.size() || !entries[index].is_string()) {
         return {};
     }
     return std::string(entries[index].string());

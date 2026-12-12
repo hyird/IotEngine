@@ -12,10 +12,10 @@
 #include <utility>
 
 #include <ruvia/channel.h>
+#include <ruvia/model_json.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
-#include <ruvia/model_json.h>
 
 #include "service/common/message_edge.h"
 #include "service/common/uuid.h"
@@ -75,15 +75,7 @@ RUVIA_MODEL(DebugAuthenticationBody, RUVIA_REQUIRED_FIELD(token, ruvia::string, 
 
 RUVIA_MODEL(EdgeEventsQuery, RUVIA_OPTIONAL_FIELD(io, bool, decltype(kDefaultIo)), RUVIA_OPTIONAL_FIELD(dtu, bool, decltype(kDefaultDtu)), RUVIA_OPTIONAL_FIELD(nodeId, ruvia::string, RUVIA_UUID("nodeId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(logs, bool, decltype(kDefaultLogs)), RUVIA_OPTIONAL_FIELD(vpn, bool, decltype(kDefaultVpn)));
 RUVIA_MODEL(EdgeSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::string, RUVIA_UUID("sessionId 必须是 UUID")));
-RUVIA_MODEL(EdgeEventsScopeBody,
-    RUVIA_OPTIONAL_FIELD(io, bool, RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(dtu, bool, RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(nodeId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("nodeId 必须是 UUID")),
-    RUVIA_OPTIONAL_FIELD(logs, bool, RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(vpn, bool, RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_MIN(1, "日志条数必须在 1 - 48 之间"), RUVIA_MAX(48, "日志条数必须在 1 - 48 之间")),
-    RUVIA_OPTIONAL_FIELD(level, ruvia::string, RUVIA_NULLABLE, RUVIA_ONE_OF("日志级别无效", "debug", "info", "warn", "error")),
-    RUVIA_OPTIONAL_FIELD(source, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(16, "日志来源不能超过 16 个字符")));
+RUVIA_MODEL(EdgeEventsScopeBody, RUVIA_OPTIONAL_FIELD(io, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dtu, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(nodeId, ruvia::string, RUVIA_NULLABLE, RUVIA_UUID("nodeId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(logs, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(vpn, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_MIN(1, "日志条数必须在 1 - 48 之间"), RUVIA_MAX(48, "日志条数必须在 1 - 48 之间")), RUVIA_OPTIONAL_FIELD(level, ruvia::string, RUVIA_NULLABLE, RUVIA_ONE_OF("日志级别无效", "debug", "info", "warn", "error")), RUVIA_OPTIONAL_FIELD(source, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(16, "日志来源不能超过 16 个字符")));
 
 RUVIA_MODEL(EdgeListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("注册状态无效", "pending", "approved")), RUVIA_OPTIONAL_FIELD_NAME("groupId", groupId, ruvia::string, RUVIA_CUSTOM(isEdgeGroupFilter, "节点分组筛选无效")));
 
@@ -114,11 +106,7 @@ inline bool isSwitchModePreset(bool enabled) {
     return enabled;
 }
 
-RUVIA_MODEL(NetworkBody,
-    RUVIA_REQUIRED_FIELD(interfaces, ruvia::array<NetworkInterfaceBody>, RUVIA_MAX(8, "单次最多配置 8 个逻辑接口")),
-    RUVIA_OPTIONAL_FIELD(rollbackTimeoutSec, std::int64_t, decltype(kDefaultRollbackTimeoutSec), RUVIA_MIN(30, "回滚等待时间必须在 30 - 300 秒之间"), RUVIA_MAX(300, "回滚等待时间必须在 30 - 300 秒之间")),
-    RUVIA_OPTIONAL_FIELD(uplinkPreference, ruvia::string, RUVIA_ONE_OF("上行优先级无效", "4g_first", "wired_first")),
-    RUVIA_OPTIONAL_FIELD(switchMode, bool, RUVIA_CUSTOM(isSwitchModePreset, "交换机模式只能设为 true")));
+RUVIA_MODEL(NetworkBody, RUVIA_REQUIRED_FIELD(interfaces, ruvia::array<NetworkInterfaceBody>, RUVIA_MAX(8, "单次最多配置 8 个逻辑接口")), RUVIA_OPTIONAL_FIELD(rollbackTimeoutSec, std::int64_t, decltype(kDefaultRollbackTimeoutSec), RUVIA_MIN(30, "回滚等待时间必须在 30 - 300 秒之间"), RUVIA_MAX(300, "回滚等待时间必须在 30 - 300 秒之间")), RUVIA_OPTIONAL_FIELD(uplinkPreference, ruvia::string, RUVIA_ONE_OF("上行优先级无效", "4g_first", "wired_first")), RUVIA_OPTIONAL_FIELD(switchMode, bool, RUVIA_CUSTOM(isSwitchModePreset, "交换机模式只能设为 true")));
 
 RUVIA_MODEL(FirmwareUploadBody, RUVIA_REQUIRED_FIELD_NAME("fileName", fileName, ruvia::string, RUVIA_MIN_BYTES(1, "固件文件名不能为空"), RUVIA_MAX_BYTES(255, "固件文件名过长")), RUVIA_REQUIRED_FIELD_NAME("sizeBytes", sizeBytes, std::int64_t, RUVIA_MIN(1, "固件文件不能为空"), RUVIA_MAX(134217728, "固件不能超过 128 MiB")), RUVIA_OPTIONAL_FIELD_NAME("keepSettings", keepSettings, bool, decltype(kDefaultKeepSettings)));
 RUVIA_MODEL(FirmwareReuseBody, RUVIA_REQUIRED_FIELD(sha256, ruvia::string, RUVIA_MIN_BYTES(64, "固件摘要无效"), RUVIA_MAX_BYTES(64, "固件摘要无效")), RUVIA_REQUIRED_FIELD_NAME("sizeBytes", sizeBytes, std::int64_t, RUVIA_MIN(1, "固件文件不能为空"), RUVIA_MAX(134217728, "固件不能超过 128 MiB")), RUVIA_OPTIONAL_FIELD_NAME("keepSettings", keepSettings, bool, decltype(kDefaultKeepSettings)));
@@ -226,7 +214,7 @@ struct Request final {
         if (wire.size() > 64U * 1024U) {
             throw EventError(10002, "消息过大");
         }
-        const auto value = std::move(ruvia::json_value::parse(wire)).take_value();
+        const auto value = std::move(ruvia::json_value::parse(wire)).value();
         if (!value.is_object()) {
             throw EventError(10002, "消息格式无效");
         }

@@ -1,5 +1,4 @@
 #include <algorithm>
-#include "service/common/message_envelope.h"
 #include <array>
 #include <cstdint>
 #include <google/protobuf/io/coded_stream.h>
@@ -14,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "service/common/message_envelope.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
 #include "service/features/configuration/configuration.protocol.h"
@@ -341,7 +341,7 @@ void testDerivedFunctionLevel() {
     require(rejection(1).find("between") != std::string::npos, "unit conditions must count toward the function level");
     model.derivedPoints.front().unitRules.clear();
     require(rejection(1).empty(), "basic formulas must still reach level 1 firmware");
-    require(service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})").take_value()) == 1 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})").take_value()) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse("{}").take_value()) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})").take_value()) == 2 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})").take_value()) == 0, "capability level decoding changed");
+    require(service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})").value()) == 1 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})").value()) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse("{}").value()) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})").value()) == 2 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})").value()) == 0, "capability level decoding changed");
     require(item->derived_point().data_type().empty() && item->derived_point().rounding().empty(), "legacy nodes must not receive unsupported output fields");
     model.derivedPoints.front().dataType = "FLOAT64";
     require(rejection(1).empty(), "explicit standard FLOAT64 remains expressible by legacy Double");
@@ -520,10 +520,18 @@ std::vector<pb::ConfigItem> expectedItems(const DeviceModel& m, std::size_t inde
             t->set_length(e.length);
             t->set_digits(e.digits);
             // Fixture bytes are intentionally independent of the production HEX parser.
-            if (e.id == "z") t->set_guide("\x38\x10", 2);
-            if (e.id == "m") t->set_guide("\x39\x10", 2);
-            if (e.id == "a") t->set_guide("\x31\x10", 2);
-            if (e.id == "0") t->set_guide("\x31\x08", 2);
+            if (e.id == "z") {
+                t->set_guide("\x38\x10", 2);
+            }
+            if (e.id == "m") {
+                t->set_guide("\x39\x10", 2);
+            }
+            if (e.id == "a") {
+                t->set_guide("\x31\x10", 2);
+            }
+            if (e.id == "0") {
+                t->set_guide("\x31\x08", 2);
+            }
             t->set_response_element(e.responseElement);
             t->set_writable(e.writable);
             t->set_fixed_position(e.positionMode == "OFFSET");

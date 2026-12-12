@@ -59,25 +59,25 @@ class AlertService final {
     ruvia::task<std::string> listRules(Context& c, const AlertListQuery& parameters) {
         const auto actor = co_await service::device::DeviceAccessService::instance().actor(c, c.userId);
         ruvia::db_query filtered;
-        filtered.select({ ruvia::db_selection::star("rule"), ruvia::db_expr(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">(), "device").expression(filtered)).as("device_name") })
+        filtered.select({ ruvia::db_selection::star("rule"), ruvia::db_expr(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"name">()).expression(filtered)).as("device_name") })
             .from(service::alert::entities::AlertRuleEntity::table_name(), "rule")
-            .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device").expression(filtered), Op::equal, ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"device_id">(), "rule").expression(filtered)).expression(filtered))
-            .and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">(), "rule").is_null());
+            .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"id">()).expression(filtered), Op::equal, ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"device_id">()).expression(filtered)).expression(filtered))
+            .and_where(ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
         if (!actor.superadmin) {
             const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-            const auto devicePredicate = visibleDevicePredicate(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"device_id">(), "rule").expression(filtered));
+            const auto devicePredicate = visibleDevicePredicate(ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"device_id">()).expression(filtered));
             const auto ruleGrant = ruvia::db_expr::binary(
-                                       ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">(), "rule").expression(filtered)).cast(Type::text).expression(filtered),
+                                       ruvia::db_expr(ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"id">()).expression(filtered)).cast(Type::text).expression(filtered),
                                        Op::in,
                                        ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(aclActor, "alert_rule", "read"))
             )
                                        .is_true();
             filtered.and_where(devicePredicate || ruleGrant);
         }
-        appendTextFilter(parameters.get<"keyword">(), "keyword", filtered, ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"name">(), "rule").expression(filtered), true);
-        appendUuidFilter(parameters.get<"deviceId">(), "deviceId", filtered, ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"device_id">(), "rule").expression(filtered));
-        appendTextFilter(parameters.get<"severity">(), "severity", filtered, ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"severity">(), "rule").expression(filtered));
-        appendTextFilter(parameters.get<"status">(), "status", filtered, ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"status">(), "rule").expression(filtered)).cast(Type::text).expression(filtered));
+        appendTextFilter(parameters.get<"keyword">(), "keyword", filtered, ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"name">()).expression(filtered), true);
+        appendUuidFilter(parameters.get<"deviceId">(), "deviceId", filtered, ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"device_id">()).expression(filtered));
+        appendTextFilter(parameters.get<"severity">(), "severity", filtered, ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"severity">()).expression(filtered));
+        appendTextFilter(parameters.get<"status">(), "status", filtered, ruvia::db_expr(ruvia::db_expr::table_column("rule", service::alert::entities::AlertRuleEntity::column_name<"status">()).expression(filtered)).cast(Type::text).expression(filtered));
         ruvia::db_query listed;
         listed.select(ruvia::db_selection::star()).from("page_rows");
         const std::vector<std::string_view> fields{ service::alert::entities::AlertRuleEntity::column_name<"id">(), service::alert::entities::AlertRuleEntity::column_name<"name">(), service::alert::entities::AlertRuleEntity::column_name<"device_id">(), "device_name", service::alert::entities::AlertRuleEntity::column_name<"severity">(), service::alert::entities::AlertRuleEntity::column_name<"conditions">(), service::alert::entities::AlertRuleEntity::column_name<"logic">(), service::alert::entities::AlertRuleEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_condition">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_wait_seconds">(), service::alert::entities::AlertRuleEntity::column_name<"status">(), service::alert::entities::AlertRuleEntity::column_name<"remark">(), service::alert::entities::AlertRuleEntity::column_name<"created_at">(), service::alert::entities::AlertRuleEntity::column_name<"updated_at">() };
@@ -91,20 +91,20 @@ class AlertService final {
         co_await ensureRuleName(c, service::utils::trim(input.get<"name">().view()), input.get<"deviceId">().view(), std::nullopt);
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
         const std::array<std::string_view, 12> queryColumns{ service::alert::entities::AlertRuleEntity::column_name<"id">(), service::alert::entities::AlertRuleEntity::column_name<"name">(), service::alert::entities::AlertRuleEntity::column_name<"device_id">(), service::alert::entities::AlertRuleEntity::column_name<"severity">(), service::alert::entities::AlertRuleEntity::column_name<"conditions">(), service::alert::entities::AlertRuleEntity::column_name<"logic">(), service::alert::entities::AlertRuleEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_condition">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_wait_seconds">(), service::alert::entities::AlertRuleEntity::column_name<"status">(), service::alert::entities::AlertRuleEntity::column_name<"remark">(), service::alert::entities::AlertRuleEntity::column_name<"created_by">() };
-        auto transaction = co_await db(c).begin_transaction();
-        auto queryBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().insert_builder();
-        ruvia::db_values_builder queryValues(queryColumns);
-        queryValues.row({ ruvia::db_expr::value(id).cast(Type::uuid), ruvia::db_expr::value(service::utils::trim(input.get<"name">().view())), ruvia::db_expr::value(input.get<"deviceId">().view()).cast(Type::uuid), ruvia::db_expr::value(input.get<"severity">().view()), ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb), ruvia::db_expr::value(input.get<"logic">().view()), ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer), ruvia::db_expr::value(service::utils::trim(input.get<"recoveryCondition">().view())), ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer), ruvia::db_expr::value(input.get<"status">().view()).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"remark">().view())), ruvia::db_expr::value("")), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
-        queryBuilder.insert_from(queryColumns, queryValues.query());
-        (void)co_await queryBuilder.execute();
-        co_await service::auth::ResourceAcl::grantCreatorManage(
-            transaction,
-            c.template worker_state<service::common::UuidV7State>(),
-            c.userId,
-            "alert_rule",
-            id
-        );
-        co_await transaction.commit();
+        co_await db(c).in_transaction([&c, &input, &id, &queryColumns](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            auto queryBuilder = transaction.repository<service::alert::entities::AlertRuleEntity>().insert_builder();
+            ruvia::db_values_builder queryValues(queryColumns);
+            queryValues.row({ ruvia::db_expr::value(id).cast(Type::uuid), ruvia::db_expr::value(service::utils::trim(input.get<"name">().view())), ruvia::db_expr::value(input.get<"deviceId">().view()).cast(Type::uuid), ruvia::db_expr::value(input.get<"severity">().view()), ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb), ruvia::db_expr::value(input.get<"logic">().view()), ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer), ruvia::db_expr::value(service::utils::trim(input.get<"recoveryCondition">().view())), ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer), ruvia::db_expr::value(input.get<"status">().view()).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"remark">().view())), ruvia::db_expr::value("")), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
+            queryBuilder.insert_from(queryColumns, queryValues.query());
+            (void)co_await queryBuilder.execute();
+            co_await service::auth::ResourceAcl::grantCreatorManage(
+                transaction,
+                c.template worker_state<service::common::UuidV7State>(),
+                c.userId,
+                "alert_rule",
+                id
+            );
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
         co_await service::common::requirePort<service::common::AlertControlPort>(c, "Alert control port is not registered")
             .refresh(service::common::connectionContext(c));
@@ -118,7 +118,7 @@ class AlertService final {
         co_await ensureDevice(c, input.get<"deviceId">().view());
         co_await ensureRuleName(c, service::utils::trim(input.get<"name">().view()), input.get<"deviceId">().view(), std::string(id));
         auto queryBuilder = db(c).template repository<service::alert::entities::AlertRuleEntity>().update_builder();
-        queryBuilder.set({ service::alert::entities::AlertRuleEntity::column_name<"name">(), ruvia::db_expr::value(service::utils::trim(input.get<"name">().view())) }).set({ service::alert::entities::AlertRuleEntity::column_name<"device_id">(), ruvia::db_expr::value(input.get<"deviceId">().view()).cast(Type::uuid) }).set({ service::alert::entities::AlertRuleEntity::column_name<"severity">(), ruvia::db_expr::value(input.get<"severity">().view()) }).set({ service::alert::entities::AlertRuleEntity::column_name<"conditions">(), ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb) }).set({ service::alert::entities::AlertRuleEntity::column_name<"logic">(), ruvia::db_expr::value(input.get<"logic">().view()) }).set({ service::alert::entities::AlertRuleEntity::column_name<"silence_duration">(), ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer) }).set({ service::alert::entities::AlertRuleEntity::column_name<"recovery_condition">(), ruvia::db_expr::value(service::utils::trim(input.get<"recoveryCondition">().view())) }).set({ service::alert::entities::AlertRuleEntity::column_name<"recovery_wait_seconds">(), ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer) }).set({ service::alert::entities::AlertRuleEntity::column_name<"status">(), ruvia::db_expr::value(input.get<"status">().view()).cast({ .custom_name_ = "status_enum" }) }).set({ service::alert::entities::AlertRuleEntity::column_name<"remark">(), ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"remark">().view())), ruvia::db_expr::value("")) }).set({ service::alert::entities::AlertRuleEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
+        queryBuilder.set(service::alert::entities::AlertRuleEntity::column<"name">().set(service::utils::trim(input.get<"name">().view()))).set(service::alert::entities::AlertRuleEntity::column<"device_id">().set(ruvia::db_expr::value(input.get<"deviceId">().view()).cast(Type::uuid))).set(service::alert::entities::AlertRuleEntity::column<"severity">().set(input.get<"severity">().view())).set(service::alert::entities::AlertRuleEntity::column<"conditions">().set(ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb))).set(service::alert::entities::AlertRuleEntity::column<"logic">().set(input.get<"logic">().view())).set(service::alert::entities::AlertRuleEntity::column<"silence_duration">().set(ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer))).set(service::alert::entities::AlertRuleEntity::column<"recovery_condition">().set(service::utils::trim(input.get<"recoveryCondition">().view()))).set(service::alert::entities::AlertRuleEntity::column<"recovery_wait_seconds">().set(ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer))).set(service::alert::entities::AlertRuleEntity::column<"status">().set(ruvia::db_expr::value(input.get<"status">().view()).cast({ .custom_name_ = "status_enum" }))).set(service::alert::entities::AlertRuleEntity::column<"remark">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"remark">().view())), ruvia::db_expr::value("")))).set(service::alert::entities::AlertRuleEntity::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
         (void)co_await queryBuilder.execute();
         co_await service::system::OutboxService::notifyCommitted(c);
         co_await service::common::requirePort<service::common::AlertControlPort>(c, "Alert control port is not registered")
@@ -129,14 +129,14 @@ class AlertService final {
     ruvia::task<void> removeRule(Context& c, std::string_view id) {
         service::common::requireUuid(20001, id, "告警规则 ID 无效");
         co_await requireRule(c, id, "manage");
-        auto transaction = co_await db(c).begin_transaction();
-        auto recordsBuilder = transaction.template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
-        recordsBuilder.set({ service::alert::entities::OpenAlertRecordEntity::column_name<"status">(), ruvia::db_expr::value("resolved") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"resolved_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"rule_id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(service::alert::entities::OpenAlertRecordEntity::column<"status">().in({ "active", "acknowledged" }));
-        (void)co_await recordsBuilder.execute();
-        auto rulesBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().update_builder();
-        rulesBuilder.set({ service::alert::entities::AlertRuleEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::AlertRuleEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
-        (void)co_await rulesBuilder.execute();
-        co_await transaction.commit();
+        co_await db(c).in_transaction([id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            auto recordsBuilder = transaction.template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
+            recordsBuilder.set(service::alert::entities::OpenAlertRecordEntity::column<"status">().set("resolved")).set(service::alert::entities::OpenAlertRecordEntity::column<"resolved_at">().set_now()).set(service::alert::entities::OpenAlertRecordEntity::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"rule_id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(service::alert::entities::OpenAlertRecordEntity::column<"status">().in({ "active", "acknowledged" }));
+            (void)co_await recordsBuilder.execute();
+            auto rulesBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().update_builder();
+            rulesBuilder.set(service::alert::entities::AlertRuleEntity::column<"deleted_at">().set_now()).set(service::alert::entities::AlertRuleEntity::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
+            (void)co_await rulesBuilder.execute();
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
         co_await service::common::requirePort<service::common::AlertControlPort>(c, "Alert control port is not registered")
             .refresh(service::common::connectionContext(c));
@@ -152,8 +152,8 @@ class AlertService final {
         const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         std::vector<std::string> deviceIds;
         for (const auto& row : co_await lookupBuilder.get_raw_many()) {
-            const auto ruleId = row[0].value().value_or(std::string_view{});
-            const auto deviceId = row[1].value().value_or(std::string_view{});
+            const auto ruleId = row[0].template as<std::string_view>().value_or(std::string_view{});
+            const auto deviceId = row[1].template as<std::string_view>().value_or(std::string_view{});
             if (aclActor.superadmin || ruleId.empty() || deviceId.empty()) {
                 continue;
             }
@@ -164,14 +164,14 @@ class AlertService final {
         if (!deviceIds.empty()) {
             (void)co_await service::device::DeviceAccessService::instance().requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate, c.userId);
         }
-        auto transaction = co_await db(c).begin_transaction();
-        auto recordsBuilder = transaction.template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
-        recordsBuilder.set({ service::alert::entities::OpenAlertRecordEntity::column_name<"status">(), ruvia::db_expr::value("resolved") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"resolved_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(service::alert::entities::OpenAlertRecordEntity::column<"rule_id">().in(std::span<const std::string>(ids))).and_where(service::alert::entities::OpenAlertRecordEntity::column<"status">().in({ "active", "acknowledged" }));
-        (void)co_await recordsBuilder.execute();
-        auto rulesBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().update_builder();
-        rulesBuilder.set({ service::alert::entities::AlertRuleEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::AlertRuleEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(service::alert::entities::AlertRuleEntity::column<"id">().in(std::span<const std::string>(ids))).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
-        (void)co_await rulesBuilder.execute();
-        co_await transaction.commit();
+        co_await db(c).in_transaction([&ids](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            auto recordsBuilder = transaction.repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
+            recordsBuilder.set(service::alert::entities::OpenAlertRecordEntity::column<"status">().set("resolved")).set(service::alert::entities::OpenAlertRecordEntity::column<"resolved_at">().set_now()).set(service::alert::entities::OpenAlertRecordEntity::column<"updated_at">().set_now()).and_where(service::alert::entities::OpenAlertRecordEntity::column<"rule_id">().in(std::span<const std::string>(ids))).and_where(service::alert::entities::OpenAlertRecordEntity::column<"status">().in({ "active", "acknowledged" }));
+            (void)co_await recordsBuilder.execute();
+            auto rulesBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().update_builder();
+            rulesBuilder.set(service::alert::entities::AlertRuleEntity::column<"deleted_at">().set_now()).set(service::alert::entities::AlertRuleEntity::column<"updated_at">().set_now()).and_where(service::alert::entities::AlertRuleEntity::column<"id">().in(std::span<const std::string>(ids))).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
+            (void)co_await rulesBuilder.execute();
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
         co_await service::common::requirePort<service::common::AlertControlPort>(c, "Alert control port is not registered")
             .refresh(service::common::connectionContext(c));
@@ -180,11 +180,11 @@ class AlertService final {
     template <typename Context>
     ruvia::task<std::string> listTemplates(Context& c, const AlertListQuery& parameters) {
         ruvia::db_query filtered;
-        filtered.select({ ruvia::db_selection::star("template"), ruvia::db_expr(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"name">(), "config").expression(filtered)).as("config_name"), ruvia::db_expr(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">(), "config").expression(filtered)).as("protocol_type") })
+        filtered.select({ ruvia::db_selection::star("template"), ruvia::db_expr(ruvia::db_expr::table_column("config", service::protocol::entities::ProtocolConfigEntity::column_name<"name">()).expression(filtered)).as("config_name"), ruvia::db_expr(ruvia::db_expr::table_column("config", service::protocol::entities::ProtocolConfigEntity::column_name<"protocol">()).expression(filtered)).as("protocol_type") })
             .from(service::alert::entities::AlertRuleTemplateEntity::table_name(), "template")
-            .join(ruvia::db_join_type::left, service::protocol::entities::ProtocolConfigEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(service::protocol::entities::ProtocolConfigEntity::column_name<"id">(), "config").expression(filtered), Op::equal, ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"protocol_config_id">(), "template").expression(filtered)).expression(filtered), "config")
-            .and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">(), "template").is_null());
-        appendTextFilter(parameters.get<"category">(), "category", filtered, ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"category">(), "template").expression(filtered));
+            .join(ruvia::db_join_type::left, service::protocol::entities::ProtocolConfigEntity::table_name(), "config", ruvia::db_expr::binary(ruvia::db_expr::table_column("config", service::protocol::entities::ProtocolConfigEntity::column_name<"id">()).expression(filtered), Op::equal, ruvia::db_expr::table_column("template", service::alert::entities::AlertRuleTemplateEntity::column_name<"protocol_config_id">()).expression(filtered)).expression(filtered))
+            .and_where(ruvia::db_expr::table_column("template", service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
+        appendTextFilter(parameters.get<"category">(), "category", filtered, ruvia::db_expr::table_column("template", service::alert::entities::AlertRuleTemplateEntity::column_name<"category">()).expression(filtered));
         ruvia::db_query listed;
         listed.select(ruvia::db_selection::star()).from("page_rows");
         const std::vector<std::string_view> fields{ service::alert::entities::AlertRuleTemplateEntity::column_name<"id">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"name">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"category">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"description">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"severity">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"logic">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleTemplateEntity::column_name<"protocol_config_id">(), "config_name", "protocol_type", service::alert::entities::AlertRuleTemplateEntity::column_name<"created_at">() };
@@ -232,7 +232,7 @@ class AlertService final {
             co_await ensureProtocolConfig(c, input.get<"protocolConfigId">().view());
         }
         auto queryBuilder = db(c).template repository<service::alert::entities::AlertRuleTemplateEntity>().update_builder();
-        queryBuilder.set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"name">(), ruvia::db_expr::value(service::utils::trim(input.get<"name">().view())) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"category">(), ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"category">().view())), ruvia::db_expr::value("")) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"description">(), ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"description">().view())), ruvia::db_expr::value("")) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"severity">(), ruvia::db_expr::value(input.get<"severity">().view()) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"conditions">(), ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"logic">(), ruvia::db_expr::value(input.get<"logic">().view()) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"silence_duration">(), ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_condition">(), ruvia::db_expr::value(service::utils::trim(input.get<"recoveryCondition">().view())) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_wait_seconds">(), ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"applicable_protocols">(), ruvia::db_expr::value(input.get<"applicableProtocols">() ? input.get<"applicableProtocols">()->view() : "[]").cast(Type::jsonb) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"protocol_config_id">(), ruvia::db_expr::null_if(ruvia::db_expr::value(input.get<"protocolConfigId">().view()), ruvia::db_expr::value("")).cast(Type::uuid) }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
+        queryBuilder.set(service::alert::entities::AlertRuleTemplateEntity::column<"name">().set(service::utils::trim(input.get<"name">().view()))).set(service::alert::entities::AlertRuleTemplateEntity::column<"category">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"category">().view())), ruvia::db_expr::value("")))).set(service::alert::entities::AlertRuleTemplateEntity::column<"description">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"description">().view())), ruvia::db_expr::value("")))).set(service::alert::entities::AlertRuleTemplateEntity::column<"severity">().set(input.get<"severity">().view())).set(service::alert::entities::AlertRuleTemplateEntity::column<"conditions">().set(ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb))).set(service::alert::entities::AlertRuleTemplateEntity::column<"logic">().set(input.get<"logic">().view())).set(service::alert::entities::AlertRuleTemplateEntity::column<"silence_duration">().set(ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer))).set(service::alert::entities::AlertRuleTemplateEntity::column<"recovery_condition">().set(service::utils::trim(input.get<"recoveryCondition">().view()))).set(service::alert::entities::AlertRuleTemplateEntity::column<"recovery_wait_seconds">().set(ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer))).set(service::alert::entities::AlertRuleTemplateEntity::column<"applicable_protocols">().set(ruvia::db_expr::value(input.get<"applicableProtocols">() ? input.get<"applicableProtocols">()->view() : "[]").cast(Type::jsonb))).set(service::alert::entities::AlertRuleTemplateEntity::column<"protocol_config_id">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(input.get<"protocolConfigId">().view()), ruvia::db_expr::value("")).cast(Type::uuid))).set(service::alert::entities::AlertRuleTemplateEntity::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
         (void)co_await queryBuilder.execute();
         co_await service::system::OutboxService::notifyCommitted(c);
     }
@@ -242,7 +242,7 @@ class AlertService final {
         service::common::requireUuid(20001, id, "告警模板 ID 无效");
         co_await requireTemplate(c, id);
         auto removalBuilder = db(c).template repository<service::alert::entities::AlertRuleTemplateEntity>().update_builder();
-        removalBuilder.set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::AlertRuleTemplateEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
+        removalBuilder.set(service::alert::entities::AlertRuleTemplateEntity::column<"deleted_at">().set_now()).set(service::alert::entities::AlertRuleTemplateEntity::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"deleted_at">()).is_null());
         (void)co_await removalBuilder.execute();
         co_await service::system::OutboxService::notifyCommitted(c);
     }
@@ -260,47 +260,48 @@ class AlertService final {
             requested.values({ ruvia::db_expr(ruvia::db_expr::value(id).expression(requested)).cast(Type::uuid).expression(requested) });
         }
         ruvia::db_query existing;
-        const auto existingName = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"name">(), "selected"), Op::concat, ruvia::db_expr::value(" - ")), Op::concat, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">(), "device"));
-        existing.select(ruvia::db_expr::value(1).cast(Type::integer)).from(service::alert::entities::AlertRuleEntity::table_name(), "existing").and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"device_id">(), "existing") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device")).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"name">(), "existing") == existingName).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">(), "existing").is_null());
+        const auto existingName = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"name">()), Op::concat, ruvia::db_expr::value(" - ")), Op::concat, ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"name">()));
+        existing.select(ruvia::db_expr::value(1).cast(Type::integer)).from(service::alert::entities::AlertRuleEntity::table_name(), "existing").and_where(ruvia::db_expr::table_column("existing", service::alert::entities::AlertRuleEntity::column_name<"device_id">()) == ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"id">())).and_where(ruvia::db_expr::table_column("existing", service::alert::entities::AlertRuleEntity::column_name<"name">()) == existingName).and_where(ruvia::db_expr::table_column("existing", service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
         ruvia::db_query source;
-        const auto name = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"name">(), "selected").expression(source), Op::concat, ruvia::db_expr::value(" - ").expression(source)).expression(source), Op::concat, ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">(), "device").expression(source)).expression(source);
-        source.select({ ruvia::db_expr(ruvia::db_expr::call("gen_random_uuid").expression(source)), ruvia::db_expr(name), ruvia::db_expr(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device").expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"severity">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"conditions">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"logic">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"silence_duration">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_condition">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_wait_seconds">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::value("enabled").expression(source)).cast({ .custom_name_ = "status_enum" }).expression(source)), ruvia::db_expr(ruvia::db_expr::column(service::alert::entities::AlertRuleTemplateEntity::column_name<"description">(), "selected").expression(source)), ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::value(c.userId).expression(source)).cast(Type::uuid).expression(source)) })
+        const auto name = ruvia::db_expr::binary(ruvia::db_expr::binary(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"name">()).expression(source), Op::concat, ruvia::db_expr::value(" - ").expression(source)).expression(source), Op::concat, ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"name">()).expression(source)).expression(source);
+        source.select({ ruvia::db_expr(ruvia::db_expr::call("gen_random_uuid").expression(source)), ruvia::db_expr(name), ruvia::db_expr(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"id">()).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"severity">()).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"conditions">()).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"logic">()).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"silence_duration">()).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_condition">()).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"recovery_wait_seconds">()).expression(source)), ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::value("enabled").expression(source)).cast({ .custom_name_ = "status_enum" }).expression(source)), ruvia::db_expr(ruvia::db_expr::table_column("selected", service::alert::entities::AlertRuleTemplateEntity::column_name<"description">()).expression(source)), ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::value(c.userId).expression(source)).cast(Type::uuid).expression(source)) })
             .from("selected")
             .join(ruvia::db_join_type::cross, "requested")
-            .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device").expression(source), Op::equal, ruvia::db_expr::column("device_id", "requested").expression(source)).expression(source))
-            .and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "device").is_null())
+            .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"id">()).expression(source), Op::equal, ruvia::db_expr::table_column("requested", "device_id").expression(source)).expression(source))
+            .and_where(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"deleted_at">()).is_null())
             .and_where(!ruvia::db_predicate::exists(existing));
-        auto transaction = co_await db(c).begin_transaction();
-        auto createdBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().insert_builder();
-        const std::array<std::string_view, 12> createdColumns{ service::alert::entities::AlertRuleEntity::column_name<"id">(), service::alert::entities::AlertRuleEntity::column_name<"name">(), service::alert::entities::AlertRuleEntity::column_name<"device_id">(), service::alert::entities::AlertRuleEntity::column_name<"severity">(), service::alert::entities::AlertRuleEntity::column_name<"conditions">(), service::alert::entities::AlertRuleEntity::column_name<"logic">(), service::alert::entities::AlertRuleEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_condition">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_wait_seconds">(), service::alert::entities::AlertRuleEntity::column_name<"status">(), service::alert::entities::AlertRuleEntity::column_name<"remark">(), service::alert::entities::AlertRuleEntity::column_name<"created_by">() };
-        createdBuilder.insert_from(createdColumns, source).returning({ { "id", ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) } });
-        ruvia::db_query count;
-        count.select(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(count) }).expression(count))).from("created");
-        ruvia::db_query ids;
-        ids.select(ruvia::db_expr(ruvia::pg_expr::jsonb_agg(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()).expression(ids)).expression(ids))).from("created");
-        auto responseBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().query_builder();
-        responseBuilder.from_nothing();
+        auto json = co_await db(c).in_transaction([&c, &source, &selected, &requested, &deviceIds](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+            auto createdBuilder = transaction.repository<service::alert::entities::AlertRuleEntity>().insert_builder();
+            const std::array<std::string_view, 12> createdColumns{ service::alert::entities::AlertRuleEntity::column_name<"id">(), service::alert::entities::AlertRuleEntity::column_name<"name">(), service::alert::entities::AlertRuleEntity::column_name<"device_id">(), service::alert::entities::AlertRuleEntity::column_name<"severity">(), service::alert::entities::AlertRuleEntity::column_name<"conditions">(), service::alert::entities::AlertRuleEntity::column_name<"logic">(), service::alert::entities::AlertRuleEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_condition">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_wait_seconds">(), service::alert::entities::AlertRuleEntity::column_name<"status">(), service::alert::entities::AlertRuleEntity::column_name<"remark">(), service::alert::entities::AlertRuleEntity::column_name<"created_by">() };
+            createdBuilder.insert_from(createdColumns, source).returning({ { "id", ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) } });
+            ruvia::db_query count;
+            count.select(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(count) }).expression(count))).from("created");
+            ruvia::db_query ids;
+            ids.select(ruvia::db_expr(ruvia::pg_expr::jsonb_agg(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()).expression(ids)).expression(ids))).from("created");
+            auto responseBuilder = transaction.template repository<service::alert::entities::AlertRuleEntity>().query_builder();
+            responseBuilder.from_nothing();
 
-        const std::array<ruvia::borrowed_text, 1> sourceColumns1{ { "device_id" } };
-        responseBuilder.with("selected", selected).with("requested", requested, { .columns_ = sourceColumns1 }).with("created", createdBuilder.query()).select({ { "value0", ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr::value("success").cast(Type::text), ruvia::db_expr::subquery(count), ruvia::db_expr::value("total").cast(Type::text), ruvia::db_expr::value(static_cast<std::int64_t>(deviceIds.size())).cast(Type::integer), ruvia::db_expr::value("createdIds").cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(ids), ruvia::db_expr::value("[]").cast(Type::jsonb) }) }).cast(Type::text) } });
+            const std::array<ruvia::borrowed_text, 1> sourceColumns1{ { "device_id" } };
+            responseBuilder.with("selected", selected).with("requested", requested, { .columns_ = sourceColumns1 }).with("created", createdBuilder.query()).select({ { "value0", ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr::value("success").cast(Type::text), ruvia::db_expr::subquery(count), ruvia::db_expr::value("total").cast(Type::text), ruvia::db_expr::value(static_cast<std::int64_t>(deviceIds.size())).cast(Type::integer), ruvia::db_expr::value("createdIds").cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(ids), ruvia::db_expr::value("[]").cast(Type::jsonb) }) }).cast(Type::text) } });
 
-        const auto result = co_await responseBuilder.get_raw_many();
-        const auto json = firstJson(result);
-        auto parsedResult = ruvia::parse_json<detail::ApplyTemplateResult>(json);
-        if (parsedResult.has_value() && parsedResult.value().template get<"createdIds">()) {
-            for (const auto& createdId : *parsedResult.value().template get<"createdIds">()) {
-                if (!createdId.view().empty()) {
-                    co_await service::auth::ResourceAcl::grantCreatorManage(
-                        transaction,
-                        c.template worker_state<service::common::UuidV7State>(),
-                        c.userId,
-                        "alert_rule",
-                        createdId.view()
-                    );
+            const auto result = co_await responseBuilder.get_raw_many();
+            auto response = firstJson(result);
+            auto parsedResult = ruvia::parse_json<detail::ApplyTemplateResult>(response);
+            if (parsedResult.has_value() && parsedResult.value().template get<"createdIds">()) {
+                for (const auto& createdId : *parsedResult.value().template get<"createdIds">()) {
+                    if (!createdId.view().empty()) {
+                        co_await service::auth::ResourceAcl::grantCreatorManage(
+                            transaction,
+                            c.template worker_state<service::common::UuidV7State>(),
+                            c.userId,
+                            "alert_rule",
+                            createdId.view()
+                        );
+                    }
                 }
             }
-        }
-        co_await transaction.commit();
+            co_return response;
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
         co_await service::common::requirePort<service::common::AlertControlPort>(c, "Alert control port is not registered")
             .refresh(service::common::connectionContext(c));
@@ -345,17 +346,17 @@ class AlertService final {
         const auto visible = validIds(visibleIds);
         std::vector<AlertRecordRow> result;
         auto filtered = recordFilter(parameters, !actor.superadmin);
-        const auto id = ruvia::db_expr::column(Record::column_name<"id">(), "record").expression(filtered);
+        const auto id = ruvia::db_expr::table_column("record", Record::column_name<"id">()).expression(filtered);
         std::optional<ruvia::db_expression> matches;
         if (!records.empty()) {
             matches = ruvia::db_expr::binary(id, Op::in, uuidList(records)).expression(filtered);
         }
         std::optional<ruvia::db_expression> related;
         if (!rules.empty()) {
-            related = ruvia::db_expr::binary(ruvia::db_expr::column(Record::column_name<"rule_id">(), "record").expression(filtered), Op::in, uuidList(rules)).expression(filtered);
+            related = ruvia::db_expr::binary(ruvia::db_expr::table_column("record", Record::column_name<"rule_id">()).expression(filtered), Op::in, uuidList(rules)).expression(filtered);
         }
         if (!devices.empty()) {
-            const auto device = ruvia::db_expr::binary(ruvia::db_expr::column(Record::column_name<"device_id">(), "record").expression(filtered), Op::in, uuidList(devices)).expression(filtered);
+            const auto device = ruvia::db_expr::binary(ruvia::db_expr::table_column("record", Record::column_name<"device_id">()).expression(filtered), Op::in, uuidList(devices)).expression(filtered);
             related = related ? ruvia::db_expr::binary(*related, Op::or_, device).expression(filtered) : device;
         }
         if (related && !visible.empty()) {
@@ -373,7 +374,7 @@ class AlertService final {
         rowsBuilder.with("page_rows", filtered).with("listed", recordListing()).select({ { "value0", ruvia::db_expr::column("id").cast(Type::text) }, { "value1", ruvia::db_expr(fieldJson(recordFields())).cast(Type::text) } }).from_cte("listed");
 
         for (const auto& row : co_await rowsBuilder.get_raw_many()) {
-            result.push_back({ std::string(row[0].value().value_or(std::string_view{})), std::string(row[1].value().value_or(std::string_view{})) });
+            result.push_back({ row[0].template as<std::string>().value_or(std::string{}), row[1].template as<std::string>().value_or(std::string{}) });
         }
         co_return result;
     }
@@ -384,12 +385,12 @@ class AlertService final {
         auto lookupBuilder = db(c).template repository<service::alert::entities::OpenAlertRecordEntity>().query_builder();
         lookupBuilder.select({ { "device_id", ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()).cast(Type::text) } }).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active").limit(1);
         const auto rows = co_await lookupBuilder.get_raw_many();
-        if (rows.empty() || !rows.front()[0].value().has_value()) {
+        if (rows.empty() || rows.front()[0].is_null()) {
             service::common::fail(20002, "告警记录不存在或已处理", 404);
         }
-        (void)co_await service::device::DeviceAccessService::instance().require(c, *rows.front()[0].value(), service::device::DeviceAccessLevel::operate, c.userId);
+        (void)co_await service::device::DeviceAccessService::instance().require(c, *rows.front()[0].template as<std::string_view>(), service::device::DeviceAccessLevel::operate, c.userId);
         auto acknowledgementBuilder = db(c).template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
-        acknowledgementBuilder.set({ service::alert::entities::OpenAlertRecordEntity::column_name<"status">(), ruvia::db_expr::value("acknowledged") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"acknowledged_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"acknowledged_by">(), ruvia::db_expr::value(c.userId).cast(Type::uuid) }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active");
+        acknowledgementBuilder.set(service::alert::entities::OpenAlertRecordEntity::column<"status">().set("acknowledged")).set(service::alert::entities::OpenAlertRecordEntity::column<"acknowledged_at">().set_now()).set(service::alert::entities::OpenAlertRecordEntity::column<"acknowledged_by">().set(ruvia::db_expr::value(c.userId).cast(Type::uuid))).set(service::alert::entities::OpenAlertRecordEntity::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active");
         const auto result = co_await acknowledgementBuilder.execute();
         if (result.affected_rows() == 0) {
             service::common::fail(20002, "告警记录不存在或已处理", 404);
@@ -406,13 +407,13 @@ class AlertService final {
         lookupBuilder.select({ { "device_id", ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()).cast(Type::text) } }).and_where(service::alert::entities::OpenAlertRecordEntity::column<"id">().in(std::span<const std::string>(ids))).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active");
         std::vector<std::string> deviceIds;
         for (const auto& row : co_await lookupBuilder.get_raw_many()) {
-            if (const auto deviceId = row[0].value(); deviceId && !deviceId->empty()) {
+            if (const auto deviceId = row[0].template as<std::string_view>(); deviceId && !deviceId->empty()) {
                 deviceIds.emplace_back(*deviceId);
             }
         }
         (void)co_await service::device::DeviceAccessService::instance().requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate, c.userId);
         auto acknowledgementBuilder = db(c).template repository<service::alert::entities::OpenAlertRecordEntity>().update_builder();
-        acknowledgementBuilder.set({ service::alert::entities::OpenAlertRecordEntity::column_name<"status">(), ruvia::db_expr::value("acknowledged") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"acknowledged_at">(), ruvia::db_expr::call("now") }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"acknowledged_by">(), ruvia::db_expr::value(c.userId).cast(Type::uuid) }).set({ service::alert::entities::OpenAlertRecordEntity::column_name<"updated_at">(), ruvia::db_expr::call("now") }).and_where(service::alert::entities::OpenAlertRecordEntity::column<"id">().in(std::span<const std::string>(ids))).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active");
+        acknowledgementBuilder.set(service::alert::entities::OpenAlertRecordEntity::column<"status">().set("acknowledged")).set(service::alert::entities::OpenAlertRecordEntity::column<"acknowledged_at">().set_now()).set(service::alert::entities::OpenAlertRecordEntity::column<"acknowledged_by">().set(ruvia::db_expr::value(c.userId).cast(Type::uuid))).set(service::alert::entities::OpenAlertRecordEntity::column<"updated_at">().set_now()).and_where(service::alert::entities::OpenAlertRecordEntity::column<"id">().in(std::span<const std::string>(ids))).and_where(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == "active");
         if ((co_await acknowledgementBuilder.execute()).affected_rows() > 0) {
             co_await service::system::OutboxService::notifyCommitted(c);
         }
@@ -427,7 +428,7 @@ class AlertService final {
         for (const auto severity : { "critical", "warning", "info" }) {
             unresolved.add_select(ruvia::db_expr(ruvia::pg_expr::filter(ruvia::db_expr(count), ruvia::db_predicate(ruvia::db_expr::binary(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"severity">()).expression(unresolved), Op::equal, ruvia::db_expr::value(severity).expression(unresolved)).expression(unresolved))).expression(unresolved)).as(severity));
         }
-        unresolved.add_select(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()).expression(unresolved) }, true).expression(unresolved)).as("affected_devices"))
+        unresolved.add_select(ruvia::db_expr::count(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()), ruvia::db_set_quantifier::distinct).as("affected_devices"))
             .from(service::alert::entities::OpenAlertRecordEntity::table_name())
             .and_where((ruvia::db_expr::binary(ruvia::db_expr::column(service::alert::entities::OpenAlertRecordEntity::column_name<"status">()), Op::in, ruvia::db_expr::list({ ruvia::db_expr::value("active"), ruvia::db_expr::value("acknowledged") }))).is_true());
         ruvia::db_query todayNew;
@@ -450,11 +451,11 @@ class AlertService final {
         std::vector<ruvia::db_expr> values;
         for (const auto field : { "total", "critical", "warning", "info", "affected_devices" }) {
             values.push_back(ruvia::db_expr::value(field).cast(Type::text));
-            values.push_back(ruvia::db_expr::column(field, "unresolved"));
+            values.push_back(ruvia::db_expr::table_column("unresolved", field));
         }
         for (const auto& [key, table] : { std::pair{ "today_new", "today_new" }, std::pair{ "acknowledged", "acknowledged_summary" }, std::pair{ "today_resolved", "today_resolved" } }) {
             values.push_back(ruvia::db_expr::value(key).cast(Type::text));
-            values.push_back(ruvia::db_expr::column("total", table));
+            values.push_back(ruvia::db_expr::table_column(table, "total"));
         }
         resultBuilder.with("unresolved", unresolved).with("today_new", todayNew).with("acknowledged_summary", acknowledged).with("today_resolved", todayResolved).select({ { "value0", ruvia::pg_expr::jsonb_build_object(values).cast(Type::text) } }).from_cte("unresolved").join_cte(ruvia::db_join_type::cross, "today_new", "", {}).join_cte(ruvia::db_join_type::cross, "acknowledged_summary", "", {}).join_cte(ruvia::db_join_type::cross, "today_resolved", "", {});
 
@@ -475,12 +476,12 @@ class AlertService final {
         Query filtered;
         filtered.select(ruvia::db_selection::star("record")).from(Record::table_name(), "record");
         if (scoped) {
-            filtered.and_where(visibleDevicePredicate(ruvia::db_expr::column(Record::column_name<"device_id">(), "record").expression(filtered)));
+            filtered.and_where(visibleDevicePredicate(ruvia::db_expr::table_column("record", Record::column_name<"device_id">()).expression(filtered)));
         }
-        appendUuidFilter(parameters.get<"deviceId">(), "deviceId", filtered, ruvia::db_expr::column(Record::column_name<"device_id">(), "record").expression(filtered));
-        appendUuidFilter(parameters.get<"ruleId">(), "ruleId", filtered, ruvia::db_expr::column(Record::column_name<"rule_id">(), "record").expression(filtered));
-        appendTextFilter(parameters.get<"status">(), "status", filtered, ruvia::db_expr::column(Record::column_name<"status">(), "record").expression(filtered));
-        appendTextFilter(parameters.get<"severity">(), "severity", filtered, ruvia::db_expr::column(Record::column_name<"severity">(), "record").expression(filtered));
+        appendUuidFilter(parameters.get<"deviceId">(), "deviceId", filtered, ruvia::db_expr::table_column("record", Record::column_name<"device_id">()).expression(filtered));
+        appendUuidFilter(parameters.get<"ruleId">(), "ruleId", filtered, ruvia::db_expr::table_column("record", Record::column_name<"rule_id">()).expression(filtered));
+        appendTextFilter(parameters.get<"status">(), "status", filtered, ruvia::db_expr::table_column("record", Record::column_name<"status">()).expression(filtered));
+        appendTextFilter(parameters.get<"severity">(), "severity", filtered, ruvia::db_expr::table_column("record", Record::column_name<"severity">()).expression(filtered));
         return filtered;
     }
 
@@ -489,10 +490,10 @@ class AlertService final {
         using Record = service::alert::entities::OpenAlertRecordEntity;
         using Rule = service::alert::entities::AlertRuleEntity;
         Query listed;
-        listed.select({ ruvia::db_selection::star("page_rows"), ruvia::db_expr(ruvia::db_expr::column(Rule::column_name<"name">(), "rule").expression(listed)).as("rule_name"), ruvia::db_expr(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">(), "device").expression(listed)).as("device_name") })
+        listed.select({ ruvia::db_selection::star("page_rows"), ruvia::db_expr(ruvia::db_expr::table_column("rule", Rule::column_name<"name">()).expression(listed)).as("rule_name"), ruvia::db_expr(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"name">()).expression(listed)).as("device_name") })
             .from("page_rows")
-            .join(ruvia::db_join_type::left, Rule::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(Rule::column_name<"id">(), "rule").expression(listed), Op::equal, ruvia::db_expr::column(Record::column_name<"rule_id">(), "page_rows").expression(listed)).expression(listed), "rule")
-            .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">(), "device").expression(listed), Op::equal, ruvia::db_expr::column(Record::column_name<"device_id">(), "page_rows").expression(listed)).expression(listed));
+            .join(ruvia::db_join_type::left, Rule::table_name(), "rule", ruvia::db_expr::binary(ruvia::db_expr::table_column("rule", Rule::column_name<"id">()).expression(listed), Op::equal, ruvia::db_expr::table_column("page_rows", Record::column_name<"rule_id">()).expression(listed)).expression(listed))
+            .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), ruvia::db_expr::binary(ruvia::db_expr::table_column("device", service::device::entities::DeviceEntity::column_name<"id">()).expression(listed), Op::equal, ruvia::db_expr::table_column("page_rows", Record::column_name<"device_id">()).expression(listed)).expression(listed));
         return listed;
     }
 
@@ -524,10 +525,10 @@ class AlertService final {
 
     template <typename Rows>
     static std::string firstJson(const Rows& rows) {
-        if (rows.empty() || rows.front().empty() || !rows.front()[0].value().has_value()) {
+        if (rows.empty() || rows.front().empty() || rows.front()[0].is_null()) {
             return "{}";
         }
-        return std::string(rows.front()[0].value().value_or(std::string_view{}));
+        return rows.front()[0].template as<std::string>().value_or(std::string{});
     }
 
     template <typename Rows>
@@ -535,7 +536,7 @@ class AlertService final {
         if (rows.empty()) {
             service::common::fail(20002, notFound, 404);
         }
-        return std::string(rows.front()[0].value().value_or(std::string_view{}));
+        return rows.front()[0].template as<std::string>().value_or(std::string{});
     }
 
     static ruvia::db_expr fieldJson(const std::vector<std::string_view>& fields) {
@@ -624,14 +625,14 @@ class AlertService final {
         auto queryBuilder = db(c).template repository<service::alert::entities::AlertRuleEntity>().query_builder();
         queryBuilder.select({ { "device_id", ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"device_id">()).cast(Type::text) } }).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).and_where(ruvia::db_expr::column(service::alert::entities::AlertRuleEntity::column_name<"deleted_at">()).is_null());
         const auto rows = co_await queryBuilder.get_raw_many();
-        if (rows.empty() || !rows.front()[0].value().has_value()) {
+        if (rows.empty() || rows.front()[0].is_null()) {
             service::common::fail(20002, "告警规则不存在", 404);
         }
         const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
         if (aclActor.superadmin || co_await service::auth::ResourceAcl::hasAccess(c, aclActor, "alert_rule", id, requiredAction)) {
             co_return;
         }
-        (void)co_await service::device::DeviceAccessService::instance().require(c, *rows.front()[0].value(), service::device::DeviceAccessLevel::operate, c.userId);
+        (void)co_await service::device::DeviceAccessService::instance().require(c, *rows.front()[0].template as<std::string_view>(), service::device::DeviceAccessLevel::operate, c.userId);
     }
 
     template <typename Context>

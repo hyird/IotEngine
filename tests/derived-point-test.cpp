@@ -1,11 +1,11 @@
 #include <array>
-#include "service/common/message_envelope.h"
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
 
+#include "service/common/message_envelope.h"
 #include "service/features/telemetry/derived/derived.service.h"
 
 using namespace service::telemetry::derived;
@@ -19,10 +19,10 @@ void require(bool value, const char* reason) {
 int main() {
     try {
         using service::utils::Expression;
-        const auto configuration = ruvia::json_value::parse(R"json({"registers":[{"id":"00000000-0000-4000-8000-000000000001"}],"derivedPoints":[{"id":"00000000-0000-4000-8000-000000000002","name":"pressure","kind":"expression","valueType":"number","expression":"if(p > 100, p / 1000, p)","inputs":[{"alias":"p","pointId":"00000000-0000-4000-8000-000000000001"}],"unit":"kPa","unitMode":"conditional","unitRules":[{"condition":"p > 100","unit":"MPa"}],"maxAgeSeconds":10,"visible":true}],"pointVisibility":{"00000000-0000-4000-8000-000000000001":false}})json").take_value();
+        const auto configuration = ruvia::json_value::parse(R"json({"registers":[{"id":"00000000-0000-4000-8000-000000000001"}],"derivedPoints":[{"id":"00000000-0000-4000-8000-000000000002","name":"pressure","kind":"expression","valueType":"number","expression":"if(p > 100, p / 1000, p)","inputs":[{"alias":"p","pointId":"00000000-0000-4000-8000-000000000001"}],"unit":"kPa","unitMode":"conditional","unitRules":[{"condition":"p > 100","unit":"MPa"}],"maxAgeSeconds":10,"visible":true}],"pointVisibility":{"00000000-0000-4000-8000-000000000001":false}})json").value();
         require(service::common::orderDerivedPoints(configuration).size() == 1, "configuration must decode and validate");
         const auto structuralError = [](std::string_view json) -> std::optional<service::common::DerivedPointError> {
-            const auto value = ruvia::json_value::parse(json).take_value();
+            const auto value = ruvia::json_value::parse(json).value();
             require(value.is_object(), "fixture JSON must parse");
             try {
                 (void)service::common::orderDerivedPoints(value);
@@ -45,14 +45,14 @@ int main() {
         const auto malformed = structuralError(R"json({"derivedPoints":[{"id":5}]})json");
         require(malformed && malformed->code() == Code::malformed && malformed->pointId().empty(), "malformed derived points must be typed");
         // 结构排序不做业务校验：字段取值由 protocol 写入时校验，这里只解码。
-        const auto ordered = ruvia::json_value::parse(R"json({"points":[{"id":"p"}],"derivedPoints":[{"id":"b","kind":"sum","expression":"x","inputs":[{"alias":"x","pointId":"a"}]},{"id":"a","kind":"average","sourceAlias":"x","windowSeconds":5,"inputs":[{"alias":"x","pointId":"p"}]}]})json").take_value();
+        const auto ordered = ruvia::json_value::parse(R"json({"points":[{"id":"p"}],"derivedPoints":[{"id":"b","kind":"sum","expression":"x","inputs":[{"alias":"x","pointId":"a"}]},{"id":"a","kind":"average","sourceAlias":"x","windowSeconds":5,"inputs":[{"alias":"x","pointId":"p"}]}]})json").value();
         const auto points = service::common::orderDerivedPoints(ordered);
         require(points.size() == 2 && points[0].id == "a" && points[1].id == "b" && points[1].kind == "sum", "dependencies must be ordered first without business validation");
         require(points[0].sourceAlias == "x" && points[0].windowSeconds == 5 && points[0].maxAgeSeconds == 300 && points[0].unitMode == "fixed" && points[0].visible, "decoded defaults changed");
-        const auto deviceDerived = ruvia::json_value::parse(R"json({"derivedPoints":[{"id":"combined","kind":"expression","valueType":"number","expression":"if(io, m * 2, 0)","maxAgeSeconds":5,"inputs":[{"alias":"m","pointId":"converted"},{"alias":"io","pointId":"input"}]}]})json").take_value();
+        const auto deviceDerived = ruvia::json_value::parse(R"json({"derivedPoints":[{"id":"combined","kind":"expression","valueType":"number","expression":"if(io, m * 2, 0)","maxAgeSeconds":5,"inputs":[{"alias":"m","pointId":"converted"},{"alias":"io","pointId":"input"}]}]})json").value();
         const std::array sources{
-            ruvia::json_value::parse(R"json({"registers":[{"id":"register"}],"derivedPoints":[{"id":"converted","kind":"expression","valueType":"number","expression":"x + 1","inputs":[{"alias":"x","pointId":"register"}]}]})json").take_value(),
-            ruvia::json_value::parse(R"json({"points":[{"id":"input"}]})json").take_value(),
+            ruvia::json_value::parse(R"json({"registers":[{"id":"register"}],"derivedPoints":[{"id":"converted","kind":"expression","valueType":"number","expression":"x + 1","inputs":[{"alias":"x","pointId":"register"}]}]})json").value(),
+            ruvia::json_value::parse(R"json({"points":[{"id":"input"}]})json").value(),
         };
         const auto combined = service::common::orderDerivedPoints(deviceDerived, sources);
         require(combined.size() == 2 && combined[0].id == "converted" && combined[1].id == "combined", "cross-source dependencies must be ordered before device calculations");
@@ -104,8 +104,8 @@ int main() {
         crossValues = crossSource.advance(crossState, { { "input", { 0, "", 7100, "good" } } }, 7100);
         require(crossValues.at("combined").value == 0 && crossValues.at("combined").quality == "good", "a new IO input must recover the cross-source value");
         const std::array conflictingSources{
-            ruvia::json_value::parse(R"json({"registers":[{"id":"same"}]})json").take_value(),
-            ruvia::json_value::parse(R"json({"points":[{"id":"same"}]})json").take_value(),
+            ruvia::json_value::parse(R"json({"registers":[{"id":"same"}]})json").value(),
+            ruvia::json_value::parse(R"json({"points":[{"id":"same"}]})json").value(),
         };
         try {
             (void)service::common::orderDerivedPoints(deviceDerived, conflictingSources);
@@ -114,11 +114,11 @@ int main() {
             require(error.code() == Code::sourceIdConflict && error.pointId() == "same", "ambiguous source point must identify the duplicate");
         }
         const std::array caseConflictingSources{
-            ruvia::json_value::parse(R"json({"registers":[{"id":"aaaaaaaa-0000-4000-8000-000000000001"}]})json").take_value(),
-            ruvia::json_value::parse(R"json({"points":[{"id":"AAAAAAAA-0000-4000-8000-000000000001"}]})json").take_value(),
+            ruvia::json_value::parse(R"json({"registers":[{"id":"aaaaaaaa-0000-4000-8000-000000000001"}]})json").value(),
+            ruvia::json_value::parse(R"json({"points":[{"id":"AAAAAAAA-0000-4000-8000-000000000001"}]})json").value(),
         };
         try {
-            (void)service::common::orderDerivedPoints(ruvia::json_value::parse("{}").take_value(), caseConflictingSources);
+            (void)service::common::orderDerivedPoints(ruvia::json_value::parse("{}").value(), caseConflictingSources);
             throw std::runtime_error("UUID case variants across sources must be rejected");
         } catch (const service::common::DerivedPointError& error) {
             require(error.code() == Code::sourceIdConflict, "UUID case variants must identify a source conflict");

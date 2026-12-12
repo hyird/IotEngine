@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
@@ -50,39 +51,75 @@ class AuthorizationCache final {
 // Each operation binds its actor identity and cancellation scope on the accepting Worker.
 class RequestContext {
   public:
-    RequestContext(ruvia::context& connection, std::string actorId)
+    template <typename Host>
+    RequestContext(Host& connection, std::string actorId)
         : RequestContext(connection, std::move(actorId), connection.stop_token()) {}
 
-    RequestContext(ruvia::context& connection, std::string actorId, ruvia::stop_token cancellation)
-        : userId(std::move(actorId)), stop(std::move(cancellation)), connection_(connection) {}
+    template <typename Host>
+    RequestContext(Host& connection, std::string actorId, ruvia::stop_token cancellation)
+        : userId(std::move(actorId)), stop(std::move(cancellation)), connection_(&connection) {}
 
     friend ruvia::db_executor db(const RequestContext& request) {
-        return ruvia::db(request.connection_).with_options({ .stop_token_ = request.stop });
+        return std::visit([](auto* host) {
+                   return ruvia::db(*host);
+               },
+                          request.connection_)
+            .with_options({ .stop_token_ = request.stop });
     }
 
     friend ruvia::db_executor db(const RequestContext& request, std::string_view alias) {
-        return ruvia::db(request.connection_, alias).with_options({ .stop_token_ = request.stop });
+        return std::visit([alias](auto* host) {
+                   return ruvia::db(*host, alias);
+               },
+                          request.connection_)
+            .with_options({ .stop_token_ = request.stop });
     }
 
     friend ruvia::redis_executor redis(const RequestContext& request) {
-        return ruvia::redis(request.connection_).with_options({ .stop_token_ = request.stop });
+        return std::visit([](auto* host) {
+                   return ruvia::redis(*host);
+               },
+                          request.connection_)
+            .with_options({ .stop_token_ = request.stop });
     }
 
-    auto http_client(std::string_view alias) const { return connection_.http_client(alias).with_options({ .stop_token_ = stop }); }
+    auto http_client(std::string_view alias) const {
+        return std::visit([alias](auto* host) {
+                   return host->http_client(alias);
+               },
+                          connection_)
+            .with_options({ .stop_token_ = stop });
+    }
 
     // Borrow the connection's stable capability through this operation's awaits.
-    const ruvia::worker_ref& worker() const& noexcept { return connection_.worker(); }
+    const ruvia::worker_ref& worker() const& noexcept {
+        return std::visit([](auto* host) -> const auto& {
+            return host->worker();
+        },
+                          connection_);
+    }
 
     const ruvia::worker_ref& worker() const&& = delete;
 
     template <typename State>
-    State& worker_state() const { return connection_.worker_state<State>(); }
+    State& worker_state() const {
+        return std::visit([](auto* host) -> State& {
+            return host->template worker_state<State>();
+        },
+                          connection_);
+    }
 
     auto stop_token() const { return stop; }
 
-    [[nodiscard]] ruvia::context& connection() const noexcept { return connection_; }
+    // HTTP-only feature ports must never receive an upgraded connection.
+    [[nodiscard]] ruvia::context& connection() const { return *std::get<ruvia::context*>(connection_); }
 
-    const auto& env() const { return connection_.env(); }
+    const auto& env() const {
+        return std::visit([](auto* host) -> const auto& {
+            return host->env();
+        },
+                          connection_);
+    }
 
     // Plain requests do not cache; live requests borrow their connection cache.
     void shareAuthorization(AuthorizationCache& cache) { authorizations_ = &cache; }
@@ -99,7 +136,7 @@ class RequestContext {
     ruvia::stop_token stop;
 
   private:
-    ruvia::context& connection_;
+    std::variant<ruvia::context*, ruvia::upgraded_context*> connection_;
     AuthorizationCache* authorizations_ = nullptr;
 };
 

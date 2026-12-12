@@ -69,7 +69,7 @@ class CommandService final {
         const auto capabilities = service::device::DeviceAccessService::capabilities(
             access.actor,
             access.level,
-            deviceRows.front()[0].value().value_or(std::string_view{}) == "t"
+            deviceRows.front()[0].template as<bool>().value_or(false)
         );
         if (!capabilities.canCommand) {
             service::common::fail(18005, "设备未开启远程控制或当前账号无下发权限", 403);
@@ -85,7 +85,7 @@ class CommandService final {
         if (deviceRows.empty()) {
             service::common::fail(18001, "设备不存在", 404);
         }
-        if (deviceRows.front()[0].value().value_or(std::string_view{}) != "t") {
+        if (!deviceRows.front()[0].template as<bool>().value_or(false)) {
             service::common::fail(18005, "设备未开启远程控制", 403);
         }
         co_return co_await enqueueDevice(context, deviceId, body, "access-key:" + std::string(accessKeyId));
@@ -117,8 +117,8 @@ class CommandService final {
             idValues.push_back(ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
         }
 
-        const auto createdAtMs = ruvia::db_expr::binary(ruvia::db_expr::column(Operation::column_name<"created_at">()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
-        const auto completedAtMs = ruvia::db_expr::binary(ruvia::db_expr::column(Operation::column_name<"completed_at">()).extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
+        const auto createdAtMs = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"created_at">())), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
+        const auto completedAtMs = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::column(Operation::column_name<"completed_at">())), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(1000)).cast(ruvia::db_data_type::big_int);
         auto statusQueryBuilder = db(context).template repository<Operation>().query_builder();
         statusQueryBuilder
             .select({
@@ -128,8 +128,8 @@ class CommandService final {
                 { "protocol", ruvia::db_expr::column(Operation::column_name<"protocol">()) },
                 { "status", ruvia::db_expr::column(Operation::column_name<"status">()) },
                 { "reason", ruvia::db_expr::column(Operation::column_name<"reason">()) },
-                { "value5", ruvia::db_expr(createdAtMs).cast(ruvia::db_data_type::text) },
-                { "value6", ruvia::db_expr::coalesce({ ruvia::db_expr(completedAtMs).cast(ruvia::db_data_type::text), ruvia::db_expr::value("0") }) },
+                { "created_at_ms", createdAtMs },
+                { "completed_at_ms", completedAtMs },
                 { "actual_values", ruvia::db_expr::column(Operation::column_name<"actual_values">()).cast(ruvia::db_data_type::text) },
             })
             .where(ruvia::db_expr::binary(ruvia::db_expr::column(Operation::column_name<"id">()), ruvia::db_binary_operator::in, ruvia::db_expr::list(idValues)).is_true());
@@ -139,7 +139,7 @@ class CommandService final {
         std::vector<std::string> deviceIds;
         for (const auto& row : rows) {
             const auto cell = [&](std::size_t index) {
-                return row[index].value().value_or(std::string_view{});
+                return row[index].template as<std::string_view>().value_or(std::string_view{});
             };
             const auto commandId = cell(0);
             const auto deviceId = cell(1);
@@ -159,10 +159,10 @@ class CommandService final {
             if (const auto reason = cell(5); !reason.empty()) {
                 item.template set<"reason">(reason);
             }
-            if (const auto createdAt = service::utils::parseInt64(cell(6)).value_or(0); createdAt != 0) {
+            if (const auto createdAt = row[6].template as<std::int64_t>().value_or(0); createdAt != 0) {
                 item.template set<"createdAtMs">(createdAt);
             }
-            if (const auto completedAt = service::utils::parseInt64(cell(7)).value_or(0); completedAt != 0) {
+            if (const auto completedAt = row[7].template as<std::int64_t>().value_or(0); completedAt != 0) {
                 item.template set<"completedAtMs">(completedAt);
             }
             if (const auto actualJson = cell(8); !actualJson.empty() && actualJson != "[]") {

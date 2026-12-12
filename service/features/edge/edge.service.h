@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstdint>
 #include <functional>
 #include <google/protobuf/io/coded_stream.h>
@@ -183,10 +182,9 @@ inline ruvia::db_expr booleanText(ruvia::db_expr value) {
 
 inline ruvia::db_expr configVersion(const ruvia::db_expr& status, std::string_view key) {
     const auto text = ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(status, "config"), key);
-    const auto valid = ruvia::db_expr::binary(
+    const auto valid = ruvia::pg_expr::regex(
         text,
-        ruvia::db_binary_operator::regex,
-        ruvia::db_expr::value("^-?[0-9]{1,18}$").cast(ruvia::db_data_type::text)
+        "^-?[0-9]{1,18}$"
     );
     return ruvia::db_expr::coalesce(
         { ruvia::db_expr::case_when({ { valid, (text).cast(ruvia::db_data_type::big_int) } }),
@@ -247,7 +245,7 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
     const auto status = Node::column<"status">().to_expr();
     const auto desired = configVersion(status, "desiredVersion");
     const auto active = configVersion(status, "activeVersion");
-    const auto nowMilliseconds = db_expr::binary(ruvia::pg_expr::clock_timestamp().extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, db_expr::value(std::int64_t{ 1000 })).cast(db_data_type::big_int);
+    const auto nowMilliseconds = db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()), ruvia::db_binary_operator::multiply, db_expr::value(std::int64_t{ 1000 })).cast(db_data_type::big_int);
     const auto increment = db_expr::value(std::int64_t{ 1 });
     const auto revision = db_expr::greatest({
         nowMilliseconds,
@@ -265,13 +263,13 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
         text(""),
     });
     auto updateBuilder = database.template repository<Node>().update_builder();
-    updateBuilder.set({ Node::column<"status">().name(), db_expr::call("jsonb_set", {
-                                                                                        status,
-                                                                                        jsonPath("{config}"),
-                                                                                        ruvia::pg_expr::json_concat(config, pending),
-                                                                                        db_expr::value(true).cast(db_data_type::boolean),
-                                                                                    }) })
-        .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+    updateBuilder.set(Node::column<"status">().set(db_expr::call("jsonb_set", {
+                                                                                  status,
+                                                                                  jsonPath("{config}"),
+                                                                                  ruvia::pg_expr::json_concat(config, pending),
+                                                                                  db_expr::value(true).cast(db_data_type::boolean),
+                                                                              })))
+        .set(Node::column<"updated_at">().set(db_expr::call("now")))
         .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(Node::column<"enrollment_status">() == "approved")
         .and_where(capabilityEnabled())
@@ -284,7 +282,7 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
         ruvia::db_query staleSnapshot;
         staleSnapshot.select(snapshotNode)
             .from(Snapshot::table_name(), "snapshot")
-            .join(ruvia::db_join_type::inner, Epoch::table_name(), Epoch::column<"node_id">("epoch").to_expr() == snapshotNode, "epoch")
+            .join(ruvia::db_join_type::inner, Epoch::table_name(), "epoch", Epoch::column<"node_id">("epoch").to_expr() == snapshotNode)
             .where(snapshotNode == db_expr::value(nodeId).cast(db_data_type::uuid))
             .and_where(Snapshot::column<"revision">("snapshot").to_expr() == expected)
             .and_where(snapshotEpochIsStale());
@@ -340,8 +338,8 @@ auto requeuePendingQuery(Database&& database, std::string_view nodeId, std::uint
         { status, jsonPath("{config,state}"), db_expr::call("to_jsonb", { text("pending") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
     auto queryBuilder = database.template repository<Node>().update_builder();
-    queryBuilder.set({ Node::column<"status">().name(), db_expr::call("jsonb_set", { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text("") }), db_expr::value(true).cast(db_data_type::boolean) }) })
-        .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+    queryBuilder.set(Node::column<"status">().set(db_expr::call("jsonb_set", { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text("") }), db_expr::value(true).cast(db_data_type::boolean) })))
+        .set(Node::column<"updated_at">().set(db_expr::call("now")))
         .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(Node::column<"enrollment_status">() == "approved")
         .and_where(capabilityEnabled())
@@ -363,8 +361,8 @@ auto rejectBuildQuery(Database&& database, std::string_view message, std::string
         { status, jsonPath("{config,state}"), db_expr::call("to_jsonb", { text("rejected") }), db_expr::value(true).cast(db_data_type::boolean) }
     );
     auto queryBuilder = database.template repository<Node>().update_builder();
-    queryBuilder.set({ Node::column<"status">().name(), db_expr::call("jsonb_set", { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text(message) }), db_expr::value(true).cast(db_data_type::boolean) }) })
-        .set({ Node::column<"updated_at">().name(), db_expr::call("now") })
+    queryBuilder.set(Node::column<"status">().set(db_expr::call("jsonb_set", { statusWithState, jsonPath("{config,message}"), db_expr::call("to_jsonb", { text(message) }), db_expr::value(true).cast(db_data_type::boolean) })))
+        .set(Node::column<"updated_at">().set(db_expr::call("now")))
         .where(Node::column<"id">().to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(configVersion(status, "desiredVersion") == db_expr::value(static_cast<std::int64_t>(revision)).cast(db_data_type::big_int));
     return queryBuilder;
@@ -419,7 +417,7 @@ ruvia::task<bool> publishFenced(const Redis& redis, const service::message::Redi
     if (reply.kind() == ruvia::redis_value::kind_type::integer && reply.integer() == 0) {
         co_return false;
     }
-    if (reply.kind() != ruvia::redis_value::kind_type::string) {
+    if (!reply.is_string()) {
         service::utils::redis::throwValue(operation, reply);
     }
     co_return true;
@@ -479,8 +477,8 @@ ruvia::task<std::optional<NodeSnapshot>> loadNode(const Redis& redis, std::strin
     NodeSnapshot snapshot;
     snapshot.reserve(fields.size() / 2);
     for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
-        if (fields[index].kind() != ruvia::redis_value::kind_type::string ||
-            fields[index + 1].kind() != ruvia::redis_value::kind_type::string) {
+        if (!fields[index].is_string() ||
+            !fields[index + 1].is_string()) {
             throw std::runtime_error("edge metadata hash contains a non-string field");
         }
         auto device = decode(fields[index + 1].string());
@@ -492,10 +490,9 @@ ruvia::task<std::optional<NodeSnapshot>> loadNode(const Redis& redis, std::strin
     co_return snapshot;
 }
 
-inline std::int64_t onlineWindowMilliseconds(std::string_view value, std::int64_t fallbackSeconds = 300) noexcept {
-    auto seconds = integer(value).value_or(fallbackSeconds);
+inline std::int64_t onlineWindowMilliseconds(std::int64_t seconds) noexcept {
     if (seconds < 1) {
-        seconds = fallbackSeconds;
+        seconds = 300;
     }
     if (seconds > std::numeric_limits<std::int64_t>::max() / 1000) {
         return std::numeric_limits<std::int64_t>::max();
@@ -504,8 +501,9 @@ inline std::int64_t onlineWindowMilliseconds(std::string_view value, std::int64_
 }
 
 // 运行投影的存储间隔：缺省或无效为 0（不限），协议校验与数据库约束保证合法值。
-inline std::int64_t storageIntervalSeconds(std::string_view value) noexcept {
-    return std::clamp<std::int64_t>(integer(value).value_or(0), 0, service::message::kStorageIntervalSecondsMaximum);
+inline std::int64_t storageIntervalSeconds(ruvia::db_field field) {
+    const auto value = field.try_as<std::int64_t>().value_or(std::nullopt);
+    return std::clamp<std::int64_t>(value.value_or(0), 0, service::message::kStorageIntervalSecondsMaximum);
 }
 
 inline std::int64_t storageIntervalSeconds(const ruvia::json_value& config) {
@@ -544,13 +542,14 @@ ruvia::task<Catalog> loadCatalogFromDatabase(Context& context, std::optional<std
     const auto rows = co_await catalogQuery(db(context), nodeId).get_raw_many();
     Catalog catalog;
     for (const auto& row : rows) {
-        auto& snapshot = catalog[std::string(row[0].value().value_or(std::string_view{}))];
-        if (!row[1].value().has_value() || !row[2].value().has_value() || !row[3].value().has_value() || !row[4].value().has_value()) {
+        auto& snapshot = catalog[row[0].template as<std::string>().value_or(std::string{})];
+        if (row[1].is_null() || row[2].is_null() || row[3].is_null() || row[4].is_null()) {
             continue;
         }
+        const auto timeout = row[6].template try_as<std::int64_t>().value_or(std::nullopt);
         snapshot.emplace(
-            std::string(row[1].value().value_or(std::string_view{})),
-            Device{ std::string(row[2].value().value_or(std::string_view{})), std::string(row[3].value().value_or(std::string_view{})), std::string(row[4].value().value_or(std::string_view{})), std::string(row[5].value().value_or(std::string_view{})), onlineWindowMilliseconds(row[6].value().value_or(std::string_view{})), storageIntervalSeconds(row[7].value().value_or(std::string_view{})) }
+            row[1].template as<std::string>().value(),
+            Device{ row[2].template as<std::string>().value(), row[3].template as<std::string>().value(), row[4].template as<std::string>().value(), row[5].template as<std::string>().value_or(std::string{}), onlineWindowMilliseconds(timeout.value_or(0)), storageIntervalSeconds(row[7]) }
         );
     }
     co_return catalog;
@@ -627,7 +626,7 @@ class ConfigService final {
         if (links.empty()) {
             co_return;
         }
-        const bool captureLink = links.front()[0].value().value_or("") == "t" && !packet.device_only();
+        const bool captureLink = links.front()[0].template as<bool>().value_or(false) && !packet.device_only();
         bool captureDevice = false;
         if (!deviceId.empty()) {
             auto deviceBuilder = db(c).template repository<service::configuration::persistence::DeviceEntity>().query_builder();
@@ -636,7 +635,7 @@ class ConfigService final {
             if (devices.empty()) {
                 co_return;
             }
-            captureDevice = devices.front()[0].value().value_or("") == "t";
+            captureDevice = devices.front()[0].template as<bool>().value_or(false);
         }
         if (!captureLink && !captureDevice) {
             co_return;
@@ -659,7 +658,7 @@ class ConfigService final {
             decoded.set_protocol(pb::PROTOCOL_SL651); // Allows existing binary-value formatting; no wire decoding.
             parsedJson = protocol::TelemetryValues::telemetryJson(decoded);
         }
-        co_await packet_log::DebugPacketService::recordPacket(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, links.front()[1].value().value_or(""));
+        co_await packet_log::DebugPacketService::recordPacket(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, links.front()[1].template as<std::string_view>().value_or(""));
     }
 
     template <typename Context>
@@ -677,12 +676,12 @@ class ConfigService final {
         if (desired.empty()) {
             co_return false;
         }
-        const auto revision = unsignedInteger(desired.front()[0].value().value_or(std::string_view{}));
-        const auto state = desired.front()[1].value().value_or(std::string_view{});
+        const auto revision = desired.front()[0].template as<std::uint64_t>().value();
+        const auto state = desired.front()[1].template as<std::string_view>().value_or(std::string_view{});
         const auto activeRevision = reportedRevision
             ? *reportedRevision
-            : unsignedInteger(desired.front()[2].value().value_or("0"));
-        const bool staleSnapshot = desired.front()[4].value().value_or("") == "t";
+            : desired.front()[2].template as<std::uint64_t>().value_or(0);
+        const bool staleSnapshot = desired.front()[4].template as<bool>().value_or(false);
         if (staleSnapshot) {
             if (activeRevision > revision) {
                 co_return false;
@@ -691,10 +690,10 @@ class ConfigService final {
         }
         // Capability-build failures created before a snapshot exists remain
         // recoverable; a rejected snapshot at the current epoch is not retried.
-        if (state == "rejected" && desired.front()[5].value().value_or("") == "t") {
+        if (state == "rejected" && desired.front()[5].template as<bool>().value_or(false)) {
             co_return false;
         }
-        const auto message = desired.front()[3].value().value_or(std::string_view{});
+        const auto message = desired.front()[3].template as<std::string_view>().value_or(std::string_view{});
         if (!config::detail::needsConfigurationReplay(revision, activeRevision, state, message)) {
             co_return false;
         }
@@ -702,15 +701,16 @@ class ConfigService final {
         auto database = db(c);
         auto snapshot = co_await loadSnapshotByRevision(database, nodeId, revision);
         if (!snapshot) {
-            auto fence = co_await service::configuration::lockAcquisition(c);
-            snapshot = co_await loadSnapshotByRevision(fence, nodeId, revision);
-            if (!snapshot) {
-                auto built = co_await buildSnapshot(c, fence, nodeId, revision);
-                if (built) {
-                    snapshot = co_await storeSnapshot(fence, nodeId, std::move(*built));
+            snapshot = co_await service::configuration::lockAcquisition(c, [&c, nodeId, revision](ruvia::db_transaction& fence) -> ruvia::task<std::optional<Snapshot>> {
+                if (auto stored = co_await loadSnapshotByRevision(fence, nodeId, revision)) {
+                    co_return stored;
                 }
-            }
-            co_await fence.commit();
+                auto built = co_await buildSnapshot(c, fence, nodeId, revision);
+                if (!built) {
+                    co_return std::nullopt;
+                }
+                co_return co_await storeSnapshot(fence, nodeId, std::move(*built));
+            });
         }
         if (!snapshot) {
             co_return false;
@@ -746,32 +746,36 @@ class ConfigService final {
     static ruvia::task<std::uint64_t> queueNewSnapshot(Context& c, std::string_view nodeId, std::optional<std::string_view> actorId, std::optional<std::uint64_t> observedDesired) {
         // Publish the desired pointer and its immutable snapshot together so a
         // concurrent replay never sees a new revision that it has to rebuild.
-        auto fence = co_await service::configuration::lockAcquisition(c);
-        const auto version = co_await config::detail::queueSnapshotQuery(fence, nodeId, observedDesired).get_raw_many();
-        if (version.empty()) {
-            co_await fence.commit();
+        std::optional<Snapshot> snapshot;
+        const bool claimed = co_await service::configuration::lockAcquisition(c, [&c, nodeId, actorId, observedDesired, &snapshot](ruvia::db_transaction& fence) -> ruvia::task<bool> {
+            const auto version = co_await config::detail::queueSnapshotQuery(fence, nodeId, observedDesired).get_raw_many();
+            if (version.empty()) {
+                co_return false;
+            }
+            const auto revision = version.front()[0].template as<std::uint64_t>().value();
+            if (auto built = co_await buildSnapshot(c, fence, nodeId, revision)) {
+                snapshot = co_await storeSnapshot(fence, nodeId, std::move(*built));
+                (void)co_await revisionInsert(fence, nodeId, revision, *snapshot, actorId).execute();
+            }
+            co_return true;
+        });
+        if (!claimed) {
             if (actorId) {
                 service::common::fail(17011, "边缘节点未批准或不支持设备配置", 409);
             }
             co_return 0;
         }
-        const auto revision = unsignedInteger(version.front()[0].value().value_or(std::string_view{}));
-        auto built = co_await buildSnapshot(c, fence, nodeId, revision);
-        if (!built) {
-            co_await fence.commit();
+        if (!snapshot) {
             co_await service::live::notifyOutboxIfWorker(c);
             if (actorId) {
                 service::common::fail(17012, "节点配置无法下发，请查看配置状态中的原因", 409);
             }
             co_return 0;
         }
-        auto snapshot = co_await storeSnapshot(fence, nodeId, std::move(*built));
-        (void)co_await revisionInsert(fence, nodeId, revision, snapshot, actorId).execute();
-        co_await fence.commit();
-        co_await replaceQueue(c, nodeId, revision, snapshot.wires);
+        co_await replaceQueue(c, nodeId, snapshot->revision, snapshot->wires);
         co_await metadata::publishNode(c, nodeId);
         co_await service::live::notifyOutboxIfWorker(c);
-        co_return revision;
+        co_return snapshot->revision;
     }
 
     static std::string snapshotDocument(Snapshot snapshot) {
@@ -798,7 +802,7 @@ class ConfigService final {
     }
 
     static Snapshot decodeSnapshot(std::string_view nodeId, std::uint64_t revision, std::string_view digest, std::string_view payload) {
-        const auto parsedDocument = ruvia::parse_json_borrowed<SnapshotDocument>(payload);
+        const auto parsedDocument = ruvia::parse_json<SnapshotDocument>(payload);
         if (!parsedDocument.has_value()) {
             throw std::runtime_error("invalid persisted edge acquisition snapshot");
         }
@@ -923,16 +927,6 @@ class ConfigService final {
         return insertBuilder;
     }
 
-    static std::uint64_t unsignedInteger(std::string_view value) {
-        std::uint64_t result{};
-        const auto [end, error] =
-            std::from_chars(value.data(), value.data() + value.size(), result);
-        if (error != std::errc{} || end != value.data() + value.size()) {
-            throw std::runtime_error("invalid edge config integer");
-        }
-        return result;
-    }
-
     static pb::Protocol protocolValue(std::string_view value) {
         if (value == "Modbus") {
             return pb::PROTOCOL_MODBUS;
@@ -1002,7 +996,7 @@ class ConfigService final {
         std::vector<pb::ConfigItem> items;
         std::optional<std::string> unsupported;
         try {
-            items = co_await loadItems(c, nodeId, &calculations);
+            items = co_await loadItems(fence, nodeId, &calculations);
         } catch (const DerivedFunctionsUnsupported& error) {
             unsupported = error.what();
         }
@@ -1033,13 +1027,13 @@ class ConfigService final {
             }
         }
         if (!requiredProtocols.empty()) {
-            auto capabilityBuilder = db(c, "coordination").template repository<persistence::EdgeNodeEntity>().query_builder();
+            auto capabilityBuilder = fence.repository<persistence::EdgeNodeEntity>().query_builder();
             capabilityBuilder.select({ { "protocols", ruvia::pg_expr::json_get(persistence::EdgeNodeEntity::column<"capability">().to_expr(), "protocols").cast(ruvia::db_data_type::text) } })
                 .where(persistence::EdgeNodeEntity::column<"id">().to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
             const auto rows = co_await capabilityBuilder.get_raw_many();
             std::set<std::string, std::less<>> declared;
             if (!rows.empty()) {
-                if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(rows.front()[0].value().value_or("[]")); parsed.has_value()) {
+                if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(rows.front()[0].template as<std::string_view>().value_or("[]")); parsed.has_value()) {
                     for (const auto& entry : parsed.value()) {
                         declared.emplace(entry.view());
                     }
@@ -1116,12 +1110,12 @@ class ConfigService final {
     }
 
   public:
-    template <typename Context>
-    static ruvia::task<std::optional<AcquisitionSnapshot>> loadSnapshotByDigest(Context& c, std::string_view nodeId, std::string_view digest) {
+    template <typename Database>
+    static ruvia::task<std::optional<AcquisitionSnapshot>> loadSnapshotByDigest(Database& database, std::string_view nodeId, std::string_view digest) {
         using Entity = persistence::EdgeAcquisitionSnapshotEntity;
         ruvia::db_find_options options;
         options.where_ = (Entity::column<"node_id">() == nodeId) && (Entity::column<"digest">() == digest);
-        const auto row = co_await db(c, "coordination").template repository<Entity>().find_first(options);
+        const auto row = co_await database.template repository<Entity>().find_first(options);
         if (!row) {
             co_return std::nullopt;
         }
@@ -1184,19 +1178,19 @@ class ConfigService final {
             if (!policy || (policy->view() != "report" && policy->view() != "change") || protocol.empty()) {
                 throw std::runtime_error("invalid snapshot device policy");
             }
-            result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->view()), metadata::onlineWindowMilliseconds(std::to_string(device.online_timeout_sec())), metadata::storageIntervalSeconds(config) });
+            result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->view()), metadata::onlineWindowMilliseconds(device.online_timeout_sec()), metadata::storageIntervalSeconds(config) });
         }
         return result;
     }
 
-    template <typename Context>
+    template <typename Database>
     static ruvia::task<std::vector<pb::ConfigItem>>
-    loadItems(Context& c, std::string_view nodeId, std::map<std::string, service::configuration::DerivedConfiguration>* calculations = nullptr) {
+    loadItems(Database& database, std::string_view nodeId, std::map<std::string, service::configuration::DerivedConfiguration>* calculations = nullptr) {
         std::vector<pb::ConfigItem> items;
-        auto capabilityBuilder = db(c, "coordination").template repository<persistence::EdgeNodeEntity>().query_builder();
+        auto capabilityBuilder = database.template repository<persistence::EdgeNodeEntity>().query_builder();
         capabilityBuilder.select({ { "capability", ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"capability">().name()) } }).where(ruvia::db_expr::column(persistence::EdgeNodeEntity::column<"id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
         const auto supported = co_await capabilityBuilder.get_raw_many();
-        const auto parsedCapability = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].value().value_or("{}"));
+        const auto parsedCapability = ruvia::json_value::parse(supported.empty() ? "{}" : supported.front()[0].template as<std::string_view>().value_or("{}"));
         if (!parsedCapability.has_value()) {
             throw std::runtime_error("invalid edge capability");
         }
@@ -1207,14 +1201,14 @@ class ConfigService final {
         const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").take_value();
         const auto externalIoSupportedValue = externalIo ? externalIo->template get<bool>("supported").take_value() : std::nullopt;
         const bool externalIoSupported = externalIoSupportedValue.value_or(false);
-        auto dtuBuilder = db(c, "coordination").template repository<persistence::EdgeDtuEntity>().query_builder();
+        auto dtuBuilder = database.template repository<persistence::EdgeDtuEntity>().query_builder();
         dtuBuilder.select({ { "wire_hex", ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"wire_hex">().name()) } }).where(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).order_by(ruvia::db_expr::column(persistence::EdgeDtuEntity::column<"channel_id">().name()));
         const auto channels = co_await dtuBuilder.get_raw_many();
         if (!channels.empty() && !dtuSupported.value_or(false)) {
             throw std::runtime_error("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
         }
         for (const auto& row : channels) {
-            auto encoded = row[0].value().value_or("");
+            auto encoded = row[0].template as<std::string_view>().value_or("");
             // 历史 DTU 记录只消费完整字节，末尾孤立的半字节不参与解码。
             encoded.remove_suffix(encoded.size() % 2);
             std::string wire(encoded.size() / 2, '\0');
@@ -1230,7 +1224,6 @@ class ConfigService final {
         }
         using Link = service::configuration::persistence::LinkEntity;
         using Model = service::configuration::persistence::DeviceModelEntity;
-        auto database = db(c, "coordination");
         auto selection = service::configuration::deviceModelsQuery(database);
         selection.and_where(Link::column<"execution">("l").to_expr() == ruvia::db_expr::value("edge"))
             .and_where(Link::column<"edge_node_id">("l").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
@@ -1502,19 +1495,20 @@ class EdgeControlService final {
         using Task = persistence::EdgeTaskEntity;
         const auto pending = (Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"));
         const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);
-        const auto now = ruvia::db_expr::binary(ruvia::pg_expr::clock_timestamp().extract(ruvia::db_date_part::epoch), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
+        const auto now = ruvia::db_expr::binary(ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()), ruvia::db_binary_operator::multiply, ruvia::db_expr::value(std::int64_t{ 1000 }));
         auto expired = ruvia::db(context).repository<Task>().update_builder();
-        expired.set({ Task::column<"status">().name(), ruvia::db_expr::value("failed") }).set({ Task::column<"result">().name(), (ruvia::db_expr::value(R"({"message":"控制发送期限已过，未执行"})")).cast(ruvia::db_data_type::jsonb) }).set({ Task::column<"updated_at">().name(), ruvia::db_expr::call("now") }).set({ Task::column<"completed_at">().name(), ruvia::db_expr::call("now") }).where(pending).and_where(deadline <= now);
+        expired.set(Task::column<"status">().set("failed")).set(Task::column<"result">().set((ruvia::db_expr::value(R"({"message":"控制发送期限已过，未执行"})")).cast(ruvia::db_data_type::jsonb))).set(Task::column<"updated_at">().set_now()).set(Task::column<"completed_at">().set_now()).where(pending).and_where(deadline <= now);
         if ((co_await expired.execute()).affected_rows() > 0) {
             co_await service::live::notifyOutboxIfWorker(context);
         }
         auto next = ruvia::db(context).repository<Task>().query_builder();
         next.select({ { "delay", (ruvia::db_expr::binary(ruvia::db_expr::aggregate("min", { deadline }), ruvia::db_binary_operator::subtract, now)).cast(ruvia::db_data_type::big_int) } }).where(pending);
         const auto rows = co_await next.get_raw_many();
-        if (rows.empty() || !rows.front()[0].value()) {
+        const auto delay = rows.empty() ? std::nullopt : rows.front()[0].as<std::int64_t>();
+        if (!delay) {
             co_return std::nullopt;
         }
-        co_return std::chrono::milliseconds(rows.front()[0].as<std::int64_t>().value());
+        co_return std::chrono::milliseconds(*delay);
     }
 
     template <typename Context>

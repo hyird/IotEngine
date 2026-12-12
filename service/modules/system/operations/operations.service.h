@@ -1,12 +1,8 @@
 #pragma once
 
-#include <ruvia/redis_executor.h>
 #include <algorithm>
-#include <ruvia/context.h>
 #include <cstddef>
-#include <ruvia/db_executor.h>
 #include <optional>
-#include <ruvia/redis_orm.h>
 #include <set>
 #include <span>
 #include <sstream>
@@ -14,6 +10,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <ruvia/context.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/redis_orm.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -33,7 +34,7 @@ class OperationsService final {
             const auto queryRows = co_await ruvia::db(context).query("SELECT 1");
             databaseReady = !queryRows.empty();
             const auto reply = co_await ruvia::redis(context).command("PING");
-            redisReady = reply.kind() == ruvia::redis_value::kind_type::string &&
+            redisReady = reply.is_string() &&
                 reply.string() == "PONG";
         } catch (...) {
         }

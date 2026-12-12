@@ -1,21 +1,22 @@
-#include <ruvia/app.h>
 #include <array>
-#include <ruvia/controller.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <ruvia/db_executor.h>
-#include <ruvia/db_query.h>
-#include <ruvia/event_loop.h>
 #include <future>
-#include <ruvia/http_client.h>
 #include <memory_resource>
-#include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <string>
 #include <thread>
+
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_query.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/http_client.h>
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
 
 #include "service/middleware/request_context.h"
 
@@ -58,8 +59,8 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
     co_await database.connect();
     co_await redis.connect();
     {
-        const auto databaseHandle = database.db();
-        const auto redisHandle = redis.redis();
+        const auto databaseHandle = database.executor();
+        const auto redisHandle = redis.executor();
         for (int index = 0; index != 2000; ++index) {
             const auto* before = request.allocate(1, 1);
             {
@@ -78,11 +79,11 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
         const auto* after = request.allocate(1, 1);
         check(!adjacent(before, after), "arena probe missed an injected request allocation");
         const auto retained = co_await databaseHandle.query("SELECT $1", std::string(2048, 'r'));
-        check(retained.front()["value"].value() == std::string(2048, 'r'), "retained DB result changed");
+        check(retained.front().at("value").as<std::string_view>() == std::string(2048, 'r'), "retained DB result changed");
         for (int index = 0; index != 100; ++index) {
             const auto transient = co_await databaseHandle.query("SELECT $1", std::string(2048, 'x'));
-            check(transient.front()[0].value()->size() == 2048, "DB result value mismatch");
-            check(retained.front()["value"].value() == std::string(2048, 'r'), "later DB query invalidated a retained result");
+            check(transient.front()[0].as<std::string_view>()->size() == 2048, "DB result value mismatch");
+            check(retained.front().at("value").as<std::string_view>() == std::string(2048, 'r'), "later DB query invalidated a retained result");
         }
         for (const bool query : { true, false }) {
             bool rejected = false;
@@ -97,7 +98,7 @@ ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::ui
             }
             check(rejected, "PostgreSQL statement failure lost its original error");
             const auto recovered = co_await databaseHandle.query("SELECT $1", std::string(2048, 'r'));
-            check(recovered.front()["value"].value() == std::string(2048, 'r'), "PostgreSQL statement failure left its connection unusable");
+            check(recovered.front().at("value").as<std::string_view>() == std::string(2048, 'r'), "PostgreSQL statement failure left its connection unusable");
         }
     }
     co_await redis.shutdown();
@@ -174,8 +175,12 @@ ruvia::task<void> verifyHttpRequest(ruvia::event_loop loop, std::uint16_t port) 
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = std::chrono::seconds(5) });
     {
         const auto http = client.ref();
-        auto response = co_await http.get("/operation-memory").send();
-        const auto body = co_await response.collect_body();
+        auto responseResult = co_await http.get("/operation-memory").send();
+        check(responseResult.has_value(), "operation-memory HTTP request failed");
+        auto response = std::move(*responseResult);
+        auto bodyResult = co_await response.bytes();
+        check(bodyResult.has_value(), "operation-memory HTTP response read failed");
+        const auto& body = *bodyResult;
         check(response.status() == ruvia::http_status::ok && body.text() == R"({"value":"operation storage released"})", "serialized result did not survive operation storage release");
     }
     co_await client.shutdown();
@@ -203,7 +208,9 @@ void requestStorageSurvives() {
         .workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .install(ruvia::use_db(databaseConfig))
         .install(ruvia::use_redis(redisConfig))
-        .on_start([&] { ready.set_value(); });
+        .on_start([&] {
+            ready.set_value();
+        });
     std::exception_ptr serverError;
     std::thread serving([&] {
         try {

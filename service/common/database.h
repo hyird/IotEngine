@@ -1,8 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <ruvia/db_repository.h>
 #include <string_view>
+
+#include <ruvia/db_repository.h>
 
 namespace service::common::database {
 
@@ -13,7 +14,7 @@ ruvia::db_predicate activeId(std::string_view id) {
 }
 
 inline ruvia::db_expr emptyText(std::string_view column, std::string_view table = {}) {
-    const auto value = ruvia::db_expr::column(column, table).cast(ruvia::db_data_type::text);
+    const auto value = ruvia::db_expr::table_column(table, column).cast(ruvia::db_data_type::text);
     return ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") });
 }
 

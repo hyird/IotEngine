@@ -1,9 +1,10 @@
 #pragma once
-#include <ruvia/model_binding.h>
-#include <ruvia/controller.h>
 #include <memory>
 #include <set>
 #include <string>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 #include <ruvia/task_scope.h>
 
 #include "service/common/http.h"
@@ -131,7 +132,7 @@ class VpnController final {
             auto config = co_await VpnService::instance().desktopPeerConfig(request, peerId);
             scope->networkId = co_await VpnService::instance().desktopPeerNetworkId(request, peerId);
             scope->edgeNodeIds.clear();
-            const auto parsed = ruvia::json_value::parse(config).take_value();
+            const auto parsed = ruvia::json_value::parse(config).value();
             if (const auto ids = parsed.get<ruvia::array<ruvia::string>>("edgeNodeIds").take_value()) {
                 for (const auto& id : *ids) {
                     scope->edgeNodeIds.emplace(id.view());
@@ -165,7 +166,9 @@ class VpnController final {
                                     co_return std::nullopt;
                                 }
                                 co_return co_await snapshot(request);
-                            }, true, true });
+                            },
+                             true,
+                             true });
         try {
             co_await service::middleware::serveLive(live, userId, std::move(channels), [&] {
                 if (leaseFailure) {

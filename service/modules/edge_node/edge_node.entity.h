@@ -1,11 +1,11 @@
 #pragma once
 
 #include <cstdint>
-#include <ruvia/db_entity.h>
-#include <ruvia/model_schema.h>
 #include <string>
 #include <string_view>
 
+#include <ruvia/db_entity.h>
+#include <ruvia/model_schema.h>
 
 namespace service::edge_node::entities {
 

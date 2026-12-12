@@ -69,8 +69,8 @@ struct FakeRedis {
 ruvia::task<void> capture(ruvia::task<void> operation, std::string& error) {
     try {
         co_await std::move(operation);
-    } catch (const ruvia::http_error& failure) {
-        error = std::string(failure.info().code()) + ":" + std::string(failure.info().message());
+    } catch (const service::common::HttpError& failure) {
+        error = std::string(failure.view().code()) + ":" + std::string(failure.view().message());
     }
 }
 
@@ -135,7 +135,7 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     const auto parseTargets = [](std::string_view json) {
         auto parsed = ruvia::parse_json<ruvia::array<service::link::LinkTargetBody>>(json);
         require(parsed.has_value(), "failed to parse LinkTargetBody array");
-        return std::move(parsed).take_value();
+        return std::move(parsed).value();
     };
 
     const auto createdTargets = parseTargets(
@@ -148,7 +148,7 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     require(storedIt != storedPasswords.end() && storedIt->second.starts_with("v1:"), "serialized endpoint did not encrypt MQTT password");
     require(service::common::decryptPersistedSecret(masterKey, LinkService::mqttPasswordAad(linkId, "t1"), storedIt->second) == "broker-secret-password", "encrypted MQTT password failed round-trip decryption");
 
-    const auto parsedEndpoint = ruvia::json_value::parse(createdJson).take_value();
+    const auto parsedEndpoint = ruvia::json_value::parse(createdJson).value();
     const auto dtoTargets = LinkService::loadTargetsFromJson(parsedEndpoint, service::link::entities::LinkRuntimeRecord{});
     require(dtoTargets.size() == 1 && dtoTargets[0].get<"mqtt">().has_value(), "masked target DTO missing MQTT config");
     require(dtoTargets[0].get<"mqtt">()->get<"hasPassword">() == std::optional<bool>(true), "masked MQTT DTO must expose hasPassword=true");
@@ -166,7 +166,7 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     );
     const auto clearedJson = LinkService::serializeEndpoint("TCP Client", "", 0, clearedPasswordTargets, masterKey, linkId, &storedPasswords);
     require(LinkService::extractStoredMqttPasswords(clearedJson).empty(), "null password must clear stored MQTT secret");
-    const auto clearedDtos = LinkService::loadTargetsFromJson(ruvia::json_value::parse(clearedJson).take_value(), service::link::entities::LinkRuntimeRecord{});
+    const auto clearedDtos = LinkService::loadTargetsFromJson(ruvia::json_value::parse(clearedJson).value(), service::link::entities::LinkRuntimeRecord{});
     require(clearedDtos[0].get<"mqtt">()->get<"hasPassword">() == std::optional<bool>(false), "cleared MQTT DTO must report hasPassword=false");
 }
 

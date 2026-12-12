@@ -560,7 +560,7 @@ inline ResolvedCommand resolve(const DeviceDefinition& device, std::span<const C
         }
     }
     if (device.protocol == "MQTT") {
-        const auto parsedConfig = ruvia::parse_json_borrowed<mqtt::Config>(device.calculationConfig);
+        const auto parsedConfig = ruvia::parse_json<mqtt::Config>(device.calculationConfig);
         if (!parsedConfig.has_value()) {
             throw std::invalid_argument("invalid MQTT configuration");
         }

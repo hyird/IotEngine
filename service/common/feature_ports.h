@@ -20,7 +20,7 @@
 namespace service::common {
 
 template <typename Context>
-[[nodiscard]] inline ruvia::context& connectionContext(Context& context) noexcept {
+[[nodiscard]] inline ruvia::context& connectionContext(Context& context) {
     if constexpr (std::is_same_v<std::remove_cvref_t<Context>, ruvia::context>) {
         return context;
     } else if constexpr (requires { { context.connection } -> std::convertible_to<ruvia::context&>; }) {
@@ -73,9 +73,9 @@ struct EdgeControlPort final {
         queueSnapshotFromWorker;
     std::function<ruvia::task<std::string>(ruvia::context&, std::string_view, std::string_view, std::string_view)>
         executeNodeOperation;
-    std::function<ruvia::task<std::string>(ruvia::context&, std::string_view, const service::message::serial_debug::Request&)>
+    std::function<ruvia::task<std::string>(ruvia::upgraded_context&, std::string_view, const service::message::serial_debug::Request&)>
         executeSerialOperation;
-    std::function<ruvia::task<std::string>(ruvia::context&, std::string_view, const service::message::terminal::Request&)>
+    std::function<ruvia::task<std::string>(ruvia::upgraded_context&, std::string_view, const service::message::terminal::Request&)>
         executeTerminalOperation;
     std::function<ruvia::task<void>(ruvia::context&)> scheduleFirmwareCleanup;
 };

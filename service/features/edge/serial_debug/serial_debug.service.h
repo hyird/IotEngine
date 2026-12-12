@@ -75,10 +75,6 @@ if redis.call('GET',KEYS[1]) == ARGV[1] then redis.call('DEL',KEYS[1],KEYS[2]) e
 return 1
 )lua";
 
-inline constexpr std::string_view kDeleteKeysScript = R"lua(
-return redis.call('DEL',unpack(KEYS))
-)lua";
-
 // Lifetime of the browser binding; commands renew it.
 inline constexpr auto kBrowserLifetime = std::chrono::seconds(60);
 
@@ -110,15 +106,17 @@ class Service final {
                 service::common::fail(17028, "节点不支持串口调试或已重新连接", 409);
             }
             const BrowserBindingRecord binding{ user, connection, *ticket };
-            co_await ruvia::redis(c).set(BrowserBindingRecord::key(id), binding.encode(), { .expiration_ = ruvia::redis_set_expiration::expires_after(kBrowserLifetime) });
-            co_await ruvia::redis(c).set(BrowserBindingRecord::sequenceKey(id), "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(kBrowserLifetime) });
+            const ruvia::redis_set_options lifetime{ .expiration_ = ruvia::redis_set_expiration::expires_after(kBrowserLifetime) };
+            auto bindingWrite = ruvia::redis(c).multi();
+            bindingWrite.set(BrowserBindingRecord::key(id), binding.encode(), lifetime).set(BrowserBindingRecord::sequenceKey(id), "1", lifetime);
+            (void)co_await std::move(bindingWrite).template exec_as<ruvia::redis_set_result, ruvia::redis_set_result>();
             wire::SerialDebugRequest request;
             request.set_action("open");
             request.set_request_sequence(1);
             request.mutable_settings()->set_channel(ticket->path);
             if (!co_await enqueue(c, *ticket, id, std::move(request))) {
                 co_await release(c, *ticket, id);
-                co_await deleteKeys(c, std::array<std::string_view, 2>{ BrowserBindingRecord::key(id), BrowserBindingRecord::sequenceKey(id) });
+                (void)co_await ruvia::redis(c).del(BrowserBindingRecord::key(id), BrowserBindingRecord::sequenceKey(id));
                 service::common::fail(17028, "串口打开指令未入队", 409);
             }
             service::message::serial_debug::OpenReply reply;
@@ -129,7 +127,7 @@ class Service final {
         const auto stored = co_await ruvia::redis(c).get(bindingKey);
         const auto binding = stored ? BrowserBindingRecord::decode(*stored) : std::nullopt;
         if (!stored && operation == "serial-close") {
-            co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
+            (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
             co_return "{}";
         }
         if (!binding || binding->userId != user || binding->connectionId != connection || binding->ticket.nodeId != node) {
@@ -153,7 +151,7 @@ class Service final {
                 if (!parsedEvent.has_value()) {
                     throw std::runtime_error("invalid stored serial debug event");
                 }
-                auto event = std::move(parsedEvent).take_value();
+                auto event = std::move(parsedEvent).value();
                 if (event.template get<"sequence">() <= cursor) {
                     continue;
                 }
@@ -170,7 +168,7 @@ class Service final {
         }
         const auto sequenceKey = BrowserBindingRecord::sequenceKey(id);
         if (operation == "serial-close") {
-            co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
+            (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
             const auto next = co_await ruvia::redis(c).incr(sequenceKey);
             wire::SerialDebugRequest request;
             request.set_action("close");
@@ -186,7 +184,7 @@ class Service final {
                 }
             }
             co_await release(c, ticket, id);
-            co_await deleteKeys(c, std::array<std::string_view, 2>{ bindingKey, sequenceKey });
+            (void)co_await ruvia::redis(c).del(bindingKey, sequenceKey);
             co_return "{}";
         }
         if (operation != "serial-command") {
@@ -256,7 +254,7 @@ class Service final {
         co_return true;
     }
 
-    static ruvia::task<void> saveEvent(ruvia::context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event) {
+    static ruvia::task<void> saveEvent(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event) {
         if (event.session_id().size() != 16 || event.data().size() > 1024 ||
             event.sequence() == 0) {
             co_return;
@@ -285,14 +283,6 @@ class Service final {
         const auto reply = co_await redis(c).eval(kReleaseScript, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("release edge serial session", reply);
-        }
-    }
-
-    template <typename Context>
-    static ruvia::task<void> deleteKeys(Context& c, std::span<const std::string_view> keys) {
-        const auto reply = co_await redis(c).eval(kDeleteKeysScript, keys, std::span<const std::string_view>{});
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("delete edge serial browser state", reply);
         }
     }
 };

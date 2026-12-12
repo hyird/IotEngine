@@ -1,23 +1,24 @@
 #pragma once
 
 #include <algorithm>
-#include <ruvia/channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <ruvia/one_shot.h>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task.h>
-#include <ruvia/task_scope.h>
 #include <utility>
 #include <vector>
+
+#include <ruvia/channel.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/message_envelope.h"
@@ -29,7 +30,7 @@ namespace service::utils::redis {
 [[noreturn]] inline void throwValue(std::string_view operation, const ruvia::redis_value& value) {
     std::string message(operation);
     message += " failed";
-    if (value.kind() == ruvia::redis_value::kind_type::error) {
+    if (value.is_error()) {
         message += ": ";
         message.append(value.error());
         throw ruvia::redis_error(ruvia::backend_error_code::command_failed, message);
@@ -70,7 +71,8 @@ ruvia::task<void> ensureGroup(const Redis& redis, std::string_view stream, std::
     const auto ttl = streamTtl ? std::to_string(streamTtl->count()) : std::string{};
     const std::string_view keys[]{ stream };
     const std::string_view arguments[]{ group, ttl };
-    const auto reply = co_await redis.eval(kEnsureGroupScript, keys, arguments);
+    static const ruvia::redis_script script{ kEnsureGroupScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         throwValue("XGROUP CREATE", reply);
     }
@@ -83,7 +85,8 @@ template <typename Redis>
 ruvia::task<bool> ensureGroupIfPresent(const Redis& redis, std::string_view stream, std::string_view group) {
     const std::string_view keys[]{ stream };
     const std::string_view arguments[]{ group };
-    const auto reply = co_await redis.eval(kEnsurePresentGroupScript, keys, arguments);
+    static const ruvia::redis_script script{ kEnsurePresentGroupScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         throwValue("XGROUP CREATE discovered stream", reply);
     }
@@ -111,7 +114,7 @@ inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, c
         }
         const auto& streamName = streamReply.array()[0];
         const auto& entries = streamReply.array()[1];
-        if (streamName.kind() != ruvia::redis_value::kind_type::string ||
+        if (!streamName.is_string() ||
             entries.kind() != ruvia::redis_value::kind_type::array) {
             continue;
         }
@@ -124,7 +127,7 @@ inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, c
             }
             const auto& entryId = entry.array()[0];
             const auto& fieldArray = entry.array()[1];
-            if (entryId.kind() != ruvia::redis_value::kind_type::string ||
+            if (!entryId.is_string() ||
                 fieldArray.kind() != ruvia::redis_value::kind_type::array) {
                 continue;
             }
@@ -134,8 +137,8 @@ inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, c
             for (std::size_t index = 0; index + 1 < fieldValues.size(); index += 2) {
                 const auto& name = fieldValues[index];
                 const auto& value = fieldValues[index + 1];
-                if (name.kind() != ruvia::redis_value::kind_type::string ||
-                    value.kind() != ruvia::redis_value::kind_type::string) {
+                if (!name.is_string() ||
+                    !value.is_string()) {
                     continue;
                 }
                 message.fields.push_back(
@@ -185,7 +188,7 @@ ruvia::task<std::string> lastEntryId(const Redis& redis, std::string_view stream
     }
     const auto& entry = reply.array().front();
     if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().empty() ||
-        entry.array().front().kind() != ruvia::redis_value::kind_type::string) {
+        !entry.array().front().is_string()) {
         throwValue("XREVRANGE", reply);
     }
     co_return std::string(entry.array().front().string());
@@ -435,7 +438,8 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
         bool restoreGroups = false;
         try {
             const std::string_view arguments[]{ group, consumer, countText, idleText, recovering ? "1" : "0", newOnly ? "1" : "0" };
-            const auto reply = co_await redis.eval(kConsumeGroupScript, keys, arguments);
+            static const ruvia::redis_script script{ kConsumeGroupScript };
+            const auto reply = co_await redis.eval_script(script, keys, arguments);
             if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
                 throwValue("consumer claim/read", reply);
             }
@@ -516,7 +520,8 @@ ruvia::task<void> acknowledge(const Redis& redis, const service::message::RedisC
     const auto channel = service::message::consumer::deadlineChannel(scope, stream, group);
     const std::string_view keys[]{ stream, pending, channel };
     const std::string_view arguments[]{ group, id };
-    const auto reply = co_await redis.eval(kAcknowledgeScript, keys, arguments);
+    static const ruvia::redis_script script{ kAcknowledgeScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         throwValue("XACK", reply);
     }
@@ -525,7 +530,7 @@ ruvia::task<void> acknowledge(const Redis& redis, const service::message::RedisC
 template <typename Replies>
 void requirePipelineSuccess(std::string_view operation, const Replies& replies) {
     for (const auto& reply : replies) {
-        if (reply.kind() == ruvia::redis_value::kind_type::error) {
+        if (reply.is_error()) {
             throwValue(operation, reply);
         }
     }
@@ -555,8 +560,9 @@ ruvia::task<std::string> add(const Redis& redis, const service::message::RedisCh
         arguments.push_back(field.name);
         arguments.push_back(field.value);
     }
-    const auto reply = co_await redis.eval(kAddStreamScript, keys, arguments);
-    if (reply.kind() != redis_value::kind_type::string) {
+    static const ruvia::redis_script script{ kAddStreamScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (!reply.is_string()) {
         throwValue("XADD", reply);
     }
     co_return std::string(reply.string());
@@ -581,7 +587,8 @@ ruvia::task<void> acknowledgeAndDelete(const Redis& redis, const service::messag
     const auto channel = service::message::consumer::deadlineChannel(scope, stream, group);
     const std::string_view keys[]{ stream, pending, channel };
     const std::string_view arguments[]{ group, id };
-    const auto reply = co_await redis.eval(kAcknowledgeDeleteScript, keys, arguments);
+    static const ruvia::redis_script script{ kAcknowledgeDeleteScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != redis_value::kind_type::integer) {
         throwValue("XACK/XDEL", reply);
     }
@@ -622,7 +629,8 @@ ruvia::task<void> acknowledgeAndDeleteMany(
     for (const auto& message : messages) {
         arguments.push_back(message.id);
     }
-    const auto reply = co_await redis.eval(kAcknowledgeDeleteManyScript, keys, arguments);
+    static const ruvia::redis_script script{ kAcknowledgeDeleteManyScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != redis_value::kind_type::integer) {
         throwValue("batch XACK/XDEL", reply);
     }
@@ -635,35 +643,21 @@ ruvia::task<void> setHash(const Redis& redis, std::string_view key, const std::v
     if (fields.empty()) {
         co_return;
     }
-    std::vector<std::string_view> args{ "HSET", key };
-    args.reserve(2 + fields.size() * 2);
+    std::vector<std::pair<std::string_view, std::string_view>> entries;
+    entries.reserve(fields.size());
     for (const auto& field : fields) {
-        args.push_back(field.name);
-        args.push_back(field.value);
+        entries.emplace_back(field.name, field.value);
     }
-    const auto reply = co_await redis.command(args);
-    if (reply.kind() != redis_value::kind_type::integer) {
-        throwValue("HSET", reply);
-    }
+    (void)co_await redis.hset(key, entries);
 }
 
 template <typename Redis>
 ruvia::task<std::vector<service::message::StreamField>> hashEntries(const Redis& redis, std::string_view key) {
-    const auto entries = co_await redis.command("HGETALL", key);
-    if (entries.kind() != redis_value::kind_type::array) {
-        throwValue("HGETALL", entries);
-    }
+    auto entries = co_await redis.hget_all(key);
     std::vector<service::message::StreamField> result;
-    const auto values = entries.array();
-    result.reserve(values.size() / 2);
-    for (std::size_t index = 0; index + 1 < values.size(); index += 2) {
-        if (values[index].kind() != redis_value::kind_type::string ||
-            values[index + 1].kind() != redis_value::kind_type::string) {
-            throwValue("HGETALL fields", entries);
-        }
-        result.push_back(
-            { std::string(values[index].string()), std::string(values[index + 1].string()) }
-        );
+    result.reserve(entries.size());
+    for (auto& entry : entries) {
+        result.push_back({ std::move(entry).take_key(), std::move(entry).take_value() });
     }
     co_return result;
 }
@@ -694,7 +688,7 @@ ruvia::task<std::vector<redis_value>> evalShaPipeline(
     PrepareBatch&& prepareBatch
 ) {
     auto isNoScript = [](const redis_value& reply) {
-        return reply.kind() == redis_value::kind_type::error &&
+        return reply.is_error() &&
             std::string_view(reply.error()).starts_with("NOSCRIPT");
     };
     if (cachedSha1.empty()) {
@@ -742,7 +736,8 @@ return 1
         const auto score = std::to_string(deadlineMs);
         const std::string_view keys[]{ key, wakeChannel };
         const std::string_view args[]{ member, score };
-        const auto reply = co_await redis.eval(kScheduleIfEarlierScript, keys, args);
+        static const ruvia::redis_script script{ kScheduleIfEarlierScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != redis_value::kind_type::integer) {
             throwValue("ZSET deadline schedule", reply);
         }
@@ -751,11 +746,7 @@ return 1
 
     template <typename Redis>
     static ruvia::task<void> remove(const Redis& redis, std::string_view key, std::string_view member) {
-        const std::string_view args[]{ "ZREM", key, member };
-        const auto reply = co_await redis.command(args);
-        if (reply.kind() != redis_value::kind_type::integer) {
-            throwValue("ZSET deadline remove", reply);
-        }
+        (void)co_await redis.zrem(key, member);
     }
 };
 
@@ -803,7 +794,8 @@ return 0
         const auto ttlText = std::to_string(std::max<std::int64_t>(1, ttl.count()));
         const std::string_view keys[]{ key };
         const std::string_view args[]{ ownerToken, ttlText };
-        const auto reply = co_await redis.eval(kRenewIfOwnedScript, keys, args);
+        static const ruvia::redis_script script{ kRenewIfOwnedScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != redis_value::kind_type::integer) {
             throwValue("lease renew", reply);
         }
@@ -814,7 +806,8 @@ return 0
     static ruvia::task<bool> releaseIfOwned(const Redis& redis, std::string_view key, std::string_view ownerToken) {
         const std::string_view keys[]{ key };
         const std::string_view args[]{ ownerToken };
-        const auto reply = co_await redis.eval(kReleaseIfOwnedScript, keys, args);
+        static const ruvia::redis_script script{ kReleaseIfOwnedScript };
+        const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != redis_value::kind_type::integer) {
             throwValue("lease release", reply);
         }

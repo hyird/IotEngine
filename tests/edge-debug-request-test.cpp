@@ -1,11 +1,20 @@
-#include <ruvia/controller.h>
+#include <chrono>
+#include <exception>
 #include <iostream>
-#include <ruvia/test_app.h>
+#include <stdexcept>
+#include <string>
 
-#include "service/modules/edge_node/edge_node.controller.h"
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
+#include <ruvia/http_client.h>
+#include <ruvia/web_worker.h>
+
+#include "service/modules/edge_node/edge_node.service.h"
 #include "service/utils/uuid.h"
 
-namespace {
+#include "tests/port_reservation.fixture.h"
+
+namespace test::debug_event {
 void require(bool condition, const char* reason) {
     if (!condition) {
         throw std::runtime_error(reason);
@@ -18,7 +27,7 @@ class EventProbe final {
   public:
     RUVIA_CONTROLLER_GROUP("/probe")
     RUVIA_ROUTES_BEGIN(EventProbe)
-    RUVIA_POST("/", probe);
+    RUVIA_GET_WS("/events", probe);
 
     RUVIA_ROUTES_END
     void registerEvents(service::edge_node::debug::EventRegistry<service::edge_node::debug::EventContext>& registry) {
@@ -38,15 +47,12 @@ class EventProbe final {
         co_return service::edge_node::debug::EventResult{ service::utils::jsonQuoted(body.get<"value">().view()) };
     }
 
-    ruvia::task<ruvia::http_response> probe(ruvia::context& c) {
-        const auto wire = co_await c.request().body_text();
-        auto request = service::edge_node::debug::Request::parse(wire);
+    ruvia::task<void> probe(ruvia::upgraded_context& c, ruvia::websocket& socket) {
         service::edge_node::debug::SessionIdentity identity{
             service::utils::nextUuid(c.worker_state<service::common::UuidV7State>())
         };
         service::edge_node::debug::ConnectionResources resources;
         std::any state;
-        service::edge_node::debug::EventContext context(c, identity, request, c.stop_token(), resources, state);
         service::edge_node::debug::EventRegistry<service::edge_node::debug::EventContext> registry;
         registerEvents(registry);
         bool duplicate = false;
@@ -65,17 +71,34 @@ class EventProbe final {
             sealed = true;
         }
         require(sealed, "registration changed after sealing");
-        try {
-            const auto result = co_await registry.invoke(context);
-            co_return c.text(std::string_view(result.data));
-        } catch (const service::edge_node::debug::EventError& error) {
-            co_return c.text(error.what(), { .status_ = ruvia::http_status::bad_request });
+        while (auto message = co_await socket.read()) {
+            const auto request = service::edge_node::debug::Request::parse(message->text());
+            service::edge_node::debug::EventContext context(c, identity, request, c.stop_token(), resources, state);
+            std::string response;
+            try {
+                response = (co_await registry.invoke(context)).data;
+            } catch (const service::edge_node::debug::EventError& error) {
+                response = std::to_string(error.code);
+            }
+            co_await socket.text(std::move(response));
         }
     }
 };
-} // namespace
+
+ruvia::task<void> exerciseEvents(ruvia::web_worker_context& worker, const std::string& id) {
+    auto peer = co_await worker.http_client("probe").websocket("/probe/events").connect();
+    require(peer.has_value(), "debug event WebSocket upgrade failed");
+    for (const auto& [value, expected] : { std::pair{ "typed", "\"typed\"" }, std::pair{ "é", "\"é\"" }, std::pair{ "x", "10001" } }) {
+        co_await peer->text("{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"" + value + "\"}}");
+        const auto reply = co_await peer->read({ .timeout_ = std::chrono::seconds(5) });
+        require(reply && reply->is_text() && reply->text() == expected, "typed event dispatch or UTF-8 byte validation failed");
+    }
+    co_await peer->close({ .code_ = ruvia::websocket_close_status::normal_closure });
+}
+} // namespace test::debug_event
 
 int main() {
+    using namespace test::debug_event;
     service::common::UuidV7State uuidState;
     try {
         service::common::UuidV7State future{ .timestamp = 0xabcdef012345ULL };
@@ -108,7 +131,7 @@ int main() {
             }
             require(rejected, "duplicate or unknown envelope field accepted");
         }
-        const auto duplicates = ruvia::json_value::parse(R"({"x":1,"x":{"nested":["comma,brace}",2]}})").take_value();
+        const auto duplicates = ruvia::json_value::parse(R"({"x":1,"x":{"nested":["comma,brace}",2]}})").value();
         const auto duplicate = duplicates.get<ruvia::json_value>("x");
         require(duplicate.status() == ruvia::unique_lookup_status::repeated && !duplicate.value(), "duplicate field must not resolve to a value");
         for (const auto bad : { "{}", "[]", "{\"id\":\"1\",\"event\":\"echo.read\",\"data\":{}}" }) {
@@ -120,20 +143,30 @@ int main() {
             }
             require(rejected, "invalid request accepted");
         }
-        ruvia::test_app app;
-        app.controllers<EventProbe>();
-        app.use_worker_state<service::common::UuidV7State>(
-            [] {
-                return service::common::UuidV7State{};
-            }
-        );
-        const auto good = app.dispatch(ruvia::test_request::post("/probe").json(wire));
-        require(good.status().value() == 200 && good.body() == "\"typed\"", "typed event invocation failed");
-        const auto multibyte = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"é\"}}";
-        const auto boundary = app.dispatch(ruvia::test_request::post("/probe").json(multibyte));
-        require(boundary.status().value() == 200 && boundary.body() == "\"é\"", "minimum length must count UTF-8 bytes");
-        const auto invalid = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"x\"}}";
-        require(app.dispatch(ruvia::test_request::post("/probe").json(invalid)).status().value() == 400, "validator did not run");
+        const auto port = test::reservePort(asio::ip::address_v4::loopback(), true);
+        const auto url = "http://127.0.0.1:" + std::to_string(port);
+        auto& app = ruvia::app();
+        std::exception_ptr failure;
+        app.blocking_pool(nullptr)
+            .listen({ .address_ = "127.0.0.1", .http_ = port })
+            .workers({ .worker_count_ = 1 })
+            .http_client({ .alias_ = "probe", .base_url_ = url, .request_timeout_ = std::chrono::seconds(5) })
+            .use_worker_state<service::common::UuidV7State>()
+            .on_start([&app, &failure, id] {
+                const auto result = app.worker_for("probe").post([&app, &failure, id](ruvia::web_worker_context& worker) -> ruvia::task<void> {
+                    try {
+                        co_await exerciseEvents(worker, id);
+                    } catch (...) {
+                        failure = std::current_exception();
+                    }
+                    app.request_stop();
+                });
+                require(result.accepted(), "debug WebSocket client job rejected");
+            });
+        app.run();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
         std::cout << "Debug request parsing, typed dispatch, validation and worker ownership passed\n";
         return 0;
     } catch (const std::exception& error) {

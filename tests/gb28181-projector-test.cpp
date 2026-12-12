@@ -1,6 +1,4 @@
 #include <cstdlib>
-#include "service/common/message_envelope.h"
-#include "service/common/message_gb28181.h"
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -8,6 +6,8 @@
 #include <variant>
 #include <vector>
 
+#include "service/common/message_envelope.h"
+#include "service/common/message_gb28181.h"
 #include "service/features/gb28181/device/device.protocol.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/features/gb28181/gb28181.service.h"
@@ -162,7 +162,7 @@ int main() {
         };
         const auto startReply = control::jsonPreviewStart(started);
         require(startReply == R"({"code":0,"message":"ok","data":{"sent":true,"session_id":"session-1","device_id":"camera-1","channel_id":"channel-1","stream_id":"stream-1","ssrc":"0100000001","rtp_port":30000,"lease_timeout_seconds":90,"play_urls":{"http_flv":"f","ws_flv":"w","http_ts":"t","hls":"h","webrtc":"r","rtsp":"s","rtmp":"m"}}})", "GB28181 preview start reply wire shape changed");
-        const auto parsedStart = ruvia::parse_json<service::message::gb28181::PreviewStartResponse>(startReply).take_value();
+        const auto parsedStart = ruvia::parse_json<service::message::gb28181::PreviewStartResponse>(startReply).value();
         require(*parsedStart.get<"code">() == 0, "GB28181 preview start reply is not a valid model");
         const auto& startData = parsedStart.get<"data">();
         require(startData && startData->get<"playUrls">() && startData->get<"playUrls">()->get<"webrtc">()->view() == "r", "GB28181 preview start reply is not readable by the module");

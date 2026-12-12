@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
 #include <ruvia/db_query.h>
 
 #include "service/common/database.h"
@@ -44,7 +45,7 @@ class RoleService {
         auto where = entities::RoleEntity::column<"deleted_at">().is_null();
         if (keyword && !keyword->empty()) {
             const auto pattern = "%" + std::string(*keyword) + "%";
-            where = std::move(where) && (entities::RoleEntity::column<"name">().ilike(pattern) || entities::RoleEntity::column<"code">().ilike(pattern));
+            where = std::move(where) && (ruvia::pg_column<entities::RoleEntity, "name">().ilike(pattern) || ruvia::pg_column<entities::RoleEntity, "code">().ilike(pattern));
         }
         if (status && (*status == "enabled" || *status == "disabled")) {
             where = std::move(where) && entities::RoleEntity::column<"status">() == *status;
@@ -239,12 +240,13 @@ class RoleService {
     ruvia::task<ruvia::array<ruvia::string>> loadPermissions(Context& c, std::string_view id) {
         constexpr char kPermissionColumn[] = "permission";
         auto query = db(c).template repository<entities::RoleEntity>().query_builder("role");
-        const std::array<ruvia::db_source_column, 1> sourceColumns2{ { { .name_ = kPermissionColumn } } };
-        query.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "values") } })
+        const std::array<ruvia::pg_source_column, 1> sourceColumns2{ { { .name_ = kPermissionColumn } } };
+        ruvia::pg_query_builder(query.select({ { kPermissionColumn, ruvia::db_expr::table_column("values", kPermissionColumn) } }))
 
-            .join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { entities::RoleEntity::column<"permissions">().with_alias("role").to_expr() }), "values", {}, { .lateral_ = true, .columns_ = sourceColumns2 })
+            .join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements_text", { entities::RoleEntity::column<"permissions">().with_alias("role").to_expr() }), "values", {}, { .lateral_ = true, .columns_ = sourceColumns2 })
+            .builder()
             .where(entities::RoleEntity::column<"id">() == id)
-            .order_by(ruvia::db_expr::column(kPermissionColumn, "values"));
+            .order_by(ruvia::db_expr::table_column("values", kPermissionColumn));
         const auto rows = co_await query.template get_many<entities::RolePermission>();
         ruvia::array<ruvia::string> result;
         for (const auto& row : rows) {
@@ -281,23 +283,24 @@ class RoleService {
         }
 
         constexpr char kPermissionColumn[] = "permission";
-        const std::array<ruvia::db_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
+        const std::array<ruvia::pg_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
         auto grantedQuery = db(c).template repository<entities::RoleEntity>().query_builder("r");
-        grantedQuery.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p") } })
-            .distinct()
-            .template join<service::user::entities::UserRoleEntity>(
-                ruvia::db_join_type::inner,
-                "ur",
-                service::user::entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() ==
-                    entities::RoleEntity::column<"id">().with_alias("r").to_expr()
-            )
+        ruvia::pg_query_builder(grantedQuery.select({ { kPermissionColumn, ruvia::db_expr::table_column("p", kPermissionColumn) } })
+                                    .distinct()
+                                    .template join<service::user::entities::UserRoleEntity>(
+                                        ruvia::db_join_type::inner,
+                                        "ur",
+                                        service::user::entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() ==
+                                            entities::RoleEntity::column<"id">().with_alias("r").to_expr()
+                                    ))
             .join_function(
-                ruvia::db_join_type::cross,
+                ruvia::pg_join_type::cross,
                 ruvia::db_expr::call("jsonb_array_elements_text", { entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }),
                 "p",
                 {},
                 { .lateral_ = true, .columns_ = sourceColumns }
             )
+            .builder()
             .where(service::user::entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == operatorId)
             .and_where(entities::RoleEntity::column<"status">().with_alias("r") == "enabled")
             .and_where(entities::RoleEntity::column<"deleted_at">().with_alias("r").is_null());

@@ -4,8 +4,8 @@
 #include <stdexcept>
 #include <string_view>
 
-#include <ruvia/http_error.h>
 #include <ruvia/fixed_string.h>
+#include <ruvia/http_error.h>
 #include <ruvia/middleware.h>
 
 #include "service/common/http.h"
@@ -19,10 +19,10 @@ struct RequestValidationErrorCodes final {
     std::string_view issueCode;
 };
 
-inline std::int64_t requestErrorCode(const ruvia::context& context, const ruvia::http_error_info& error) {
+inline std::int64_t requestErrorCode(const ruvia::context& context, ruvia::http_error_view error) {
     if (error.code() == "validation_failed") {
         try {
-            const auto& codes = context.request_state<RequestValidationErrorCodes>();
+            const auto& codes = context.state().get<RequestValidationErrorCodes>();
             const auto issues = error.validation_issues();
             if (!codes.field.empty() && !issues.empty() && issues.front().field() == codes.field &&
                 (codes.issueCode.empty() || issues.front().code() == codes.issueCode)) {
@@ -44,7 +44,7 @@ class ValidationErrorCodeMiddleware final {
   public:
     ruvia::task<void> invoke(ruvia::context& context, ruvia::next& next) {
         const RequestValidationErrorCodes codes{ Code, Field.view(), FieldCode, IssueCode.view() };
-        const auto binding = context.bind_request_state(codes);
+        const auto binding = context.state().bind(codes);
         co_await next();
     }
 };

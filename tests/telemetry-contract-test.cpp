@@ -1,7 +1,7 @@
 #include <iostream>
-#include "service/common/message_envelope.h"
 #include <stdexcept>
 
+#include "service/common/message_envelope.h"
 #include "service/features/telemetry/telemetry.protocol.h"
 #include "service/utils/uuid.h"
 
@@ -20,7 +20,7 @@ int main() {
         input.occurredAtMs = 456;
         input.valuesJson = R"({"values":{"n":{"value":12.5,"unit":"C"},"b":{"value":true},"s":{"value":"0012"},"nil":{"value":null},"text":{"value":"\"type\":\"JPEG\""}}})";
         service::telemetry::contract::normalize(input);
-        const auto decoded = ruvia::json_value::parse(input.valuesJson).take_value();
+        const auto decoded = ruvia::json_value::parse(input.valuesJson).value();
         require(decoded.is_object(), "normalized telemetry is invalid JSON");
         require(input.eventKind == "sample", "text accidentally classified as media");
         require(input.valuesJson.find("\"model\":null") != std::string::npos, "absent model provenance was fabricated");

@@ -100,9 +100,11 @@ struct RecordingRedis {
 };
 
 struct FailingLatestPipeline {
+    ruvia::redis_value error = test::redisError("injected latest projection failure");
+
     ruvia::task<std::vector<ruvia::redis_value>> exec() && {
         std::vector<ruvia::redis_value> replies;
-        replies.push_back(test::redisError("injected latest projection failure"));
+        replies.push_back(std::move(error));
         co_return replies;
     }
 };
@@ -110,6 +112,13 @@ struct FailingLatestPipeline {
 struct FailingConfigRedis {
     explicit FailingConfigRedis(bool failSet = true, bool activeVersion = false)
         : failActiveSet(failSet), hasActiveVersion(activeVersion) {}
+
+    const ruvia::redis_value one = test::redisInteger(1);
+    const ruvia::redis_value previous = test::redisString("previous-version");
+    const ruvia::redis_value signature = test::redisString("different-signature");
+    const ruvia::redis_value error = test::redisError("injected active pointer failure");
+    const ruvia::redis_value ok = test::redisString("OK");
+    const ruvia::redis_value empty = test::redisReply("*0\r\n");
 
     struct Pipeline {
         const FailingConfigRedis* owner;
@@ -121,12 +130,7 @@ struct FailingConfigRedis {
 
         ruvia::task<std::vector<ruvia::redis_value>> exec() && {
             owner->pipelineCommands.insert(owner->pipelineCommands.end(), commands.begin(), commands.end());
-            std::vector<ruvia::redis_value> replies;
-            replies.reserve(commands.size());
-            for (std::size_t index = 0; index < commands.size(); ++index) {
-                replies.push_back(test::redisInteger(1));
-            }
-            co_return replies;
+            co_return std::vector<ruvia::redis_value>(commands.size(), owner->one);
         }
     };
 
@@ -135,28 +139,28 @@ struct FailingConfigRedis {
     ruvia::task<ruvia::redis_value>
     command(std::span<const std::string_view> arguments) const {
         if (arguments.empty()) {
-            co_return test::redisError("empty command");
+            throw std::logic_error("empty command");
         }
         commands.emplace_back(arguments.begin(), arguments.end());
         if (arguments.front() == "GET" && !hasActiveVersion) {
-            co_return test::redisNull();
+            co_return ruvia::redis_value{};
         }
         if (arguments.front() == "GET") {
-            co_return test::redisString("previous-version");
+            co_return previous;
         }
         if (arguments.front() == "HGET") {
-            co_return test::redisString("different-signature");
+            co_return signature;
         }
         if (arguments.front() == "SET" && failActiveSet) {
-            co_return test::redisError("injected active pointer failure");
+            co_return error;
         }
         if (arguments.front() == "SET") {
-            co_return test::redisString("OK");
+            co_return ok;
         }
         if (arguments.front() == "ZRANGEBYSCORE") {
-            co_return test::redisArray({});
+            co_return empty;
         }
-        co_return test::redisInteger(1);
+        co_return one;
     }
 
     mutable std::vector<std::vector<std::string>> commands;
@@ -213,7 +217,7 @@ ruvia::task<void> runRedisTask(ruvia::event_loop loop, std::uint16_t port, Test 
     co_await client.connect();
     std::exception_ptr error;
     try {
-        co_await test(client.redis());
+        co_await test(client.executor());
     } catch (...) {
         error = std::current_exception();
     }
@@ -2145,7 +2149,7 @@ void testProtocolJsonEscaping() {
     const std::array<std::uint8_t, 12> request{ 0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1 };
     const std::array<std::uint8_t, 11> response{ 0, 1, 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34 };
     const auto json = collector::modbus::Session::decodeRead(device, request, response);
-    require(ruvia::json_value::parse(json).take_value().is_object(), "Modbus values JSON is invalid");
+    require(ruvia::json_value::parse(json).value().is_object(), "Modbus values JSON is invalid");
     require(json.find("\"name\":\"A\\u0001\\tB\\u00c0\\\"\"") != std::string::npos && json.find("\"unit\":\"\\u001f\"") != std::string::npos, "Modbus element text did not keep control characters and invalid UTF-8 as JSON escapes");
 }
 
@@ -2495,7 +2499,7 @@ void testEventPublicationNotifiesConsumers() {
         auto pipeline = redis.pipeline();
         service::access::event::queue(pipeline, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data, "event-process");
         const auto replies = co_await std::move(pipeline).exec();
-        require(replies.size() == 1 && replies.front().kind() == ruvia::redis_value::kind_type::string, "event publication did not persist its entry");
+        require(replies.size() == 1 && replies.front().is_string(), "event publication did not persist its entry");
         const auto id = replies.front().string();
         co_await expectPubSub(input, inputChannel, id);
         const auto wakeMessage = co_await wakes.read();

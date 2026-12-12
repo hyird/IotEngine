@@ -2,13 +2,14 @@
 
 #include <map>
 #include <optional>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <ruvia/redis_executor.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -92,7 +93,7 @@ class DerivedService final {
             if (!value.has_value() || !value.value().is_object()) {
                 throw std::invalid_argument("derived source configuration must be an object");
             }
-            sourceValues.push_back(std::move(value).take_value());
+            sourceValues.push_back(std::move(value).value());
         }
         auto definitions = common::orderDerivedPoints(parsed.value(), sourceValues);
         if (definitions.empty()) {
@@ -323,10 +324,10 @@ class DerivedService final {
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
             const auto previous = co_await redis.command("GET", stateKey);
             if (previous.kind() != ruvia::redis_value::kind_type::null &&
-                previous.kind() != ruvia::redis_value::kind_type::string) {
+                !previous.is_string()) {
                 utils::redis::throwValue("derived state read", previous);
             }
-            const std::string before = previous.kind() == ruvia::redis_value::kind_type::string
+            const std::string before = previous.is_string()
                 ? std::string(previous.string())
                 : std::string{};
             auto state = StateRecord::decode(before);

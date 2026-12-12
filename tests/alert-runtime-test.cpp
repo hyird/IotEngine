@@ -36,7 +36,7 @@ int main() {
         },
                                                                ruvia::db_parameter_mode::literal);
         require(refreshSql.sql.find("^[0-9]{1,10}$") != std::string::npos, "metadata refresh must guard offline duration");
-        const auto rule = ruvia::parse_json<service::alert::RuleInput>(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"offline"}],"remark":"note","silence_duration":19})").take_value();
+        const auto rule = ruvia::parse_json<service::alert::RuleInput>(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"offline"}],"remark":"note","silence_duration":19})").value();
         require(rule.get<"remark">().view() == "note", "alert remark was not preserved");
         require(rule.get<"silenceDuration">() == 19, "alert silence duration was not preserved");
 

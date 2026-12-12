@@ -1,5 +1,4 @@
 #include <atomic>
-#include "service/common/redis_scope.h"
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -14,6 +13,7 @@
 #include <ruvia/event_loop.h>
 #include <ruvia/stop_token.h>
 
+#include "service/common/redis_scope.h"
 #include "service/modules/edge_node/edge_node.service.h"
 
 namespace {
@@ -145,7 +145,7 @@ void testRecoveryRunsOnceAfterClaim(const std::filesystem::path& directory) {
     require(!std::filesystem::exists(first), "claimed recovery left the abandoned upload");
     require(context.state.keys.contains(claimKey()), "recovery did not claim the process instance key");
     require(context.state.options && context.state.options->condition_ == ruvia::redis_set_condition::if_absent, "recovery claim is not SET NX");
-    require(context.state.options->expiration_ && context.state.options->expiration_->duration() != nullptr, "recovery claim has no expiry");
+    require(context.state.options->expiration_ && context.state.options->expiration_->duration().has_value(), "recovery claim has no expiry");
 
     writeOrphan(second);
     require(loop.run(service::edge_node::EdgeService::recoverFirmwareUploads(context, directory)) == 0, "a second worker repeated the claimed recovery");

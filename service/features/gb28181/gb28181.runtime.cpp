@@ -642,7 +642,7 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
             std::chrono::seconds(5),
             scope_.token()
         );
-        if (sleep == ruvia::sleep_status::stop_requested ||
+        if (sleep == ruvia::sleep_status::cancelled ||
             scope_.stop_requested()) {
             break;
         }
@@ -1212,8 +1212,8 @@ ruvia::task<void> CollectorRuntime::retainPreview(const sip::SipPreviewStartResu
             ruvia::redis_set_options mappingOptions;
             mappingOptions.expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(24));
             const auto mappingRedis = redis_.with_options({ .timeout_ = std::chrono::seconds(3) });
-            co_await mappingRedis.set(sessionDeviceKey, preview.deviceId, mappingOptions);
-            co_await mappingRedis.set(streamDeviceKey, preview.deviceId, std::move(mappingOptions));
+            (void)co_await mappingRedis.set(sessionDeviceKey, preview.deviceId, mappingOptions);
+            (void)co_await mappingRedis.set(streamDeviceKey, preview.deviceId, std::move(mappingOptions));
         }
     } catch (...) {
         failure = std::current_exception();
@@ -1263,7 +1263,7 @@ CollectorRuntime::execute(std::string operation, std::string payload, ruvia::sto
         throw std::runtime_error("GB28181 SIP actor is unavailable");
     }
 
-    auto request = ruvia::parse_json_borrowed<service::message::gb28181::ControlRequest>(
+    auto request = ruvia::parse_json<service::message::gb28181::ControlRequest>(
         payload.empty() ? std::string_view{ "{}" } : payload
     );
     if (!request.has_value()) {

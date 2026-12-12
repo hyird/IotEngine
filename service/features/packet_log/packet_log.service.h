@@ -33,7 +33,7 @@ return 1
         const std::string key = std::string(DebugAcquisitionStorage::prefix) + std::string(acquisitionId);
         const std::vector<std::string_view> keys{ key }, args{ state };
         const auto result = co_await redis.eval(script, keys, args);
-        if (result.kind() == ruvia::redis_value::kind_type::error) {
+        if (result.is_error()) {
             utils::redis::throwValue("finish debug acquisition", result);
         }
         co_await service::live::publish(redis, scope, service::message::live::topic::kPacketDebug);
@@ -312,7 +312,7 @@ return changed and 1 or 0
                 args.push_back(field);
             }
             const auto result = co_await redis.eval(script, keys, args);
-            if (result.kind() == ruvia::redis_value::kind_type::error) {
+            if (result.is_error()) {
                 utils::redis::throwValue("append debug packet", result);
             }
         }

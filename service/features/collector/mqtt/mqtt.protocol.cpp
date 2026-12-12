@@ -14,7 +14,7 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
     if (!connection.has_value()) {
         throw std::invalid_argument("invalid MQTT connection configuration");
     }
-    connection_ = std::move(connection).take_value();
+    connection_ = std::move(connection).value();
     const auto clientId = connection_.get<"clientId">().view();
     keepAlive_ = connection_.get<"keepAliveSeconds">().value_or(60);
     if (clientId.empty() || !validText(clientId) || keepAlive_ < 1 || keepAlive_ > 65535) {
@@ -28,7 +28,7 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
         const auto& configuration = parsedConfiguration.value();
 
         const auto reports = service::common::mqttReportConfigurations(configuration);
-        const auto parsed = ruvia::parse_json_borrowed<Config>(reports.front());
+        const auto parsed = ruvia::parse_json<Config>(reports.front());
         if (!parsed.has_value()) {
             throw std::invalid_argument("invalid MQTT report configuration");
         }
@@ -174,7 +174,7 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
             (void)compileTemplate(value->view(), true);
         }
         for (const auto& wire : reports) {
-            const auto parsedReportConfig = ruvia::parse_json_borrowed<Config>(wire);
+            const auto parsedReportConfig = ruvia::parse_json<Config>(wire);
             if (!parsedReportConfig.has_value()) {
                 throw std::invalid_argument("invalid MQTT report configuration");
             }

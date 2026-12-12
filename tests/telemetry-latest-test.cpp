@@ -1,14 +1,8 @@
 #include <chrono>
-#include "service/common/message_collector.h"
-#include "service/common/message_envelope.h"
-#include "service/common/message_live.h"
-#include "service/common/redis_scope.h"
 #include <cstdint>
-#include <ruvia/event_loop.h>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -16,6 +10,13 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/event_loop.h>
+#include <ruvia/redis_executor.h>
+
+#include "service/common/message_collector.h"
+#include "service/common/message_envelope.h"
+#include "service/common/message_live.h"
+#include "service/common/redis_scope.h"
 #include "service/features/telemetry/latest/latest.service.h"
 
 #include "tests/redis_server.fixture.h"
@@ -53,7 +54,7 @@ ruvia::task<void> expectQuiet(const ruvia::redis_executor& redis, ruvia::redis_s
 
 ruvia::task<std::string> field(const ruvia::redis_executor& redis, std::string_view key, std::string_view name) {
     const auto reply = co_await command(redis, { "HGET", key, name });
-    co_return reply.kind() == ruvia::redis_value::kind_type::string ? std::string(reply.string()) : std::string{};
+    co_return reply.is_string() ? std::string(reply.string()) : std::string{};
 }
 
 service::message::ParsedDeviceMessage report(std::string deviceId, std::int64_t observedAtMs) {
@@ -121,10 +122,10 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await latest::update(redis, kChannels, { typed }, "collector-test-instance");
     co_await expectMessage(subscription, channel, "device-a");
     const auto wideText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "wide");
-    const auto wide = ruvia::json_value::parse(wideText).take_value();
+    const auto wide = ruvia::json_value::parse(wideText).value();
     require(wide.get<ruvia::string>("value").take_value()->view() == "18446744073709549568" && wide.get<ruvia::string>("dataType").take_value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
     const auto floatText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "float");
-    const auto floatValue = ruvia::json_value::parse(floatText).take_value();
+    const auto floatValue = ruvia::json_value::parse(floatText).value();
     require(floatValue.get<ruvia::string>("value").take_value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
     co_await expectQuiet(redis, subscription, channel);
 
@@ -141,14 +142,14 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectMessage(subscription, channel, "device-a");
     co_await latest::update(redis, kChannels, { partial }, "collector-test-instance");
     co_await expectMessage(subscription, channel, "device-a");
-    const auto sum = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).take_value();
+    const auto sum = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
     require(sum.get<ruvia::string>("value").take_value()->view() == "16" && sum.get<ruvia::string>("quality").take_value()->view() == "good", "an earlier publication at the same observation time replaced the latest derived value");
     auto replacement = complete;
     replacement.sequence = service::message::streamSequence("1700000000001-0");
     replacement.valuesJson = R"({"values":{"sum":{"value":17,"value_text":"17","derived":true,"quality":"good"}}})";
     co_await latest::update(redis, kChannels, { replacement }, "collector-test-instance");
     co_await expectMessage(subscription, channel, "device-a");
-    const auto replaced = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).take_value();
+    const auto replaced = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
     require(replaced.get<ruvia::string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
 
     // Due online deadline: claim, mark stale and publish the expired id once.
@@ -183,7 +184,7 @@ ruvia::task<void> run(ruvia::event_loop loop, std::uint16_t port) {
     co_await client.connect();
     std::exception_ptr error;
     try {
-        co_await verifyLatest(client.redis());
+        co_await verifyLatest(client.executor());
     } catch (...) {
         error = std::current_exception();
     }

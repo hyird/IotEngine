@@ -210,7 +210,7 @@ inline std::string elementKey(std::string_view version, std::string_view deviceI
 namespace detail {
 
 inline std::string stringReply(const ruvia::redis_value& value, std::string_view operation) {
-    if (value.kind() != ruvia::redis_value::kind_type::string) {
+    if (!value.is_string()) {
         service::utils::redis::throwValue(operation, value);
     }
     return std::string(value.string());
@@ -236,7 +236,7 @@ inline std::vector<std::string> stringArray(const ruvia::redis_value& value, std
     std::vector<std::string> result;
     result.reserve(value.array().size());
     for (const auto& entry : value.array()) {
-        if (entry.kind() != ruvia::redis_value::kind_type::string) {
+        if (!entry.is_string()) {
             service::utils::redis::throwValue(operation, value);
         }
         result.emplace_back(entry.string());
@@ -260,8 +260,8 @@ inline std::vector<message::StreamField> hashFields(const ruvia::redis_value& va
     std::vector<message::StreamField> result;
     result.reserve(values.size() / 2);
     for (std::size_t index = 0; index < values.size(); index += 2) {
-        if (values[index].kind() != ruvia::redis_value::kind_type::string ||
-            values[index + 1].kind() != ruvia::redis_value::kind_type::string) {
+        if (!values[index].is_string() ||
+            !values[index + 1].is_string()) {
             service::utils::redis::throwValue(operation, value);
         }
         result.push_back(
@@ -285,7 +285,7 @@ execute(const Redis& redis, const std::vector<std::vector<std::string>>& command
     }
     auto replies = co_await std::move(pipeline).exec();
     for (const auto& reply : replies) {
-        if (reply.kind() == ruvia::redis_value::kind_type::error) {
+        if (reply.is_error()) {
             service::utils::redis::throwValue("runtime pipeline", reply);
         }
     }
@@ -815,7 +815,7 @@ ruvia::task<RuntimeSnapshot> load(const Redis& redis, std::string version) {
             fields.reserve(ElementDefinition::kFieldNames.size());
             for (std::size_t field = 0; field < ElementDefinition::kFieldNames.size(); ++field) {
                 const auto& value = reply.array()[field];
-                if (value.kind() != ruvia::redis_value::kind_type::string) {
+                if (!value.is_string()) {
                     service::utils::redis::throwValue("ordered element field", value);
                 }
                 fields.push_back({ std::string(ElementDefinition::kFieldNames[field]), std::string(value.string()) });
@@ -851,7 +851,7 @@ ruvia::task<bool> isLinkOwner(const Redis& redis, std::string_view linkId, std::
     const auto ownerKey = key(linkId);
     const std::array<std::string_view, 2> ownerArgs{ "GET", ownerKey };
     const auto owner = co_await redis.command(ownerArgs);
-    co_return owner.kind() == ruvia::redis_value::kind_type::string&& owner.string() == expectedOwner;
+    co_return owner.is_string() && owner.string() == expectedOwner;
 }
 
 inline constexpr std::string_view kRetainTargetScript = R"lua(
@@ -1077,7 +1077,7 @@ class CollectorCommandService final {
         if (claimed.kind() == ruvia::redis_value::kind_type::null) {
             co_return TransmissionReservation::Duplicate;
         }
-        if (claimed.kind() == ruvia::redis_value::kind_type::error) {
+        if (claimed.is_error()) {
             utils::redis::throwValue("claim command transmission", claimed);
         }
         co_return TransmissionReservation::Reserved;
@@ -1465,10 +1465,10 @@ class CollectorStateService final {
         if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
             utils::redis::throwValue("bind device route", reply);
         }
-        const auto oldWorker = reply.array()[0].kind() == ruvia::redis_value::kind_type::string
+        const auto oldWorker = reply.array()[0].is_string()
             ? std::string(reply.array()[0].string())
             : std::string{};
-        const auto oldConnection = reply.array()[1].kind() == ruvia::redis_value::kind_type::string
+        const auto oldConnection = reply.array()[1].is_string()
             ? std::string(reply.array()[1].string())
             : std::string{};
         const auto oldInstance = std::string(reply.array()[2].string());

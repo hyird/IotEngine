@@ -12,13 +12,13 @@ void require(bool value, const char* reason) {
 }
 
 std::int64_t validate(std::string_view raw) {
-    const auto body = ruvia::parse_json<service::protocol::ExpressionValidateBody>(raw).take_value();
+    const auto body = ruvia::parse_json<service::protocol::ExpressionValidateBody>(raw).value();
     const auto result = service::protocol::ProtocolService::validateExpression(body);
     return result.get<"requiredFunctionLevel">();
 }
 
 std::int64_t testedLevel(std::string_view raw) {
-    const auto body = ruvia::parse_json<service::protocol::ExpressionTestBody>(raw).take_value();
+    const auto body = ruvia::parse_json<service::protocol::ExpressionTestBody>(raw).value();
     const auto result = service::protocol::ProtocolService::testExpression(body);
     return result.get<"requiredFunctionLevel">();
 }
@@ -26,8 +26,8 @@ std::int64_t testedLevel(std::string_view raw) {
 std::string rejection(std::string_view raw) {
     try {
         (void)validate(raw);
-    } catch (const ruvia::http_error& error) {
-        const auto info = error.info();
+    } catch (const service::common::HttpError& error) {
+        const auto info = error.view();
         require(info.code() == "16004" && info.status().value() == 400, "expression rejection used the wrong error code");
         return std::string(info.message());
     }

@@ -181,7 +181,7 @@ class AccessController final {
             service::common::fail(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406);
         }
         if (*mediaType == "application/json") {
-            co_await authorize();
+            (void)co_await authorize();
             auto snapshot = co_await query();
             const auto coalesceMs = std::to_string(coalesceDelay.count());
             const ruvia::http_header_view responseHeaders226[]{ { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", service::message::live::topic::kAccess }, { "X-Snapshot-Coalesce-Ms", coalesceMs } };
@@ -239,13 +239,13 @@ class AccessController final {
                             service::common::fail(19010, "AccessKey 已过期", 401);
                         }
                         next = co_await query();
-                    } catch (const ruvia::http_error& failure) {
+                    } catch (const service::common::HttpError& failure) {
                         if (revision == 0) {
                             // No SSE frame has committed yet: admission and
                             // scope failures keep their original HTTP/JSON contract.
                             throw;
                         }
-                        const auto info = failure.info();
+                        const auto info = failure.view();
                         error = service::middleware::modelJson(service::common::error(service::common::errorCode(info.code(), info.status().value()), info.message()));
                     } catch (const std::exception& failure) {
                         if (revision == 0) {
@@ -382,11 +382,18 @@ class AccessController final {
 
     ruvia::task<ruvia::http_response> command(ruvia::context& c) {
         const auto session = co_await AccessService::instance().authenticate(c, kScopeCommand);
-        const auto parsedBody = co_await c.request().json_if<service::device::DeviceCommandBody>();
+        const auto parsedBody = co_await c.read_json_if<service::device::DeviceCommandBody>();
         if (!parsedBody) {
-            throw ruvia::http_error({ .status_ = ruvia::http_status::unsupported_media_type, .code_ = "unsupported_media_type", .message_ = "request body must be application/json" });
+            co_return c.error(parsedBody.error().view());
         }
-        auto result = co_await AccessService::instance().publicCommand(c, session, *parsedBody);
+        if (!parsedBody.value()) {
+            co_return c.error({
+                .status_ = ruvia::http_status::unsupported_media_type,
+                .code_ = "unsupported_media_type",
+                .message_ = "request body must be application/json",
+            });
+        }
+        auto result = co_await AccessService::instance().publicCommand(c, session, *parsedBody.value());
         co_return c.json(service::common::ok<service::device::DeviceCommandCreateResponse>(std::move(result)));
     }
 

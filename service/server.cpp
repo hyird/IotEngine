@@ -16,6 +16,7 @@
 #include <ruvia/blocking_pool.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_migration.h>
+#include <ruvia/db_pg.h>
 #include <ruvia/event_loop.h>
 #include <ruvia/http_client_ip.h>
 #include <ruvia/http_error.h>
@@ -129,7 +130,7 @@ ruvia::task<DatabaseMigrationReport> migrateDatabaseOnLoop(
     std::exception_ptr failure;
     try {
         co_await client.connect();
-        const auto database = client.db();
+        const auto database = client.executor();
         auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
         const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
         report.emplace(DatabaseMigrationReport{ std::move(schema), storagePolicyChanged });
@@ -186,19 +187,16 @@ ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::str
     std::exception_ptr failure;
     try {
         co_await client.connect();
-        auto database = client.db();
-        auto transaction = co_await database.begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kAdminBootstrap);
+        const bool created = co_await client.executor().in_transaction([&password](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAdminBootstrap);
 
-        using User = service::user::entities::UserEntity;
-        using UserRole = service::user::entities::UserRoleEntity;
-        using Type = ruvia::db_data_type;
-        auto countBuilder = transaction.template repository<User>().query_builder();
-        countBuilder.select({ { "count", ruvia::db_expr::aggregate("count", { ruvia::db_expr::value(1) }).cast(Type::text) } })
-            .where(User::column<"deleted_at">().to_expr().is_null());
-        const auto rows = co_await countBuilder.get_raw_many();
-        const auto count = rows.empty() ? std::string_view{} : rows.front()[0].value().value_or(std::string_view{});
-        if (count == "0") {
+            using User = service::user::entities::UserEntity;
+            using UserRole = service::user::entities::UserRoleEntity;
+            using Type = ruvia::db_data_type;
+            auto users = transaction.repository<User>();
+            if (co_await users.exists({ .where_ = User::column<"deleted_at">().to_expr().is_null() })) {
+                co_return false;
+            }
             service::common::UuidV7State uuidState;
             const auto userId = service::utils::nextUuid(uuidState);
             const auto passwordHash = service::utils::hashPassword(password);
@@ -218,7 +216,7 @@ ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::str
                 ruvia::db_expr::value("系统管理员"),
                 ruvia::db_expr::value("enabled").cast({ .custom_name_ = "status_enum" }),
             });
-            auto userInsert = transaction.template repository<User>().insert_builder();
+            auto userInsert = users.insert_builder();
             userInsert.insert_from(userCols, userVals.query());
             (void)co_await userInsert.execute();
 
@@ -238,11 +236,11 @@ ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::str
             roleInsert.insert_from(roleCols, roleVals.query());
             (void)co_await roleInsert.execute();
 
-            if (generated) {
-                LOG_WARN << "Initial superadmin account 'admin' bootstrapped with one-time password: " << password;
-            }
+            co_return true;
+        });
+        if (created && generated) {
+            LOG_WARN << "Initial superadmin account 'admin' bootstrapped with one-time password: " << password;
         }
-        co_await transaction.commit();
     } catch (...) {
         failure = std::current_exception();
     }
@@ -591,40 +589,15 @@ void configureWeb(ruvia::application& app, const std::filesystem::path& runtime)
 
 ruvia::task<ruvia::http_response> handleError(
     ruvia::context& c,
-    ruvia::http_error_info info
+    ruvia::http_error_view info
 ) {
-    const auto message = info.message().empty() ? std::string_view("请求失败") : info.message();
-    co_return c.json(service::common::error(service::middleware::requestErrorCode(c, info), message), { .status_ = info.status() });
+    const auto resolved = service::common::errorView(c, info);
+    const auto message = resolved.message().empty() ? std::string_view("请求失败") : resolved.message();
+    co_return c.json(service::common::error(service::middleware::requestErrorCode(c, resolved), message), { .status_ = resolved.status() });
 }
 
 // Only the supervisor visits the owner collection. Each posted operation owns one
 // worker's components; business workers never receive another worker's handle.
-template <typename Operation>
-ruvia::task<void> initializeServiceWorkerTask(
-    ruvia::web_worker_context& context,
-    Operation operation,
-    std::shared_ptr<std::promise<void>> ready
-) {
-    try {
-        co_await operation(context);
-        ready->set_value();
-    } catch (...) {
-        ready->set_exception(std::current_exception());
-    }
-}
-
-template <typename Operation>
-std::future<void> postServiceWorkerInitialization(ruvia::web_worker_ref worker, Operation operation) {
-    auto ready = std::make_shared<std::promise<void>>();
-    auto completion = ready->get_future();
-    if (!worker.post([operation = std::move(operation), ready](ruvia::web_worker_context& context) mutable {
-                   return initializeServiceWorkerTask(context, std::move(operation), ready);
-               })
-             .accepted()) {
-        throw std::runtime_error("service worker rejected initialization");
-    }
-    return completion;
-}
 
 void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::web_worker_ref worker) {
     auto& lifecycle = *components.componentLifecycle;
@@ -653,13 +626,12 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
         }
         auto& supervisor = *components.applicationLifecycle;
         supervisor.add({ .name = "prepare-workers", .start = [workers, &components] {
-                            std::vector<std::future<void>> readiness;
+                            std::vector<ruvia::root_task<void>> readiness;
                             readiness.reserve(workers.size());
                             std::exception_ptr failure;
                             for (std::size_t index = 0; index < workers.size(); ++index) {
                                 try {
-                                    readiness.push_back(postServiceWorkerInitialization(
-                                        workers[index],
+                                    auto submitted = workers[index].submit(
                                         [worker = workers[index],
                                          owner = components.workers[index],
                                          identity = service::common::WorkerIdentity{
@@ -736,10 +708,10 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                                     .executeNodeOperation = [](ruvia::context& c, std::string_view op, std::string_view nodeId, std::string_view payload) {
                                                         return service::edge::EdgeControlService::executeOperation(c, op, nodeId, payload, c.stop_token());
                                                     },
-                                                    .executeSerialOperation = [](ruvia::context& c, std::string_view op, const service::message::serial_debug::Request& req) {
+                                                    .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::serial_debug::Request& req) {
                                                         return service::edge::serial_debug::Service::executeBrowserOperation(c, op, req, c.stop_token());
                                                     },
-                                                    .executeTerminalOperation = [](ruvia::context& c, std::string_view op, const service::message::terminal::Request& req) {
+                                                    .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::terminal::Request& req) {
                                                         return service::edge::terminal_state::TerminalService::executeBrowserOperation(c, op, req, c.stop_token());
                                                     },
                                                     .scheduleFirmwareCleanup = [](ruvia::context& c) {
@@ -768,7 +740,11 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                             co_await service::configuration::ConfigurationService::initialize(context);
                                             co_await service::telemetry::latest::hydrate(context);
                                         }
-                                    ));
+                                    );
+                                    if (!submitted.accepted()) {
+                                        throw std::runtime_error("service worker rejected initialization");
+                                    }
+                                    readiness.push_back(std::move(submitted).take_value());
                                 } catch (...) {
                                     failure = std::current_exception();
                                     break;
@@ -776,7 +752,7 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                             }
                             for (auto& ready : readiness) {
                                 try {
-                                    ready.get();
+                                    std::move(ready).take_value();
                                 } catch (...) {
                                     if (!failure) {
                                         failure = std::current_exception();
@@ -857,10 +833,10 @@ void configureServer(
     auto namedPool = components.database;
     namedPool.pool_size_per_worker_ = 2;
     for (const auto alias : { "coordination", "fence", "background" }) {
-        ruvia::use_db(app, ruvia::db_registration_config{
-                               .alias_ = alias,
-                               .config_ = namedPool,
-                           });
+        app.install(ruvia::use_db(ruvia::db_registration_config{
+            .alias_ = alias,
+            .config_ = namedPool,
+        }));
     }
     // 请求、SSE 快照与 Worker 业务任务共用主池；容量覆盖并发请求峰值，避免取连接超时。
     components.database.pool_size_per_worker_ = 6;

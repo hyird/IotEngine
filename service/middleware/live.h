@@ -218,7 +218,7 @@ class LiveSubscription final {
         std::string userId;
         std::string sessionId;
         try {
-            const auto& auth = context.request_state<AuthenticatedUser>();
+            const auto& auth = context.state().get<AuthenticatedUser>();
             userId = auth.userId;
             sessionId = auth.sessionId;
         } catch (const std::logic_error&) {
@@ -382,8 +382,8 @@ ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std:
 
 namespace live_detail {
 
-inline std::string failurePayload(const ruvia::http_error& failure) {
-    const auto info = failure.info();
+inline std::string failurePayload(const service::common::HttpError& failure) {
+    const auto info = failure.view();
     return modelJson(service::common::error(service::common::errorCode(info.code(), info.status().value()), info.message()));
 }
 
@@ -468,7 +468,7 @@ ruvia::task<void> serveLiveImpl(
     OnKeepalive onKeepalive
 ) {
     auto& context = live.context;
-    const auto userSnapshot = context.request_state<AuthenticatedUserSnapshot>();
+    const auto userSnapshot = context.state().get<AuthenticatedUserSnapshot>();
     auto appendUserChannel = [&userSnapshot](std::vector<LiveChannel>& list) {
         if (userSnapshot.query) {
             list.push_back({ "user", {}, userSnapshot.query, {} });
@@ -501,7 +501,7 @@ ruvia::task<void> serveLiveImpl(
                 std::optional<std::string> payload;
                 bool terminal = false;
             };
-            auto isTerminal = [](const LiveChannel& channel, const ruvia::http_error& error) {
+            auto isTerminal = [](const LiveChannel& channel, const service::common::HttpError& error) {
                 const auto code = error.status().value();
                 return code == 401 || (channel.closeOnDenied && code == 403) || (channel.closeOnNotFound && code == 404);
             };
@@ -510,7 +510,7 @@ ruvia::task<void> serveLiveImpl(
                     RequestContext request(context, userId, subscription.stop_token());
                     request.shareAuthorization(subscription.authorization);
                     co_return ChannelResult{ co_await channel.snapshot(request), false };
-                } catch (const ruvia::http_error& error) {
+                } catch (const service::common::HttpError& error) {
                     if (subscription.stop_token().stop_requested()) {
                         co_return ChannelResult{};
                     }
@@ -543,7 +543,7 @@ ruvia::task<void> serveLiveImpl(
                     RequestContext request(context, userId, subscription.stop_token());
                     request.shareAuthorization(subscription.authorization);
                     co_return ChannelResult{ co_await channel.update(request, changes), false };
-                } catch (const ruvia::http_error& error) {
+                } catch (const service::common::HttpError& error) {
                     if (subscription.stop_token().stop_requested()) {
                         co_return ChannelResult{};
                     }
@@ -616,7 +616,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                         std::string error;
                         try {
                             checkToken();
-                        } catch (const ruvia::http_error& authError) {
+                        } catch (const service::common::HttpError& authError) {
                             error = live_detail::failurePayload(authError);
                         }
                         if (!error.empty()) {
@@ -630,7 +630,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 }
                 if (sessionId && scopeUpdated) {
                     const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).command("HGET", service::message::live::sessionKey(*sessionId), "scope");
-                    if (reply.kind() == ruvia::redis_value::kind_type::string) {
+                    if (reply.is_string()) {
                         channels = co_await resolveChannels(context, reply.string());
                         appendUserChannel(channels);
                         std::set<std::string_view> activeEvents;
@@ -650,7 +650,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 if (recoveryPending) {
                     std::optional<AuthenticatedUser> currentUser;
                     try {
-                        currentUser = context.request_state<AuthenticatedUser>();
+                        currentUser = context.state().get<AuthenticatedUser>();
                     } catch (const std::logic_error&) {
                     }
                     if (currentUser && !currentUser->sessionId.empty()) {
@@ -668,7 +668,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                                 };
                                 co_await port.verifySession(context, check);
                             }
-                        } catch (const ruvia::http_error& authError) {
+                        } catch (const service::common::HttpError& authError) {
                             authFailure = live_detail::failurePayload(authError);
                         } catch (const std::logic_error&) {
                         } catch (const ruvia::db_error& error) {
@@ -770,7 +770,7 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                 std::string error;
                 try {
                     checkToken();
-                } catch (const ruvia::http_error& authError) {
+                } catch (const service::common::HttpError& authError) {
                     error = live_detail::failurePayload(authError);
                 }
                 if (!error.empty()) {

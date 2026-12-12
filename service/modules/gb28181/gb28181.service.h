@@ -37,7 +37,7 @@ Response parseResponse(std::string_view body) {
     if (!parsed.has_value() || !parsed.value().template get<"data">()) {
         service::common::fail(23004, "GB28181 RPC 响应无效", 502);
     }
-    return std::move(parsed).take_value();
+    return std::move(parsed).value();
 }
 
 } // namespace detail
@@ -63,15 +63,15 @@ class Gb28181Service final {
         if (!actor.superadmin) {
             const std::array<ruvia::borrowed_text, 1> allowedColumns{ { "resource_id" } };
             auto allowedBuilder = db(c).template repository<service::auth::entities::ResourceGrantEntity>().query_builder("allowed");
-            allowedBuilder.select({ { "id", ruvia::db_expr::column("resource_id", "allowed") } })
+            allowedBuilder.select({ { "id", ruvia::db_expr::table_column("allowed", "resource_id") } })
                 .with("allowed", service::auth::ResourceAcl::accessibleIdsQuery(actor, "gb_device", "read"), { .columns_ = allowedColumns })
                 .from_cte("allowed");
             const auto allowedRows = co_await allowedBuilder.get_raw_many();
             std::unordered_set<std::string> allowed;
             allowed.reserve(allowedRows.size());
             for (const auto& row : allowedRows) {
-                if (const auto value = row[0].value(); value && !value->empty()) {
-                    allowed.emplace(*value);
+                if (auto value = row[0].template as<std::string>(); value && !value->empty()) {
+                    allowed.emplace(std::move(*value));
                 }
             }
             ruvia::boxed_array<GbDeviceDto> filtered{};
@@ -332,15 +332,19 @@ class MediaProxyService final {
         upstreamRequest.redirects(0);
         for (const auto name : { "Content-Type", "Accept", "Range" }) {
             if (const auto value = request.header(name)) {
-                upstreamRequest.header(name, *value);
+                upstreamRequest.set_header(name, *value);
             }
         }
         if (request.method() == "POST") {
-            upstreamRequest.body(co_await request.collect_body());
+            upstreamRequest.body(co_await context.read_body());
         }
         // The registered client, upstream socket, and response body all belong to
         // the accepting Service Worker. Ruvia supplies cancellation and backpressure.
-        auto upstream = co_await std::move(upstreamRequest).send();
+        auto upstreamResult = co_await std::move(upstreamRequest).send();
+        if (!upstreamResult) {
+            throwUpstreamFailure(upstreamResult.error());
+        }
+        auto upstream = std::move(*upstreamResult);
         if (upstream.status().value() < 200 || upstream.status().value() > 599) {
             service::common::fail(23004, "媒体服务返回了无效状态", 502);
         }
@@ -354,7 +358,11 @@ class MediaProxyService final {
         // Upstream failures before the head commits still become error responses.
         auto& writer = context.stream({ .status_ = upstream.status(), .headers_ = headers });
         if (upstream.ok() && upstreamPath.ends_with(".m3u8")) {
-            const auto playlist = co_await upstream.collect_body(2U * 1024U * 1024U);
+            auto playlistResult = co_await upstream.bytes(2U * 1024U * 1024U);
+            if (!playlistResult) {
+                throwUpstreamFailure(playlistResult.error());
+            }
+            const auto& playlist = *playlistResult;
             auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
@@ -364,7 +372,10 @@ class MediaProxyService final {
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
                 co_return;
             }
-            co_await upstream.body().pipe_to(writer);
+            auto pipeResult = co_await upstream.body().pipe_to(writer);
+            if (!pipeResult) {
+                throwUpstreamFailure(pipeResult.error());
+            }
         }
         if (!writer.aborted()) {
             co_await writer.finish();
@@ -372,6 +383,10 @@ class MediaProxyService final {
     }
 
   private:
+    [[noreturn]] static void throwUpstreamFailure(const ruvia::http_client_failure& failure) {
+        throw ruvia::http_client_error(failure.code(), failure.message(), failure.status(), failure.connection_info(), failure.request_written(), failure.redirect_hops());
+    }
+
     static std::string lower(std::string value) {
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
             return static_cast<char>(std::tolower(ch));

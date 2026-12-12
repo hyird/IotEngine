@@ -1,6 +1,6 @@
 #include <iostream>
-#include "service/common/message_envelope.h"
 
+#include "service/common/message_envelope.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 
 using namespace service::collector;
@@ -14,7 +14,7 @@ void require(bool value, const char* message) {
 
 std::unique_ptr<ProtocolSession> userSession(const std::shared_ptr<RuntimeSnapshot>& snapshot) {
     for (auto& device : snapshot->devices) {
-        const auto config = ruvia::json_value::parse(std::string_view(device.calculationConfig)).take_value();
+        const auto config = ruvia::json_value::parse(std::string_view(device.calculationConfig)).value();
         if (!config.get<ruvia::string>("identityProperty").take_value()) {
             device.calculationConfig.insert(1, "\"identityProperty\":\"serial\",");
         }
@@ -25,7 +25,7 @@ std::unique_ptr<ProtocolSession> userSession(const std::shared_ptr<RuntimeSnapsh
             const auto offset = device.calculationConfig.find("\"points\":[") + 10;
             device.calculationConfig.insert(offset, R"({"id":"request","name":"请求编号","field":"","dataType":"DOUBLE","writable":true},)");
         }
-        const auto properties = ruvia::json_value::parse(std::string_view(device.parameters)).take_value();
+        const auto properties = ruvia::json_value::parse(std::string_view(device.parameters)).value();
         std::string updated = "{";
         (void)properties.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
             if (name != "serial" && name != "uuid") {
@@ -192,7 +192,7 @@ void testBatchPathsAndRetries() {
     array.start();
     require(array.receive(publication("devices", R"([{"deviceCode":"0","temperature":1},{"deviceCode":"1","temperature":2}])", 0)).size() == 4, "top-level array failed");
     const std::string json = R"({"a/b":{"~name":[false,42]}})";
-    const auto object = ruvia::json_value::parse(json).take_value();
+    const auto object = ruvia::json_value::parse(json).value();
     const auto selected = service::utils::jsonField(object, "/a~1b/~0name/1");
     require(selected && selected->view() == "42", "JSON Pointer escape or index failed");
     const auto rootSelection = service::utils::jsonField(object, "");
@@ -215,7 +215,7 @@ void testBatchPathsAndRetries() {
     reject(std::string(33, '/'), "JSON Pointer exceeds 32 levels");
     const auto retained = [] {
         std::string source = R"({"payload":{"value":"a retained MQTT string longer than small-string storage"}})";
-        const auto root = ruvia::json_value::parse(source).take_value();
+        const auto root = ruvia::json_value::parse(source).value();
         auto value = service::utils::jsonField(root, "/payload/value");
         std::fill(source.begin(), source.end(), 'x');
         require(value && value->view() == R"("a retained MQTT string longer than small-string storage")", "selected MQTT value still borrows the source payload");
@@ -321,7 +321,7 @@ void testNamedTemplates() {
     configureNamed(legacy, R"({"device":"$param:serial","body":{"report":{"temperature":"$point:温度"}}})");
     legacy.start();
     const auto legacyPayloadText = publishedPayload(legacy.execute({ .id = "legacy", .deviceId = "0", .elements = { { "temperature", "15" } } }));
-    const auto legacyPayload = ruvia::json_value::parse(legacyPayloadText).take_value();
+    const auto legacyPayload = ruvia::json_value::parse(legacyPayloadText).value();
     const auto legacyTemperature = service::utils::jsonField(legacyPayload, "/body/report/temperature");
     require(legacyTemperature && legacyTemperature->view() == "15", "legacy $values API behavior regressed");
 

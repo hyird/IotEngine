@@ -2,7 +2,6 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/event_loop.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,10 +14,13 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/event_loop.h>
+
 #include "service/common/advisory_lock.h"
 #include "service/common/message_edge.h"
 #include "service/common/uuid.h"
 #include "service/features/edge/gateway/gateway.service.h"
+#include "service/utils/number.h"
 #include "service/utils/uuid.h"
 
 #include "tests/database.fixture.h"
@@ -64,7 +66,15 @@ std::string lowered(std::string text) {
 struct FakeCell {
     std::string content;
 
-    [[nodiscard]] std::optional<std::string_view> value() const noexcept { return content; }
+    template <typename Value>
+    [[nodiscard]] std::optional<Value> as() const {
+        if constexpr (std::is_same_v<Value, std::string_view>) {
+            return content;
+        } else {
+            static_assert(std::is_same_v<Value, std::int64_t>);
+            return service::utils::parseInt64(content);
+        }
+    }
 };
 
 struct FakeRow {
@@ -168,9 +178,11 @@ struct FakeFirmwareRepository {
 struct FakeTransaction {
     std::shared_ptr<FakeState> state;
 
-    ruvia::task<bool> try_advisory_lock(std::int32_t classId, std::int32_t objectId) {
-        state->claimLocks.emplace_back(classId, objectId);
-        co_return state->claimGranted;
+    bool active = true;
+
+    ruvia::task<void> rollback() {
+        active = false;
+        co_return;
     }
 
     template <typename Entity>
@@ -178,22 +190,32 @@ struct FakeTransaction {
         static_assert(std::is_same_v<Entity, service::edge::persistence::EdgeFirmwareEntity>);
         return { state };
     }
+};
 
-    ruvia::task<void> commit() {
-        ++state->commits;
-        for (const auto& path : state->watchedAtCommit) {
-            state->watchedExistedAtCommit.push_back(std::filesystem::exists(path));
-        }
-        co_return;
+struct FakePgTransaction {
+    FakeTransaction& transaction;
+
+    ruvia::task<bool> try_advisory_lock(std::int32_t classId, std::int32_t objectId) const {
+        transaction.state->claimLocks.emplace_back(classId, objectId);
+        co_return transaction.state->claimGranted;
     }
 };
 
 struct FakeDb {
     std::shared_ptr<FakeState> state;
 
-    ruvia::task<FakeTransaction> begin_transaction() {
+    template <typename Callback>
+    std::invoke_result_t<Callback&, FakeTransaction&> in_transaction(Callback callback) {
         ++state->transactions;
-        co_return FakeTransaction{ state };
+        FakeTransaction transaction{ state };
+        auto result = co_await callback(transaction);
+        if (transaction.active) {
+            ++state->commits;
+            for (const auto& path : state->watchedAtCommit) {
+                state->watchedExistedAtCommit.push_back(std::filesystem::exists(path));
+            }
+        }
+        co_return result;
     }
 
     template <typename Entity>
@@ -297,7 +319,7 @@ void testLostClaimDoesNothing() {
     const auto path = directory.managed(id);
     FirmwareDirectory::write(path, kExpired);
     context.state->expired.rows.push_back(row({ id, path.string() }));
-    const auto result = runTask(GatewayService::cleanupFirmwares(context, directory.path()));
+    const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(!result.claimed && result.removedRecords == 0 && result.removedFiles == 0, "cleanup ran without the claim");
     require(
         context.state->claimLocks == std::vector<std::pair<std::int32_t, std::int32_t>>{ { service::message::lock::kFirmwareStorageClass, service::message::lock::kFirmwareStorageObject } },
@@ -331,7 +353,7 @@ void testClaimedCleanup() {
     state.references.rows.push_back(row({ referenced.string() }));
     state.watchedAtCommit.push_back(expiredPath);
 
-    const auto result = runTask(GatewayService::cleanupFirmwares(context, directory.path()));
+    const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(result.claimed && result.removedRecords == 1 && result.removedFiles == 1, "claimed cleanup counts changed");
     require(state.removals.size() == 1 && state.removals.front().find(expiredId) != std::string::npos, "only the owned expired record may be deleted");
     require(state.commits == 2 && state.transactions == 2, "record and orphan phases must each commit their own claim");
@@ -350,7 +372,7 @@ void testRemovalBatch() {
         const auto path = directory.managed(id);
         context.state->expired.rows.push_back(row({ id, path.string() }));
     }
-    const auto result = runTask(GatewayService::cleanupFirmwares(context, directory.path()));
+    const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(result.removedRecords == service::edge::gateway::kFirmwareCleanupBatch && context.state->removals.size() == service::edge::gateway::kFirmwareCleanupBatch, "one cleanup run exceeded its record batch");
 }
 

@@ -55,7 +55,7 @@ ruvia::task<std::string> addAndWake(
         arguments.push_back(field.value);
     }
     const auto reply = co_await redis.eval(kAddAndWakeScript, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::string) {
+    if (!reply.is_string()) {
         service::utils::redis::throwValue("atomic XADD/wake", reply);
     }
     co_return std::string(reply.string());

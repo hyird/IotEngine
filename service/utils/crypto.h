@@ -183,8 +183,8 @@ inline constexpr std::string_view kHkdfSalt = "iot-engine:aead:v1";
     const auto decodedLen = ruvia::base64_decode(
         body,
         ruvia::as_mutable_bytes(std::span<std::uint8_t>(payload)),
-        ruvia::base64_charset::standard,
-        ruvia::base64_padding::required
+        ruvia::base64_decode_charset::standard,
+        ruvia::base64_decode_padding::required
     );
     if (!decodedLen || *decodedLen < detail::kAeadNonceBytes + detail::kAeadTagBytes) {
         return std::nullopt;

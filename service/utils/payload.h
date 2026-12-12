@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ruvia/binary_text_encoding.h>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -9,6 +8,8 @@
 #include <string>
 #include <variant>
 #include <vector>
+
+#include <ruvia/binary_text_encoding.h>
 
 #include "service/common/timestamp.h"
 #include "service/utils/json.h"
@@ -211,7 +212,7 @@ class PayloadRecord {
             if (!parsed.has_value()) {
                 throw std::invalid_argument("JSON 无效");
             }
-            json_.emplace(std::move(parsed).take_value().take_owned());
+            json_.emplace(std::move(parsed).value().take_owned());
         }
         if (format == "text") {
             columns_ = splitPayload(input, delimiter);

@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -15,7 +16,9 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ruvia/db_executor.h>
@@ -50,15 +53,17 @@ namespace service::configuration {
 
 // Configuration writers take the exclusive transaction lock in database triggers.
 // Consumers retain this shared lock through their final database/Redis side effects.
-template <typename Context>
-ruvia::task<ruvia::db_transaction> lockAcquisition(Context& context) {
-    auto transaction = co_await db(context, "fence").begin_transaction();
-    ruvia::db_query q, singleton;
-    singleton.values({ ruvia::db_expr::value(1) });
-    auto lock = transaction.template repository<persistence::AcquisitionEpochEntity>().query_builder();
-    lock.with("singleton", singleton).from_cte("singleton").select({ { "locked", ruvia::db_expr::call("pg_advisory_xact_lock_shared", { (ruvia::db_expr::value(service::message::lock::kAcquisitionConfiguration)).cast(ruvia::db_data_type::big_int) }) } });
-    (void)co_await lock.get_raw_many();
-    co_return transaction;
+template <typename Context, ruvia::db_transaction_callback Callback>
+auto lockAcquisition(Context& context, Callback apply) {
+    return db(context, "fence").in_transaction([apply = std::move(apply)](ruvia::db_transaction& transaction) mutable -> ruvia::task<ruvia::db_transaction_result_t<Callback>> {
+        // pg_transaction::advisory_lock takes an exclusive lock; readers must share this one.
+        ruvia::db_query singleton;
+        singleton.values({ ruvia::db_expr::value(1) });
+        auto lock = transaction.repository<persistence::AcquisitionEpochEntity>().query_builder();
+        lock.with("singleton", singleton).from_cte("singleton").select({ { "locked", ruvia::db_expr::call("pg_advisory_xact_lock_shared", { (ruvia::db_expr::value(service::message::lock::kAcquisitionConfiguration)).cast(ruvia::db_data_type::big_int) }) } });
+        (void)co_await lock.get_raw_many();
+        co_return co_await apply(transaction);
+    });
 }
 
 template <typename Database>
@@ -69,26 +74,33 @@ ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view 
     co_return row ? row->template get<"epoch">() : -1;
 }
 
-template <typename Context>
-ruvia::task<std::optional<ruvia::db_transaction>> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages) {
+// Without a consumer, release the lock as soon as the messages have been classified.
+template <typename Context, typename Consumer = std::nullptr_t>
+ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages, Consumer consume = nullptr) {
     if (std::ranges::none_of(messages, [](const auto& value) {
             return !value.configurationDigest.empty();
         })) {
-        co_return std::nullopt;
-    }
-    auto transaction = co_await lockAcquisition(context);
-    std::map<std::string, std::int64_t, std::less<>> epochs;
-    for (auto& value : messages) {
-        if (value.configurationDigest.empty() || value.historyOnly) {
-            continue;
+        if constexpr (!std::is_same_v<Consumer, std::nullptr_t>) {
+            co_await consume();
         }
-        auto found = epochs.find(value.connectionId);
-        if (found == epochs.end()) {
-            found = epochs.emplace(value.connectionId, co_await acquisitionEpoch(transaction, value.connectionId)).first;
-        }
-        value.historyOnly = value.configurationEpoch < 0 || value.configurationEpoch != found->second;
+        co_return;
     }
-    co_return std::move(transaction);
+    co_await lockAcquisition(context, [&messages, &consume](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        std::map<std::string, std::int64_t, std::less<>> epochs;
+        for (auto& value : messages) {
+            if (value.configurationDigest.empty() || value.historyOnly) {
+                continue;
+            }
+            auto found = epochs.find(value.connectionId);
+            if (found == epochs.end()) {
+                found = epochs.emplace(value.connectionId, co_await acquisitionEpoch(transaction, value.connectionId)).first;
+            }
+            value.historyOnly = value.configurationEpoch < 0 || value.configurationEpoch != found->second;
+        }
+        if constexpr (!std::is_same_v<Consumer, std::nullptr_t>) {
+            co_await consume();
+        }
+    });
 }
 
 // DTU 注册包/心跳包内容 → 字节。
@@ -154,18 +166,19 @@ inline std::int64_t integerInRange(std::string_view value, std::int64_t minimum,
 
 template <typename Row>
 std::string cell(const Row& row, std::size_t column) {
-    return std::string(row[column].value().value_or(std::string_view{}));
+    return row[column].template as<std::string>().value_or(std::string{});
 }
 
+// JSON ->> returns text; configuration also accepts integral decimal and exponent tokens.
 template <typename Row>
 std::int64_t cellInt(const Row& row, std::size_t column, std::int64_t fallback = 0) {
-    return configIntegerText(row[column].value().value_or(std::string_view{}), fallback);
+    return configIntegerText(row[column].template as<std::string_view>().value_or(std::string_view{}), fallback);
 }
 
 template <typename Row>
 std::uint16_t cellPort(const Row& row, std::size_t column, std::uint16_t fallback = 0) {
     return static_cast<std::uint16_t>(integerInRange(
-        row[column].value().value_or(std::string_view{}),
+        row[column].template as<std::string_view>().value_or(std::string_view{}),
         0,
         std::numeric_limits<std::uint16_t>::max(),
         fallback
@@ -175,7 +188,7 @@ std::uint16_t cellPort(const Row& row, std::size_t column, std::uint16_t fallbac
 template <typename Row>
 std::uint8_t cellUInt8(const Row& row, std::size_t column, std::uint8_t fallback = 0) {
     return static_cast<std::uint8_t>(integerInRange(
-        row[column].value().value_or(std::string_view{}),
+        row[column].template as<std::string_view>().value_or(std::string_view{}),
         0,
         std::numeric_limits<std::uint8_t>::max(),
         fallback
@@ -184,8 +197,7 @@ std::uint8_t cellUInt8(const Row& row, std::size_t column, std::uint8_t fallback
 
 template <typename Row>
 bool cellBool(const Row& row, std::size_t column) {
-    const auto value = row[column].value().value_or(std::string_view{});
-    return value == "t" || value == "true" || value == "1";
+    return row[column].template as<bool>().value_or(false);
 }
 
 } // namespace detail
@@ -239,9 +251,9 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         device.timezone = cell(row, 7);
         device.onlineTimeout = cellInt(row, 8, 300);
         device.heartbeatMode = cell(row, 9);
-        device.heartbeatBytes = packetBytes(device.heartbeatMode, row[10].value().value_or(std::string_view{}));
+        device.heartbeatBytes = packetBytes(device.heartbeatMode, row[10].template as<std::string_view>().value_or(std::string_view{}));
         device.registrationMode = cell(row, 11);
-        device.registrationBytes = packetBytes(device.registrationMode, row[12].value().value_or(std::string_view{}));
+        device.registrationBytes = packetBytes(device.registrationMode, row[12].template as<std::string_view>().value_or(std::string_view{}));
         if (device.linkMode != "TCP Server" || device.protocol == "SL651") {
             device.heartbeatMode = "OFF";
             device.heartbeatBytes.clear();
@@ -272,7 +284,7 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         device.sl651ResponseMode = cell(row, 31);
         device.debugEnabled = cellBool(row, 32);
         service::collector::ConnectionConfig::apply(device, { { "mc_frame", cell(row, 33) }, { "dlt645_version", cell(row, 34) }, { "mc_network", cell(row, 35) }, { "mc_station", cell(row, 36) }, { "mc_module_io", cell(row, 37) }, { "mc_multidrop", cell(row, 38) }, { "mc_monitoring_timer", cell(row, 39) }, { "fins_destination_network", cell(row, 40) }, { "fins_destination_node", cell(row, 41) }, { "fins_destination_unit", cell(row, 42) }, { "fins_source_network", cell(row, 43) }, { "fins_source_node", cell(row, 44) }, { "fins_source_unit", cell(row, 45) }, { "dlt645_wakeup_bytes", cell(row, 46) }, { "dlt645_write_password", cell(row, 47) }, { "dlt645_operator_code", cell(row, 48) } });
-        const std::string_view endpointJson = row[51].value().value_or(std::string_view{});
+        const std::string_view endpointJson = row[51].template as<std::string_view>().value_or(std::string_view{});
         const auto parsedEndpoint = ruvia::parse_json<EndpointConfig>(endpointJson);
         if (!parsedEndpoint.has_value()) {
             throw std::invalid_argument("invalid endpoint configuration");
@@ -377,7 +389,7 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             if (!parsedSource.has_value()) {
                 throw std::invalid_argument("invalid derived source configuration");
             }
-            sources.push_back(std::move(parsedSource).take_value());
+            sources.push_back(std::move(parsedSource).value());
         }
         const auto parsedDerivedConfig = ruvia::json_value::parse(model.deviceDerivedConfig);
         if (!parsedDerivedConfig.has_value()) {
@@ -502,7 +514,7 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
         return ruvia::pg_expr::json_get_text(ruvia::db_expr::column("target"), key);
     };
     auto targetQueryBuilder = db.template repository<service::configuration::persistence::LinkEntity>().query_builder("l");
-    targetQueryBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name(), "l")).cast(Type::text) }, { "value1", targetText("id") }, { "value2", targetText("name") }, { "value3", targetText("ip") }, { "value4", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(targetText("port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") }) }, { "value5", ruvia::db_expr::coalesce({ targetText("status"), ruvia::db_expr::value("enabled") }) }, { "value6", ruvia::db_expr::coalesce({ targetText("mqtt"), ruvia::db_expr::value("{}") }) } }).join_function(ruvia::db_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name(), "l"), "targets"), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) }), "target", {}, { .lateral_ = true }).and_where(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"deleted_at">().name(), "l").is_null()).and_where(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"execution">().name(), "l") == ruvia::db_expr::value("collector")).and_where(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"endpoint">().name(), "l"), "mode") == ruvia::db_expr::value("TCP Client")).add_order_by(ruvia::db_expr::column(service::configuration::persistence::LinkEntity::column<"id">().name(), "l"));
+    ruvia::pg_query_builder(targetQueryBuilder.select({ { "id", (ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"id">().name())).cast(Type::text) }, { "value1", targetText("id") }, { "value2", targetText("name") }, { "value3", targetText("ip") }, { "value4", ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(targetText("port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") }) }, { "value5", ruvia::db_expr::coalesce({ targetText("status"), ruvia::db_expr::value("enabled") }) }, { "value6", ruvia::db_expr::coalesce({ targetText("mqtt"), ruvia::db_expr::value("{}") }) } })).join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"endpoint">().name()), "targets"), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) }), "target", {}, { .lateral_ = true }).builder().and_where(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"execution">().name()) == ruvia::db_expr::value("collector")).and_where(ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"endpoint">().name()), "mode") == ruvia::db_expr::value("TCP Client")).add_order_by(ruvia::db_expr::table_column("l", service::configuration::persistence::LinkEntity::column<"id">().name()));
     const auto targets = co_await targetQueryBuilder.get_raw_many();
     for (const auto& row : targets) {
         const auto linkId = cell(row, 0);
@@ -561,16 +573,12 @@ class ConfigurationService final {
 
     template <typename Context>
     static ruvia::task<std::string> project(Context& context, bool notify = false) {
-        auto transaction = co_await db(context).begin_transaction();
-        // Every Service Worker shares this transaction-scoped lock. The snapshot is loaded only
-        // after earlier projections finish, so a slower request can never overwrite a newer DB
-        // state.
-        co_await transaction.advisory_lock(service::message::lock::kConfigurationProjection);
-        auto snapshot =
-            co_await service::configuration::loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
-        auto version =
-            co_await service::collector::config::project(redis(context), snapshot, context.template worker_state<service::common::UuidV7State>());
-        co_await transaction.commit();
+        auto version = co_await db(context).in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+            // Load only after earlier projections finish, so a slower request cannot overwrite newer state.
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kConfigurationProjection);
+            auto snapshot = co_await service::configuration::loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
+            co_return co_await service::collector::config::project(redis(context), snapshot, context.template worker_state<service::common::UuidV7State>());
+        });
         if (notify) {
             co_await service::live::publish(redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kRuntimeConfig);
         }
@@ -582,40 +590,39 @@ class ConfigurationService final {
     // inactive generation deadline instead of scheduling a periodic scan.
     template <typename Context>
     static ruvia::task<std::optional<std::int64_t>> retireSnapshots(Context& context) {
-        auto transaction = co_await db(context).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kConfigurationProjection);
-        const auto redisExecutor = redis(context);
-        const auto active = co_await redisExecutor.get(service::message::projection::kRuntimeActiveVersionKey);
-        if (!active) {
-            co_await transaction.commit();
-            co_return std::nullopt;
-        }
-        co_await service::collector::config::eraseExpiredSnapshots(redisExecutor, service::message::utcNowMilliseconds(), *active);
-        const auto generations = co_await redisExecutor.command("ZRANGE", service::message::projection::kRuntimeVersionsKey, "0", "1", "WITHSCORES");
-        if (generations.kind() != ruvia::redis_value::kind_type::array) {
-            service::utils::redis::throwValue("runtime snapshot deadlines", generations);
-        }
-        std::optional<std::int64_t> deadline;
-        const auto values = generations.array();
-        for (std::size_t index = 0; index + 1 < values.size(); index += 2) {
-            if (values[index].kind() != ruvia::redis_value::kind_type::string ||
-                values[index + 1].kind() != ruvia::redis_value::kind_type::string) {
-                service::utils::redis::throwValue("runtime snapshot deadline entry", generations);
+        co_return co_await db(context).in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::int64_t>> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kConfigurationProjection);
+            const auto redisExecutor = redis(context);
+            const auto active = co_await redisExecutor.get(service::message::projection::kRuntimeActiveVersionKey);
+            if (!active) {
+                co_return std::nullopt;
             }
-            if (values[index].string() == *active) {
-                continue;
+            co_await service::collector::config::eraseExpiredSnapshots(redisExecutor, service::message::utcNowMilliseconds(), *active);
+            const auto generations = co_await redisExecutor.command("ZRANGE", service::message::projection::kRuntimeVersionsKey, "0", "1", "WITHSCORES");
+            if (generations.kind() != ruvia::redis_value::kind_type::array) {
+                service::utils::redis::throwValue("runtime snapshot deadlines", generations);
             }
-            const auto text = values[index + 1].string();
-            std::int64_t createdAt{};
-            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), createdAt);
-            if (error != std::errc{} || end != text.data() + text.size()) {
-                throw std::runtime_error("invalid runtime snapshot deadline");
+            std::optional<std::int64_t> deadline;
+            const auto values = generations.array();
+            for (std::size_t index = 0; index + 1 < values.size(); index += 2) {
+                if (!values[index].is_string() ||
+                    !values[index + 1].is_string()) {
+                    service::utils::redis::throwValue("runtime snapshot deadline entry", generations);
+                }
+                if (values[index].string() == *active) {
+                    continue;
+                }
+                const auto text = values[index + 1].string();
+                std::int64_t createdAt{};
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), createdAt);
+                if (error != std::errc{} || end != text.data() + text.size()) {
+                    throw std::runtime_error("invalid runtime snapshot deadline");
+                }
+                deadline = createdAt + service::collector::config::kSnapshotGraceMilliseconds;
+                break;
             }
-            deadline = createdAt + service::collector::config::kSnapshotGraceMilliseconds;
-            break;
-        }
-        co_await transaction.commit();
-        co_return deadline;
+            co_return deadline;
+        });
     }
 
     // 处理一批运行配置变更流条目：按持久回执跳过已处理事件；link/device/protocol 变更重新投影运行配置，

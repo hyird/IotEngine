@@ -66,10 +66,6 @@ redis.call('EXPIRE',KEYS[5],120)
 return 1
 )lua";
 
-inline constexpr std::string_view kDeleteKeysScript = R"lua(
-return redis.call('DEL',unpack(KEYS))
-)lua";
-
 // ARGV: lifetime in seconds of every key.
 inline constexpr std::string_view kExpireKeysScript = R"lua(
 for _,key in ipairs(KEYS) do redis.call('EXPIRE',key,ARGV[1]) end
@@ -229,7 +225,7 @@ class TerminalService final {
         }
         const auto stored = co_await ruvia::redis(c).get(bindingKey);
         if (!stored && operation == "terminal-close") {
-            co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
+            (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
             co_return "{}";
         }
         const auto binding = stored ? TerminalBrowserRecord::decode(*stored) : std::nullopt;
@@ -241,7 +237,7 @@ class TerminalService final {
             service::common::fail(17022, "终端节点状态无效", 409);
         }
         if (operation == "terminal-close") {
-            co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
+            (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
             const auto current = co_await ruvia::redis(c).get(nodeKey);
             const auto owner = co_await ruvia::redis(c).get(ownerKey);
             const auto remoteClosed = co_await ruvia::redis(c).get(TerminalBrowserRecord::remoteClosedKey(id));
@@ -254,7 +250,7 @@ class TerminalService final {
             co_await releaseTerminalSession(c, node, id, binding->nodeSession);
             const auto inputSequence = TerminalBrowserRecord::inputSequenceKey(id), outputAck = TerminalBrowserRecord::outputAckKey(id);
             const auto remoteClosedKey = TerminalBrowserRecord::remoteClosedKey(id);
-            co_await deleteKeys(c, std::array<std::string_view, 5>{ bindingKey, readyKey, inputSequence, outputAck, remoteClosedKey });
+            (void)co_await ruvia::redis(c).del(bindingKey, readyKey, inputSequence, outputAck, remoteClosedKey);
             co_return "{}";
         }
         if (operation == "terminal-events") {
@@ -362,14 +358,6 @@ class TerminalService final {
         }
         co_await enqueueBrowserInput(c, *binding, id, command);
         co_return "{}";
-    }
-
-    template <typename Context>
-    static ruvia::task<void> deleteKeys(Context& c, std::span<const std::string_view> keys) {
-        const auto reply = co_await redis(c).eval(kDeleteKeysScript, keys, std::span<const std::string_view>{});
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("delete edge terminal browser state", reply);
-        }
     }
 
     template <typename Context>
@@ -539,7 +527,7 @@ class TerminalService final {
         }
     }
 
-    static ruvia::task<void> saveTerminalData(ruvia::context& c, const ConnectionIdentity& session, const pb::TerminalData& data) {
+    static ruvia::task<void> saveTerminalData(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalData& data) {
         if (data.terminal_id().size() != 16 || data.data().empty()) {
             co_return;
         }
@@ -579,7 +567,7 @@ class TerminalService final {
     }
 
     static ruvia::task<void> saveTerminalDataAck(
-        ruvia::context& c,
+        ruvia::upgraded_context& c,
         const ConnectionIdentity& session,
         const pb::TerminalDataAck& ack
     ) {
@@ -609,7 +597,7 @@ class TerminalService final {
         }
     }
 
-    static ruvia::task<void> saveTerminalOpened(ruvia::context& c, const ConnectionIdentity& session, const pb::TerminalOpened& opened) {
+    static ruvia::task<void> saveTerminalOpened(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalOpened& opened) {
         if (opened.terminal_id().size() != 16) {
             co_return;
         }
@@ -619,7 +607,7 @@ class TerminalService final {
         co_await saveTerminalFrame(c, session, id, frame);
     }
 
-    static ruvia::task<void> saveTerminalClose(ruvia::context& c, const ConnectionIdentity& session, const pb::TerminalClose& close) {
+    static ruvia::task<void> saveTerminalClose(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalClose& close) {
         if (close.terminal_id().size() != 16) {
             co_return;
         }

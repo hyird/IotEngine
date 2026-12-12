@@ -22,7 +22,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(user_agent, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "''::text" } }),
     RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
     RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
-)
+);
 
 RUVIA_DB_ENTITY(
     ResourceGrantEntity,
@@ -36,7 +36,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(created_by, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
     RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
     RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
-)
+);
 
 // 首次失败设置过期时间，后续原子递增不延长窗口；Redis ORM 不支持
 // INCR 与条件 PEXPIRE 的原子组合，使用此映射维护同一条计数记录。

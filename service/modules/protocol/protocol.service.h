@@ -123,7 +123,7 @@ class ProtocolService {
             const auto value = config.get<ruvia::json_value>(name).take_value();
             if (value) {
                 const auto document = "{" + service::utils::jsonQuoted(name) + ":" + std::string(value->view()) + "}";
-                const auto object = std::move(ruvia::json_value::parse(document)).take_value();
+                const auto object = std::move(ruvia::json_value::parse(document)).value();
                 if (!object.template get<Model>()) {
                     return message;
                 }
@@ -142,7 +142,7 @@ class ProtocolService {
             }
             throw std::invalid_argument("invalid protocol configuration");
         }
-        return std::move(parsed).take_value();
+        return std::move(parsed).value();
     }
 
     // lastValue 为 false 时保持 Ruvia 的整体解析语义（MQTT 配置历史上即按整体 Model 解析）。
@@ -197,7 +197,7 @@ class ProtocolService {
         using Task = service::edge_node::entities::EdgeTaskEntity;
         const auto pending = co_await database.template repository<Task>().find({ .where_ = Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed") });
         for (const auto& task : pending) {
-            const auto request = std::move(ruvia::parse_json<service::message::edge::IoTaskRequest>(task.template get<"request">())).take_value();
+            const auto request = std::move(ruvia::parse_json<service::message::edge::IoTaskRequest>(task.template get<"request">())).value();
             for (const auto& point : *model.get<"points">()) {
                 if (point.get<"channel">().view() == request.template get<"channel">().view()) {
                     service::common::fail(16009, "该 IO 通道存在未完成的节点控制，请等待结果", 409);
@@ -359,7 +359,7 @@ class ProtocolService {
             first = false;
             result += "{\"id\":" + service::utils::jsonQuoted(row.template get<"id">()) +
                 ",\"name\":" + service::utils::jsonQuoted(row.template get<"name">());
-            const auto config = std::move(ruvia::parse_json<service::common::DeviceParameterConfiguration>(row.template get<"config">())).take_value();
+            const auto config = std::move(ruvia::parse_json<service::common::DeviceParameterConfiguration>(row.template get<"config">())).value();
             if (const auto& identityProperty = config.template get<"identityProperty">()) {
                 result += ",\"identityProperty\":" + service::utils::jsonQuoted(identityProperty->view());
             }
@@ -396,23 +396,23 @@ class ProtocolService {
         const auto& config = body.get<"config">();
         const auto& remark = body.get<"remark">();
         const bool enabled = body.get<"enabled">().value_or(true);
-        auto transaction = co_await db(c).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        entities::ProtocolConfigEntity configuration;
-        configuration.set<"id">(id);
-        configuration.set<"protocol">(protocol);
-        configuration.set<"name">(name);
-        configuration.set<"enabled">(enabled);
-        configuration.set<"config">(protocol == "ExternalIO" ? externalIoConfigJson(config->view()) : std::string(config->view()));
-        configuration.set<"created_by">(c.userId);
-        if (remark && !remark->view().empty()) {
-            configuration.set<"remark">(remark->view());
-        } else {
-            configuration.set_null<"remark">();
-        }
-        (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().insert(configuration);
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
-        co_await transaction.commit();
+        co_await db(c).in_transaction([&c, &id, &name, &protocol, &config, &remark, enabled](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            entities::ProtocolConfigEntity configuration;
+            configuration.set<"id">(id);
+            configuration.set<"protocol">(protocol);
+            configuration.set<"name">(name);
+            configuration.set<"enabled">(enabled);
+            configuration.set<"config">(protocol == "ExternalIO" ? externalIoConfigJson(config->view()) : std::string(config->view()));
+            configuration.set<"created_by">(c.userId);
+            if (remark && !remark->view().empty()) {
+                configuration.set<"remark">(remark->view());
+            } else {
+                configuration.set_null<"remark">();
+            }
+            (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().insert(configuration);
+            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
     }
 
@@ -424,7 +424,7 @@ class ProtocolService {
         if (!existing) {
             service::common::fail(16001, "协议配置不存在", 404);
         }
-        co_await requireOwner(c, existing->template get<"created_by">());
+        co_await requireOwner(c, c.userId, existing->template get<"created_by">());
         const std::string protocol(existing->template get<"protocol">());
         if (const auto& requested = body.get<"protocol">()) {
             if (requested->view().empty()) {
@@ -438,98 +438,98 @@ class ProtocolService {
             validateName(name->view());
             co_await ensureNameAvailable(c, name->view(), id);
         }
-        auto transaction = co_await db(c).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        options.lock_ = ruvia::db_lock_options{};
-        const auto locked = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
-        if (!locked) {
-            service::common::fail(16001, "协议配置不存在", 404);
-        }
-        if (body.is_null<"config">()) {
-            service::common::fail(16004, "config 必须是对象", 400);
-        }
-        if (body.get<"config">()) {
-            validateConfig(protocol, *body.get<"config">(), false);
-            const auto previous = std::move(ruvia::json_value::parse(locked->template get<"config">())).take_value();
-            std::map<std::string_view, std::string_view> fields;
+        co_await db(c).in_transaction([&c, id, &body, &options, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            options.lock_ = ruvia::db_lock_options{};
+            const auto locked = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
+            if (!locked) {
+                service::common::fail(16001, "协议配置不存在", 404);
+            }
+            if (body.is_null<"config">()) {
+                service::common::fail(16004, "config 必须是对象", 400);
+            }
+            if (body.get<"config">()) {
+                validateConfig(protocol, *body.get<"config">(), false);
+                const auto previous = std::move(ruvia::json_value::parse(locked->template get<"config">())).value();
+                std::map<std::string_view, std::string_view> fields;
 
-            (void)previous.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-                fields[key] = value.view();
-                return true;
-            });
-            (void)body.get<"config">()->for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-                fields[key] = value.view();
-                return true;
-            });
-            std::string merged = "{";
-            for (const auto& [key, value] : fields) {
-                if (merged.size() > 1) {
-                    merged += ',';
+                (void)previous.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+                    fields[key] = value.view();
+                    return true;
+                });
+                (void)body.get<"config">()->for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+                    fields[key] = value.view();
+                    return true;
+                });
+                std::string merged = "{";
+                for (const auto& [key, value] : fields) {
+                    if (merged.size() > 1) {
+                        merged += ',';
+                    }
+                    merged += service::utils::jsonQuoted(key) + ':';
+                    merged += value;
                 }
-                merged += service::utils::jsonQuoted(key) + ':';
-                merged += value;
-            }
-            merged += '}';
-            const auto mergedConfig = std::move(ruvia::json_value::parse(merged)).take_value();
+                merged += '}';
+                const auto mergedConfig = std::move(ruvia::json_value::parse(merged)).value();
 
-            if (protocol == "MQTT") {
-                validateConfig(protocol, mergedConfig, true);
-                co_await validateMqttDeviceProperties(transaction, id, mergedConfig);
-            }
-            if (validateDerivedPoints(mergedConfig)) {
-                co_await requireEdgeDerivedFunctions(transaction, id, mergedConfig);
-            }
-            if (protocol == "ExternalIO") {
-                validateConfig(protocol, mergedConfig, true);
-                const auto io = std::move(ruvia::parse_json<ExternalIoConfig>(mergedConfig.view())).take_value();
-                const auto nodes = co_await edgeNodeReferences(transaction, id).get_raw_many();
-                std::vector<std::string> requestedIds;
-                std::vector<ruvia::db_expr> nodeIds;
-                for (const auto& row : nodes) {
-                    const auto nodeId = row[0].value().value_or(std::string_view{});
-                    if (!nodeId.empty() && std::find(requestedIds.begin(), requestedIds.end(), nodeId) == requestedIds.end()) {
-                        requestedIds.emplace_back(nodeId);
-                        nodeIds.push_back(ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
+                if (protocol == "MQTT") {
+                    validateConfig(protocol, mergedConfig, true);
+                    co_await validateMqttDeviceProperties(transaction, id, mergedConfig);
+                }
+                if (validateDerivedPoints(mergedConfig)) {
+                    co_await requireEdgeDerivedFunctions(transaction, id, mergedConfig);
+                }
+                if (protocol == "ExternalIO") {
+                    validateConfig(protocol, mergedConfig, true);
+                    const auto io = std::move(ruvia::parse_json<ExternalIoConfig>(mergedConfig.view())).value();
+                    const auto nodes = co_await edgeNodeReferences(transaction, id).get_raw_many();
+                    std::vector<std::string> requestedIds;
+                    std::vector<ruvia::db_expr> nodeIds;
+                    for (const auto& row : nodes) {
+                        const auto nodeId = row[0].template as<std::string_view>().value_or(std::string_view{});
+                        if (!nodeId.empty() && std::find(requestedIds.begin(), requestedIds.end(), nodeId) == requestedIds.end()) {
+                            requestedIds.emplace_back(nodeId);
+                            nodeIds.push_back(ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
+                        }
+                    }
+                    if (!requestedIds.empty()) {
+                        ruvia::db_find_options nodeOptions;
+                        nodeOptions.where_ = ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr(), ruvia::db_binary_operator::in, ruvia::db_expr::list(nodeIds)).is_true();
+                        const auto fetchedNodes = co_await transaction.template repository<service::edge_node::entities::EdgeNodeEntity>().find(nodeOptions);
+                        if (fetchedNodes.size() != requestedIds.size()) {
+                            service::common::fail(16009, "关联边缘节点不存在", 409);
+                        }
+                        for (const auto& node : fetchedNodes) {
+                            validateExternalIoCapability(io, node.template get<"model">(), std::move(ruvia::json_value::parse(node.template get<"capability">())).value());
+                        }
                     }
                 }
-                if (!requestedIds.empty()) {
-                    ruvia::db_find_options nodeOptions;
-                    nodeOptions.where_ = ruvia::db_expr::binary(service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr(), ruvia::db_binary_operator::in, ruvia::db_expr::list(nodeIds)).is_true();
-                    const auto fetchedNodes = co_await transaction.template repository<service::edge_node::entities::EdgeNodeEntity>().find(nodeOptions);
-                    if (fetchedNodes.size() != requestedIds.size()) {
-                        service::common::fail(16009, "关联边缘节点不存在", 409);
-                    }
-                    for (const auto& node : fetchedNodes) {
-                        validateExternalIoCapability(io, node.template get<"model">(), std::move(ruvia::json_value::parse(node.template get<"capability">())).take_value());
-                    }
-                }
+                co_await validateDeviceDerivedConfigurations(transaction, id, mergedConfig);
             }
-            co_await validateDeviceDerivedConfigurations(transaction, id, mergedConfig);
-        }
-        const auto& name = body.get<"name">();
-        const auto& remark = body.get<"remark">();
-        const auto& config = body.get<"config">();
-        const auto& enabled = body.get<"enabled">();
-        std::vector<ruvia::db_assignment> changes{ { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() } };
-        if (name) {
-            changes.push_back({ entities::ProtocolConfigEntity::column_name<"name">(), ruvia::db_expr::value(name->view()) });
-        }
-        if (enabled) {
-            changes.push_back({ entities::ProtocolConfigEntity::column_name<"enabled">(), ruvia::db_expr::value(*enabled) });
-        }
-        if (config) {
-            const auto column = entities::ProtocolConfigEntity::column_name<"config">();
-            changes.push_back({ column, ruvia::pg_expr::json_concat(ruvia::db_expr::column(column), ruvia::db_expr::value(config->view()).cast(ruvia::db_data_type::jsonb)) });
-        }
-        if (body.is_present<"remark">()) {
-            changes.push_back({ entities::ProtocolConfigEntity::column_name<"remark">(), remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null() });
-        }
-        (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
-            service::common::database::activeId<entities::ProtocolConfigEntity>(id),
-            changes
-        );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
-        co_await transaction.commit();
+            const auto& name = body.get<"name">();
+            const auto& remark = body.get<"remark">();
+            const auto& config = body.get<"config">();
+            const auto& enabled = body.get<"enabled">();
+            std::vector<ruvia::db_assignment> changes{ { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() } };
+            if (name) {
+                changes.push_back({ entities::ProtocolConfigEntity::column_name<"name">(), ruvia::db_expr::value(name->view()) });
+            }
+            if (enabled) {
+                changes.push_back({ entities::ProtocolConfigEntity::column_name<"enabled">(), ruvia::db_expr::value(*enabled) });
+            }
+            if (config) {
+                const auto column = entities::ProtocolConfigEntity::column_name<"config">();
+                changes.push_back({ column, ruvia::pg_expr::json_concat(ruvia::db_expr::column(column), ruvia::db_expr::value(config->view()).cast(ruvia::db_data_type::jsonb)) });
+            }
+            if (body.is_present<"remark">()) {
+                changes.push_back({ entities::ProtocolConfigEntity::column_name<"remark">(), remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null() });
+            }
+            (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
+                service::common::database::activeId<entities::ProtocolConfigEntity>(id),
+                changes
+            );
+            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
         try {
             co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
@@ -552,96 +552,96 @@ class ProtocolService {
         if (!existing) {
             service::common::fail(16001, "协议配置不存在", 404);
         }
-        co_await requireOwner(c, existing->template get<"created_by">());
-        auto transaction = co_await db(c).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        options.lock_ = ruvia::db_lock_options{};
-        const auto configuration = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
-        if (!configuration) {
-            service::common::fail(16001, "协议配置不存在", 404);
-        }
-        if (configuration->template get<"protocol">() != "DLT645") {
-            service::common::fail(16004, "此点位接口仅支持 DL/T645", 400);
-        }
-        const auto previous = std::move(ruvia::json_value::parse(configuration->template get<"config">())).take_value();
-
-        const auto points = previous.template get<ruvia::json_value>("points").take_value();
-        if (!points || !points->is_array()) {
-            throw std::runtime_error("invalid stored protocol points");
-        }
-        const auto pointId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        const auto request = ruvia::json_value(body);
-
-        std::string pointJson = "{\"id\":" + service::utils::jsonQuoted(pointId);
-        (void)request.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-            if (key != "visible") {
-                pointJson += ',' + service::utils::jsonQuoted(key) + ':' + std::string(value.view());
+        co_await requireOwner(c, c.userId, existing->template get<"created_by">());
+        co_await db(c).in_transaction([&c, id, &body, &options](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            options.lock_ = ruvia::db_lock_options{};
+            const auto configuration = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
+            if (!configuration) {
+                service::common::fail(16001, "协议配置不存在", 404);
             }
-            return true;
-        });
-        pointJson += '}';
-        std::string pointArray = "[";
-        (void)points->for_each_element([&](const ruvia::json_value& point) {
+            if (configuration->template get<"protocol">() != "DLT645") {
+                service::common::fail(16004, "此点位接口仅支持 DL/T645", 400);
+            }
+            const auto previous = std::move(ruvia::json_value::parse(configuration->template get<"config">())).value();
+
+            const auto points = previous.template get<ruvia::json_value>("points").take_value();
+            if (!points || !points->is_array()) {
+                throw std::runtime_error("invalid stored protocol points");
+            }
+            const auto pointId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
+            const auto request = ruvia::json_value(body);
+
+            std::string pointJson = "{\"id\":" + service::utils::jsonQuoted(pointId);
+            (void)request.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+                if (key != "visible") {
+                    pointJson += ',' + service::utils::jsonQuoted(key) + ':' + std::string(value.view());
+                }
+                return true;
+            });
+            pointJson += '}';
+            std::string pointArray = "[";
+            (void)points->for_each_element([&](const ruvia::json_value& point) {
+                if (pointArray.size() > 1) {
+                    pointArray += ',';
+                }
+                pointArray += point.view();
+                return true;
+            });
             if (pointArray.size() > 1) {
                 pointArray += ',';
             }
-            pointArray += point.view();
-            return true;
-        });
-        if (pointArray.size() > 1) {
-            pointArray += ',';
-        }
-        pointArray += pointJson + ']';
-        std::map<std::string_view, std::string_view> fields;
-        (void)previous.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-            fields.emplace(key, value.view());
-            return true;
-        });
-        fields["points"] = pointArray;
-        std::string visibility;
-        if (!body.get<"visible">()) {
-            visibility = "{";
-            if (const auto existingVisibility = previous.template get<ruvia::json_value>("pointVisibility").take_value()) {
-                if (!existingVisibility->is_object()) {
-                    throw std::runtime_error("invalid stored point visibility");
-                }
-                (void)existingVisibility->for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-                    if (visibility.size() > 1) {
-                        visibility += ',';
+            pointArray += pointJson + ']';
+            std::map<std::string_view, std::string_view> fields;
+            (void)previous.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+                fields.emplace(key, value.view());
+                return true;
+            });
+            fields["points"] = pointArray;
+            std::string visibility;
+            if (!body.get<"visible">()) {
+                visibility = "{";
+                if (const auto existingVisibility = previous.template get<ruvia::json_value>("pointVisibility").take_value()) {
+                    if (!existingVisibility->is_object()) {
+                        throw std::runtime_error("invalid stored point visibility");
                     }
-                    visibility += service::utils::jsonQuoted(key) + ':' + std::string(value.view());
-                    return true;
-                });
+                    (void)existingVisibility->for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+                        if (visibility.size() > 1) {
+                            visibility += ',';
+                        }
+                        visibility += service::utils::jsonQuoted(key) + ':' + std::string(value.view());
+                        return true;
+                    });
+                }
+                if (visibility.size() > 1) {
+                    visibility += ',';
+                }
+                visibility += service::utils::jsonQuoted(pointId) + ":false}";
+                fields["pointVisibility"] = visibility;
             }
-            if (visibility.size() > 1) {
-                visibility += ',';
+            std::string merged = "{";
+            for (const auto& [key, value] : fields) {
+                if (merged.size() > 1) {
+                    merged += ',';
+                }
+                merged += service::utils::jsonQuoted(key) + ':';
+                merged += value;
             }
-            visibility += service::utils::jsonQuoted(pointId) + ":false}";
-            fields["pointVisibility"] = visibility;
-        }
-        std::string merged = "{";
-        for (const auto& [key, value] : fields) {
-            if (merged.size() > 1) {
-                merged += ',';
-            }
-            merged += service::utils::jsonQuoted(key) + ':';
-            merged += value;
-        }
-        merged += '}';
-        const auto parsed = std::move(ruvia::json_value::parse(merged)).take_value();
+            merged += '}';
+            const auto parsed = std::move(ruvia::json_value::parse(merged)).value();
 
-        validateConfig("DLT645", parsed, true);
-        (void)validateDerivedPoints(parsed);
-        const ruvia::db_assignment configurationChanges[]{
-            { entities::ProtocolConfigEntity::column_name<"config">(), ruvia::db_expr::value(merged).cast(ruvia::db_data_type::jsonb) },
-            { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
-        };
-        (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
-            service::common::database::activeId<entities::ProtocolConfigEntity>(id),
-            configurationChanges
-        );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
-        co_await transaction.commit();
+            validateConfig("DLT645", parsed, true);
+            (void)validateDerivedPoints(parsed);
+            const ruvia::db_assignment configurationChanges[]{
+                { entities::ProtocolConfigEntity::column_name<"config">(), ruvia::db_expr::value(merged).cast(ruvia::db_data_type::jsonb) },
+                { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
+            };
+            (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
+                service::common::database::activeId<entities::ProtocolConfigEntity>(id),
+                configurationChanges
+            );
+            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
         try {
             co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
@@ -658,31 +658,31 @@ class ProtocolService {
 
     template <typename Context>
     ruvia::task<void> remove(Context& c, std::string_view id) {
-        auto transaction = co_await db(c).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        ruvia::db_find_options options;
-        options.where_ = service::common::database::activeId<entities::ProtocolConfigEntity>(id);
-        const auto existing = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
-        if (!existing) {
-            service::common::fail(16001, "协议配置不存在", 404);
-        }
-        co_await requireOwner(c, existing->template get<"created_by">());
-        ruvia::db_find_options used;
-        used.where_ = service::device::entities::DeviceEntity::column<"protocol_config_id">() == id &&
-            service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
-        if (co_await transaction.template repository<service::device::entities::DeviceEntity>().exists(used)) {
-            service::common::fail(16008, "协议配置已被设备使用，请先删除关联设备", 409);
-        }
-        const ruvia::db_assignment deletionChanges[]{
-            { entities::ProtocolConfigEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
-            { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
-        };
-        (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
-            service::common::database::activeId<entities::ProtocolConfigEntity>(id),
-            deletionChanges
-        );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
-        co_await transaction.commit();
+        co_await db(c).in_transaction([&c, id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            ruvia::db_find_options options;
+            options.where_ = service::common::database::activeId<entities::ProtocolConfigEntity>(id);
+            const auto existing = co_await transaction.template repository<entities::ProtocolConfigEntity>().find_first(options);
+            if (!existing) {
+                service::common::fail(16001, "协议配置不存在", 404);
+            }
+            co_await requireOwner(transaction, c.userId, existing->template get<"created_by">());
+            ruvia::db_find_options used;
+            used.where_ = service::device::entities::DeviceEntity::column<"protocol_config_id">() == id &&
+                service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
+            if (co_await transaction.template repository<service::device::entities::DeviceEntity>().exists(used)) {
+                service::common::fail(16008, "协议配置已被设备使用，请先删除关联设备", 409);
+            }
+            const ruvia::db_assignment deletionChanges[]{
+                { entities::ProtocolConfigEntity::column_name<"deleted_at">(), ruvia::db_expr::now() },
+                { entities::ProtocolConfigEntity::column_name<"updated_at">(), ruvia::db_expr::now() }
+            };
+            (void)co_await transaction.template repository<entities::ProtocolConfigEntity>().update(
+                service::common::database::activeId<entities::ProtocolConfigEntity>(id),
+                deletionChanges
+            );
+            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
     }
 
@@ -694,9 +694,9 @@ class ProtocolService {
     template <typename Database>
     static auto edgeNodeReferences(Database&& database, std::string_view configId) {
         const auto edgeNodeId =
-            ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").cast(ruvia::db_data_type::text);
+            ruvia::db_expr::table_column("l", service::link::entities::LinkEntity::column_name<"edge_node_id">()).cast(ruvia::db_data_type::text);
         auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
-        queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">(), "l") == ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">(), "d")).template join<service::device::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::device::entities::ExternalIoSourceEntity::column<"device_id">().with_alias("io").to_expr() == service::device::entities::DeviceEntity::column<"id">().with_alias("d").to_expr()).where((ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_config_id">(), "d") == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::device::entities::ExternalIoSourceEntity::column<"protocol_config_id">().with_alias("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"deleted_at">(), "d").is_null()).and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"execution">(), "l") == "edge").and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">(), "l").is_null()).and_where(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">(), "l").is_not_null()).distinct().order_by(edgeNodeId);
+        queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", ruvia::db_expr::table_column("l", service::link::entities::LinkEntity::column_name<"id">()) == ruvia::db_expr::table_column("d", service::device::entities::DeviceEntity::column_name<"link_id">())).template join<service::device::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::device::entities::ExternalIoSourceEntity::column<"device_id">().with_alias("io").to_expr() == service::device::entities::DeviceEntity::column<"id">().with_alias("d").to_expr()).where((ruvia::db_expr::table_column("d", service::device::entities::DeviceEntity::column_name<"protocol_config_id">()) == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::device::entities::ExternalIoSourceEntity::column<"protocol_config_id">().with_alias("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(ruvia::db_expr::table_column("d", service::device::entities::DeviceEntity::column_name<"deleted_at">()).is_null()).and_where(ruvia::db_expr::table_column("l", service::link::entities::LinkEntity::column_name<"execution">()) == "edge").and_where(ruvia::db_expr::table_column("l", service::link::entities::LinkEntity::column_name<"deleted_at">()).is_null()).and_where(ruvia::db_expr::table_column("l", service::link::entities::LinkEntity::column_name<"edge_node_id">()).is_not_null()).distinct().order_by(edgeNodeId);
         return queryBuilder;
     }
 
@@ -713,7 +713,7 @@ class ProtocolService {
     static ruvia::task<void> syncEdgeNodes(Context& c, std::string_view configId) {
         const auto rows = co_await edgeNodeReferences(db(c), configId).get_raw_many();
         for (const auto& row : rows) {
-            const auto nodeId = row[0].value().value_or(std::string_view{});
+            const auto nodeId = row[0].template as<std::string_view>().value_or(std::string_view{});
             if (nodeId.empty()) {
                 continue;
             }
@@ -751,12 +751,12 @@ class ProtocolService {
         }
     }
 
-    template <typename Context>
-    ruvia::task<void> requireOwner(Context& c, std::string_view ownerId) {
-        if (c.userId == ownerId) {
+    template <typename Database>
+    static ruvia::task<void> requireOwner(Database& database, std::string_view userId, std::string_view ownerId) {
+        if (userId == ownerId) {
             co_return;
         }
-        if (!co_await service::auth::AuthService::isSuperAdmin(c, c.userId)) {
+        if (!co_await service::auth::AuthService::isSuperAdmin(database, userId)) {
             service::common::fail(16007, "只能修改或删除自己创建的协议配置", 403);
         }
     }

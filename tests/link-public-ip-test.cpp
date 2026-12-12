@@ -8,9 +8,9 @@
 #include <string>
 #include <thread>
 
-#include <ruvia/event_loop.h>
 #include <ruvia/app.h>
 #include <ruvia/controller.h>
+#include <ruvia/event_loop.h>
 #include <ruvia/http_client.h>
 
 #include "service/middleware/request_context.h"
@@ -158,9 +158,13 @@ ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Ori
         for (int scenario = 0; scenario != 8; ++scenario) {
             origin.scenario = scenario;
             const auto before = origin.requests.load();
-            auto response = co_await http.get("/test/ip").send();
+            auto responseResult = co_await http.get("/test/ip").send();
+            require(responseResult.has_value(), "public IP handler request failed");
+            auto response = std::move(*responseResult);
             require(response.status().value() == 200, "public IP handler failed");
-            const auto body = co_await response.collect_body();
+            auto bodyResult = co_await response.bytes();
+            require(bodyResult.has_value(), "public IP handler response read failed");
+            const auto& body = *bodyResult;
             const std::string_view expected = scenario == 0 ? "203.0.113.7" : scenario == 4 ? "2001:db8::1"
                                                                                             : "";
             require(body.text() == expected, "public IP response validation failed");

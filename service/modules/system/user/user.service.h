@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_pg.h>
 #include <ruvia/db_query.h>
 
 #include "service/common/database.h"
@@ -53,7 +54,7 @@ class UserService {
         if (keyword && !keyword->empty()) {
             const auto pattern = "%" + std::string(*keyword) + "%";
             options.where_ =
-                std::move(options.where_) && (entities::UserEntity::column<"username">().ilike(pattern) || entities::UserEntity::column<"nickname">().ilike(pattern) || entities::UserEntity::column<"email">().ilike(pattern));
+                std::move(options.where_) && (ruvia::pg_column<entities::UserEntity, "username">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "nickname">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "email">().ilike(pattern));
         }
         if (status && (*status == "enabled" || *status == "disabled")) {
             options.where_ = std::move(options.where_) && entities::UserEntity::column<"status">() == *status;
@@ -89,7 +90,7 @@ class UserService {
             entities::UserEntity::column<"status">() == "enabled";
         if (keyword && !keyword->empty()) {
             const auto pattern = "%" + std::string(*keyword) + "%";
-            where = std::move(where) && (entities::UserEntity::column<"username">().ilike(pattern) || entities::UserEntity::column<"nickname">().ilike(pattern));
+            where = std::move(where) && (ruvia::pg_column<entities::UserEntity, "username">().ilike(pattern) || ruvia::pg_column<entities::UserEntity, "nickname">().ilike(pattern));
         }
         ruvia::db_find_options options;
         options.where_ = std::move(where);
@@ -133,7 +134,6 @@ class UserService {
         const auto departmentId =
             body.get<"departmentId">() ? body.get<"departmentId">()->view() : std::string_view{};
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        auto tx = co_await db(c).begin_transaction();
         entities::UserEntity user;
         user.set<"id">(id);
         user.set<"username">(username);
@@ -159,9 +159,10 @@ class UserService {
         } else {
             user.set<"department_id">(departmentId);
         }
-        (void)co_await tx.template repository<entities::UserEntity>().insert(user);
-        co_await replaceRoles(tx, id, body.get<"roleIds">(), c.template worker_state<service::common::UuidV7State>());
-        co_await tx.commit();
+        co_await db(c).in_transaction([&c, &user, &id, &body](ruvia::db_transaction& tx) -> ruvia::task<void> {
+            (void)co_await tx.repository<entities::UserEntity>().insert(user);
+            co_await replaceRoles(tx, id, body.get<"roleIds">(), c.template worker_state<service::common::UuidV7State>());
+        });
         co_await service::system::OutboxService::notifyCommitted(c);
     }
 
@@ -235,32 +236,27 @@ class UserService {
             });
             changed = true;
         }
-        auto tx = co_await db(c).begin_transaction();
+        if (!changed && !body.get<"roleIds">()) {
+            co_return;
+        }
         if (changed) {
             changes.push_back({ entities::UserEntity::column_name<"updated_at">(), ruvia::db_expr::now() });
-            (void)co_await tx.template repository<entities::UserEntity>().update(entities::UserEntity::column<"id">() == id, changes);
         }
-        if (body.get<"roleIds">()) {
-            co_await replaceRoles(tx, id, *body.get<"roleIds">(), c.template worker_state<service::common::UuidV7State>());
-        }
-        if (securityRelevantChange) {
-            const ruvia::db_assignment revokeSession[]{
-                { service::auth::entities::AuthSessionEntity::column_name<"revoked_at">(), ruvia::db_expr::now() },
-                { service::auth::entities::AuthSessionEntity::column_name<"updated_at">(), ruvia::db_expr::now() },
-            };
-            (void)co_await tx.template repository<service::auth::entities::AuthSessionEntity>().update(
-                service::auth::entities::AuthSessionEntity::column<"user_id">() == id &&
-                    service::auth::entities::AuthSessionEntity::column<"revoked_at">().is_null(),
-                revokeSession
-            );
-        }
-        co_await tx.commit();
+        co_await db(c).in_transaction([&c, id, &changes, &body, securityRelevantChange](ruvia::db_transaction& tx) -> ruvia::task<void> {
+            if (!changes.empty()) {
+                (void)co_await tx.repository<entities::UserEntity>().update(entities::UserEntity::column<"id">() == id, changes);
+            }
+            if (body.get<"roleIds">()) {
+                co_await replaceRoles(tx, id, *body.get<"roleIds">(), c.template worker_state<service::common::UuidV7State>());
+            }
+            if (securityRelevantChange) {
+                co_await revokeUserSessions(tx, id);
+            }
+        });
         if (securityRelevantChange) {
             co_await publishUserRevocation(c, id);
         }
-        if (changed || body.get<"roleIds">()) {
-            co_await service::system::OutboxService::notifyCommitted(c);
-        }
+        co_await service::system::OutboxService::notifyCommitted(c);
     }
 
     template <typename Context>
@@ -279,26 +275,18 @@ class UserService {
             service::common::fail(12004, "内置管理员不能删除", 400);
         }
         co_await ensureTargetManageable(c, operatorId, id, username);
-        auto tx = co_await db(c).begin_transaction();
-        const ruvia::db_assignment deletionChanges[]{
-            { "token_version", ruvia::db_expr::binary(ruvia::db_expr::column(entities::UserEntity::column_name<"token_version">()), ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })) },
-            { "deleted_at", ruvia::db_expr::now() },
-            { "updated_at", ruvia::db_expr::now() }
-        };
-        (void)co_await tx.template repository<entities::UserEntity>().update(
-            entities::UserEntity::column<"id">() == id,
-            deletionChanges
-        );
-        const ruvia::db_assignment revokeSession[]{
-            { service::auth::entities::AuthSessionEntity::column_name<"revoked_at">(), ruvia::db_expr::now() },
-            { service::auth::entities::AuthSessionEntity::column_name<"updated_at">(), ruvia::db_expr::now() },
-        };
-        (void)co_await tx.template repository<service::auth::entities::AuthSessionEntity>().update(
-            service::auth::entities::AuthSessionEntity::column<"user_id">() == id &&
-                service::auth::entities::AuthSessionEntity::column<"revoked_at">().is_null(),
-            revokeSession
-        );
-        co_await tx.commit();
+        co_await db(c).in_transaction([id](ruvia::db_transaction& tx) -> ruvia::task<void> {
+            const ruvia::db_assignment deletionChanges[]{
+                { "token_version", ruvia::db_expr::binary(ruvia::db_expr::column(entities::UserEntity::column_name<"token_version">()), ruvia::db_binary_operator::add, ruvia::db_expr::value(std::int64_t{ 1 })) },
+                { "deleted_at", ruvia::db_expr::now() },
+                { "updated_at", ruvia::db_expr::now() }
+            };
+            (void)co_await tx.repository<entities::UserEntity>().update(
+                entities::UserEntity::column<"id">() == id,
+                deletionChanges
+            );
+            co_await revokeUserSessions(tx, id);
+        });
         co_await publishUserRevocation(c, id);
         co_await service::system::OutboxService::notifyCommitted(c);
     }
@@ -383,23 +371,24 @@ class UserService {
     template <typename Context>
     ruvia::task<std::set<std::string, std::less<>>> loadUserPermissions(Context& c, std::string_view userId) {
         constexpr char kPermissionColumn[] = "permission";
-        const std::array<ruvia::db_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
+        const std::array<ruvia::pg_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
         auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
-        query.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p") } })
-            .distinct()
-            .template join<entities::UserRoleEntity>(
-                ruvia::db_join_type::inner,
-                "ur",
-                entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() ==
-                    service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr()
-            )
+        ruvia::pg_query_builder(query.select({ { kPermissionColumn, ruvia::db_expr::table_column("p", kPermissionColumn) } })
+                                    .distinct()
+                                    .template join<entities::UserRoleEntity>(
+                                        ruvia::db_join_type::inner,
+                                        "ur",
+                                        entities::UserRoleEntity::column<"role_id">().with_alias("ur").to_expr() ==
+                                            service::role::entities::RoleEntity::column<"id">().with_alias("r").to_expr()
+                                    ))
             .join_function(
-                ruvia::db_join_type::cross,
+                ruvia::pg_join_type::cross,
                 ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }),
                 "p",
                 {},
                 { .lateral_ = true, .columns_ = sourceColumns }
             )
+            .builder()
             .where(entities::UserRoleEntity::column<"user_id">().with_alias("ur").to_expr() == userId)
             .and_where(service::role::entities::RoleEntity::column<"status">().with_alias("r") == "enabled")
             .and_where(service::role::entities::RoleEntity::column<"deleted_at">().with_alias("r").is_null());
@@ -456,16 +445,17 @@ class UserService {
                     operatorPermissions = co_await loadUserPermissions(c, operatorId);
                 }
                 constexpr char kPermissionColumn[] = "permission";
-                const std::array<ruvia::db_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
+                const std::array<ruvia::pg_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
                 auto permQuery = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
-                permQuery.select({ { kPermissionColumn, ruvia::db_expr::column(kPermissionColumn, "p") } })
+                ruvia::pg_query_builder(permQuery.select({ { kPermissionColumn, ruvia::db_expr::table_column("p", kPermissionColumn) } }))
                     .join_function(
-                        ruvia::db_join_type::cross,
+                        ruvia::pg_join_type::cross,
                         ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">().with_alias("r").to_expr() }),
                         "p",
                         {},
                         { .lateral_ = true, .columns_ = sourceColumns }
                     )
+                    .builder()
                     .where(service::role::entities::RoleEntity::column<"id">().with_alias("r") == roleIdView);
                 const auto rolePerms = co_await permQuery.template get_many<service::role::entities::RolePermission>();
                 for (const auto& perm : rolePerms) {
@@ -503,6 +493,18 @@ class UserService {
             }
         }
         co_return false;
+    }
+
+    static ruvia::task<void> revokeUserSessions(ruvia::db_transaction& tx, std::string_view userId) {
+        using Session = service::auth::entities::AuthSessionEntity;
+        const ruvia::db_assignment changes[]{
+            { Session::column_name<"revoked_at">(), ruvia::db_expr::now() },
+            { Session::column_name<"updated_at">(), ruvia::db_expr::now() },
+        };
+        (void)co_await tx.repository<Session>().update(
+            Session::column<"user_id">() == userId && Session::column<"revoked_at">().is_null(),
+            changes
+        );
     }
 
     static ruvia::task<void> replaceRoles(ruvia::db_transaction& tx, std::string_view userId, const ruvia::array<ruvia::string>& roleIds, service::common::UuidV7State& uuidState) {

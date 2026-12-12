@@ -3,16 +3,16 @@
 #include <asio.hpp>
 #include <chrono>
 #include <cstdint>
-#include <ruvia/event_loop.h>
 #include <istream>
-#include <ruvia/redis_executor.h>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
+
+#include <ruvia/event_loop.h>
+#include <ruvia/redis_executor.h>
 
 namespace test {
 
@@ -100,12 +100,13 @@ inline ruvia::task<ruvia::redis_value> readRedisReply(
     config.command_timeout_ = std::chrono::seconds(2);
     ruvia::redis_client client(loop, config);
     co_await client.connect();
-    const auto redis = client.redis();
+    const auto redis = client.executor();
     auto value = co_await redis.command("FIXTURE");
     co_await client.shutdown();
     co_return value;
 }
 
+// Decode on the test thread before submitting a task; workers cannot block on root tasks.
 inline ruvia::redis_value redisReply(std::string encoded) {
     RedisReplyServer server(std::move(encoded));
     ruvia::event_loop_pool pool({ .loop_count_ = 1 });
@@ -114,31 +115,6 @@ inline ruvia::redis_value redisReply(std::string encoded) {
     pool.request_stop();
     pool.join();
     return result;
-}
-
-inline std::string encodeRedisReply(const ruvia::redis_value& value) {
-    switch (value.kind()) {
-        case ruvia::redis_value::kind_type::null:
-            return "$-1\r\n";
-        case ruvia::redis_value::kind_type::string:
-            return "$" + std::to_string(value.string().size()) + "\r\n" + std::string(value.string()) + "\r\n";
-        case ruvia::redis_value::kind_type::error:
-            return "-" + std::string(value.error()) + "\r\n";
-        case ruvia::redis_value::kind_type::integer:
-            return ":" + std::to_string(value.integer()) + "\r\n";
-        case ruvia::redis_value::kind_type::array: {
-            std::string encoded = "*" + std::to_string(value.array().size()) + "\r\n";
-            for (const auto& item : value.array()) {
-                encoded += encodeRedisReply(item);
-            }
-            return encoded;
-        }
-    }
-    throw std::logic_error("unknown Redis reply kind");
-}
-
-inline ruvia::redis_value redisNull() {
-    return redisReply("$-1\r\n");
 }
 
 inline ruvia::redis_value redisString(std::string_view value) {
@@ -152,13 +128,4 @@ inline ruvia::redis_value redisError(std::string_view value) {
 inline ruvia::redis_value redisInteger(std::int64_t value) {
     return redisReply(":" + std::to_string(value) + "\r\n");
 }
-
-inline ruvia::redis_value redisArray(std::vector<ruvia::redis_value> values) {
-    std::string encoded = "*" + std::to_string(values.size()) + "\r\n";
-    for (const auto& value : values) {
-        encoded += encodeRedisReply(value);
-    }
-    return redisReply(std::move(encoded));
-}
-
 } // namespace test

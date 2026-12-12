@@ -28,8 +28,8 @@ void require(bool condition, const std::string& message) {
 std::optional<std::string> outcome(const std::function<void()>& action) {
     try {
         action();
-    } catch (const ruvia::http_error& error) {
-        const auto info = error.info();
+    } catch (const service::common::HttpError& error) {
+        const auto info = error.view();
         require(info.code() == "16004" && info.status().value() == 400, "rejection used the wrong error code: " + std::string(info.code()) + " " + std::string(info.message()));
         return std::string(info.message());
     }
@@ -45,7 +45,7 @@ struct ConfigCase {
 
 void check(const ConfigCase& item) {
     const auto& text = item.config;
-    const auto config = ruvia::json_value::parse(text).take_value();
+    const auto config = ruvia::json_value::parse(text).value();
     const auto actual = outcome([&] {
         ProtocolService::validateConfig(item.protocol, config, item.complete);
     });
@@ -477,7 +477,7 @@ std::string derivedPoint(std::string_view id = kDerived, std::string_view inputI
 }
 
 void checkDerived(const std::string& config, const std::optional<std::string>& expected) {
-    const auto value = ruvia::json_value::parse(config).take_value();
+    const auto value = ruvia::json_value::parse(config).value();
     const auto actual = outcome([&] {
         (void)ProtocolService::validateDerivedPoints(value);
     });
@@ -502,21 +502,21 @@ void testDerivedPoints() {
     {
         // 独立解析拥有输入，后续校验不依赖原文分配器。
         const auto acceptedText = derivedConfig(point);
-        const auto accepted = ruvia::json_value::parse(acceptedText).take_value();
+        const auto accepted = ruvia::json_value::parse(acceptedText).value();
         require(ProtocolService::validateDerivedPoints(accepted), "configured derived points must be reported");
         const std::string emptyText = R"({"registers":[]})";
-        const auto empty = ruvia::json_value::parse(emptyText).take_value();
+        const auto empty = ruvia::json_value::parse(emptyText).value();
         require(!ProtocolService::validateDerivedPoints(empty), "configuration without derived points must not require edge support");
     }
     {
         const std::string deviceText = R"({"derivedPoints":[)" + derivedPoint(kDerived, kPoint) + "]}";
         const std::string protocolText = R"({"registers":[{"id":")" + std::string(kPhysical) + R"("}]})";
         const std::string ioText = R"({"points":[{"id":")" + std::string(kPoint) + R"("}]})";
-        const auto device = ruvia::json_value::parse(deviceText).take_value();
-        const std::array sources{ ruvia::json_value::parse(protocolText).take_value(), ruvia::json_value::parse(ioText).take_value() };
+        const auto device = ruvia::json_value::parse(deviceText).value();
+        const std::array sources{ ruvia::json_value::parse(protocolText).value(), ruvia::json_value::parse(ioText).value() };
         require(ProtocolService::validateDerivedPoints(device, sources), "device-level derived point must resolve an IO point from another source");
         const std::string conflictingText = R"({"points":[{"id":")" + std::string(kPhysical) + R"("}]})";
-        const std::array conflictingSources{ ruvia::json_value::parse(protocolText).take_value(), ruvia::json_value::parse(conflictingText).take_value() };
+        const std::array conflictingSources{ ruvia::json_value::parse(protocolText).value(), ruvia::json_value::parse(conflictingText).value() };
         const auto conflict = outcome([&] {
             (void)ProtocolService::validateDerivedPoints(device, conflictingSources);
         });
@@ -612,7 +612,7 @@ void testUpdateBodyTypes() {
         require(!parsed.has_value(), "non-string update fields must not parse");
         require(parsed.error().code() == ruvia::model_parse_error::code_type::invalid_format, "non-string update fields lost their parse error");
     }
-    const auto cleared = ruvia::parse_json<service::protocol::UpdateProtocolBody>(R"({"remark":null,"config":{"readInterval":5}})").take_value();
+    const auto cleared = ruvia::parse_json<service::protocol::UpdateProtocolBody>(R"({"remark":null,"config":{"readInterval":5}})").value();
     require(cleared.is_null<"remark">() && cleared.get<"config">(), "update remark must be nullable and config kept as raw JSON");
 }
 

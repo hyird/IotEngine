@@ -8,12 +8,13 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
 #include <string>
 #include <string_view>
-#include <ruvia/task_scope.h>
 #include <utility>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task_scope.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -34,8 +35,8 @@ namespace service::edge::gateway {
 class GatewayRuntime final {
   private:
     struct LiveSession {
-        ruvia::context* context{};
-        transport::Connection* socket{};
+        ruvia::upgraded_context* context{};
+        ruvia::websocket* socket{};
         GatewayProtocol::Session* session{};
         ruvia::task_scope* scope{};
         bool active{ true };
@@ -53,25 +54,24 @@ class GatewayRuntime final {
     static constexpr auto kPolicyViolation = ruvia::websocket_close_code(1008);
 
   public:
-    static ruvia::task<void> runConnection(ruvia::context& c, transport::Connection& socket);
+    static ruvia::task<void> runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket);
 
   private:
-    static ruvia::task<void> sendEnrollment(ruvia::context& c, transport::Connection& socket, GatewayProtocol::Session& session) {
+    static ruvia::task<void> sendEnrollment(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session) {
         auto reply = makeEnvelope(c, session);
         GatewayProtocol::enrollmentPending(reply);
         co_await send(socket, reply);
     }
 
-    static pb::Envelope makeEnvelope(ruvia::context& c, GatewayProtocol::Session& session);
+    static pb::Envelope makeEnvelope(ruvia::upgraded_context& c, GatewayProtocol::Session& session);
 
-    static ruvia::task<void> send(transport::Connection& socket, const pb::Envelope& envelope) {
-        const auto wire = GatewayProtocol::serialize(envelope);
-        co_await socket.write(wire);
+    static ruvia::task<void> send(ruvia::websocket& socket, const pb::Envelope& envelope) {
+        return socket.binary(GatewayProtocol::serialize(envelope));
     }
 
     static ruvia::task<void> sendSessionEnvelope(
-        ruvia::context& c,
-        transport::Connection& socket,
+        ruvia::upgraded_context& c,
+        ruvia::websocket& socket,
         pb::Envelope& envelope
     );
 
@@ -106,8 +106,8 @@ class GatewayRuntime final {
     static ruvia::task<void> flushEgress(std::shared_ptr<LiveSession> live);
 
     static ruvia::task<void> deliverQueuedItem(
-        ruvia::context& c,
-        transport::Connection& socket,
+        ruvia::upgraded_context& c,
+        ruvia::websocket& socket,
         GatewayProtocol::Session& session,
         std::string_view key,
         gateway::QueuedEnvelope& item
@@ -119,10 +119,10 @@ class GatewayRuntime final {
         return { session.nodeId, session.epoch, session.workerIndex };
     }
 
-    static ruvia::task<void> handle(ruvia::context& c, GatewayProtocol::Session& session, const pb::Envelope& input);
+    static ruvia::task<void> handle(ruvia::upgraded_context& c, GatewayProtocol::Session& session, const pb::Envelope& input);
 
     static ruvia::task<void> sendFirmwareChunk(
-        ruvia::context& c,
+        ruvia::upgraded_context& c,
         GatewayProtocol::Session& session,
         const pb::FirmwareChunkRequest& request
     );

@@ -2,26 +2,26 @@
 
 namespace service::edge::gateway {
 
-auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& socket) -> ruvia::task<void> {
+auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket) -> ruvia::task<void> {
     const auto workerIndex = c.worker_state<std::optional<service::common::WorkerIdentity>>().value().index;
     auto first = co_await socket.read();
-    if (!first || !first->binary()) {
-        co_await socket.close(kProtocolError, "binary hello required");
+    if (!first || !first->is_binary()) {
+        co_await socket.close({ .code_ = kProtocolError, .reason_ = "binary hello required" });
         co_return;
     }
     pb::Envelope input;
-    if (!GatewayProtocol::decodeHello(first->payload(), input)) {
-        co_await socket.close(kProtocolError, "invalid hello");
+    if (!GatewayProtocol::decodeHello(first->text(), input)) {
+        co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid hello" });
         co_return;
     }
     const auto enrollment = co_await gateway::GatewayService::acceptHello(
         c,
         workerIndex,
-        first->payload(),
+        first->text(),
         input.hello().imei()
     );
     if (!enrollment) {
-        co_await socket.close(kPolicyViolation, "worker lease unavailable");
+        co_await socket.close({ .code_ = kPolicyViolation, .reason_ = "worker lease unavailable" });
         co_return;
     }
     const std::string imei(input.hello().imei());
@@ -38,9 +38,9 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
 
         session.inboundSequence = input.sequence();
         while (auto message = co_await socket.read()) {
-            if (!message->binary() ||
-                !GatewayProtocol::decodePendingHeartbeat(message->payload(), input, session)) {
-                co_await socket.close(kProtocolError, "invalid pending heartbeat");
+            if (!message->is_binary() ||
+                !GatewayProtocol::decodePendingHeartbeat(message->text(), input, session)) {
+                co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid pending heartbeat" });
                 co_return;
             }
             session.inboundSequence = input.sequence();
@@ -68,7 +68,7 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
                 LOG_ERROR << "pending edge heartbeat database time sample failed: " << error.what();
             }
             if (!sampleAvailable) {
-                co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
+                co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
                 co_return;
             }
             co_await send(socket, heartbeat);
@@ -86,12 +86,10 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
     const auto identity = connectionIdentity(session);
     const auto opened = co_await gateway::GatewayService::openSession(c, identity);
     if (opened != gateway::IngressStatus::Accepted) {
-        co_await socket.close(
-            kPolicyViolation,
-            opened == gateway::IngressStatus::SessionReplaced
-                ? "session replaced"
-                : "worker lease lost"
-        );
+        co_await socket.close({
+            .code_ = kPolicyViolation,
+            .reason_ = opened == gateway::IngressStatus::SessionReplaced ? "session replaced" : "worker lease lost",
+        });
         co_return;
     }
     auto ack = makeEnvelope(c, session);
@@ -108,7 +106,7 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
     }
     if (!sampleAvailable) {
         co_await gateway::GatewayService::closeSession(c, identity);
-        co_await socket.close(ruvia::websocket_close_status::internal_error, "database time sample unavailable");
+        co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
         co_return;
     }
     co_await send(socket, ack);
@@ -151,7 +149,7 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
         // node was offline; connection establishment is itself a wakeup.
         requestFlush(live);
         while (auto message = co_await socket.read()) {
-            if (!message->binary() || !GatewayProtocol::decodeInbound(message->payload(), input, session)) {
+            if (!message->is_binary() || !GatewayProtocol::decodeInbound(message->text(), input, session)) {
                 closeFrame.emplace(kProtocolError, "invalid envelope");
                 break;
             }
@@ -160,7 +158,7 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
                 c,
                 identity,
                 input,
-                message->payload(),
+                message->text(),
                 telemetry.publish
             );
             if (accepted != gateway::IngressStatus::Accepted) {
@@ -207,7 +205,7 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
     // A rejection stops egress first, then waits for its in-flight write.
     if (closeFrame && !sessionFailure) {
         try {
-            co_await socket.close(closeFrame->first, closeFrame->second);
+            co_await socket.close({ .code_ = closeFrame->first, .reason_ = closeFrame->second });
         } catch (...) {
             sessionFailure = std::current_exception();
         }
@@ -224,7 +222,7 @@ auto GatewayRuntime::runConnection(ruvia::context& c, transport::Connection& soc
     }
 }
 
-auto GatewayRuntime::makeEnvelope(ruvia::context& c, GatewayProtocol::Session& session) -> pb::Envelope {
+auto GatewayRuntime::makeEnvelope(ruvia::upgraded_context& c, GatewayProtocol::Session& session) -> pb::Envelope {
     pb::Envelope result;
     GatewayProtocol::stampEnvelope(
         session,
@@ -236,8 +234,8 @@ auto GatewayRuntime::makeEnvelope(ruvia::context& c, GatewayProtocol::Session& s
 }
 
 auto GatewayRuntime::sendSessionEnvelope(
-    ruvia::context& c,
-    transport::Connection& socket,
+    ruvia::upgraded_context& c,
+    ruvia::websocket& socket,
     pb::Envelope& envelope
 ) -> ruvia::task<void> {
     if (envelope.has_heartbeat_ack() && envelope.heartbeat_ack().has_nonce()) {
@@ -269,7 +267,7 @@ auto GatewayRuntime::requestFlush(const std::shared_ptr<LiveSession>& live) -> v
 }
 
 auto GatewayRuntime::maintainSession(std::shared_ptr<LiveSession> live) -> ruvia::task<void> {
-    const auto interval = live->socket->probeInterval();
+    const auto interval = transport::probeInterval();
     try {
         while (live->active && !live->scope->stop_requested()) {
             (void)co_await ruvia::sleep_for(live->context->worker(), interval, live->scope->token());
@@ -411,7 +409,7 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live) -> ruvia::ta
                         break;
                     }
                     if (!frame->needsDatabaseTime) {
-                        co_await socket.write(frame->wire);
+                        co_await socket.binary(std::move(frame->wire));
                     } else {
                         pb::Envelope envelope;
                         if (!protocol::decode(frame->wire, envelope)) {
@@ -472,7 +470,7 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live) -> ruvia::ta
         if (live->active) {
             live->active = false;
             try {
-                co_await socket.close(ruvia::websocket_close_status::internal_error, "edge egress failed");
+                co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "edge egress failed" });
             } catch (...) {
                 socket.abort();
             }
@@ -482,8 +480,8 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live) -> ruvia::ta
 }
 
 auto GatewayRuntime::deliverQueuedItem(
-    ruvia::context& c,
-    transport::Connection& socket,
+    ruvia::upgraded_context& c,
+    ruvia::websocket& socket,
     GatewayProtocol::Session& session,
     std::string_view key,
     gateway::QueuedEnvelope& item
@@ -525,7 +523,7 @@ auto GatewayRuntime::drainQueue(LiveSession& live, std::string_view key, int lim
     co_return sent;
 }
 
-auto GatewayRuntime::handle(ruvia::context& c, GatewayProtocol::Session& session, const pb::Envelope& input) -> ruvia::task<void> {
+auto GatewayRuntime::handle(ruvia::upgraded_context& c, GatewayProtocol::Session& session, const pb::Envelope& input) -> ruvia::task<void> {
     co_await gateway::GatewayService::acceptPayload(
         c,
         connectionIdentity(session),
@@ -550,7 +548,7 @@ auto GatewayRuntime::handle(ruvia::context& c, GatewayProtocol::Session& session
 }
 
 auto GatewayRuntime::sendFirmwareChunk(
-    ruvia::context& c,
+    ruvia::upgraded_context& c,
     GatewayProtocol::Session& session,
     const pb::FirmwareChunkRequest& request
 ) -> ruvia::task<void> {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <string>
@@ -44,13 +45,53 @@ struct Page final {
     std::int64_t offset{ 0 };
 };
 
+class HttpError final : public std::exception {
+  public:
+    HttpError(std::int64_t code, std::string_view message, std::uint16_t status)
+        : value_(
+              ruvia::http_status_code::try_from_value(status).value_or(ruvia::http_status::internal_server_error),
+              std::to_string(code),
+              std::string(message)
+          ) {}
+
+    [[nodiscard]] ruvia::http_error_view view() const& noexcept {
+        return value_.view();
+    }
+
+    [[nodiscard]] ruvia::http_status_code status() const noexcept {
+        return value_.status();
+    }
+
+    [[nodiscard]] std::string_view code() const& noexcept {
+        return value_.code();
+    }
+
+    [[nodiscard]] std::string_view message() const& noexcept {
+        return value_.message();
+    }
+
+    [[nodiscard]] const char* what() const noexcept override {
+        return value_.message().data();
+    }
+
+  private:
+    ruvia::http_error_value value_;
+};
+
+inline ruvia::http_error_view errorView(const ruvia::context& context, ruvia::http_error_view fallback) {
+    if (const auto exception = context.exception()) {
+        try {
+            std::rethrow_exception(exception);
+        } catch (const HttpError& error) {
+            return error.view();
+        } catch (...) {
+        }
+    }
+    return fallback;
+}
+
 [[noreturn]] inline void fail(std::int64_t code, std::string_view message, std::uint16_t status) {
-    const auto codeText = std::to_string(code);
-    throw ruvia::http_error(ruvia::http_error_info_options{
-        .status_ = ruvia::http_status_code::try_from_value(status).value_or(ruvia::http_status::internal_server_error),
-        .code_ = codeText,
-        .message_ = message,
-    });
+    throw HttpError(code, message, status);
 }
 
 inline Page page(const ruvia::context_request& request) {

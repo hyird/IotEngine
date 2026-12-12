@@ -52,7 +52,7 @@ bool packetRejected(std::string_view json) {
         if (!parsed.has_value()) {
             return true;
         }
-        auto packet = std::move(parsed).take_value();
+        auto packet = std::move(parsed).value();
         service::device::validatePacket(std::optional<service::device::DevicePacketBody>(std::move(packet)));
     } catch (...) {
         return true;

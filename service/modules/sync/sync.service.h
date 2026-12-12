@@ -39,7 +39,6 @@
 #include "service/modules/sync/sync.types.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/utils/expression.h"
-#include "service/utils/number.h"
 #include "service/utils/text.h"
 #include "service/utils/uuid.h"
 
@@ -79,19 +78,18 @@ class SyncRuleService final {
         std::vector<std::pair<std::string, std::string>> points;
         points.reserve(rows.size() * 2);
         for (const auto& row : rows) {
-            points.emplace_back(row[2].value().value_or(std::string_view{}), row[4].value().value_or(std::string_view{}));
-            points.emplace_back(row[5].value().value_or(std::string_view{}), row[7].value().value_or(std::string_view{}));
+            points.emplace_back(row[2].template as<std::string_view>().value_or(std::string_view{}), row[4].template as<std::string_view>().value_or(std::string_view{}));
+            points.emplace_back(row[5].template as<std::string_view>().value_or(std::string_view{}), row[7].template as<std::string_view>().value_or(std::string_view{}));
         }
         const auto names = co_await pointNames(c, points);
 
         ruvia::boxed_array<SyncRuleDto> list;
-        std::int64_t total = 0;
+        std::int64_t total = rows.empty() ? 0 : rows.front()[22].template as<std::int64_t>().value_or(0);
         for (std::size_t index = 0; index < rows.size(); ++index) {
             const auto& row = rows[index];
             const auto cell = [&row](std::size_t column) {
-                return row[column].value().value_or(std::string_view{});
+                return row[column].template as<std::string_view>().value_or(std::string_view{});
             };
-            total = service::utils::parseInt64(row[22].value()).value_or(0);
             auto& item = list.emplace_back();
             item.template set<"id">(cell(0))
                 .template set<"name">(cell(1))
@@ -104,38 +102,38 @@ class SyncRuleService final {
                 .template set<"targetPointId">(cell(7))
                 .template set<"targetPointName">(names[index * 2 + 1])
                 .template set<"expression">(cell(8))
-                .template set<"deadband">(number(cell(9)))
+                .template set<"deadband">(row[9].template as<double>().value_or(0.0))
                 .template set<"status">(cell(10))
                 .template set<"createdAt">(cell(11))
                 .template set<"updatedAt">(cell(12))
-                .template set<"syncStatus">(row[17].value() ? cell(17) : std::string_view("IDLE"))
+                .template set<"syncStatus">(row[17].template as<std::string_view>() ? cell(17) : std::string_view("IDLE"))
                 .template set<"syncError">(cell(18))
-                .template set<"clamped">(cell(25) == "t");
-            if (row[23].value()) {
-                item.template set<"lowerLimit">(number(cell(23)));
+                .template set<"clamped">(row[25].template as<bool>().value_or(false));
+            if (const auto lower = row[23].template as<double>()) {
+                item.template set<"lowerLimit">(*lower);
             }
-            if (row[24].value()) {
-                item.template set<"upperLimit">(number(cell(24)));
+            if (const auto upper = row[24].template as<double>()) {
+                item.template set<"upperLimit">(*upper);
             }
-            if (row[13].value()) {
+            if (row[13].template as<std::string_view>()) {
                 item.template set<"lastSourceValue">(cell(13));
             }
-            if (row[14].value()) {
+            if (row[14].template as<std::string_view>()) {
                 item.template set<"lastTargetValue">(cell(14));
             }
-            if (const auto observed = service::utils::parseInt64(row[15].value()).value_or(0); observed > 0) {
+            if (const auto observed = row[15].template as<std::int64_t>().value_or(0); observed > 0) {
                 item.template set<"lastObservedAt">(service::common::utcTimestampFromMilliseconds(observed));
             }
-            if (row[16].value()) {
+            if (row[16].template as<std::string_view>()) {
                 item.template set<"lastSyncedAt">(cell(16));
             }
-            if (row[19].value()) {
+            if (row[19].template as<std::string_view>()) {
                 item.template set<"commandId">(cell(19));
             }
-            if (row[20].value()) {
+            if (row[20].template as<std::string_view>()) {
                 item.template set<"commandStatus">(cell(20));
             }
-            if (row[21].value()) {
+            if (row[21].template as<std::string_view>()) {
                 item.template set<"commandReason">(cell(21));
             }
         }
@@ -189,23 +187,22 @@ class SyncRuleService final {
     ruvia::task<void> create(Context& c, const SyncRuleInput& input) {
         const auto rule = co_await validated(c, input);
         const auto id = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        auto transaction = co_await db(c).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
-        co_await ensureConsistent(c, transaction, rule, std::nullopt);
-        const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
-        ruvia::db_values_builder values(columns);
-        values.row({ ruvia::db_expr::value(id).cast(Type::uuid), ruvia::db_expr::value(rule.name), ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.sourcePointId), ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.targetPointId), ruvia::db_expr::value(rule.expression), ruvia::db_expr::value(rule.deadband).cast(Type::double_), limitValue(rule.lowerLimit), limitValue(rule.upperLimit), ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
-        auto insert = transaction.template repository<Rule>().insert_builder();
-        insert.insert_from(columns, values.query());
-        (void)co_await insert.execute();
-        co_await service::auth::ResourceAcl::grantCreatorManage(
-            transaction,
-            c.template worker_state<service::common::UuidV7State>(),
-            c.userId,
-            "sync_task",
-            id
-        );
-        co_await transaction.commit();
+        co_await db(c).in_transaction([&c, &rule, &id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ensureConsistent(transaction, rule, std::nullopt);
+            const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
+            ruvia::db_values_builder values(columns);
+            values.row({ ruvia::db_expr::value(id).cast(Type::uuid), ruvia::db_expr::value(rule.name), ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.sourcePointId), ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.targetPointId), ruvia::db_expr::value(rule.expression), ruvia::db_expr::value(rule.deadband).cast(Type::double_), limitValue(rule.lowerLimit), limitValue(rule.upperLimit), ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
+            auto insert = transaction.template repository<Rule>().insert_builder();
+            insert.insert_from(columns, values.query());
+            (void)co_await insert.execute();
+            co_await service::auth::ResourceAcl::grantCreatorManage(
+                transaction,
+                c.template worker_state<service::common::UuidV7State>(),
+                c.userId,
+                "sync_task",
+                id
+            );
+        });
         co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
             .refresh(service::common::connectionContext(c));
     }
@@ -219,28 +216,27 @@ class SyncRuleService final {
             co_await requireAccess(c, existing.first, existing.second, false);
         }
         const auto rule = co_await validated(c, input);
-        auto transaction = co_await db(c).begin_transaction();
-        co_await transaction.advisory_lock(service::message::lock::kDataSyncRuleWrite);
-        co_await ensureConsistent(c, transaction, rule, std::string(id));
-        auto updateBuilder = transaction.template repository<Rule>().update_builder();
-        updateBuilder.set({ Rule::column_name<"name">(), ruvia::db_expr::value(rule.name) })
-            .set({ Rule::column_name<"source_device_id">(), ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid) })
-            .set({ Rule::column_name<"source_point_id">(), ruvia::db_expr::value(rule.sourcePointId) })
-            .set({ Rule::column_name<"target_device_id">(), ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid) })
-            .set({ Rule::column_name<"target_point_id">(), ruvia::db_expr::value(rule.targetPointId) })
-            .set({ Rule::column_name<"expression">(), ruvia::db_expr::value(rule.expression) })
-            .set({ Rule::column_name<"deadband">(), ruvia::db_expr::value(rule.deadband).cast(Type::double_) })
-            .set({ Rule::column_name<"lower_limit">(), limitValue(rule.lowerLimit) })
-            .set({ Rule::column_name<"upper_limit">(), limitValue(rule.upperLimit) })
-            .set({ Rule::column_name<"status">(), ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" }) })
-            .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now") })
-            .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
-            .and_where(Rule::column<"deleted_at">().to_expr().is_null());
-        if ((co_await updateBuilder.execute()).affected_rows() == 0) {
-            service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
-        }
-        co_await clearState(c, transaction, id);
-        co_await transaction.commit();
+        co_await db(c).in_transaction([&rule, id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ensureConsistent(transaction, rule, id);
+            auto updateBuilder = transaction.template repository<Rule>().update_builder();
+            updateBuilder.set(Rule::column<"name">().set(rule.name))
+                .set(Rule::column<"source_device_id">().set(ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid)))
+                .set(Rule::column<"source_point_id">().set(rule.sourcePointId))
+                .set(Rule::column<"target_device_id">().set(ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid)))
+                .set(Rule::column<"target_point_id">().set(rule.targetPointId))
+                .set(Rule::column<"expression">().set(rule.expression))
+                .set(Rule::column<"deadband">().set(ruvia::db_expr::value(rule.deadband).cast(Type::double_)))
+                .set(Rule::column<"lower_limit">().set(limitValue(rule.lowerLimit)))
+                .set(Rule::column<"upper_limit">().set(limitValue(rule.upperLimit)))
+                .set(Rule::column<"status">().set(ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" })))
+                .set(Rule::column<"updated_at">().set_now())
+                .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
+                .and_where(Rule::column<"deleted_at">().to_expr().is_null());
+            if ((co_await updateBuilder.execute()).affected_rows() == 0) {
+                service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
+            }
+            co_await clearState(transaction, id);
+        });
         co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
             .refresh(service::common::connectionContext(c));
     }
@@ -252,17 +248,17 @@ class SyncRuleService final {
         if (!aclActor.superadmin && !co_await service::auth::ResourceAcl::hasAccess(c, aclActor, "sync_task", id, "manage")) {
             co_await requireAccess(c, existing.first, existing.second, false);
         }
-        auto transaction = co_await db(c).begin_transaction();
-        auto removal = transaction.template repository<Rule>().update_builder();
-        removal.set({ Rule::column_name<"deleted_at">(), ruvia::db_expr::call("now") })
-            .set({ Rule::column_name<"updated_at">(), ruvia::db_expr::call("now") })
-            .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
-            .and_where(Rule::column<"deleted_at">().to_expr().is_null());
-        if ((co_await removal.execute()).affected_rows() == 0) {
-            service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
-        }
-        co_await clearState(c, transaction, id);
-        co_await transaction.commit();
+        co_await db(c).in_transaction([id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            auto removal = transaction.repository<Rule>().update_builder();
+            removal.set(Rule::column<"deleted_at">().set_now())
+                .set(Rule::column<"updated_at">().set_now())
+                .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
+                .and_where(Rule::column<"deleted_at">().to_expr().is_null());
+            if ((co_await removal.execute()).affected_rows() == 0) {
+                service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
+            }
+            co_await clearState(transaction, id);
+        });
         co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
             .refresh(service::common::connectionContext(c));
     }
@@ -365,7 +361,7 @@ class SyncRuleService final {
             .where(Device::column<"id">().to_expr() == ruvia::db_expr::value(targetDeviceId).cast(Type::uuid))
             .and_where(Device::column<"deleted_at">().to_expr().is_null());
         const auto rows = co_await builder.get_raw_many();
-        const bool remoteControl = !rows.empty() && rows.front()[0].value().value_or(std::string_view{}) == "t";
+        const bool remoteControl = !rows.empty() && rows.front()[0].template as<bool>().value_or(false);
         if (!service::device::DeviceAccessService::capabilities(decision.actor, decision.level, remoteControl).canCommand) {
             service::common::fail(service::device::kPermissionDeniedErrorCode, "目标设备未开启远程控制或当前账号无下发权限", 403);
         }
@@ -381,19 +377,18 @@ class SyncRuleService final {
         if (rows.empty()) {
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
-        co_return std::pair{ std::string(rows.front()[0].value().value_or(std::string_view{})), std::string(rows.front()[1].value().value_or(std::string_view{})) };
+        co_return std::pair{ rows.front()[0].template as<std::string>().value_or(std::string{}), rows.front()[1].template as<std::string>().value_or(std::string{}) };
     }
 
-    template <typename Context>
-    static ruvia::task<void> clearState(Context& c, ruvia::db_transaction& transaction, std::string_view id) {
+    static ruvia::task<void> clearState(ruvia::db_transaction& transaction, std::string_view id) {
         auto removal = transaction.template repository<State>().delete_builder();
         removal.where(State::column<"rule_id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid));
         (void)co_await removal.execute();
     }
 
     // 在规则写锁内校验名称唯一与规则间（含派生点依赖）不成环。
-    template <typename Context>
-    ruvia::task<void> ensureConsistent(Context& c, ruvia::db_transaction& transaction, const NormalizedRule& rule, const std::optional<std::string>& excluded) {
+    static ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const NormalizedRule& rule, std::optional<std::string_view> excluded) {
+        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kDataSyncRuleWrite);
         auto names = transaction.template repository<Rule>().query_builder();
         names.select({ { "id", Rule::column<"id">().to_expr().cast(Type::text) } })
             .where(Rule::column<"name">().to_expr() == ruvia::db_expr::value(rule.name))
@@ -418,7 +413,7 @@ class SyncRuleService final {
         std::set<std::string, std::less<>> sourceDevices{ rule.sourceDeviceId };
         for (const auto& row : co_await enabled.get_raw_many()) {
             const auto cell = [&row](std::size_t index) {
-                return std::string(row[index].value().value_or(std::string_view{}));
+                return row[index].template as<std::string>().value_or(std::string{});
             };
             graph.ruleTargets[{ cell(0), cell(1) }].push_back({ cell(2), cell(3) });
             sourceDevices.insert(cell(0));
@@ -448,13 +443,13 @@ class SyncRuleService final {
         bool hasConfigured = false;
         const auto& entries = reply.array();
         for (std::size_t index = 0; index + 1 < entries.size(); index += 2) {
-            if (entries[index].kind() != ruvia::redis_value::kind_type::string || entries[index + 1].kind() != ruvia::redis_value::kind_type::string) {
+            if (!entries[index].is_string() || !entries[index + 1].is_string()) {
                 continue;
             }
             const auto field = entries[index].string();
             if (field == "_element_ids") {
                 hasConfigured = true;
-                const auto parsed = ruvia::json_value::parse(entries[index + 1].string()).take_value();
+                const auto parsed = ruvia::json_value::parse(entries[index + 1].string()).value();
                 (void)parsed.for_each_field([&configured](std::string_view id, const ruvia::json_value&) {
                     configured.emplace(id);
                     return true;
@@ -464,7 +459,7 @@ class SyncRuleService final {
             if (field.empty() || field.front() == '_') {
                 continue;
             }
-            const auto parsed = ruvia::json_value::parse(entries[index + 1].string()).take_value();
+            const auto parsed = ruvia::json_value::parse(entries[index + 1].string()).value();
             if (!parsed.is_object()) {
                 continue;
             }
@@ -522,11 +517,11 @@ class SyncRuleService final {
             .where(ruvia::db_predicate(ruvia::db_expr::binary(Device::column<"id">().with_alias("d").to_expr(), Op::in, ruvia::db_expr::list(ids).expression(q)).expression(q)));
         std::map<std::string, DerivedInputs, std::less<>> result;
         for (const auto& row : co_await builder.get_raw_many()) {
-            const std::string deviceId(row[0].value().value_or(std::string_view{}));
-            const auto text = row[1].value().value_or("{}");
+            const std::string deviceId(row[0].template as<std::string_view>().value_or(std::string_view{}));
+            const auto text = row[1].template as<std::string_view>().value_or("{}");
             SyncDerivedPoints parsed;
             try {
-                parsed = ruvia::parse_json_borrowed<SyncDerivedPoints>(text).take_value();
+                parsed = ruvia::parse_json<SyncDerivedPoints>(text).value();
             } catch (const std::exception&) {
                 service::common::fail(kSyncPointInvalid, "设备派生点配置无效", 400);
             }
@@ -566,8 +561,8 @@ class SyncRuleService final {
         const auto replies = co_await std::move(pipeline).exec();
         for (std::size_t index = 0; index < points.size(); ++index) {
             std::string name = points[index].second;
-            if (index < replies.size() && replies[index].kind() == ruvia::redis_value::kind_type::string) {
-                const auto parsed = ruvia::json_value::parse(replies[index].string()).take_value();
+            if (index < replies.size() && replies[index].is_string()) {
+                const auto parsed = ruvia::json_value::parse(replies[index].string()).value();
                 if (const auto value = parsed.template get<ruvia::string>("name").take_value(); value && !value->view().empty()) {
                     name = std::string(value->view());
                 }
@@ -581,11 +576,11 @@ class SyncRuleService final {
     static void visibleRules(auto& builder, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters) {
         const auto rank = std::string_view(service::device::kAccessRankColumn);
         service::device::DeviceAccessService::addScopedDevicesCtes(builder, actor);
-        builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", ruvia::db_expr::column(Device::column_name<"id">(), "sd") == Rule::column<"source_device_id">("r").to_expr())
-            .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", ruvia::db_expr::column(Device::column_name<"id">(), "td") == Rule::column<"target_device_id">("r").to_expr())
+        builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", ruvia::db_expr::table_column("sd", Device::column_name<"id">()) == Rule::column<"source_device_id">("r").to_expr())
+            .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", ruvia::db_expr::table_column("td", Device::column_name<"id">()) == Rule::column<"target_device_id">("r").to_expr())
             .and_where(Rule::column<"deleted_at">().with_alias("r").to_expr().is_null());
         if (!aclActor.superadmin) {
-            const auto deviceScope = (ruvia::db_expr::column(rank, "sd") > 0) && (ruvia::db_expr::column(rank, "td") > 0);
+            const auto deviceScope = (ruvia::db_expr::table_column("sd", rank) > 0) && (ruvia::db_expr::table_column("td", rank) > 0);
             const auto ruleGrant = ruvia::db_expr::binary(
                                        Rule::column<"id">("r").to_expr().cast(Type::text),
                                        Op::in,
@@ -594,8 +589,11 @@ class SyncRuleService final {
                                        .is_true();
             builder.and_where(deviceScope || ruleGrant);
         }
-        if (const auto& keyword = parameters.template get<"keyword">(); keyword && !service::utils::trim(keyword->view()).empty()) {
-            builder.and_where(Rule::column<"name">("r").ilike("%" + service::utils::trim(keyword->view()) + "%"));
+        if (const auto& keyword = parameters.template get<"keyword">()) {
+            const auto term = service::utils::trim(keyword->view());
+            if (!term.empty()) {
+                builder.and_where(ruvia::pg_column<Rule, "name">("r").ilike("%" + term + "%"));
+            }
         }
     }
 
@@ -609,7 +607,7 @@ class SyncRuleService final {
         const auto timestamp = [&q](const ruvia::db_expr& value) {
             return ruvia::db_expr::call("iot_utc_timestamp", { value }).expression(q);
         };
-        builder.select({ { "id", Rule::column<"id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", Rule::column<"source_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "sd").expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", Rule::column<"target_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::column(Device::column_name<"name">(), "td").expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", Rule::column<"deadband">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "status", Rule::column<"status">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", State::column<"observed_at_ms">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", State::column<"command_id">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr(ruvia::db_expr(ruvia::db_expr::aggregate("count", { ruvia::db_expr::star().expression(q) }).expression(q)).over(ruvia::db_window_options{}).expression(q)).cast(Type::text).expression(q) }, { "lower_limit", Rule::column<"lower_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "upper_limit", Rule::column<"upper_limit">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "clamped", ruvia::db_expr::coalesce({ State::column<"clamped">().with_alias("st").to_expr(), ruvia::db_expr::value(false).expression(q) }).expression(q) } })
+        builder.select({ { "id", Rule::column<"id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "name", Rule::column<"name">().with_alias("r").to_expr() }, { "source_device_id", Rule::column<"source_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "source_device_name", ruvia::db_expr::table_column("sd", Device::column_name<"name">()).expression(q) }, { "source_point_id", Rule::column<"source_point_id">().with_alias("r").to_expr() }, { "target_device_id", Rule::column<"target_device_id">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "target_device_name", ruvia::db_expr::table_column("td", Device::column_name<"name">()).expression(q) }, { "target_point_id", Rule::column<"target_point_id">().with_alias("r").to_expr() }, { "expression", Rule::column<"expression">().with_alias("r").to_expr() }, { "deadband", Rule::column<"deadband">().with_alias("r").to_expr() }, { "status", Rule::column<"status">().with_alias("r").to_expr().cast(Type::text).expression(q) }, { "created_at", timestamp(Rule::column<"created_at">().with_alias("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">().with_alias("r").to_expr()) }, { "source_value", State::column<"source_value">().with_alias("st").to_expr() }, { "target_value", State::column<"target_value">().with_alias("st").to_expr() }, { "observed_at_ms", State::column<"observed_at_ms">().with_alias("st").to_expr() }, { "synced_at", timestamp(State::column<"synced_at">().with_alias("st").to_expr()) }, { "sync_status", State::column<"status">().with_alias("st").to_expr() }, { "sync_error", State::column<"error">().with_alias("st").to_expr() }, { "command_id", State::column<"command_id">().with_alias("st").to_expr().cast(Type::text).expression(q) }, { "command_status", Operation::column<"status">().with_alias("co").to_expr() }, { "command_reason", Operation::column<"reason">().with_alias("co").to_expr() }, { "total", ruvia::db_expr::count().over(ruvia::db_window_options{}).expression(q) }, { "lower_limit", Rule::column<"lower_limit">().with_alias("r").to_expr() }, { "upper_limit", Rule::column<"upper_limit">().with_alias("r").to_expr() }, { "clamped", State::column<"clamped">().with_alias("st").to_expr() } })
             .template join<State>(ruvia::db_join_type::left, "st", State::column<"rule_id">("st") == Rule::column<"id">("r"))
             .template join<Operation>(ruvia::db_join_type::left, "co", Operation::column<"id">("co") == State::column<"command_id">("st"));
         visibleRules(builder, actor, aclActor, parameters);
@@ -623,14 +621,10 @@ class SyncRuleService final {
     template <typename Context>
     static ruvia::task<std::int64_t> visibleCount(Context& c, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters) {
         auto builder = db(c).template repository<Rule>().query_builder("r");
-        builder.select({ { "total", ruvia::db_expr::aggregate("count", { ruvia::db_expr::star() }).cast(Type::text) } });
+        builder.select({ { "total", ruvia::db_expr::count() } });
         visibleRules(builder, actor, aclActor, parameters);
         const auto rows = co_await builder.get_raw_many();
-        co_return rows.empty() ? 0 : service::utils::parseInt64(rows.front()[0].value()).value_or(0);
-    }
-
-    static double number(std::string_view text) {
-        return service::utils::decimal(text).value_or(0.0);
+        co_return rows.empty() ? 0 : rows.front()[0].template as<std::int64_t>().value_or(0);
     }
 
     service::device::DeviceAccessService& accessService_;
