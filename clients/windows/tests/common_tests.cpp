@@ -56,6 +56,15 @@ int main() {
         ok(rendered.find("Endpoint") != std::string::npos && rendered.find("100.96.0.1/32") != std::string::npos, "render");
         c["allowedRoutes"] = { "100.96.0.1/32", "100.96.0.3/32" };
         validateTunnelConfig(c, "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=");
+        c["edgeAddresses"] = { "100.96.0.2" };
+        c["allowedRoutes"] = { "100.96.0.2/32" };
+        bool rejectedSelf = false;
+        try {
+            validateTunnelConfig(c, c.at("publicKey").get<std::string>());
+        } catch (const std::runtime_error&) {
+            rejectedSelf = true;
+        }
+        ok(rejectedSelf, "client address cannot confirm its own tunnel");
         std::cout << "PASS route validation\n";
     } catch (const std::exception& e) {
         ++bad;

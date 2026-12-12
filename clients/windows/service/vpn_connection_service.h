@@ -60,6 +60,8 @@ private:
     Json disconnectLocked(std::stop_token stop);
     Json logoutLocked(std::stop_token stop);
     void acceptConfig(const Json& config, std::stop_token stop);
+    void checkReadiness(std::stop_token stop);
+    void cancelReadiness();
     void apiFailure(const PlatformHttpError& error);
     void setStatus(ConnectionState state, std::string error = {}, bool synced = false);
     Json success() const;
@@ -71,6 +73,9 @@ private:
     mutable std::mutex gate_, statusGate_, watchGate_;
     std::condition_variable_any changes_;
     std::shared_ptr<std::stop_source> watch_;
+    // Protected by gate_. Only a live configuration lease may confirm reachability.
+    bool leaseActive_ = false;
+    std::optional<std::stop_source> readiness_;
     enum class SessionCheck { None, Pending, Failed };
     SessionCheck sessionCheck_ = SessionCheck::None;
     std::shared_ptr<Json> restoring_;

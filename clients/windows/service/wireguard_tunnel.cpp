@@ -7,12 +7,15 @@
 #include <ws2tcpip.h>
 #include <bcrypt.h>
 #include <iphlpapi.h>
+#include <icmpapi.h>
 #include <wincrypt.h>
 // clang-format on
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -203,6 +206,81 @@ public:
         }
         activeAddress_.clear(); activePublicKey_.clear(); activeHubKey_.clear(); activeRoutes_.clear();
     }
+    bool waitForEdges(const std::string& source, const std::vector<std::string>& edges, std::stop_token stop) const override {
+        using namespace std::chrono_literals;
+        struct Echo {
+            HANDLE handle = IcmpCreateFile();
+            ~Echo() { if (handle != INVALID_HANDLE_VALUE) IcmpCloseHandle(handle); }
+        } echo;
+        if (echo.handle == INVALID_HANDLE_VALUE) win32Error("Cannot open VPN readiness check");
+        const auto address = [](const std::string& text) {
+            IN_ADDR ip{};
+            if (InetPtonA(AF_INET, text.c_str(), &ip) != 1) throw std::runtime_error("VPN 地址无效。");
+            return ip.s_addr;
+        };
+        const auto local = address(source);
+        // Allocate everything before submission. Each outstanding IP Helper request
+        // owns its event and borrows a stable buffer until the event is signalled.
+        struct Probe {
+            IPAddr target{};
+            Handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+            struct {
+                ICMP_ECHO_REPLY reply;
+                std::array<BYTE, 64> extra;
+            } buffer{};
+            bool pending = false;
+            bool confirmed = false;
+        };
+        std::vector<Probe> probes(edges.size());
+        for (std::size_t i = 0; i < edges.size(); ++i) {
+            if (!probes[i].event) win32Error("Cannot create VPN readiness event");
+            probes[i].target = address(edges[i]);
+        }
+        std::size_t outstanding = probes.size();
+        const auto deadline = std::chrono::steady_clock::now() + 45s;
+        std::mutex mutex;
+        std::unique_lock lock(mutex);
+        std::condition_variable_any delay;
+        std::array<BYTE, 16> payload{};
+        while (outstanding && !stop.stop_requested()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            // A sub-second Windows echo timeout can expire on the next clock tick.
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+            const auto timeout = static_cast<DWORD>((std::min)(remaining, 1800ms).count());
+            DWORD failure = ERROR_SUCCESS;
+            for (auto& probe : probes) {
+                if (probe.confirmed || stop.stop_requested()) continue;
+                probe.buffer = {};
+                const auto replies = IcmpSendEcho2Ex(echo.handle, probe.event.value, nullptr, nullptr, local,
+                    probe.target, payload.data(), static_cast<WORD>(payload.size()), nullptr, &probe.buffer, sizeof(probe.buffer), timeout);
+                const auto error = replies ? ERROR_SUCCESS : GetLastError();
+                if (error == ERROR_IO_PENDING || replies) {
+                    probe.pending = true;
+                } else if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_ENOUGH_MEMORY ||
+                           error == ERROR_NOT_SUPPORTED || error == IP_BUF_TOO_SMALL) {
+                    failure = error;
+                    break;
+                }
+            }
+            // Drain even on cancellation or submission failure. No service lock is
+            // held, so disconnect and revocation can stop the adapter immediately.
+            for (auto& probe : probes) {
+                if (!probe.pending) continue;
+                WaitForSingleObject(probe.event.value, INFINITE);
+                probe.pending = false;
+                const auto replies = IcmpParseReplies(&probe.buffer, sizeof(probe.buffer));
+                const auto& reply = probe.buffer.reply;
+                if (replies && reply.Status == IP_SUCCESS && reply.Address == probe.target) {
+                    probe.confirmed = true;
+                    --outstanding;
+                }
+            }
+            if (failure != ERROR_SUCCESS) win32Error("VPN readiness check failed", failure);
+            if (outstanding) delay.wait_until(lock, stop, (std::min)(now + 1s, deadline), [] { return false; });
+        }
+        return !stop.stop_requested() && !probes.empty();
+    }
     void apply(const Json& config, const std::string& privateKey) override {
         validateTunnelConfig(config, privateKey);
         auto routes = array(config, "allowedRoutes", 8192);
@@ -363,9 +441,9 @@ void validateTunnelConfig(const Json& config, std::string_view privateKey) {
     const auto routes = array(config, "allowedRoutes", 8192);
     if (edges.empty() && !routes.empty()) throw std::runtime_error("空设备选择不能包含访问路由。");
     std::set<std::string> edgeRoutes;
-    for (const auto& address : array(config, "edgeAddresses", 512)) {
+    for (const auto& address : array(config, "edgeAddresses", edges.size())) {
         std::uint32_t value;
-        if (!ipv4(address, value) || !overlayNet.contains(value) || value == hub) throw std::runtime_error("设备虚拟地址无效。");
+        if (!ipv4(address, value) || !overlayNet.contains(value) || value == hub || value == assigned) throw std::runtime_error("设备虚拟地址无效。");
         edgeRoutes.insert(address + "/32");
     }
     for (const auto& route : routes) {

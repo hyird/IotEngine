@@ -5,6 +5,7 @@
 #include <ctime>
 #include <exception>
 #include <set>
+#include <thread>
 
 #include "../common/product.h"
 #include "../common/text.h"
@@ -142,20 +143,16 @@ Json VpnConnectionService::success() const {
 }
 
 void VpnConnectionService::setStatus(ConnectionState state, std::string error, bool synced) {
+    if (state != ConnectionState::Connecting) cancelReadiness();
     auto name = stateName(state);
     auto current = status();
-    if (current.state != name || current.error != error) {
-        writeVpnLog(name, error);
-    }
-    current.state = std::move(name);
-    current.error = std::move(error);
     current.username = value(state_.value("session", Json::object()), "username");
     current.peerId = value(state_, "peerId");
     current.edgeNodeIds = strings(state_, "edgeNodeIds");
     current.vpnEnabled = flag(state_, "connectRequested");
     const auto config = state_.value("lastConfig", Json::object());
     current.assignedIpv4 = value(config, "assignedIpv4");
-    current.allowedRoutes = state == ConnectionState::Connected ? strings(config, "allowedRoutes") : std::vector<std::string>{};
+    current.allowedRoutes = state == ConnectionState::Connected || state == ConnectionState::Connecting ? strings(config, "allowedRoutes") : std::vector<std::string>{};
     if (!current.allowedRoutes.empty() && std::find(current.allowedRoutes.begin(), current.allowedRoutes.end(), VpnHubRoute) == current.allowedRoutes.end()) {
         current.allowedRoutes.insert(current.allowedRoutes.begin(), std::string(VpnHubRoute));
     }
@@ -164,6 +161,16 @@ void VpnConnectionService::setStatus(ConnectionState state, std::string error, b
     } catch (...) {
         current.tunnelRunning = false;
     }
+    if (state == ConnectionState::Connected && !current.tunnelRunning) {
+        name = stateName(ConnectionState::Error);
+        error = "本机隧道已停止，请重新连接。";
+        current.allowedRoutes.clear();
+    }
+    if (current.state != name || current.error != error) {
+        writeVpnLog(name, error);
+    }
+    current.state = std::move(name);
+    current.error = std::move(error);
     if (synced) {
         current.lastSyncAt = now();
     }
@@ -182,8 +189,16 @@ void VpnConnectionService::cancelActiveWatch() noexcept {
     }
 }
 
+void VpnConnectionService::cancelReadiness() {
+    if (!readiness_) return;
+    readiness_->request_stop();
+    readiness_.reset();
+}
+
 void VpnConnectionService::invalidateWatch() {
     ++generation_;
+    leaseActive_ = false;
+    cancelReadiness();
     sessionCheck_ = SessionCheck::None;
     restoring_.reset();
     cancelActiveWatch();
@@ -882,7 +897,7 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
         cancelActiveWatch();
     }
     std::unique_lock lock(gate_);
-    const bool keepWatch = sync && shouldWatch() && status_.state == "Connected";
+    const bool keepWatch = sync && shouldWatch() && (leaseActive_ || status_.state == "Connecting");
     if (mutates && !keepWatch) {
         invalidateWatch();
     }
@@ -980,7 +995,7 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
 }
 
 bool VpnConnectionService::equivalentConfig(const Json& a, const Json& b) {
-    for (const auto* key : { "publicKey", "assignedIpv4", "hubPublicKey", "hubEndpoint", "hubListenPort", "mtu", "persistentKeepalive" }) {
+    for (const auto* key : { "publicKey", "assignedIpv4", "hubPublicKey", "hubEndpoint", "hubListenPort", "mtu", "persistentKeepalive", "edgeAddresses" }) {
         if (a.value(key, Json()) != b.value(key, Json())) {
             return false;
         }
@@ -1015,22 +1030,59 @@ void VpnConnectionService::acceptConfig(const Json& config, std::stop_token stop
         setStatus(ConnectionState::Disconnected, routes.empty() && flag(state_, "connectRequested") ? "所选设备暂时没有可用网络。" : "", true);
         return;
     }
-    if (!tunnel_->running() || !state_.contains("lastConfig") || !state_["lastConfig"].is_object() || !equivalentConfig(state_["lastConfig"], config)) {
+    const bool changed = !tunnel_->running() || !state_.contains("lastConfig") || !state_["lastConfig"].is_object() || !equivalentConfig(state_["lastConfig"], config);
+    if (changed) {
         auto privateKey = value(state_, "privateKey");
         SecretStringGuard privateKeyGuard{ privateKey };
         tunnel_->apply(config, privateKey);
     }
     state_["lastConfig"] = config;
     store_->save(state_);
-    setStatus(ConnectionState::Connected, "", true);
+    if (!changed && leaseActive_ && status_.state == "Connected") {
+        setStatus(ConnectionState::Connected, "", true);
+        return;
+    }
+    setStatus(ConnectionState::Connecting, "", true);
+    if (leaseActive_ && (changed || !readiness_)) {
+        cancelReadiness();
+        readiness_.emplace();
+        changes_.notify_all();
+    }
 } catch (...) {
     // Never leave a tunnel running after rejecting or failing to persist a new configuration.
     tunnel_->stop();
     throw;
 }
 
+void VpnConnectionService::checkReadiness(std::stop_token stop) {
+    std::unique_lock lock(gate_);
+    while (changes_.wait(lock, stop, [this] { return leaseActive_ && readiness_.has_value(); })) {
+        if (stop.stop_requested()) return;
+        auto attempt = *readiness_;
+        std::stop_callback cancel(stop, [&attempt] { attempt.request_stop(); });
+        const auto& config = state_.at("lastConfig");
+        const auto source = value(config, "assignedIpv4");
+        const auto edges = strings(config, "edgeAddresses");
+        lock.unlock();
+        bool ready = false;
+        std::string error;
+        try {
+            ready = tunnel_->waitForEdges(source, edges, attempt.get_token());
+        } catch (const std::exception& failure) {
+            error = failure.what();
+        }
+        lock.lock();
+        if (stop.stop_requested()) return;
+        if (attempt.stop_requested() || !leaseActive_ || !shouldWatch()) continue;
+        if (!ready && error.empty()) error = "未收到全部节点的 VPN 回应，请检查节点网络或 ICMP 设置后手动同步。";
+        setStatus(ready ? ConnectionState::Connected : ConnectionState::Error, std::move(error));
+    }
+}
+
 void VpnConnectionService::run(std::stop_token stop) {
     restoreSession(stop);
+    std::jthread readiness([this](std::stop_token token) { checkReadiness(token); });
+    std::stop_callback stopReadiness(stop, [&readiness] { readiness.request_stop(); });
     unsigned failures = 0;
     std::optional<std::uint64_t> retryGeneration;
     while (!stop.stop_requested()) {
@@ -1071,6 +1123,7 @@ void VpnConnectionService::run(std::stop_token stop) {
                     if (generation != generation_ || !shouldWatch() || watch->stop_requested()) {
                         return;
                     }
+                    leaseActive_ = true;
                     acceptConfig(config, watch->get_token());
                     receivedSnapshot = true;
                     refreshed = false;
@@ -1121,8 +1174,7 @@ void VpnConnectionService::run(std::stop_token stop) {
             } catch (const std::exception& error) {
                 std::lock_guard lock(gate_);
                 if (generation == generation_ && !watch->stop_requested()) {
-                    const bool stableConnection = receivedSnapshot && std::chrono::steady_clock::now() - connectedAt >= retryTiming_.stableWindow && tunnel_->running();
-                    setStatus(stableConnection ? ConnectionState::Connected : ConnectionState::Retrying, stableConnection ? "" : error.what());
+                    setStatus(ConnectionState::Retrying, error.what());
                     ++failures;
                 }
             }
@@ -1133,6 +1185,8 @@ void VpnConnectionService::run(std::stop_token stop) {
             std::lock_guard watchLock(watchGate_);
             if (watch_ == watch) {
                 watch_.reset();
+                leaseActive_ = false;
+                cancelReadiness();
             }
         }
         if (generation != generation_ || watch->stop_requested() || !shouldWatch()) {

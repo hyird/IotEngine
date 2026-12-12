@@ -67,6 +67,7 @@ struct Store final : IClientStateStore {
 struct TunnelLog {
     std::atomic<bool> on{ false };
     std::atomic<int> applies{ 0 }, stops{ 0 }, keys{ 0 };
+    std::function<bool(std::stop_token)> readiness;
 };
 
 struct FakeTunnel final : WireGuardTunnel {
@@ -77,6 +78,10 @@ struct FakeTunnel final : WireGuardTunnel {
     std::pair<std::string, std::string> generateKeys() override { return ++log->keys == 1 ? std::pair{ Key, Key } : std::pair{ KeyTwo, KeyTwo }; }
 
     bool running() override { return log->on; }
+    bool waitForEdges(const std::string& source, const std::vector<std::string>& edges, std::stop_token stop) const override {
+        require(source == "100.96.0.2" && edges == std::vector<std::string>{ "100.96.0.3" }, "unexpected probe route");
+        return log->readiness ? log->readiness(stop) : true;
+    }
 
     void stop() override {
         log->on = false;
@@ -663,6 +668,45 @@ int main(int argc, char** argv) {
         worker.join();
         require(fixture.api->refreshCalls == 2 && fixture.store->state["session"]["token"] == "access-three" && fixture.tunnel->on, "second token expiration did not refresh");
     });
+    test("adapter startup waits for an Edge reply and disconnect discards a late reply", [] {
+        Fixture fixture;
+        std::atomic<bool> probing{ false };
+        fixture.tunnel->readiness = [&](std::stop_token stop) {
+            probing = true;
+            holdUntilCancelled(stop);
+            return true;
+        };
+        fixture.api->watch = [](const auto& receive, std::stop_token stop) {
+            receive(config());
+            holdUntilCancelled(stop);
+        };
+        const auto started = fixture.command("connect");
+        require(started.at("status").at("state") == "Connecting" && fixture.tunnel->on, "reported success before the lease opened");
+        auto worker = fixture.start();
+        waitFor([&] { return probing.load(); });
+        require(fixture.connectionService->status().state == "Connecting", "local adapter was enough for readiness");
+        require(fixture.command("disconnect").at("success").get<bool>(), "disconnect failed");
+        worker.request_stop();
+        worker.join();
+        require(!fixture.tunnel->on && fixture.connectionService->status().state == "Disconnected", "late reply restored a disconnected tunnel");
+    });
+    test("a missing Edge reply stays unconfirmed until manual sync succeeds", [] {
+        auto state = initialState();
+        state["connectRequested"] = true;
+        Fixture fixture(state);
+        std::atomic<int> attempts{ 0 };
+        fixture.tunnel->readiness = [&](std::stop_token) { return ++attempts == 2; };
+        fixture.api->watch = [](const auto& receive, std::stop_token stop) {
+            receive(config());
+            holdUntilCancelled(stop);
+        };
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "Error"; });
+        require(!fixture.connectionService->status().error.empty() && fixture.tunnel->on, "an unanswered probe removed the configured tunnel");
+        require(fixture.command("sync").value("success", false), "manual sync failed");
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
+        require(attempts == 2 && fixture.tunnel->applies == 1, "retry rebuilt the adapter or repeated the readiness check");
+    });
     test("manual sync keeps the active Edge lease while applying a new route", [] {
         auto state = initialState();
         state["connectRequested"] = true;
@@ -677,6 +721,7 @@ int main(int argc, char** argv) {
         waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
         fixture.api->current = config("172.17.0.0/16", 2);
         require(fixture.command("sync").value("success", false), "sync failed");
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
         const auto routes = fixture.connectionService->status().allowedRoutes;
         require(!dropped.stop_requested() && fixture.tunnel->on && std::find(routes.begin(), routes.end(), "172.17.0.0/16") != routes.end(), "sync dropped the live lease or ignored new routes");
     });
@@ -779,7 +824,13 @@ int main(int argc, char** argv) {
     });
     test("failed login and transient device fetch do not tear down active VPN", [] {
         Fixture fixture;
+        fixture.api->watch = [](const auto& receive, std::stop_token stop) {
+            receive(config());
+            holdUntilCancelled(stop);
+        };
         require(fixture.command("connect").value("success", false) && fixture.tunnel->on, "setup connect");
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
         const auto badLogin = fixture.connectionService->executeCommand({ { "command", "login" }, { "username", "bob" }, { "password", "" } });
         require(!badLogin.value("success", true) && fixture.tunnel->on && fixture.connectionService->status().state == "Connected", "failed login tore down active tunnel");
         fixture.api->beforeDevices = [](std::stop_token) {

@@ -162,7 +162,7 @@ private:
         const auto next = selection(snapshot.value("edgeNodeIds",Json::array()));
         if (reset || accountChanged || !wasLoggedIn || (!preserveSelection && selected == applied)) selected = next;
         if (reset || accountChanged) devices.clear();
-        applied = next; connected = snapshot.value("tunnelRunning",text(snapshot,"state") == "Connected");
+        applied = next; connected = text(snapshot,"state") == "Connected" && snapshot.value("tunnelRunning",true);
         vpnEnabled = snapshot.value("vpnEnabled", connected || text(snapshot,"state") == "Connecting" || text(snapshot,"state") == "Retrying");
         if (reset || accountChanged || !wasLoggedIn) loadDevices_ = command != "devices";
     }
