@@ -1581,7 +1581,7 @@ class EdgeControlService final {
         if (wire.empty()) {
             service::common::fail(10002, "Invalid edge control request", 400);
         }
-        co_await dispatch::enqueue(ruvia::redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, wire);
+        co_await dispatch::enqueue(ruvia::redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, service::message::edge::egressKey(nodeId), wire);
         co_return "{}";
     }
 };

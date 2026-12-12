@@ -34,6 +34,18 @@ namespace service::edge::gateway {
 
 class GatewayRuntime final {
   private:
+    struct InFlight {
+        std::string id;
+        std::shared_ptr<ruvia::stop_source> stop;
+
+        void clear() {
+            id.clear();
+            if (stop) {
+                std::exchange(stop, nullptr)->request_stop();
+            }
+        }
+    };
+
     struct LiveSession {
         ruvia::upgraded_context* context{};
         ruvia::websocket* socket{};
@@ -46,8 +58,8 @@ class GatewayRuntime final {
         bool commandProbeReady{};
         std::chrono::steady_clock::time_point commandProbeConfirmedAt{};
         std::shared_ptr<ruvia::stop_source> commandProbeStop;
-        std::string inFlightCommandId;
-        std::shared_ptr<ruvia::stop_source> inFlightCommandStop;
+        InFlight command;
+        InFlight vpn;
     };
 
     static constexpr auto kProtocolError = ruvia::websocket_close_code(1002);
@@ -82,18 +94,9 @@ class GatewayRuntime final {
 
     static ruvia::task<void> maintainSession(std::shared_ptr<LiveSession> live);
 
-    static void clearInFlightCommand(const std::shared_ptr<LiveSession>& live);
+    static ruvia::task<void> expireInFlight(std::shared_ptr<LiveSession> live, InFlight& slot, std::chrono::milliseconds timeout, std::shared_ptr<ruvia::stop_source> stop);
 
-    static ruvia::task<void> expireInFlightCommand(
-        std::shared_ptr<LiveSession> live,
-        std::string commandId,
-        std::chrono::milliseconds timeout,
-        std::shared_ptr<ruvia::stop_source> stop
-    );
-
-    static void trackInFlightCommand(const std::shared_ptr<LiveSession>& live, const pb::CommandRequest& command);
-
-    static ruvia::task<int> drainCommandQueue(const std::shared_ptr<LiveSession>& live, std::string_view key);
+    static ruvia::task<int> drainSingleFlightQueue(const std::shared_ptr<LiveSession>& live, std::string_view key);
 
     static ruvia::task<void> expireCommandProbe(
         std::shared_ptr<LiveSession> live,

@@ -664,7 +664,7 @@ class ProjectionService final {
                 co_await saveDtuStatus(context, nodeId, envelope.dtu_status());
                 break;
             case pb::Envelope::kCapabilityReport:
-                co_await saveCapabilities(context, nodeId, envelope.capability_report());
+                co_await saveCapabilities(context, nodeId, envelope.session_epoch(), envelope.capability_report());
                 break;
             case pb::Envelope::kExternalIoStatus:
                 co_await saveIoState(context, nodeId, envelope.session_epoch(), envelope.sequence(), envelope.external_io_status());
@@ -1192,6 +1192,7 @@ class ProjectionService final {
     static ruvia::task<void> saveCapabilities(
         ruvia::web_worker_context& context,
         std::string_view nodeId,
+        std::uint64_t epoch,
         const pb::CapabilityReport& report
     ) {
         using Interface = persistence::EdgeNodeInterfaceEntity;
@@ -1365,7 +1366,7 @@ class ProjectionService final {
             // vpn_peer activation, bridge route allocation and Hub reconciliation
             // belong to the VPN feature; it receives the reported key as an event.
             service::message::vpn::EdgeCapability capability;
-            capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey);
+            capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(std::to_string(epoch));
             (void)co_await notifyVpn(context, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability));
         }
     }

@@ -63,6 +63,10 @@ inline std::string egressKey(std::string_view nodeId) {
     return "iot:edge:egress:" + std::string(nodeId);
 }
 
+inline std::string vpnQueueKey(std::string_view nodeId) {
+    return "iot:edge:vpn:" + std::string(nodeId);
+}
+
 inline std::string configKey(std::string_view nodeId) {
     return "iot:edge:config:" + std::string(nodeId);
 }

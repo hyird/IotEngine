@@ -25,6 +25,10 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 - 空闲且没有会话或失败重试截止时，不定时查询数据库或 Redis。停止时取消通知读取和截止等待，等待所属 Worker 的任务结束。
 - `VPN_HUB_ENABLED=false` 只关闭上述后台调度。`VpnControlPort` 控制操作仍然可用。
 
+## Edge 配置下发
+
+同一连接重复上报能力时，未变化的 VPN 配置不会打断正在执行的任务，也不会重复下发已成功的版本。切换启停状态、桥接网段变化或密钥轮换时，节点逐个执行新配置，排队期间已被取代的版本不再发送。新连接上报能力后恢复当前配置；管理员仍可手动重新下发。
+
 ## Handshake 写库时机
 
 `vpn_peer.last_handshake_at` 在真实完整对账结束时根据内核报告更新，触发点包括显式 `reconcile`、`edge-capability`、启动恢复和失败重试；不再为刷新该字段周期性执行内核及数据库对账。

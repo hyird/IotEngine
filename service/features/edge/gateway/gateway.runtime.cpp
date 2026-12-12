@@ -183,8 +183,11 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
                     live->commandProbeStop.reset();
                 }
             }
-            if (live->active && GatewayProtocol::completesInFlightCommand(input, live->inFlightCommandId)) {
-                clearInFlightCommand(live);
+            if (live->active && GatewayProtocol::completesInFlightCommand(input, live->command.id)) {
+                live->command.clear();
+            }
+            if (live->active && input.has_vpn_config_result() && !live->vpn.id.empty() && input.vpn_config_result().request_id() == live->vpn.id) {
+                live->vpn.clear();
             }
             if (telemetry.acknowledge) {
                 co_await handle(c, session, input);
@@ -297,51 +300,26 @@ auto GatewayRuntime::maintainSession(std::shared_ptr<LiveSession> live) -> ruvia
     }
 }
 
-auto GatewayRuntime::clearInFlightCommand(const std::shared_ptr<LiveSession>& live) -> void {
-    live->inFlightCommandId.clear();
-    if (live->inFlightCommandStop) {
-        live->inFlightCommandStop->request_stop();
-        live->inFlightCommandStop.reset();
-    }
-}
-
-auto GatewayRuntime::expireInFlightCommand(
+auto GatewayRuntime::expireInFlight(
     std::shared_ptr<LiveSession> live,
-    std::string commandId,
+    InFlight& slot,
     std::chrono::milliseconds timeout,
     std::shared_ptr<ruvia::stop_source> stop
 ) -> ruvia::task<void> {
     const ruvia::stop_group waitStop{ live->scope->token(), stop->token() };
     const auto result = co_await ruvia::sleep_for(live->context->worker(), timeout, waitStop.token());
-    if (result == ruvia::sleep_status::elapsed && live->active &&
-        live->inFlightCommandId == commandId) {
-        live->inFlightCommandId.clear();
-        live->inFlightCommandStop.reset();
+    if (result == ruvia::sleep_status::elapsed && live->active && slot.stop == stop) {
+        slot.id.clear();
+        slot.stop.reset();
         requestFlush(live);
     }
 }
 
-auto GatewayRuntime::trackInFlightCommand(const std::shared_ptr<LiveSession>& live, const pb::CommandRequest& command) -> void {
-    if (command.command_id().empty()) {
-        return;
-    }
-    clearInFlightCommand(live);
-    auto stop = std::make_shared<ruvia::stop_source>();
-    live->inFlightCommandId = command.command_id();
-    live->inFlightCommandStop = stop;
-    live->scope->spawn(expireInFlightCommand(
-        live,
-        live->inFlightCommandId,
-        GatewayProtocol::commandInFlightTimeout(command.timeout_ms()),
-        std::move(stop)
-    ));
-}
-
-auto GatewayRuntime::drainCommandQueue(const std::shared_ptr<LiveSession>& live, std::string_view key) -> ruvia::task<int> {
+auto GatewayRuntime::drainSingleFlightQueue(const std::shared_ptr<LiveSession>& live, std::string_view key) -> ruvia::task<int> {
     auto& c = *live->context;
     auto& socket = *live->socket;
     auto& session = *live->session;
-    for (int scanned = 0; scanned < 64 && live->active && !live->scope->stop_requested(); ++scanned) {
+    for (int scanned = 0; scanned < 100 && live->active && !live->scope->stop_requested(); ++scanned) {
         auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
             c,
             connectionIdentity(session),
@@ -353,10 +331,17 @@ auto GatewayRuntime::drainCommandQueue(const std::shared_ptr<LiveSession>& live,
         if (!item->deliver) {
             continue;
         }
-        co_await deliverQueuedItem(c, socket, session, key, *item);
-        if (live->active && item->envelope.has_command_request()) {
-            trackInFlightCommand(live, item->envelope.command_request());
+        // Register before the send can suspend: a fast result may already have
+        // arrived by the time the writer resumes.
+        const bool vpn = item->envelope.has_vpn_config_request();
+        auto& slot = vpn ? live->vpn : live->command;
+        slot.id = vpn ? item->envelope.vpn_config_request().request_id() : item->envelope.command_request().command_id();
+        if (!slot.id.empty()) {
+            slot.stop = std::make_shared<ruvia::stop_source>();
+            const auto timeout = vpn ? std::chrono::seconds(60) : GatewayProtocol::commandInFlightTimeout(item->envelope.command_request().timeout_ms());
+            live->scope->spawn(expireInFlight(live, slot, timeout, slot.stop));
         }
+        co_await deliverQueuedItem(c, socket, session, key, *item);
         co_return 1;
     }
     co_return 0;
@@ -441,11 +426,11 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live) -> ruvia::ta
                 }
                 // Keep at most one command in flight per edge session so bulk writes
                 // never overflow the node's bounded per-device write queue.
-                if (live->inFlightCommandId.empty()) {
+                if (live->command.id.empty()) {
                     if (live->commandProbeReady && live->active && !live->scope->stop_requested()) {
                         live->commandProbeReady = false;
                         attemptedCommand = true;
-                        commands = co_await drainCommandQueue(live, queues.command);
+                        commands = co_await drainSingleFlightQueue(live, queues.command);
                     } else if (live->commandProbeNonce == 0) {
                         const auto pending = co_await ruvia::redis(c).lrange(queues.command, 0, 0);
                         if (!pending.empty() && live->active && !live->scope->stop_requested()) {
@@ -457,9 +442,13 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live) -> ruvia::ta
                         }
                     }
                 }
+                int vpn = 0;
+                if (live->vpn.id.empty()) {
+                    vpn = co_await drainSingleFlightQueue(live, queues.vpn);
+                }
                 const auto tasks =
                     co_await drainQueue(*live, queues.task, 64);
-                if (replies + configs + keystrokes + serialRequests + commands + tasks == 0 && !attemptedCommand) {
+                if (replies + configs + keystrokes + serialRequests + commands + vpn + tasks == 0 && !attemptedCommand) {
                     break;
                 }
             }

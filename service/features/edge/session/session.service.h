@@ -187,11 +187,10 @@ ruvia::task<void> notifyNode(const Redis& redis, const service::message::RedisCh
 }
 
 template <typename Redis>
-ruvia::task<void> enqueue(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view wire) {
+ruvia::task<void> enqueue(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string key, std::string_view wire) {
     if (nodeId.empty() || wire.empty()) {
         co_return;
     }
-    const auto key = service::message::edge::egressKey(nodeId);
     (void)co_await redis.rpush(key, wire);
     (void)co_await redis.ltrim(key, -100, -1);
     co_await notifyNode(redis, scope, nodeId);

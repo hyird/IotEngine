@@ -137,6 +137,7 @@ async function openStream(
     return { close: release, next };
 }
 const publicKey = () => randomBytes(32).toString('base64');
+const edgeKey = publicKey();
 const enroll = (key: string, ids: unknown, bearer = token) =>
     request(
         'POST',
@@ -196,6 +197,9 @@ async function connectEdge() {
     releases.push(() => socket.close());
     let epoch = 0n,
         sequence = 1n;
+    const configurations: { version: bigint; target: string }[] = [];
+    let release: (() => void) | undefined;
+    let hold = false;
     const envelope = (tag: number, payload: Buffer) =>
         Buffer.concat([
             wireField(1, 6),
@@ -234,19 +238,57 @@ async function connectEdge() {
             }
             if (incoming.has(84)) {
                 const request = wireFields(incoming.get(84) as Buffer);
-                socket.send(
-                    envelope(
-                        85,
-                        Buffer.concat([
-                            wireField(1, request.get(1) as Buffer),
-                            wireField(2, request.get(2) as bigint),
-                            wireField(3, 1),
-                        ])
-                    )
-                );
+                const version = request.get(2) as bigint;
+                const route = request.get(7) as Buffer | undefined;
+                configurations.push({
+                    version,
+                    target: route ? String(wireFields(route).get(3)) : '',
+                });
+                const acknowledge = () =>
+                    socket.send(
+                        envelope(
+                            85,
+                            Buffer.concat([
+                                wireField(1, request.get(1) as Buffer),
+                                wireField(2, version),
+                                wireField(3, 1),
+                            ])
+                        )
+                    );
+                if (hold) {
+                    hold = false;
+                    release = acknowledge;
+                } else {
+                    acknowledge();
+                }
             }
         };
     });
+    return {
+        configurations,
+        holdNext() {
+            hold = true;
+        },
+        acknowledge() {
+            assert.ok(release);
+            release();
+            release = undefined;
+        },
+        report(address: string) {
+            const bridge = Buffer.concat([
+                wireField(1, 'lan'),
+                wireField(2, 2),
+                wireField(3, 'lan'),
+                wireField(4, 1),
+                wireField(5, 1),
+                wireField(7, address),
+                wireField(8, 24),
+            ]);
+            const vpn = Buffer.concat([wireField(1, 1), wireField(4, edgeKey)]);
+            socket.send(envelope(26, Buffer.concat([wireField(5, bridge), wireField(6, vpn)])));
+        },
+        close: () => socket.close(),
+    };
 }
 async function deadlineClaims() {
     const source = await Bun.file(
@@ -361,7 +403,7 @@ try {
         // The gateway authorizes Hello from the Redis enrollment cache, which is hydrated only at startup.
         await presence.send('SET', [`iot:edge:auth:${imei}`, `${edge}|approved`]);
         await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,public_key,assigned_ipv4,status) VALUES
-            (${edge},${network},'edge',${edge},${name},${publicKey()},${address}::inet,'active')`;
+            (${edge},${network},'edge',${edge},${name},${edge === edgeA ? edgeKey : publicKey()},${address}::inet,'active')`;
     }
     await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr,created_by,status) VALUES
         (${routeA},${network},${edgeA},'lan','192.168.1.0/24','172.31.10.0/24',${admin},'active')`;
@@ -413,7 +455,7 @@ try {
     console.log(
         'PASS desktop online follows live Edge session, independent of stale or fresh telemetry timestamp'
     );
-    await connectEdge();
+    const edge = await connectEdge();
     assert.equal(
         (await db`SELECT vpn_desktop_user_authorized(${user}::uuid) AS allowed`)[0].allowed,
         true
@@ -480,9 +522,55 @@ try {
         0,
         'an unacceptable stream must not acquire a VPN lease'
     );
+    edge.holdNext();
     const demandA = await openStream(eventsPath, token, 0, 'text/*');
     await demandA.next();
+    async function waitForConfig(predicate: () => boolean | Promise<boolean>) {
+        for (let attempt = 0; attempt < 200; ++attempt) {
+            if (await predicate()) return;
+            await Bun.sleep(50);
+        }
+        assert.fail('Edge configuration did not converge');
+    }
+    await waitForConfig(() => edge.configurations.at(-1)?.target === '192.168.1.0/24');
+    const enabling = edge.configurations.at(-1)!;
+    edge.report('192.168.1.1');
+    edge.report('192.168.1.1');
+    edge.report('192.168.2.1');
+    await waitForConfig(async () => {
+        const [row] =
+            await db`SELECT p.config_revision FROM vpn_peer p JOIN vpn_route r ON r.edge_peer_id=p.id
+            WHERE p.id=${edgeA} AND r.target_cidr='192.168.2.0/24' AND p.config_revision>${enabling.version}`;
+        return !!row;
+    });
+    assert.equal(edge.configurations.at(-1), enabling, 'do not overlap node VPN operations');
+    edge.acknowledge();
     await requestedState(true);
+    const remapped = { version: enabling.version + 1n, target: '192.168.2.0/24' };
+    assert.deepEqual(
+        edge.configurations.at(-1),
+        remapped,
+        'only the bridge change needs a revision'
+    );
+    edge.report('192.168.2.1');
+    edge.report('192.168.1.1');
+    await waitForConfig(() => edge.configurations.at(-1)?.target === enabling.target);
+    await requestedState(true);
+    const restored = edge.configurations.at(-1)!;
+    assert.equal(
+        restored.version,
+        remapped.version + 1n,
+        'successful config survives a repeat report'
+    );
+    edge.close();
+    const reconnected = await connectEdge();
+    reconnected.report('192.168.1.1');
+    await waitForConfig(() => reconnected.configurations.length > 0);
+    await requestedState(true);
+    assert.deepEqual(reconnected.configurations, [
+        { version: restored.version + 1n, target: enabling.target },
+    ]);
+    console.log('PASS duplicate capabilities, single-flight remapping and real Edge reconnect');
     const demandB = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await demandB.next();
     demandA.close();

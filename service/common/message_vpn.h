@@ -1,10 +1,11 @@
 #pragma once
 
 #include <cstdint>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include <ruvia/model_json.h>
 
 #include "service/common/redis_scope.h"
 #include "service/utils/network.h"
@@ -94,7 +95,7 @@ inline constexpr std::string_view kEdgeConfigResultOperation{ "edge-config-resul
 // An approved EdgeNode reported VPN support with a managed WireGuard public key
 // (common/wireguard.h validManagedKey). The VPN feature activates the edge peer,
 // synchronizes bridge routes, queues the VPN config and reconciles the Hub.
-RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(publicKey, ruvia::string));
+RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(publicKey, ruvia::string), RUVIA_REQUIRED_FIELD(sessionEpoch, ruvia::string));
 
 // A VPN config task reached a terminal state on the Edge side. edge_task has
 // already been transitioned by the Edge projector (a retried projection resends

@@ -33,6 +33,7 @@ struct EgressQueues final {
     std::string terminal;
     std::string serialDebug;
     std::string command;
+    std::string vpn;
     std::string task;
 };
 

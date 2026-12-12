@@ -278,6 +278,7 @@ class GatewayService final {
             service::message::terminal::terminalInputKey(nodeId),
             service::message::serial_debug::inputKey(nodeId),
             service::message::edge::commandQueueKey(nodeId),
+            service::message::edge::vpnQueueKey(nodeId),
             service::message::edge::egressKey(nodeId),
         };
     }
@@ -298,7 +299,31 @@ class GatewayService final {
             !queuedEnvelopeIsCurrent(result.envelope, identity, service::message::utcNowMilliseconds())) {
             co_return result;
         }
-        if (result.envelope.has_command_request() && !result.envelope.command_request().node_io_channel().empty()) {
+        if (result.envelope.has_vpn_config_request()) {
+            const auto& request = result.envelope.vpn_config_request();
+            if (request.request_id().size() != 16) {
+                co_return result;
+            }
+            using Task = persistence::EdgeTaskEntity;
+            const auto id = service::common::uuidText(request.request_id());
+            const auto epoch = std::to_string(identity.epoch);
+            const auto version = std::to_string(request.config_version());
+            const auto body = Task::column<"request">().to_expr();
+            auto claim = ruvia::db(c).repository<Task>().update_builder();
+            // An offline queue may contain superseded revisions. Record the session
+            // that actually receives the request, not the one that scheduled it.
+            claim.set(Task::column<"status">().set("running"))
+                .set(Task::column<"updated_at">().set_now())
+                .set(Task::column<"request">().set(ruvia::pg_expr::jsonb_set(body, { "sessionEpoch" }, ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(epoch).cast(ruvia::db_data_type::text) }))))
+                .where(Task::column<"id">() == id)
+                .and_where(Task::column<"node_id">() == identity.nodeId)
+                .and_where(Task::column<"task_type">() == "vpn")
+                .and_where(ruvia::pg_expr::json_text_equals(body, "configVersion", version))
+                .and_where((Task::column<"status">() == "pending") || ((Task::column<"status">() == "running") && (ruvia::pg_expr::json_get_text(body, "sessionEpoch") != ruvia::db_expr::value(epoch))));
+            if (!(co_await claim.execute()).affected_rows()) {
+                co_return result;
+            }
+        } else if (result.envelope.has_command_request() && !result.envelope.command_request().node_io_channel().empty()) {
             using Task = persistence::EdgeTaskEntity;
             auto claim = ruvia::db(c).repository<Task>().update_builder();
             const auto id = service::common::uuidText(result.envelope.command_request().command_id());

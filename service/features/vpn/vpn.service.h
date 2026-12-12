@@ -584,7 +584,7 @@ class VpnEdgeService final {
         Context& c,
         std::string_view peerId,
         std::string_view actorId = {},
-        const DesktopDemand* preloadedDemand = nullptr
+        std::string_view sessionEpoch = {}
     ) {
         using PeerRow = persistence::VpnPeerEntity;
         using Network = persistence::VpnNetworkEntity;
@@ -599,7 +599,9 @@ class VpnEdgeService final {
             std::string wire;
         };
 
-        const auto dispatch = co_await db(c, "coordination").in_transaction([&c, peerId, actorId, preloadedDemand](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
+        const auto demand = co_await VpnRuntimeService::desktopDemand(c);
+        const bool demanded = demand.edgePeers.contains(std::string(peerId));
+        const auto dispatch = co_await db(c, "coordination").in_transaction([&c, peerId, actorId, sessionEpoch, demanded](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
             co_await ruvia::pg_transaction(configuration).advisory_lock(peerId, service::message::lock::kVpnEdgeConfigSeed);
             const auto capability = ruvia::db_expr::call(
                 "lower",
@@ -607,39 +609,29 @@ class VpnEdgeService final {
             );
             auto peerBuilder = configuration.template repository<persistence::VpnPeerEntity>().query_builder("p");
             peerBuilder.select({ PeerRow::column<"edge_node_id">("p").select(), { "assigned_ipv4", ruvia::db_expr::call("host", { PeerRow::column<"assigned_ipv4">("p").to_expr() }) }, PeerRow::column<"config_revision">("p").select(), PeerRow::column<"status">("p").select(), Network::column<"hub_public_key">("n").select(), Network::column<"hub_endpoint">("n").select(), Network::column<"hub_listen_port">("n").select(), { "created_by", (ruvia::db_expr::coalesce({ Network::column<"created_by">("n").to_expr(), Node::column<"approved_by">("e").to_expr() })).cast(ruvia::db_data_type::text) }, Network::column<"status">("n").as("network_status") }).template join<Network>(ruvia::db_join_type::inner, "n", Network::column<"id">("n") == PeerRow::column<"network_id">("p")).template join<Node>(ruvia::db_join_type::inner, "e", Node::column<"id">("e") == PeerRow::column<"edge_node_id">("p")).and_where(PeerRow::column<"id">("p").to_expr() == (ruvia::db_expr::value(peerId)).cast(ruvia::db_data_type::uuid)).and_where(PeerRow::column<"peer_type">("p") == "edge").and_where(Node::column<"enrollment_status">("e") == "approved").and_where(ruvia::db_expr::binary(capability, ruvia::db_binary_operator::in, ruvia::db_expr::list({ ruvia::db_expr::value("true"), ruvia::db_expr::value("t"), ruvia::db_expr::value("1") })).is_true());
+            peerBuilder.add_select({ PeerRow::column<"public_key">("p").select() });
             auto peer = co_await peerBuilder.template get_first<persistence::EdgePeerConfig>();
             if (!peer) {
                 co_return std::nullopt;
             }
 
             auto nodeId = std::move(*peer).template take<"edge_node_id">();
-            auto routesBuilder = configuration.template repository<persistence::VpnRouteEntity>().query_builder();
-            routesBuilder.select({ { "id", (ruvia::db_expr::column(Route::column<"id">().name())).cast(ruvia::db_data_type::text) }, Route::column<"virtual_cidr">().select(), Route::column<"target_cidr">().select(), Route::column<"mode">().select(), Route::column<"nat_mode">().select(), Route::column<"enabled">().select() }).and_where(ruvia::db_expr::column(Route::column<"edge_peer_id">().name()) == (ruvia::db_expr::value(peerId)).cast(ruvia::db_data_type::uuid)).add_order_by(ruvia::db_expr::column(Route::column<"virtual_cidr">().name())).limit(16);
-            auto routeRows = co_await routesBuilder.get_many();
             auto& uuidState = c.template worker_state<service::common::UuidV7State>();
-            const auto requestId = service::utils::nextUuid(uuidState);
-            std::uint8_t requestBytes[16]{};
-            if (!service::common::uuidBytes(requestId, requestBytes)) {
-                co_return std::nullopt;
-            }
             auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
             auto* request = envelope.mutable_vpn_config_request();
-            request->set_request_id(service::edge::protocol::bytes(requestBytes, sizeof(requestBytes)));
-            const auto nextVersion = peer->template get<"config_revision">() + 1;
-            request->set_config_version(static_cast<std::uint64_t>(nextVersion));
-            const bool revoked = peer->template get<"status">() == "revoked";
-            const bool networkDisabled = peer->template get<"network_status">() != "enabled";
-            std::optional<DesktopDemand> loadedDemand;
-            if (preloadedDemand == nullptr) {
-                loadedDemand = co_await VpnRuntimeService::desktopDemand(c, configuration);
-            }
-            const auto& demand = preloadedDemand != nullptr ? *preloadedDemand : *loadedDemand;
-            request->set_enabled(!revoked && !networkDisabled && demand.edgePeers.contains(std::string(peerId)));
+            request->set_enabled(demanded && peer->template get<"status">() != "revoked" && peer->template get<"network_status">() == "enabled");
             request->set_hub_public_key(std::move(*peer).template take<"hub_public_key">());
             request->set_hub_endpoint(std::move(*peer).template take<"hub_endpoint">());
             request->set_hub_listen_port(static_cast<std::uint32_t>(peer->template get<"hub_listen_port">()));
             request->set_edge_address(std::move(*peer).template take<"assigned_ipv4">() + "/32");
             if (request->enabled()) {
+                auto routesBuilder = configuration.template repository<Route>().query_builder();
+                routesBuilder.select({ { "id", Route::column<"id">().to_expr().cast(ruvia::db_data_type::text) }, Route::column<"virtual_cidr">().select(), Route::column<"target_cidr">().select(), Route::column<"mode">().select(), Route::column<"nat_mode">().select(), Route::column<"enabled">().select() })
+                    .where(Route::column<"edge_peer_id">() == peerId)
+                    .add_order_by(Route::column<"virtual_cidr">().to_expr())
+                    .add_order_by(Route::column<"id">().to_expr())
+                    .limit(16);
+                auto routeRows = co_await routesBuilder.get_many();
                 for (auto& row : routeRows) {
                     auto* route = request->add_routes();
                     route->set_route_id(std::move(row).template take<"id">());
@@ -650,6 +642,40 @@ class VpnEdgeService final {
                     route->set_enabled(row.template get<"enabled">());
                 }
             }
+            // Hash only the desired state. A rotated Edge key changes the tunnel
+            // even though that key isn't part of the outbound protobuf.
+            auto material = request->SerializeAsString();
+            material.append(peer->template get<"public_key">());
+            const auto configHash = service::utils::sha256Hex(material);
+            const auto revision = peer->template get<"config_revision">();
+            if (actorId.empty() && revision > 0) {
+                const auto version = std::to_string(revision);
+                const auto body = Task::column<"request">().to_expr();
+                const auto status = Task::column<"status">();
+                const auto recent = Task::column<"updated_at">().to_expr() > ruvia::pg_expr::clock_timestamp() - ruvia::pg_expr::interval("60 seconds");
+                auto matching = configuration.template repository<Task>().query_builder();
+                matching.where(Task::column<"node_id">() == nodeId)
+                    .and_where(Task::column<"task_type">() == "vpn")
+                    .and_where(ruvia::pg_expr::json_text_equals(body, "peerId", peerId))
+                    .and_where(ruvia::pg_expr::json_text_equals(body, "configVersion", version))
+                    .and_where(ruvia::pg_expr::json_text_equals(body, "configHash", configHash));
+                auto delivered = (status == "succeeded") || ((status == "running") && recent);
+                if (!sessionEpoch.empty()) {
+                    delivered = delivered && ruvia::pg_expr::json_text_equals(body, "sessionEpoch", sessionEpoch);
+                }
+                matching.and_where(((status == "pending") && recent) || delivered);
+                if (co_await matching.get_exists()) {
+                    co_return std::nullopt;
+                }
+            }
+            const auto requestId = service::utils::nextUuid(uuidState);
+            std::uint8_t requestBytes[16]{};
+            if (!service::common::uuidBytes(requestId, requestBytes)) {
+                co_return std::nullopt;
+            }
+            request->set_request_id(service::edge::protocol::bytes(requestBytes, sizeof(requestBytes)));
+            const auto nextVersion = revision + 1;
+            request->set_config_version(static_cast<std::uint64_t>(nextVersion));
             auto wire = service::edge::protocol::encode(envelope);
             if (wire.empty()) {
                 co_return std::nullopt;
@@ -672,7 +698,20 @@ class VpnEdgeService final {
             const std::array<std::string_view, 5> taskColumns{ Task::column<"id">().name(), Task::column<"node_id">().name(), Task::column<"task_type">().name(), Task::column<"request">().name(), Task::column<"created_by">().name() };
             ruvia::db_values_builder taskValues(taskColumns);
             taskBuilder.with("superseded", superseded);
-            taskValues.row({ (ruvia::db_expr::value(requestId)).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value("vpn"), ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("peerId")).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(peerId)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value("configVersion")).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(nextVersion)).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value("enabled")).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(request->enabled())).cast(ruvia::db_data_type::boolean) }), (ruvia::db_expr::value(createdBy)).cast(ruvia::db_data_type::uuid) });
+            const auto text = [](std::string_view value) {
+                return ruvia::db_expr::value(value).cast(ruvia::db_data_type::text);
+            };
+            const auto taskRequest = ruvia::pg_expr::jsonb_build_object({
+                text("peerId"),
+                text(peerId),
+                text("configVersion"),
+                ruvia::db_expr::value(nextVersion).cast(ruvia::db_data_type::big_int),
+                text("enabled"),
+                ruvia::db_expr::value(request->enabled()).cast(ruvia::db_data_type::boolean),
+                text("configHash"),
+                text(configHash),
+            });
+            taskValues.row({ ruvia::db_expr::value(requestId).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value("vpn"), taskRequest, ruvia::db_expr::value(createdBy).cast(ruvia::db_data_type::uuid) });
             taskBuilder.insert_from(taskColumns, taskValues.query());
             (void)co_await taskBuilder.execute();
             auto revisionBuilder = configuration.template repository<persistence::VpnPeerEntity>().update_builder();
@@ -682,7 +721,7 @@ class VpnEdgeService final {
         });
         if (dispatch) {
             co_await service::live::notifyOutboxIfWorker(c);
-            co_await service::edge::dispatch::enqueue(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, dispatch->nodeId, dispatch->wire);
+            co_await service::edge::dispatch::enqueue(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, dispatch->nodeId, service::message::edge::vpnQueueKey(dispatch->nodeId), dispatch->wire);
         }
     }
 
@@ -700,8 +739,8 @@ class VpnEdgeService final {
             .from(Task::table_name(), "task")
             .and_where(Task::column<"task_type">("task") == "vpn")
             .and_where(ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "peerId") == (PeerRow::column<"id">("peer").to_expr()).cast(ruvia::db_data_type::text))
-            .add_order_by(Task::column<"created_at">("task").to_expr(), ruvia::order_direction::desc)
-            .add_order_by(Task::column<"id">("task").to_expr(), ruvia::order_direction::desc)
+            .and_where(Task::column<"node_id">("task") == PeerRow::column<"edge_node_id">("peer"))
+            .and_where(ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "configVersion") == PeerRow::column<"config_revision">("peer").to_expr().cast(ruvia::db_data_type::text))
             .limit(1);
         auto peersBuilder = db(context).template repository<persistence::VpnPeerEntity>().query_builder("peer");
         peersBuilder.select({ { "id", (PeerRow::column<"id">("peer").to_expr()).cast(ruvia::db_data_type::text) } }).add_select({ { "previous_enabled", ruvia::db_expr::subquery(latest) } }).and_where(PeerRow::column<"peer_type">("peer") == "edge");
@@ -710,7 +749,7 @@ class VpnEdgeService final {
             const auto& peerId = row.template get<"id">();
             const auto desired = demand.edgePeers.contains(peerId) ? "true" : "false";
             if (row.template is_null<"previous_enabled">() || row.template get<"previous_enabled">() != desired) {
-                co_await queueEdgeConfig(context, peerId, {}, &demand);
+                co_await queueEdgeConfig(context, peerId);
             }
         }
     }
@@ -983,7 +1022,7 @@ class VpnHubService final {
             }
             const std::string nodeId(request.get<"nodeId">().view());
             try {
-                co_await activateEdge(context, nodeId, request.get<"publicKey">().view());
+                co_await activateEdge(context, nodeId, request.get<"publicKey">().view(), request.get<"sessionEpoch">().view());
             } catch (const std::exception& error) {
                 LOG_ERROR << "VPN edge capability for node " << nodeId << " failed: " << error.what();
                 throw;
@@ -1031,13 +1070,18 @@ class VpnHubService final {
     // Activation is committed first, so the Hub must learn the reported key even
     // when a later route synchronization fails; that failure is rethrown after.
     template <typename Context>
-    ruvia::task<void> activateEdge(Context& context, std::string_view nodeId, std::string_view publicKey) {
+    ruvia::task<void> activateEdge(Context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch) {
+        const auto lease = co_await redis(context).get(service::message::edge::sessionKey(nodeId));
+        const auto session = lease ? service::edge::session_state::parse(*lease) : std::nullopt;
+        if (!session || std::to_string(session->epoch) != sessionEpoch) {
+            co_return;
+        }
         const auto peers = co_await VpnEdgeService::activateEdgePeers(context, nodeId, publicKey);
         std::exception_ptr failure;
         try {
             for (const auto& peer : peers) {
                 co_await VpnEdgeService::syncEdgeRoutes(context, peer.peerId, peer.networkId, nodeId, peer.networkOwner);
-                co_await VpnEdgeService::queueEdgeConfig(context, peer.peerId);
+                co_await VpnEdgeService::queueEdgeConfig(context, peer.peerId, {}, sessionEpoch);
             }
         } catch (...) {
             failure = std::current_exception();
