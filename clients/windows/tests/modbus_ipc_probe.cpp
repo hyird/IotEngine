@@ -59,9 +59,14 @@ void verifyRestrictedClientIsDenied() {
 
 Json configuredSettings() {
     auto settings = modbus_server::defaultSettings();
+    settings["slaves"].push_back({
+        { "name", "Restart fixture" },
+        { "address", "127.0.0.1" },
+        { "port", 15020 },
+        { "unit", 1 },
+        { "points", Json::array() },
+    });
     auto& slave = settings.at("slaves").at(0);
-    slave["name"] = "Restart fixture";
-    slave["port"] = 15020;
     slave["points"] = Json::array({ {
         { "deviceId", "10000000-0000-4000-8000-000000000001" },
         { "elementId", "read-only" },
