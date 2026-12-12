@@ -70,22 +70,14 @@
 #include "service/features/vpn/vpn.config.h"
 #include "service/features/vpn/vpn.runtime.h"
 #include "service/features/vpn/vpn.service.h"
+#include "service/middleware/request_context.h"
 #include "service/middleware/validation.h"
-#include "service/modules/alert/alert.controller.h"
-#include "service/modules/command/command.controller.h"
-#include "service/modules/device/device.controller.h"
-#include "service/modules/edge_node/edge_node.controller.h"
-#include "service/modules/gb28181/gb28181.controller.h"
-#include "service/modules/link/link.controller.h"
-#include "service/modules/open_access/open_access.controller.h"
-#include "service/modules/protocol/protocol.controller.h"
-#include "service/modules/sync/sync.controller.h"
+#include "service/modules/command/command.service.h"
+#include "service/modules/device/device.service.h"
+#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/edge_node.types.h"
 #include "service/modules/system/auth/auth.controller.h"
-#include "service/modules/system/dept/dept.controller.h"
-#include "service/modules/system/operations/operations.controller.h"
-#include "service/modules/system/role/role.controller.h"
-#include "service/modules/system/user/user.controller.h"
-#include "service/modules/vpn/vpn.controller.h"
+#include "service/modules/system/user/user.entity.h"
 #include "service/utils/log.h"
 #include "service/utils/password.h"
 #include "service/utils/uuid.h"
@@ -591,7 +583,7 @@ ruvia::task<ruvia::http_response> handleError(
     ruvia::context& c,
     ruvia::http_error_view info
 ) {
-    const auto resolved = service::common::errorView(c, info);
+    const auto resolved = service::common::resolveError(c, info);
     const auto message = resolved.message().empty() ? std::string_view("请求失败") : resolved.message();
     co_return c.json(service::common::error(service::middleware::requestErrorCode(c, resolved), message), { .status_ = resolved.status() });
 }

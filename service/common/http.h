@@ -79,16 +79,17 @@ class HttpError final : public std::exception {
     ruvia::http_error_value value_;
 };
 
-inline ruvia::http_error_view errorView(const ruvia::context& context, ruvia::http_error_view fallback) {
+[[nodiscard]] inline ruvia::http_error_value resolveError(const ruvia::context& context, ruvia::http_error_view fallback) {
     if (const auto exception = context.exception()) {
         try {
             std::rethrow_exception(exception);
         } catch (const HttpError& error) {
-            return error.view();
+            // MSVC may rethrow a copy whose lifetime ends at the catch boundary.
+            return error.view().to_owned();
         } catch (...) {
         }
     }
-    return fallback;
+    return fallback.to_owned();
 }
 
 [[noreturn]] inline void fail(std::int64_t code, std::string_view message, std::uint16_t status) {

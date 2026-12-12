@@ -290,7 +290,7 @@ int main() {
         app.controllers<ModelMigrationRoutes>();
         app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>();
         app.on_error([](ruvia::context& context, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
-            const auto resolved = service::common::errorView(context, error);
+            const auto resolved = service::common::resolveError(context, error);
             std::string code;
             code = std::to_string(service::middleware::requestErrorCode(context, resolved));
             co_return context.text(std::move(code), { .status_ = resolved.status() });

@@ -7,6 +7,7 @@
 #include <ruvia/controller.h>
 #include <ruvia/crypto.h>
 #include <ruvia/http_status.h>
+#include <ruvia/jwt.h>
 
 #include "service/common/http.h"
 #include "service/modules/system/operations/operations.service.h"

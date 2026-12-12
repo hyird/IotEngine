@@ -360,8 +360,19 @@ if(NOT MSVC)
         <vector>)
 endif()
 
-add_library(iot-engine-main OBJECT
-    service/server.cpp)
+add_library(iot-engine-main OBJECT service/server.cpp)
+# Give each self-registering controller its own translation unit: instantiating
+# all routes alongside the Worker runtimes exhausts MSVC's code-generation heap.
+# Auth stays in server.cpp because the Worker factory uses AuthController::port.
+foreach(module IN ITEMS
+        alert command device edge_node gb28181 link open_access protocol sync
+        system/dept system/operations system/role system/user vpn)
+    get_filename_component(name "${module}" NAME)
+    set(source "${CMAKE_CURRENT_BINARY_DIR}/controllers/${module}.controller.cpp")
+    file(GENERATE OUTPUT "${source}"
+        CONTENT "#include \"service/modules/${module}/${name}.controller.h\"\n")
+    target_sources(iot-engine-main PRIVATE "${source}")
+endforeach()
 target_link_libraries(iot-engine-main PRIVATE iot-engine-runtime)
 iot_engine_configure_target(iot-engine-main)
 if(MSVC)
@@ -376,7 +387,8 @@ endif()
 
 foreach(engine_target iot-engine iot-engine-edge-liveness-fixture)
     add_executable(${engine_target} service/features/edge/gateway/gateway.transport.cpp)
-    target_link_libraries(${engine_target} PRIVATE iot-engine-main iot-engine-runtime)
+    ruvia_link_controllers(${engine_target} iot-engine-main)
+    target_link_libraries(${engine_target} PRIVATE iot-engine-runtime)
     iot_engine_configure_target(${engine_target})
 endforeach()
 target_compile_definitions(iot-engine-edge-liveness-fixture PRIVATE IOT_ENGINE_TESTING)

@@ -63,7 +63,7 @@ ruvia::task<std::string> probeUserSnapshot(service::middleware::RequestContext& 
 }
 
 ruvia::task<ruvia::http_response> renderError(ruvia::context& c, ruvia::http_error_view info) {
-    const auto resolved = service::common::errorView(c, info);
+    const auto resolved = service::common::resolveError(c, info);
     const auto body = std::string(resolved.code()) + ":" + std::string(resolved.message());
     co_return c.text(std::string_view(body), { .status_ = resolved.status() });
 }
