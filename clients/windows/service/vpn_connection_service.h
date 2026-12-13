@@ -45,6 +45,7 @@ private:
     void cancelActiveWatch() noexcept;
     void invalidateWatch();
     bool shouldWatch() const;
+    bool canKeepWatch() const;
     void requireSession() const;
     void requirePeer() const;
     Json authorized(const std::function<Json(std::string_view)>& request, std::stop_token stop);

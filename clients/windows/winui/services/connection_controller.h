@@ -206,7 +206,8 @@ private:
         if (message.size() > 1600) message.resize(1600);
         if (command == "devices" && loggedIn) loadDevices(response.at("devices"));
         if (command == "logout") { clearQueuedRequest(); update({{"state","LoggedOut"}},command,true); message = text(response,"message"); }
-        nextStatus_ = clock_() + std::chrono::seconds(5);
+        // Only the local IPC status is sampled; device discovery stays manual.
+        nextStatus_ = clock_() + (text(status, "state") == "Connecting" ? std::chrono::milliseconds(500) : std::chrono::seconds(5));
     }
     Transport transport_; bool synchronous_ = false, loadDevices_ = false;
     Clock clock_;

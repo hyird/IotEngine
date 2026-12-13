@@ -688,9 +688,16 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
         throw std::invalid_argument("VPN 开关状态无效。");
     }
     if (!request.value("vpnEnabled", true)) {
+        invalidateWatch();
         state_["edgeNodeIds"] = ids;
         (void)disconnectLocked(stop);
         return;
+    }
+    // The SSE lease, not the adapter, keeps the selected Edge nodes running.
+    // A repeated selection still needs the platform's current authorization,
+    // but must not release the lease while PATCH is being processed.
+    if (ids.empty() || !canKeepWatch() || ids != status_.edgeNodeIds) {
+        invalidateWatch();
     }
     retryPendingRevocations(stop);
     const auto currentOwner = value(state_["session"], "userId");
@@ -755,6 +762,7 @@ void VpnConnectionService::applyLocked(const Json& request, std::stop_token stop
             if (!vpnPeerUnavailable(error)) {
                 throw;
             }
+            invalidateWatch();
             clearLocalPeer(peer);
             peer.clear();
             store_->save(state_);
@@ -881,6 +889,10 @@ Json VpnConnectionService::logoutLocked(std::stop_token stop) {
     return result;
 }
 
+bool VpnConnectionService::canKeepWatch() const {
+    return shouldWatch() && (leaseActive_ || status_.state == "Connecting");
+}
+
 Json VpnConnectionService::executeCommand(const Json& request, std::stop_token stop) {
     const auto command = value(request, "command");
     if (command == "status") {
@@ -889,18 +901,11 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
     if (stop.stop_requested()) {
         return { { "success", false }, { "message", "操作已取消。" }, { "status", status().toJson() } };
     }
-    const bool mutates = command == "login" || command == "apply" || command == "connect" || command == "sync" || command == "disconnect" || command == "logout";
-    // The live SSE lease keeps the Edge tunnel enabled. A read-only sync of
-    // the current peer must not close it between the GET and the next snapshot.
-    const bool sync = command == "sync";
-    if (mutates && !sync) {
-        cancelActiveWatch();
-    }
+    const bool endsSession = command == "login" || command == "disconnect" || command == "logout";
+    const bool mutates = endsSession || command == "apply" || command == "connect" || command == "sync";
+    if (endsSession) cancelActiveWatch();
     std::unique_lock lock(gate_);
-    const bool keepWatch = sync && shouldWatch() && (leaseActive_ || status_.state == "Connecting");
-    if (mutates && !keepWatch) {
-        invalidateWatch();
-    }
+    if (endsSession) invalidateWatch();
     try {
         if (stop.stop_requested()) {
             throw std::runtime_error("操作已取消。");
@@ -913,8 +918,8 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
             applyLocked(request, stop);
         } else if (command == "connect" || command == "sync") {
             requireSession();
-            // A reconnect must settle every locally retained revoke before it
-            // can read the old configuration or allocate a new peer.
+            // Retrying a pending DELETE may clear peerId. Decide whether to
+            // enroll or fetch configuration only after it has settled.
             retryPendingRevocations(stop);
             if (command == "connect" && request.contains("edgeNodeIds")) {
                 applyLocked({ { "edgeNodeIds", request.at("edgeNodeIds") }, { "vpnEnabled", true } }, stop);
@@ -925,8 +930,10 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
                 }
                 applyLocked({ { "edgeNodeIds", selected } }, stop);
             } else {
+                const bool keepWatch = canKeepWatch();
+                if (!keepWatch) invalidateWatch();
                 requirePeer();
-                if (command == "connect") {
+                if (command == "connect" && !keepWatch) {
                     state_["connectRequested"] = true;
                     store_->save(state_);
                     setStatus(ConnectionState::Connecting);
@@ -968,6 +975,11 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
         const bool preserveActiveSession = command == "login" && state_.contains("session") && state_["session"].is_object() && !flag(state_, "authenticationRequired");
         if (!preserveActiveSession) {
             try {
+                // A transient foreground error must not discard a live
+                // subscription's pending readiness check.
+                if (leaseActive_ && !vpnAuthorizationRequired(error) && !vpnPeerUnavailable(error)) {
+                    return { { "success", false }, { "message", error.what() }, { "status", status().toJson() } };
+                }
                 apiFailure(error);
             } catch (const std::exception& failure) {
                 setStatus(ConnectionState::Error, failure.what());
@@ -981,6 +993,7 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
         }
         const bool hasActiveSession = command == "login" && state_.contains("session") && state_["session"].is_object() && !flag(state_, "authenticationRequired");
         if (mutates && !hasActiveSession) {
+            invalidateWatch();
             try {
                 tunnel_->stop();
             } catch (...) {
@@ -1138,6 +1151,8 @@ void VpnConnectionService::run(std::stop_token stop) {
                     break;
                 }
                 if (!refreshed && canRefresh(error)) {
+                    leaseActive_ = false;
+                    setStatus(ConnectionState::Retrying, error.what());
                     // Refresh tokens rotate on use. Serialize with IPC requests
                     // and reuse their replacement if this stream expired later.
                     try {

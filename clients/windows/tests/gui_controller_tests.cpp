@@ -348,17 +348,18 @@ void testDeviceRefreshOnRequest() {
 }
 
 void testVpnIntentAndSavedSelection() {
-    bool enabled=false;
+    bool enabled=false, ready=false;
+    auto now=std::chrono::steady_clock::time_point{};
     ConnectionController controller([&](const Json& request,std::stop_token) {
         const auto command=request.value("command","");
         if(command=="devices") return success({{"devices",devices({"a","b"})}});
         if(command=="apply") require(!request.value("vpnEnabled",true),"saving while off enabled VPN");
         if(command=="connect") enabled=true;
-        auto snapshot=status(enabled?"Connecting":"Disconnected","alice",{"a"});
+        auto snapshot=status(ready?"Connected":enabled?"Connecting":"Disconnected","alice",{"a"});
         snapshot["tunnelRunning"]=enabled; snapshot["vpnEnabled"]=enabled;
         if(request.contains("edgeNodeIds")) snapshot["edgeNodeIds"]=request["edgeNodeIds"];
         return success({{"status",snapshot}});
-    },true);
+    },true,[&]{return now;});
     controller.request("status");
     controller.tick();
     require(!controller.vpnEnabled && controller.selected==std::set<std::string>{"a"},"off status lost selection");
@@ -366,6 +367,8 @@ void testVpnIntentAndSavedSelection() {
     require(!controller.vpnEnabled && controller.applied==std::set<std::string>{"a","b"},"off apply lost selection");
     controller.request("connect");
     require(controller.vpnEnabled && !controller.connected && controller.selected==std::set<std::string>{"a","b"},"local adapter was mistaken for a ready Edge tunnel");
+    ready=true; now+=1s; controller.tick();
+    require(controller.connected,"GUI did not pick up local readiness during startup");
     auto retrying=status("Retrying","alice",{"a"}); retrying["error"]="平台连接已重置，服务正在自动重连。"; retrying["tunnelRunning"]=false;
     int poll=0;
     ConnectionController recovery([&](const Json&,std::stop_token) {

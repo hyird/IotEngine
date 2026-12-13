@@ -102,6 +102,7 @@ struct Api final : IPlatformVpnApi {
 
     std::atomic<int> loginCalls{ 0 }, refreshCalls{ 0 }, logoutCalls{ 0 }, deviceCalls{ 0 }, removeCalls{ 0 }, applyCalls{ 0 }, postCalls{ 0 };
     bool firstDeviceExpired = false, logoutFails = false, removeFails = false, losePostResponse = false, enrollmentAlreadyRevoked = false, enrollmentNetworkUnavailable = false, enrollmentInvalidEdge = false, peerUnavailable = false;
+    bool configUnavailable = false;
     int removeFailures = 0;
     Json loginData = loginResponse(), refreshedData = loginResponse("new-access", "new-refresh"), current = ::config();
     Json lastApply;
@@ -190,6 +191,7 @@ struct Api final : IPlatformVpnApi {
     }
 
     Json config(std::string_view, std::string_view, std::stop_token) override {
+        if (configUnavailable) throw PlatformHttpError("platform offline", 503);
         if (peerUnavailable) {
             peerUnavailable = false;
             throw PlatformHttpError("peer reclaimed", 404, 21004);
@@ -689,6 +691,65 @@ int main(int argc, char** argv) {
         worker.request_stop();
         worker.join();
         require(!fixture.tunnel->on && fixture.connectionService->status().state == "Disconnected", "late reply restored a disconnected tunnel");
+    });
+    test("repeating connect and apply preserves the in-flight and confirmed Edge lease", [] {
+        Fixture fixture;
+        std::stop_source reply, dropped;
+        std::atomic<int> probes{ 0 };
+        fixture.tunnel->readiness = [&](std::stop_token stop) {
+            std::stop_callback cancel(stop, [&] { reply.request_stop(); });
+            ++probes;
+            holdUntilCancelled(reply.get_token());
+            return true;
+        };
+        fixture.api->watch = [&](const auto& receive, std::stop_token stop) {
+            std::stop_callback cancel(stop, [&] { dropped.request_stop(); });
+            receive(config());
+            holdUntilCancelled(stop);
+        };
+        require(fixture.command("connect").value("success", false), "initial connection failed");
+        auto worker = fixture.start();
+        waitFor([&] { return probes > 0; });
+        const auto apply = [&](const char* command) {
+            return fixture.connectionService->executeCommand({ { "command", command }, { "edgeNodeIds", { Edge, Edge } } });
+        };
+        require(apply("apply").at("status").at("state") == "Connecting" && !dropped.stop_requested(), "repeat apply stopped the starting node");
+        fixture.api->configUnavailable = true;
+        require(!fixture.command("sync").value("success", true) && fixture.connectionService->status().state == "Connecting", "failed sync discarded the in-flight check");
+        fixture.api->configUnavailable = false;
+        reply.request_stop();
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
+        require(apply("connect").at("status").at("state") == "Connected" && fixture.command("connect").at("status").at("state") == "Connected", "reconnect lost a confirmed tunnel");
+        require(!dropped.stop_requested() && probes == 1 && fixture.tunnel->applies == 1, "duplicate selection restarted the lease or probe");
+        fixture.api->peerUnavailable = true;
+        const auto replaced = apply("apply");
+        require(replaced.at("status").at("state") == "Connecting" && replaced.at("status").at("peerId") == PeerTwo && dropped.stop_requested(), "replacement peer inherited old readiness");
+    });
+    test("an expired lease cannot confirm a new subscription before its first snapshot", [] {
+        Fixture fixture;
+        std::stop_source expire, resume;
+        std::atomic<int> streams{ 0 }, probes{ 0 };
+        fixture.tunnel->readiness = [&](std::stop_token) { ++probes; return true; };
+        fixture.api->watch = [&](const auto& receive, std::stop_token stop) {
+            std::stop_callback cancel(stop, [&] { expire.request_stop(); resume.request_stop(); });
+            if (++streams == 1) {
+                receive(config());
+                holdUntilCancelled(expire.get_token());
+                throw PlatformHttpError("expired stream", 401, 11005);
+            }
+            holdUntilCancelled(resume.get_token());
+            receive(config());
+            holdUntilCancelled(stop);
+        };
+        require(fixture.command("connect").value("success", false), "initial connection failed");
+        auto worker = fixture.start();
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
+        expire.request_stop();
+        waitFor([&] { return streams == 2; });
+        require(fixture.connectionService->status().state != "Connected", "expired lease still marked connected");
+        resume.request_stop();
+        waitFor([&] { return fixture.connectionService->status().state == "Connected"; });
+        require(probes == 2, "new subscription skipped Edge confirmation");
     });
     test("a missing Edge reply stays unconfirmed until manual sync succeeds", [] {
         auto state = initialState();
