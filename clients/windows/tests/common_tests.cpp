@@ -71,6 +71,17 @@ int main() {
         std::cout << "FAIL route validation: " << e.what() << "\n";
     }
     try {
+        auto tunnel = createWindowsWireGuardTunnel();
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        ok(!tunnel->waitForEdges("127.0.0.1", { "127.0.0.1" }, cancelled.get_token()), "cancelled check confirmed a node");
+        ok(tunnel->waitForEdges("127.0.0.1", { "127.0.0.1" }, {}), "native echo did not recognize a local reply");
+        std::cout << "PASS native echo completion and cancellation\n";
+    } catch (const std::exception& e) {
+        ++bad;
+        std::cout << "FAIL native echo: " << e.what() << "\n";
+    }
+    try {
         SseParser parser;
         std::vector<std::pair<std::string, std::string>> events;
         ok(parser.feed("id: evt-1\r\nretry: 1500\r\nevent: snapshot\r\ndata: line1\r\ndata: line2\r\n\r\n", [&](std::string_view event, std::string_view data) {

@@ -15,7 +15,6 @@
 #include <array>
 #include <charconv>
 #include <chrono>
-#include <condition_variable>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -149,6 +148,38 @@ std::string base64(std::span<const BYTE> data) {
     if (!CryptBinaryToStringA(data.data(), static_cast<DWORD>(data.size()), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, result.data(), &size)) win32Error("Cannot encode key");
     result.resize(size); while (!result.empty() && result.back() == '\0') result.pop_back(); return result;
 }
+// IP Helper borrows the event, payload and reply storage until completion.
+// Its ICMP handle is not a file handle that CancelIoEx can cancel.
+struct EchoBatch {
+    struct Probe {
+        IPAddr target{};
+        Handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        struct ReplyBuffer {
+            ICMP_ECHO_REPLY32 reply;
+            std::array<BYTE, 64> extra;
+        };
+        alignas(void*) ReplyBuffer buffer{};
+        bool pending = false;
+        bool confirmed = false;
+    };
+
+    explicit EchoBatch(std::size_t count) : probes(count) {
+        if (handle == INVALID_HANDLE_VALUE) win32Error("Cannot open VPN readiness check");
+    }
+    EchoBatch(const EchoBatch&) = delete;
+    EchoBatch& operator=(const EchoBatch&) = delete;
+    ~EchoBatch() {
+        for (const auto& probe : probes) {
+            if (probe.pending) WaitForSingleObject(probe.event.value, INFINITE);
+        }
+        IcmpCloseHandle(handle);
+    }
+
+    std::vector<Probe> probes;
+    std::array<BYTE, 16> payload{};
+    HANDLE handle = IcmpCreateFile();
+};
+
 class WindowsWireGuardTunnel final : public WireGuardTunnel {
 public:
     std::pair<std::string, std::string> generateKeys() override {
@@ -208,66 +239,59 @@ public:
     }
     bool waitForEdges(const std::string& source, const std::vector<std::string>& edges, std::stop_token stop) const override {
         using namespace std::chrono_literals;
-        struct Echo {
-            HANDLE handle = IcmpCreateFile();
-            ~Echo() { if (handle != INVALID_HANDLE_VALUE) IcmpCloseHandle(handle); }
-        } echo;
-        if (echo.handle == INVALID_HANDLE_VALUE) win32Error("Cannot open VPN readiness check");
+        if (stop.stop_requested() || edges.empty()) return false;
         const auto address = [](const std::string& text) {
             IN_ADDR ip{};
             if (InetPtonA(AF_INET, text.c_str(), &ip) != 1) throw std::runtime_error("VPN 地址无效。");
             return ip.s_addr;
         };
         const auto local = address(source);
-        // Allocate everything before submission. Each outstanding IP Helper request
-        // owns its event and borrows a stable buffer until the event is signalled.
-        struct Probe {
-            IPAddr target{};
-            Handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-            struct {
-                ICMP_ECHO_REPLY reply;
-                std::array<BYTE, 64> extra;
-            } buffer{};
-            bool pending = false;
-            bool confirmed = false;
-        };
-        std::vector<Probe> probes(edges.size());
+        auto batch = std::make_unique<EchoBatch>(edges.size());
+        auto& probes = batch->probes;
         for (std::size_t i = 0; i < edges.size(); ++i) {
             if (!probes[i].event) win32Error("Cannot create VPN readiness event");
             probes[i].target = address(edges[i]);
         }
+        Handle cancelled{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        if (!cancelled) win32Error("Cannot create VPN cancellation event");
+        std::stop_callback cancel(stop, [event = cancelled.value] { SetEvent(event); });
         std::size_t outstanding = probes.size();
         const auto deadline = std::chrono::steady_clock::now() + 45s;
-        std::mutex mutex;
-        std::unique_lock lock(mutex);
-        std::condition_variable_any delay;
-        std::array<BYTE, 16> payload{};
+        // Keep the first echo valid through Edge startup and the initial
+        // handshake. An early reply wakes us immediately, not at the timeout.
+        auto window = 5000ms;
         while (outstanding && !stop.stop_requested()) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) return false;
-            // A sub-second Windows echo timeout can expire on the next clock tick.
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-            const auto timeout = static_cast<DWORD>((std::min)(remaining, 1800ms).count());
-            DWORD failure = ERROR_SUCCESS;
+            const auto timeout = static_cast<DWORD>((std::min)(remaining, window).count());
+            window = 2500ms;
             for (auto& probe : probes) {
                 if (probe.confirmed || stop.stop_requested()) continue;
                 probe.buffer = {};
-                const auto replies = IcmpSendEcho2Ex(echo.handle, probe.event.value, nullptr, nullptr, local,
-                    probe.target, payload.data(), static_cast<WORD>(payload.size()), nullptr, &probe.buffer, sizeof(probe.buffer), timeout);
+                const auto replies = IcmpSendEcho2Ex(batch->handle, probe.event.value, nullptr, nullptr, local,
+                    probe.target, batch->payload.data(), static_cast<WORD>(batch->payload.size()), nullptr, &probe.buffer, sizeof(probe.buffer), timeout);
                 const auto error = replies ? ERROR_SUCCESS : GetLastError();
                 if (error == ERROR_IO_PENDING || replies) {
                     probe.pending = true;
                 } else if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_ENOUGH_MEMORY ||
                            error == ERROR_NOT_SUPPORTED || error == IP_BUF_TOO_SMALL) {
-                    failure = error;
-                    break;
+                    win32Error("VPN readiness check failed", error);
                 }
             }
-            // Drain even on cancellation or submission failure. No service lock is
-            // held, so disconnect and revocation can stop the adapter immediately.
             for (auto& probe : probes) {
                 if (!probe.pending) continue;
-                WaitForSingleObject(probe.event.value, INFINITE);
+                const HANDLE events[]{ cancelled.value, probe.event.value };
+                const auto result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+                if (result == WAIT_FAILED) win32Error("Cannot wait for VPN readiness");
+                if (result == WAIT_OBJECT_0) {
+                    // Release expired buffers even if the service stays idle.
+                    // Only a second cancellation can wait for the prior drain;
+                    // neither a new attempt nor an IPC command waits for it.
+                    if (draining_.joinable()) draining_.join();
+                    draining_ = std::jthread([](std::unique_ptr<EchoBatch> pending) { pending.reset(); }, std::move(batch));
+                    return false;
+                }
                 probe.pending = false;
                 const auto replies = IcmpParseReplies(&probe.buffer, sizeof(probe.buffer));
                 const auto& reply = probe.buffer.reply;
@@ -276,10 +300,13 @@ public:
                     --outstanding;
                 }
             }
-            if (failure != ERROR_SUCCESS) win32Error("VPN readiness check failed", failure);
-            if (outstanding) delay.wait_until(lock, stop, (std::min)(now + 1s, deadline), [] { return false; });
+            if (outstanding) {
+                const auto delay = std::chrono::ceil<std::chrono::milliseconds>((std::min)(now + 1s, deadline) - std::chrono::steady_clock::now());
+                if (delay > 0ms && WaitForSingleObject(cancelled.value, static_cast<DWORD>(delay.count())) == WAIT_FAILED)
+                    win32Error("Cannot wait for VPN retry");
+            }
         }
-        return !stop.stop_requested() && !probes.empty();
+        return !stop.stop_requested();
     }
     void apply(const Json& config, const std::string& privateKey) override {
         validateTunnelConfig(config, privateKey);
@@ -420,6 +447,8 @@ public:
         if(!address.si_family) throw std::runtime_error("WireGuard endpoint has no usable address");
         return address;
     }
+    // Only the readiness thread starts drains. They own just the cancelled I/O.
+    mutable std::jthread draining_;
     WIREGUARD_ADAPTER_HANDLE adapter_{};
     std::string activeAddress_,activePublicKey_,activeHubKey_;
     std::set<std::string> activeRoutes_;

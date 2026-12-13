@@ -13,7 +13,8 @@ public:
     virtual bool running() = 0;
     virtual void stop() = 0;
     virtual void apply(const Json& config, const std::string& privateKey) = 0;
-    // Runs off the command thread. Only use the validated snapshot, never mutable adapter state.
+    // Serialized on the readiness thread; uses only the validated snapshot and
+    // its own pending I/O, never adapter state managed by the command thread.
     virtual bool waitForEdges(const std::string& source, const std::vector<std::string>& edges, std::stop_token stop) const = 0;
 };
 std::unique_ptr<WireGuardTunnel> createWindowsWireGuardTunnel();
