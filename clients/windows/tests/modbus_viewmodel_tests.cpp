@@ -96,7 +96,7 @@ void testLosslessDomains() {
     require(!isLosslessRegisterType({ { "dataType", 64 } }, 8), "non-string type rejected");
 
     ModbusViewModel vm;
-    vm.saveSlave(false, { "station", "127.0.0.1", 502, 1, kDev1 });
+    vm.saveSlave(false, { "127.0.0.1", 502, 1, kDev1 });
     vm.setDevicePoints(kDev1, Json::array({
                                   catalogPoint("double", "DOUBLE"),
                                   { { "id", "missing" }, { "operations", Json::array() } },
@@ -217,43 +217,37 @@ void testCatalogAndMixedCaseLookup() {
 
 void testSlaveValidationAndSuggestWrap() {
     ModbusViewModel vm;
-    vm.saveSlave(false, { "initial", "127.0.0.1", 502, 1, kDev1 });
-    // UTF-8 byte length > 64 rejected (22 Chinese chars = 66 bytes)
-    std::string tooLongChinese;
-    for (int i = 0; i < 22; ++i) {
-        tooLongChinese += "测";
-    }
-    expectThrows([&] { vm.saveSlave(true, { tooLongChinese, "127.0.0.1", 502, 1 }); }, "reject >64-byte UTF-8 name");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "224.0.0.1", 502, 1 }); }, "reject multicast");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "255.255.255.255", 502, 1 }); }, "reject broadcast");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "0.1.2.3", 502, 1 }); }, "reject 0.x.x.x");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "01.2.3.4", 502, 1 }); }, "reject leading zero octet");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "127.0.0.1", 0, 1 }); }, "reject port 0");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "127.0.0.1", 65536, 1 }); }, "reject port 65536");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "127.0.0.1", 502, 0 }); }, "reject unit 0");
-    expectThrows([&] { vm.saveSlave(true, { "ok", "127.0.0.1", 502, 248 }); }, "reject unit 248");
+    vm.saveSlave(false, { "127.0.0.1", 502, 1, kDev1 });
+    expectThrows([&] { vm.saveSlave(true, { "224.0.0.1", 502, 1 }); }, "reject multicast");
+    expectThrows([&] { vm.saveSlave(true, { "255.255.255.255", 502, 1 }); }, "reject broadcast");
+    expectThrows([&] { vm.saveSlave(true, { "0.1.2.3", 502, 1 }); }, "reject 0.x.x.x");
+    expectThrows([&] { vm.saveSlave(true, { "01.2.3.4", 502, 1 }); }, "reject leading zero octet");
+    expectThrows([&] { vm.saveSlave(true, { "127.0.0.1", 0, 1 }); }, "reject port 0");
+    expectThrows([&] { vm.saveSlave(true, { "127.0.0.1", 65536, 1 }); }, "reject port 65536");
+    expectThrows([&] { vm.saveSlave(true, { "127.0.0.1", 502, 0 }); }, "reject unit 0");
+    expectThrows([&] { vm.saveSlave(true, { "127.0.0.1", 502, 248 }); }, "reject unit 248");
 
     // Valid edit to unit 247, then suggestNewSlave wraps cleanly to unit 1.
-    vm.saveSlave(true, { "边缘站", "127.0.0.1", 1502, 247, kDev1 });
+    vm.saveSlave(true, { "127.0.0.1", 1502, 247, kDev1 });
     const auto wrapped = vm.suggestNewSlave();
     require(wrapped.port == 1502 && wrapped.unit == 1 && wrapped.address == "127.0.0.1", "suggestNewSlave wrap 247 -> 1");
 
     // Duplicate (address, port, unit) rejected
     expectThrows([&] {
-        vm.saveSlave(false, { "dup", "127.0.0.1", 1502, 247, kDev1 });
+        vm.saveSlave(false, { "127.0.0.1", 1502, 247, kDev1 });
     },
                  "reject duplicate slave");
     // Mixing wildcard 0.0.0.0 with specific IP on same port rejected
     expectThrows([&] {
-        vm.saveSlave(false, { "wild", "0.0.0.0", 1502, 2, kDev1 });
+        vm.saveSlave(false, { "0.0.0.0", 1502, 2, kDev1 });
     },
                  "reject wildcard/specific IP mix");
 
     // Valid wildcard on different port
-    vm.saveSlave(false, { "wildcard", "0.0.0.0", 1503, 1, kDev1 });
+    vm.saveSlave(false, { "0.0.0.0", 1503, 1, kDev1 });
     require(vm.slaves().size() == 2 && vm.activeSlaveIndex() == 1, "added second slave");
     expectThrows([&] {
-        vm.saveSlave(false, { "mix2", "10.0.0.1", 1503, 2, kDev1 });
+        vm.saveSlave(false, { "10.0.0.1", 1503, 2, kDev1 });
     },
                  "reject specific IP on wildcard port");
 
@@ -264,18 +258,71 @@ void testSlaveValidationAndSuggestWrap() {
 
     // 64 slave cap
     for (int i = 1; i <= 64; ++i) {
-        vm.saveSlave(false, { "s" + std::to_string(i), "127.0.0.1", 1502, i, kDev1 });
+        vm.saveSlave(false, { "127.0.0.1", 1502, i, kDev1 });
     }
     require(vm.slaves().size() == 64, "64 slaves allowed");
     expectThrows([&] {
-        vm.saveSlave(false, { "s65", "127.0.0.1", 1502, 65, kDev1 });
+        vm.saveSlave(false, { "127.0.0.1", 1502, 65, kDev1 });
     },
                  "reject 65th slave");
 }
 
+void testAutomaticMappingsAndSlaveOrder() {
+    ModbusViewModel vm;
+    vm.saveSlave(false, { "127.0.0.1", 502, 1, kDev1 });
+    vm.saveSlave(false, { "127.0.0.1", 502, 2, kDev2 });
+    require(vm.switchSlave(0), "select first slave");
+    auto command = catalogPoint("command", "UINT32");
+    command["readable"] = false;
+    command["operations"].push_back({ { "id", kOp1 } });
+    auto setting = catalogPoint("setting", "UINT16");
+    setting["operations"].push_back({ { "id", "" } });
+    auto ambiguous = setting;
+    ambiguous["id"] = "ambiguous";
+    ambiguous["operations"].push_back({ { "id", kOp1 } });
+    auto ambiguousCommand = ambiguous;
+    ambiguousCommand["id"] = "ambiguousCommand";
+    ambiguousCommand["readable"] = false;
+    auto coil = setting;
+    coil["id"] = "coil";
+    coil["dataType"] = "BOOL";
+    const auto catalog = Json::array({ catalogPoint("existing", "UINT16"), command, setting,
+                                     catalogPoint("flag", "BOOL"), ambiguous, ambiguousCommand,
+                                     catalogPoint("decimal", "BCD"), coil });
+    vm.setDevicePoints(kDev1, catalog);
+    vm.savePoint(-1, 0, 2, 2, true, false, -1);
+    auto saved = vm.settings();
+    saved["slaves"][0]["points"][0]["address"] = 12;
+    vm.loadSettings(saved);
+
+    const auto result = vm.autoMapPoints();
+    const auto& mappings = vm.activePoints();
+    require(result.added == 5 && result.skipped == 2 && vm.dirty(), "map supported points and report skipped ones");
+    require(mappings.at(0) == saved.at("slaves").at(0).at("points").at(0), "preserve existing address and mapping");
+    require(mappings.at(1).at("area") == "holding" && mappings.at(1).at("address") == 13 &&
+            mappings.at(1).at("type") == "UINT16" && mappings.at(1).at("writable") == true, "map a writable word");
+    require(mappings.at(2).at("area") == "discreteInput" && mappings.at(2).at("type") == "BOOL", "map a read-only bit");
+    require(mappings.at(3).at("area") == "input" && mappings.at(3).at("writable") == false, "ambiguous operation stays read-only");
+    require(mappings.at(4).at("area") == "coil" && mappings.at(4).at("address") == 0, "map a writable bit");
+    require(mappings.at(5).at("address") == 14 && mappings.at(5).at("type") == "UINT32" &&
+            mappings.at(5).at("mqttMessageId") == kOp1 && mappings.at(5).at("readable") == false, "command follows readable range");
+
+    vm.markSaved();
+    require(vm.autoMapPoints().added == 0 && !vm.dirty(), "repeating automatic mapping does not modify settings");
+    const auto beforeReorder = vm.slaves();
+    require(!vm.reorderSlaves({ 0, 1 }) && !vm.reorderSlaves({ 0, 0 }) && !vm.dirty(), "reject identity and duplicate permutations");
+    require(vm.reorderSlaves({ 1, 0 }) && vm.activeSlaveIndex() == 1 && vm.dirty(), "reorder and keep the selected slave");
+    require(vm.slaves().at(0) == beforeReorder.at(1) && vm.slaves().at(1) == beforeReorder.at(0), "keep full configuration of each slave");
+    ModbusViewModel reloaded;
+    reloaded.loadSettings(vm.settings());
+    require(reloaded.slaves() == vm.slaves(), "persist the slave order");
+    require(vm.switchSlave(0), "select the other slave");
+    expectThrows([&] { vm.autoMapPoints(); }, "reject a catalog from a different slave");
+}
+
 void testPointsCommandsMoveAndReorder() {
     ModbusViewModel vm;
-    vm.saveSlave(false, { "station", "127.0.0.1", 502, 1, kDev1 });
+    vm.saveSlave(false, { "127.0.0.1", 502, 1, kDev1 });
     vm.setDevices(Json::array({
         { { "id", kDev1 }, { "name", "设备1" }, { "device_code", "D1" } },
         { { "id", kDev2 }, { "name", "设备2" }, { "device_code", "D2" } },
@@ -393,6 +440,7 @@ int main() {
         testBindingAndDirtyBaseline();
         testCatalogAndMixedCaseLookup();
         testSlaveValidationAndSuggestWrap();
+        testAutomaticMappingsAndSlaveOrder();
         testPointsCommandsMoveAndReorder();
         testPointLimitsAndOverflow();
         std::cout << "PASS ModbusViewModel unit tests\n";

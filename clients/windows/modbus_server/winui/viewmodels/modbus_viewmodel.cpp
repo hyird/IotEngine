@@ -4,9 +4,14 @@
 #include <bitset>
 #include <cctype>
 #include <numeric>
+#include <set>
 
 namespace modbus_server::gui {
 namespace {
+
+constexpr std::size_t kMaxMappingsPerSlave = 2048;
+constexpr std::size_t kMaxTotalMappings = 4096;
+constexpr int kRegisterAddressLimit = 65536;
 
 bool equalAsciiIgnoringCase(std::string_view left, std::string_view right) {
     return std::ranges::equal(left, right, [](unsigned char a, unsigned char b) {
@@ -232,6 +237,48 @@ void validateListenIpv4(std::string_view text) {
     }
 }
 
+struct PointMappingChoice {
+    int area;
+    int type;
+    bool readable;
+    bool writable;
+    std::string_view operation;
+};
+
+Json mappingEntry(std::string_view device, std::string_view element, const PointMappingChoice& choice, int address) {
+    Json result{ { "deviceId", device }, { "elementId", element }, { "mqttMessageId", choice.operation },
+                 { "area", kAreas[static_cast<std::size_t>(choice.area)] }, { "type", kTypes[static_cast<std::size_t>(choice.type)] },
+                 { "address", address }, { "writable", choice.writable } };
+    if (!choice.readable) {
+        result["readable"] = false;
+    }
+    return result;
+}
+
+std::optional<Json> reorderedRows(const Json& rows, const std::vector<int>& order) {
+    if (order.size() != rows.size()) {
+        return std::nullopt;
+    }
+    bool changed = false;
+    std::vector<bool> seen(rows.size(), false);
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        const auto oldIndex = static_cast<std::size_t>(order[index]);
+        if (oldIndex >= rows.size() || seen[oldIndex]) {
+            return std::nullopt;
+        }
+        seen[oldIndex] = true;
+        changed = changed || oldIndex != index;
+    }
+    if (!changed) {
+        return std::nullopt;
+    }
+    auto result = Json::array();
+    for (const int index : order) {
+        result.push_back(rows[static_cast<std::size_t>(index)]);
+    }
+    return result;
+}
+
 void recalculateAddresses(Json& slavePoints, std::uint8_t areaMask = 0x0F) {
     std::array<int, 4> cursors{ 0, 0, 0, 0 };
     for (const bool readable : { true, false }) {
@@ -248,7 +295,7 @@ void recalculateAddresses(Json& slavePoints, std::uint8_t areaMask = 0x0F) {
             }
             auto& cursor = cursors[static_cast<std::size_t>(areaIdx)];
             const int width = typeWidth(point.at("type").get_ref<const std::string&>());
-            if (cursor + width > 65536) {
+            if (cursor + width > kRegisterAddressLimit) {
                 throw std::invalid_argument("寄存器地址超出 0~65535 范围");
             }
             point["address"] = cursor;
@@ -306,12 +353,8 @@ bool SlaveDeviceBinding::allows(std::string_view id) const {
     return !mixed && deviceId && equalAsciiIgnoringCase(*deviceId, id);
 }
 
-SlaveDeviceBinding ModbusViewModel::activeDeviceBinding() const {
-    if (activeSlave_ < 0) {
-        return {};
-    }
-    const auto& slave = activeSlave();
-    const auto& points = activePoints();
+static SlaveDeviceBinding slaveDeviceBinding(const Json& slave) {
+    const auto& points = slave.at("points");
     const auto explicitId = slave.find("deviceId");
     const auto* id = explicitId != slave.end() ? &explicitId->get_ref<const std::string&>()
         : points.empty()                       ? nullptr
@@ -321,6 +364,50 @@ SlaveDeviceBinding ModbusViewModel::activeDeviceBinding() const {
         return !binding.allows(point.at("deviceId").get_ref<const std::string&>());
     });
     return mixed ? SlaveDeviceBinding{ nullptr, true } : binding;
+}
+
+SlaveDeviceBinding ModbusViewModel::activeDeviceBinding() const {
+    return activeSlave_ < 0 ? SlaveDeviceBinding{} : slaveDeviceBinding(activeSlave());
+}
+
+bool ModbusViewModel::setDeviceStates(const Json& gatewayState) {
+    const auto states = gatewayState.find("deviceStates");
+    if (!gatewayState.value("ready", false) || states == gatewayState.end() || !states->is_object()) {
+        return !std::exchange(deviceStates_, Json{}).is_null();
+    }
+    if (deviceStates_ == *states) {
+        return false;
+    }
+    deviceStates_ = *states;
+    return true;
+}
+
+SlavePresentation ModbusViewModel::describeSlave(const Json& slave) const {
+    const auto binding = slaveDeviceBinding(slave);
+    if (binding.mixed) {
+        return { "设备绑定冲突", {} };
+    }
+    if (!binding.deviceId) {
+        return { "未绑定设备", {} };
+    }
+    const auto id = toLowerAscii(*binding.deviceId);
+    const auto state = deviceStates_.find(id);
+    if (state == deviceStates_.end() && !deviceStates_.is_null()) {
+        return { "设备不可用", {} };
+    }
+    auto name = state != deviceStates_.end() ? state->value("name", "") : "";
+    if (name.empty()) {
+        if (const auto catalogName = deviceNames_.find(id); catalogName != deviceNames_.end()) {
+            name = catalogName->second;
+        }
+    }
+    auto status = "状态未知";
+    if (state != deviceStates_.end()) {
+        if (const auto online = state->find("online"); online != state->end() && online->is_boolean()) {
+            status = online->get<bool>() ? "在线" : "离线";
+        }
+    }
+    return { name.empty() ? "设备名称未获取" : std::move(name), status };
 }
 
 void ModbusViewModel::setDevices(Json catalog) {
@@ -354,6 +441,7 @@ void ModbusViewModel::setDevicePoints(std::string deviceId, Json catalog) {
 void ModbusViewModel::clearCatalog() {
     deviceNames_.clear();
     pointNames_.clear();
+    deviceStates_ = nullptr;
     devices_ = Json::array();
     devicePoints_ = Json::array();
     pointsDevice_.clear();
@@ -399,7 +487,7 @@ int ModbusViewModel::indexOf(const Json& entries, std::string_view id) {
 
 SlaveDraft ModbusViewModel::suggestNewSlave() const {
     if (activeSlave_ < 0) {
-        return { .name = "从站 1", .deviceId = {} };
+        return {};
     }
     constexpr int maxUnit = 247;
     const auto& active = activeSlave();
@@ -419,19 +507,13 @@ SlaveDraft ModbusViewModel::suggestNewSlave() const {
     for (int step = 0; step < maxUnit; ++step) {
         unit = unit % maxUnit + 1;
         if (!used[static_cast<std::size_t>(unit)]) {
-            return { "从站 " + std::to_string(slaves_.size() + 1), std::move(address), port, unit, {} };
+            return { std::move(address), port, unit, {} };
         }
     }
     throw std::invalid_argument("当前监听地址与端口的 1~247 站号已全部占用");
 }
 
 void ModbusViewModel::saveSlave(bool editing, SlaveDraft draft) {
-    if (draft.name.empty()) {
-        draft.name = "从站 " + std::to_string(editing ? activeSlave_ + 1 : slaves_.size() + 1);
-    }
-    if (draft.name.size() > 64) {
-        throw std::invalid_argument("从站名称长度不能超过 64 字节");
-    }
     if (draft.address.empty()) {
         throw std::invalid_argument("请选择监听 IPv4 地址");
     }
@@ -467,7 +549,6 @@ void ModbusViewModel::saveSlave(bool editing, SlaveDraft draft) {
     }
     if (editing) {
         auto& slave = slaves_.at(static_cast<std::size_t>(activeSlave_));
-        slave["name"] = std::move(draft.name);
         slave["address"] = std::move(draft.address);
         slave["port"] = draft.port;
         slave["unit"] = draft.unit;
@@ -479,7 +560,6 @@ void ModbusViewModel::saveSlave(bool editing, SlaveDraft draft) {
             throw std::invalid_argument("最多配置 64 个 Modbus 从站");
         }
         auto created = makeDefaultSlave(static_cast<int>(slaves_.size()) + 1, std::move(draft.address), draft.port, draft.unit);
-        created["name"] = std::move(draft.name);
         created["deviceId"] = std::move(draft.deviceId);
         slaves_.push_back(std::move(created));
         activeSlave_ = static_cast<int>(slaves_.size()) - 1;
@@ -498,6 +578,17 @@ bool ModbusViewModel::switchSlave(int index) {
         return false;
     }
     activeSlave_ = index;
+    return true;
+}
+
+bool ModbusViewModel::reorderSlaves(const std::vector<int>& order) {
+    auto reordered = reorderedRows(slaves_, order);
+    if (!reordered) {
+        return false;
+    }
+    activeSlave_ = static_cast<int>(std::ranges::find(order, activeSlave_) - order.begin());
+    slaves_ = std::move(*reordered);
+    updateDirty();
     return true;
 }
 
@@ -576,32 +667,24 @@ int ModbusViewModel::savePoint(int editIndex, int pointIndex, int areaIndex, int
             return editIndex;
         }
     }
-    Json candidate{
-        { "deviceId", editIndex < 0 ? pointsDevice_ : pts.at(static_cast<std::size_t>(editIndex)).at("deviceId").get_ref<const std::string&>() },
-        { "elementId", item.at("id") },
-        { "mqttMessageId", std::move(operation) },
-        { "area", area },
-        { "type", type },
-        { "address", 0 },
-        { "writable", writable },
-    };
+    const auto& device = editIndex < 0 ? pointsDevice_ : pts.at(static_cast<std::size_t>(editIndex)).at("deviceId").get_ref<const std::string&>();
+    auto candidate = mappingEntry(device, item.at("id").get_ref<const std::string&>(), { areaIndex, typeIndex, readable, writable, operation }, 0);
     if (editIndex < 0) {
-        if (pts.size() >= 2048) {
+        if (pts.size() >= kMaxMappingsPerSlave) {
             throw std::invalid_argument("单个从站最多配置 2048 个点位映射");
         }
         std::size_t totalPoints = 0;
         for (const auto& slave : slaves_) {
             totalPoints += slave.at("points").size();
         }
-        if (totalPoints >= 4096) {
+        if (totalPoints >= kMaxTotalMappings) {
             throw std::invalid_argument("所有从站合计最多映射 4096 个点位");
         }
     }
     if (!readable) {
-        candidate["readable"] = false;
         if (editIndex < 0) {
             const int address = nextAutoAddress(kAreas[static_cast<std::size_t>(areaIndex)], false);
-            if (address + typeWidth(kTypes[static_cast<std::size_t>(typeIndex)]) > 65536) {
+            if (address + typeWidth(kTypes[static_cast<std::size_t>(typeIndex)]) > kRegisterAddressLimit) {
                 throw std::invalid_argument("寄存器地址超出 0~65535 范围");
             }
             candidate["address"] = address;
@@ -628,6 +711,113 @@ int ModbusViewModel::savePoint(int editIndex, int pointIndex, int areaIndex, int
     pts = std::move(next);
     updateDirty();
     return selected;
+}
+
+std::vector<int> ModbusViewModel::unmappedPointIndices() const {
+    if (!activeDeviceBinding().allows(pointsDevice_)) {
+        return {};
+    }
+    std::set<std::string_view> seen;
+    for (const auto& point : activePoints()) {
+        seen.insert(point.at("elementId").get_ref<const std::string&>());
+    }
+    std::vector<int> indices;
+    for (std::size_t i = 0; i < devicePoints_.size(); ++i) {
+        if (seen.insert(devicePoints_[i].at("id").get_ref<const std::string&>()).second) {
+            indices.push_back(static_cast<int>(i));
+        }
+    }
+    return indices;
+}
+
+AutoMappingResult ModbusViewModel::autoMapPoints(std::optional<std::span<const int>> selection) {
+    const auto binding = activeDeviceBinding();
+    if (running_ || !binding.allows(pointsDevice_)) {
+        throw std::invalid_argument("请先停止网关并加载当前从站绑定设备的点位");
+    }
+
+    auto& points = slaves_.at(static_cast<std::size_t>(activeSlave_)).at("points");
+    struct RegisterSpace {
+        int readableEnd = 0;
+        int firstWriteOnly = kRegisterAddressLimit;
+        int end = 0;
+    };
+    std::array<RegisterSpace, kAreas.size()> spaces;
+    for (const auto& point : points) {
+        const int area = areaIndexOf(point.at("area").get_ref<const std::string&>());
+        if (area < 0) {
+            throw std::invalid_argument("寄存器区无效");
+        }
+        auto& space = spaces[static_cast<std::size_t>(area)];
+        const int address = point.at("address").get<int>();
+        const int end = address + typeWidth(point.at("type").get_ref<const std::string&>());
+        space.end = std::max(space.end, end);
+        if (point.value("readable", true)) {
+            space.readableEnd = std::max(space.readableEnd, end);
+        } else {
+            space.firstWriteOnly = std::min(space.firstWriteOnly, address);
+        }
+    }
+    const auto total = std::accumulate(slaves_.begin(), slaves_.end(), std::size_t{ 0 }, [](std::size_t count, const Json& slave) {
+        return count + slave.at("points").size();
+    });
+    const auto candidates = unmappedPointIndices();
+    std::vector<bool> requested(devicePoints_.size(), !selection.has_value());
+    if (selection) {
+        for (const int index : *selection) {
+            if (index < 0 || static_cast<std::size_t>(index) >= devicePoints_.size()) {
+                throw std::invalid_argument("所选点位已变化，请重新选择");
+            }
+            requested[static_cast<std::size_t>(index)] = true;
+        }
+    }
+    auto additions = Json::array();
+    AutoMappingResult result;
+    for (const bool readable : { true, false }) {
+        for (const int index : candidates) {
+            const auto position = static_cast<std::size_t>(index);
+            const auto& point = devicePoints_[position];
+            if (!requested[position] || point.value("readable", true) != readable) {
+                continue;
+            }
+            const auto& id = point.at("id").get_ref<const std::string&>();
+            const auto source = classifyPointType(point);
+            const auto& operations = point.at("operations");
+            if (id.empty() || source.kind == TypeKind::unknown || points.size() + result.added >= kMaxMappingsPerSlave ||
+                total + result.added >= kMaxTotalMappings) {
+                ++result.skipped;
+                continue;
+            }
+            const int type = source.preferredIndex;
+            const bool writable = operations.size() == 1 && isLosslessWritableRegisterType(point, type);
+            if (!readable && !writable) {
+                ++result.skipped;
+                continue;
+            }
+            const int area = (source.kind == TypeKind::boolean ? 0 : 2) + !writable;
+            auto& space = spaces[static_cast<std::size_t>(area)];
+            const int address = readable ? space.readableEnd : space.end;
+            const int end = address + typeWidth(kTypes[static_cast<std::size_t>(type)]);
+            if (end > (readable ? space.firstWriteOnly : kRegisterAddressLimit)) {
+                ++result.skipped;
+                continue;
+            }
+            const std::string_view operation = writable ? std::string_view{ operations.front().at("id").get_ref<const std::string&>() } : std::string_view{};
+            additions.push_back(mappingEntry(pointsDevice_, id, { area, type, readable, writable, operation }, address));
+            if (readable) {
+                space.readableEnd = end;
+            }
+            space.end = std::max(space.end, end);
+            ++result.added;
+        }
+    }
+    if (!additions.empty()) {
+        Json updated = points;
+        updated.insert(updated.end(), additions.begin(), additions.end());
+        points = std::move(updated);
+        updateDirty();
+    }
+    return result;
 }
 
 void ModbusViewModel::removePoint(int index) {
@@ -659,30 +849,12 @@ int ModbusViewModel::movePoint(int selectedIndex, int delta) {
 
 void ModbusViewModel::reorderPoints(const std::vector<int>& order) {
     auto& pts = slaves_.at(static_cast<std::size_t>(activeSlave_)).at("points");
-    if (order.size() != pts.size()) {
+    auto reordered = reorderedRows(pts, order);
+    if (!reordered) {
         return;
     }
-    bool identical = true;
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        if (order[i] != static_cast<int>(i)) {
-            identical = false;
-            break;
-        }
-    }
-    if (identical) {
-        return;
-    }
-    Json reordered = Json::array();
-    std::vector<bool> seen(pts.size(), false);
-    for (const int oldIndex : order) {
-        if (oldIndex < 0 || static_cast<std::size_t>(oldIndex) >= pts.size() || seen[static_cast<std::size_t>(oldIndex)]) {
-            return;
-        }
-        seen[static_cast<std::size_t>(oldIndex)] = true;
-        reordered.push_back(pts[static_cast<std::size_t>(oldIndex)]);
-    }
-    recalculateAddresses(reordered);
-    pts = std::move(reordered);
+    recalculateAddresses(*reordered);
+    pts = std::move(*reordered);
     updateDirty();
 }
 

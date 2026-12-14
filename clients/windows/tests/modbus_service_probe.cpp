@@ -1,5 +1,7 @@
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -106,6 +108,10 @@ int main() {
 
         std::cout << Json{ { "ready", true } }.dump() << std::endl;
 
+        std::mutex statusMutex;
+        std::condition_variable statusReady;
+        std::deque<Json> statusFrames;
+        std::jthread statusWatch;
         while (std::getline(std::cin, line)) {
             if (line.empty()) {
                 continue;
@@ -113,6 +119,7 @@ int main() {
             const auto cmd = iotvpn::parseJson(line, iotvpn::MaxHttpMessageBytes);
             const auto action = cmd.at("action").get<std::string>();
             if (action == "stop") {
+                statusWatch = {};
                 stopSource.request_stop();
                 service.reset();
                 std::cout << Json{ { "ok", true } }.dump() << std::endl;
@@ -125,6 +132,35 @@ int main() {
                 } catch (const std::exception& error) {
                     std::cout << Json{ { "ok", false }, { "error", error.what() } }.dump() << std::endl;
                 }
+            } else if (action == "watchStatus") {
+                if (statusWatch.joinable()) {
+                    throw std::logic_error("Status watch is already active");
+                }
+                statusWatch = std::jthread([&](std::stop_token stop) {
+                    service->watchStatus(stop, [&](const Json& state) {
+                        {
+                            std::lock_guard lock(statusMutex);
+                            statusFrames.push_back(state);
+                        }
+                        statusReady.notify_one();
+                    });
+                });
+                std::cout << Json{ { "ok", true } }.dump() << std::endl;
+            } else if (action == "nextStatus") {
+                std::unique_lock lock(statusMutex);
+                const auto timeout = std::chrono::milliseconds(cmd.value("timeoutMs", 3000));
+                if (statusReady.wait_for(lock, timeout, [&] {
+                        return !statusFrames.empty();
+                    })) {
+                    std::cout << Json{ { "state", std::move(statusFrames.front()) } }.dump() << std::endl;
+                    statusFrames.pop_front();
+                } else {
+                    std::cout << Json{ { "state", nullptr } }.dump() << std::endl;
+                }
+            } else if (action == "closeStatusWatch") {
+                statusWatch = {};
+                statusFrames.clear();
+                std::cout << Json{ { "ok", true } }.dump() << std::endl;
             } else if (action == "inspect") {
                 std::cout << Json{ { "ok", true }, { "storage", storage.snapshot() } }.dump() << std::endl;
             } else if (action == "failNextSaveRefresh") {
@@ -134,6 +170,7 @@ int main() {
                 }
                 std::cout << Json{ { "ok", true } }.dump() << std::endl;
             } else if (action == "stopServiceOnly") {
+                statusWatch = {};
                 stopSource.request_stop();
                 service.reset();
                 std::cout << Json{ { "ok", true } }.dump() << std::endl;
@@ -158,6 +195,7 @@ int main() {
                 );
                 std::cout << Json{ { "ok", true } }.dump() << std::endl;
             } else if (action == "restart") {
+                statusWatch = {};
                 stopSource.request_stop();
                 service.reset();
                 stopSource = std::stop_source{};

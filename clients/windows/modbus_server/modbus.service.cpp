@@ -72,10 +72,14 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
         configureServiceRecovery();
         const auto owner = installedOwner();
         GatewayService service(shutdown.get_token());
+        const iotvpn::PipeStream status{ kStatusEndpoint, [&service](std::stop_token stop, const iotvpn::PipeFrameSink& publish) {
+                                            service.watchStatus(stop, publish);
+                                        } };
         report(SERVICE_RUNNING);
         iotvpn::runPipeServer(kEndpoint, owner, shutdown.get_token(), [&service](const Json& request) {
             return service.execute(request);
-        });
+        },
+                              &status);
     } catch (const std::exception& error) {
         OutputDebugStringA(error.what());
         exitStatus = ERROR_GEN_FAILURE;

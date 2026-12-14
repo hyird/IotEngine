@@ -11,6 +11,7 @@ const streamPayload = (event: string, payload: unknown) =>
     encode.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
 
 let realtimeStream: ReadableStreamDefaultController<Uint8Array> | null = null;
+let initialSnapshotGate: Promise<void> | undefined;
 let platformUnavailable = false;
 let expireNextDevices = false;
 let revokeSession = false;
@@ -119,8 +120,11 @@ const platform = Bun.serve({
         if (url.pathname === '/v1/modbus-server/events') {
             return new Response(
                 new ReadableStream<Uint8Array>({
-                    start(controller) {
+                    async start(controller) {
                         realtimeStream = controller;
+                        if (initialSnapshotGate) {
+                            await initialSnapshotGate;
+                        }
                         controller.enqueue(
                             streamPayload('realtime', {
                                 code: 0,
@@ -408,11 +412,56 @@ try {
             .ok,
         true
     );
-    assert.equal((await rpc({ action: 'execute', request: { command: 'start' } })).ok, true);
-    await until(async () => {
-        const reply = await exchangeTcp(tcpPort, [3, 0, 0, 0, 1]);
-        return JSON.stringify(reply) === JSON.stringify([3, 2, 0, 77]);
-    });
+    const snapshot = Promise.withResolvers<void>();
+    initialSnapshotGate = snapshot.promise;
+    assert.equal((await rpc({ action: 'watchStatus' })).ok, true);
+    const initialStatus = (await rpc({ action: 'nextStatus' })).state as any;
+    assert.equal(initialStatus.running, false);
+    const started = (await rpc({ action: 'execute', request: { command: 'start' } })) as any;
+    assert.equal(started.ok, true);
+    const connectingStatus = (await rpc({ action: 'nextStatus' })).state as any;
+    assert.equal(connectingStatus.version, started.response.state.version);
+    assert.equal(connectingStatus.running, true);
+    assert.equal(connectingStatus.ready, false);
+    initialSnapshotGate = undefined;
+    snapshot.resolve();
+    const syncedStatus = (await rpc({ action: 'nextStatus' })).state as any;
+    assert.equal(syncedStatus.ready, true);
+    assert.equal(syncedStatus.platform, '平台数据已同步');
+    assert.ok(syncedStatus.version > connectingStatus.version);
+    const namedStatus = syncedStatus.deviceStates[deviceA].name
+        ? syncedStatus
+        : ((await rpc({ action: 'nextStatus' })).state as typeof syncedStatus);
+    assert.deepEqual(namedStatus.deviceStates[deviceA], { name: 'Pump A', online: true });
+    const sendDeviceDelta = (runtimeState: 'online' | 'offline', value: string) =>
+        realtimeStream?.enqueue(
+            streamPayload('realtime', {
+                code: 0,
+                delta: {
+                    upsert: [
+                        {
+                            id: deviceA,
+                            runtimeState,
+                            can_command: true,
+                            elements: [{ id: 'setpoint', value, visible: true, quality: 'good' }],
+                        },
+                    ],
+                    remove: [],
+                },
+            })
+        );
+    sendDeviceDelta('online', '78');
+    await until(async () => (await exchangeTcp(tcpPort, [3, 0, 0, 0, 1])).at(-1) === 78);
+    assert.equal((await rpc({ action: 'nextStatus', timeoutMs: 250 })).state, null);
+    sendDeviceDelta('offline', '78');
+    const offlineStatus = (await rpc({ action: 'nextStatus' })).state as typeof syncedStatus;
+    assert.deepEqual(offlineStatus.deviceStates[deviceA], { name: 'Pump A', online: false });
+    assert.deepEqual(await exchangeTcp(tcpPort, [3, 0, 0, 0, 1]), [0x83, 0x0b]);
+    sendDeviceDelta('online', '77');
+    const onlineStatus = (await rpc({ action: 'nextStatus' })).state as typeof syncedStatus;
+    assert.deepEqual(onlineStatus.deviceStates[deviceA], { name: 'Pump A', online: true });
+    assert.deepEqual(await exchangeTcp(tcpPort, [3, 0, 0, 0, 1]), [3, 2, 0, 77]);
+    assert.equal((await rpc({ action: 'closeStatusWatch' })).ok, true);
     // Running guards must reject save, devices, points, and normal login while session is healthy
     assert.equal(
         (await rpc({ action: 'execute', request: { command: 'save', settings: validSettings } }))

@@ -7,6 +7,7 @@
 #include <limits>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace iotvpn {
 namespace {
@@ -17,12 +18,20 @@ struct FrameText {
 };
 
 DWORD waitIo(HANDLE file, OVERLAPPED& operation, Deadline deadline, std::stop_token stop) {
-    while (WaitForSingleObject(operation.hEvent, 100) == WAIT_TIMEOUT) {
-        if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
-            CancelIoEx(file, &operation);
-            DWORD ignored = 0; GetOverlappedResult(file, &operation, &ignored, TRUE);
-            throw std::runtime_error(stop.stop_requested() ? "Operation cancelled" : "Local service request timed out");
+    std::stop_callback cancel(stop, [&] {
+        CancelIoEx(file, &operation);
+    });
+    const DWORD timeout = deadline == Deadline::max() ? INFINITE : static_cast<DWORD>(std::clamp<std::int64_t>(std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count(), 0, INFINITE - 1));
+    const auto result = WaitForSingleObject(operation.hEvent, timeout);
+    if (result != WAIT_OBJECT_0) {
+        const auto error = GetLastError();
+        CancelIoEx(file, &operation);
+        DWORD ignored = 0;
+        GetOverlappedResult(file, &operation, &ignored, TRUE);
+        if (result == WAIT_TIMEOUT) {
+            throw std::runtime_error("Local service request timed out");
         }
+        win32Error("Cannot wait for local service I/O", error);
     }
     DWORD count = 0;
     if (!GetOverlappedResult(file, &operation, &count, FALSE)) win32Error("Local service I/O failed");
@@ -37,26 +46,45 @@ DWORD transfer(HANDLE pipe, void* bytes, DWORD size, bool write, Deadline deadli
     if (!success && GetLastError() != ERROR_IO_PENDING) win32Error("Local service communication failed");
     return success ? count : waitIo(pipe, operation, deadline, stop);
 }
-Json readFrame(HANDLE pipe, Deadline deadline, std::stop_token stop = {}) {
-    FrameText message;
-    for (;;) {
-        char buffer[8192];
-        const DWORD count = transfer(pipe, buffer, sizeof(buffer), false, deadline, stop);
-        if (!count) throw std::runtime_error("Local service closed its response");
-        const auto newline = std::find(buffer, buffer + count, '\n');
-        const bool complete = newline != buffer + count;
-        message.value.append(buffer, newline);
-        SecureZeroMemory(buffer, count);
-        if (message.value.size() > MaxHttpMessageBytes) throw std::runtime_error("Local service frame exceeds 8 MiB");
-        if (complete) {
-            try {
-                return parseJson(message.value, MaxHttpMessageBytes);
-            } catch (const Json::exception&) {
-                throw std::invalid_argument("本机服务消息格式无效。");
+class PipeFrameReader {
+  public:
+    ~PipeFrameReader() { SecureZeroMemory(buffer_, sizeof(buffer_)); }
+
+    Json read(HANDLE pipe, Deadline deadline, std::stop_token stop) {
+        FrameText message;
+        for (;;) {
+            if (begin_ == end_) {
+                begin_ = buffer_;
+                const DWORD count = transfer(pipe, buffer_, sizeof(buffer_), false, deadline, stop);
+                if (!count) {
+                    win32Error("Local service closed its response", ERROR_BROKEN_PIPE);
+                }
+                end_ = buffer_ + count;
+            }
+            const auto newline = std::find(begin_, end_, '\n');
+            const bool complete = newline != end_;
+            message.value.append(begin_, newline);
+            const auto next = complete ? newline + 1 : newline;
+            SecureZeroMemory(begin_, next - begin_);
+            begin_ = next;
+            if (message.value.size() > MaxHttpMessageBytes) {
+                throw std::runtime_error("Local service frame exceeds 8 MiB");
+            }
+            if (complete) {
+                try {
+                    return parseJson(message.value, MaxHttpMessageBytes);
+                } catch (const Json::exception&) {
+                    throw std::invalid_argument("本机服务消息格式无效。");
+                }
             }
         }
     }
-}
+
+private:
+    char buffer_[8192];
+    char* begin_ = buffer_;
+    char* end_ = buffer_;
+};
 void writeFrame(HANDLE pipe, const Json& value, Deadline deadline, std::stop_token stop = {}) {
     FrameText frame{value.dump()};
     auto& message = frame.value;
@@ -81,9 +109,8 @@ void verifyServer(HANDLE pipe, const wchar_t* serviceName) {
         win32Error("Cannot identify local service");
     if (!status.dwProcessId || status.dwProcessId != serverPid) throw LocalServiceError("本机管道身份验证失败。");
 }
-}
 
-Json pipeRequest(PipeEndpoint endpoint, const Json& request, std::uint32_t timeoutMs, std::stop_token stop) {
+Handle openPipe(PipeEndpoint endpoint, std::uint32_t timeoutMs, std::stop_token stop) {
     if (stop.stop_requested()) throw std::runtime_error("Operation cancelled");
     const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min<std::uint32_t>(timeoutMs, 10000));
     Handle pipe;
@@ -118,9 +145,94 @@ Json pipeRequest(PipeEndpoint endpoint, const Json& request, std::uint32_t timeo
     try { verifyServer(pipe.value, endpoint.service); }
     catch (const LocalServiceError&) { throw; }
     catch (const std::exception&) { throw LocalServiceError("无法验证本机服务身份。"); }
+    return pipe;
+}
+
+Handle createPipe(PipeEndpoint endpoint, SECURITY_ATTRIBUTES& security, bool firstInstance, DWORD instances) {
+    return Handle(CreateNamedPipeW(
+        endpoint.pipe,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        instances,
+        65536,
+        65536,
+        0,
+        &security
+    ));
+}
+
+void acceptPipe(HANDLE pipe, std::stop_token stop) {
+    Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!ready) {
+        win32Error("Cannot create pipe event");
+    }
+    OVERLAPPED operation{};
+    operation.hEvent = ready.value;
+    if (ConnectNamedPipe(pipe, &operation)) {
+        return;
+    }
+    const auto error = GetLastError();
+    if (error == ERROR_IO_PENDING) {
+        waitIo(pipe, operation, Deadline::max(), stop);
+    } else if (error != ERROR_PIPE_CONNECTED) {
+        win32Error("Cannot accept local client", error);
+    }
+}
+
+bool isPipeClosed(const std::system_error& error) {
+    const auto code = error.code().value();
+    return code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA || code == ERROR_PIPE_NOT_CONNECTED;
+}
+
+void publishPipeStream(HANDLE pipe, std::stop_token stop, const PipeStream& stream) {
+    std::stop_source closed;
+    std::stop_callback forwardStop(stop, [&] {
+        closed.request_stop();
+    });
+    std::jthread watchClient([&](std::stop_token watchStop) {
+        char unexpected = 0;
+        try {
+            transfer(pipe, &unexpected, 1, false, Deadline::max(), watchStop);
+        } catch (const std::system_error& error) {
+            if (!watchStop.stop_requested() && !isPipeClosed(error)) {
+                OutputDebugStringA(error.what());
+            }
+        } catch (const std::exception& error) {
+            if (!watchStop.stop_requested()) {
+                OutputDebugStringA(error.what());
+            }
+        }
+        closed.request_stop();
+    });
+    stream.publish(closed.get_token(), [pipe, token = closed.get_token()](const Json& state) {
+        writeFrame(pipe, state, std::chrono::steady_clock::now() + std::chrono::seconds(10), token);
+    });
+}
+
+void servePipeStream(Handle pipe, std::stop_token stop, const PipeStream& stream) {
+    while (!stop.stop_requested()) {
+        try {
+            acceptPipe(pipe.value, stop);
+            publishPipeStream(pipe.value, stop, stream);
+        } catch (const std::system_error& error) {
+            if (!stop.stop_requested() && !isPipeClosed(error) && error.code().value() != ERROR_OPERATION_ABORTED) {
+                OutputDebugStringA(error.what());
+            }
+        } catch (const std::exception& error) {
+            if (!stop.stop_requested()) {
+                OutputDebugStringA(error.what());
+            }
+        }
+        DisconnectNamedPipe(pipe.value);
+    }
+}
+} // namespace
+
+Json pipeRequest(PipeEndpoint endpoint, const Json& request, std::uint32_t timeoutMs, std::stop_token stop) {
+    const auto pipe = openPipe(endpoint, timeoutMs, stop);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     writeFrame(pipe.value, request, deadline, stop);
-    auto response = readFrame(pipe.value, deadline, stop);
+    auto response = PipeFrameReader{}.read(pipe.value, deadline, stop);
     // Tell the server the buffered response has been consumed before it disconnects.
     // Older controllers may close immediately; a failed acknowledgment does not invalidate a complete response.
     try {
@@ -131,7 +243,15 @@ Json pipeRequest(PipeEndpoint endpoint, const Json& request, std::uint32_t timeo
     return response;
 }
 
-void runPipeServer(PipeEndpoint endpoint, std::wstring_view owner, std::stop_token stop, const std::function<Json(const Json&)>& handler) {
+void readPipeStream(PipeEndpoint endpoint, std::stop_token stop, const PipeFrameSink& receive) {
+    const auto pipe = openPipe(endpoint, 3000, stop);
+    PipeFrameReader reader;
+    while (!stop.stop_requested()) {
+        receive(reader.read(pipe.value, Deadline::max(), stop));
+    }
+}
+
+void runPipeServer(PipeEndpoint endpoint, std::wstring_view owner, std::stop_token stop, const std::function<Json(const Json&)>& handler, const PipeStream* stream) {
     PSID ownerSid = nullptr;
     const std::wstring wideOwner(owner);
     if (!ConvertStringSidToSidW(wideOwner.c_str(), &ownerSid)) throw std::runtime_error("Invalid installed Windows owner");
@@ -144,23 +264,24 @@ void runPipeServer(PipeEndpoint endpoint, std::wstring_view owner, std::stop_tok
         ~DescriptorGuard() { if (ptr) LocalFree(ptr); }
     } descriptorGuard{descriptor};
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    constexpr DWORD kPipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    auto createPipe = [&](bool firstInstance) {
-        return Handle(CreateNamedPipeW(
-            endpoint.pipe,
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
-            kPipeMode,
-            4,
-            65536,
-            65536,
-            0,
-            &security));
-    };
-    Handle pipe = createPipe(true);
+    constexpr DWORD kPipeInstances = 4;
+    Handle pipe = createPipe(endpoint, security, true, kPipeInstances);
     if (!pipe) win32Error("Cannot create protected local service pipe");
+    std::vector<std::jthread> streams;
+    if (stream) {
+        for (DWORD i = 0; i < kPipeInstances; ++i) {
+            auto listener = createPipe(stream->endpoint, security, i == 0, kPipeInstances);
+            if (!listener) {
+                win32Error("Cannot create protected local service status pipe");
+            }
+            streams.emplace_back([listener = std::move(listener), stream](std::stop_token stop) mutable {
+                servePipeStream(std::move(listener), stop, *stream);
+            });
+        }
+    }
     while (!stop.stop_requested()) {
         if (!pipe) {
-            pipe = createPipe(false);
+            pipe = createPipe(endpoint, security, false, kPipeInstances);
             if (!pipe) {
                 std::mutex waitMutex;
                 std::unique_lock waitLock(waitMutex);
@@ -170,16 +291,12 @@ void runPipeServer(PipeEndpoint endpoint, std::wstring_view owner, std::stop_tok
             }
         }
         try {
-            Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-            if (!ready) win32Error("Cannot create pipe event");
-            OVERLAPPED operation{}; operation.hEvent = ready.value;
-            const BOOL connected = ConnectNamedPipe(pipe.value, &operation);
-            const auto error = connected ? ERROR_SUCCESS : GetLastError();
-            if (!connected && error == ERROR_IO_PENDING) waitIo(pipe.value, operation, Deadline::max(), stop);
-            else if (!connected && error != ERROR_PIPE_CONNECTED) win32Error("Cannot accept local client", error);
+            acceptPipe(pipe.value, stop);
             const auto readDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(85);
             Json response;
-            try { response = handler(readFrame(pipe.value, readDeadline, stop)); }
+            try {
+                response = handler(PipeFrameReader{}.read(pipe.value, readDeadline, stop));
+            }
             catch (const std::exception& exception) { response = { {"success", false}, {"message", exception.what()} }; }
             const auto writeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             writeFrame(pipe.value, response, writeDeadline, stop);

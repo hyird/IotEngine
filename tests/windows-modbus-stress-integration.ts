@@ -16,7 +16,8 @@ let refreshCalls = 0;
 let expireBothConcurrentWrites = false;
 let expiredWriteHits = 0;
 let forcedWriteStatus = 0;
-let stallWriteReceipt = false;
+let stallWriteAdmission = false;
+let commandEventRequests = 0;
 const capturedWrites: {
     device: string;
     elements: { elementId: string; value: string }[];
@@ -24,29 +25,6 @@ const capturedWrites: {
     token: string;
 }[] = [];
 const expiredKeysByDevice = new Map<string, string>();
-const commandStreams = new Map<
-    string,
-    (stream: ReadableStreamDefaultController<Uint8Array>) => void
->();
-
-function sendReceipt(
-    stream: ReadableStreamDefaultController<Uint8Array>,
-    deviceId: string,
-    ids: string[],
-    complete = true,
-    status = 'SUCCEEDED'
-) {
-    stream.enqueue(
-        streamPayload('commands', {
-            code: 0,
-            data: {
-                complete,
-                statuses: ids.map((id) => ({ command_id: id, device_id: deviceId, status })),
-            },
-        })
-    );
-}
-
 // Build 2048 points on slave 1 (dev1) and 2048 points on slave 2 (dev2) = 4096 max total points!
 // Slave 1 addresses 0..25 hold all 9 data types (readable + writable) to verify full type fidelity end-to-end.
 const typedPoints = [
@@ -296,13 +274,9 @@ const platform = Bun.serve({
                 token,
             });
             const id = crypto.randomUUID();
-            commandStreams.set(id, (stream) => {
-                if (!stallWriteReceipt) {
-                    sendReceipt(stream, devId, [id]);
-                } else {
-                    sendReceipt(stream, devId, [id], false, 'ACCEPTED');
-                }
-            });
+            if (stallWriteAdmission) {
+                await Bun.sleep(1500);
+            }
             return Response.json({ code: 0, data: { status: 'ACCEPTED', command_ids: [id] } });
         }
         if (url.pathname === '/v1/modbus-server/events') {
@@ -317,17 +291,7 @@ const platform = Bun.serve({
             );
         }
         if (url.pathname === '/v1/modbus-server/commands/events') {
-            const ids = url.searchParams.get('commandIds') ?? '';
-            const handler = commandStreams.get(ids);
-            assert.ok(handler, `missing command stream handler for ${ids}`);
-            return new Response(
-                new ReadableStream<Uint8Array>({
-                    start(controller) {
-                        handler(controller);
-                    },
-                }),
-                { headers: { 'content-type': 'text/event-stream' } }
-            );
+            commandEventRequests++;
         }
         return Response.json({ code: 404 }, { status: 404 });
     },
@@ -655,20 +619,26 @@ try {
     }
 
     // 6. Non-auth HTTP error codes (400 / 404 / 409 / 429 / 500) must NOT expire session!
-    for (const status of [400, 404, 409, 429, 500]) {
+    for (const status of [400, 404, 409, 429, 500, 504]) {
         forcedWriteStatus = status;
         const reply = await exchangeTcp(mainSock, [6, 0, 0, 0, 77], 1);
         assert.equal(reply[0], 0x86, `HTTP ${status} must return Modbus write exception`);
-        assert.notEqual(reply[1], 0x0a, `HTTP ${status} must not mark session expired`);
+        assert.equal(reply[1], status === 504 ? 0x0b : 0x04, `HTTP ${status} admission exception`);
     }
     // Session still healthy -> read still succeeds!
     assert.deepEqual(await exchangeTcp(mainSock, [3, 0, 0, 0, 1], 1), [3, 2, 0xff, 0xff]);
 
     // 7. Write timeout (writeTimeout=1s) returns 0x0B and MUST release per-device write lock so next write succeeds!
-    stallWriteReceipt = true;
+    const writesBeforeTimeout = capturedWrites.length;
+    stallWriteAdmission = true;
     const timedOut = await exchangeTcp(mainSock, [6, 0, 0, 0, 88], 1, 5000);
     assert.deepEqual(timedOut, [0x86, 0x0b], 'stalled write must time out with 0x0B');
-    stallWriteReceipt = false;
+    stallWriteAdmission = false;
+    assert.equal(
+        capturedWrites.length,
+        writesBeforeTimeout + 1,
+        'a POST with uncertain admission must not be repeated'
+    );
     const recoveredWrite = await exchangeTcp(mainSock, [6, 0, 0, 0, 99], 1, 5000);
     assert.deepEqual(
         recoveredWrite,
@@ -676,6 +646,7 @@ try {
         'write lock must be released after writeTimeout'
     );
 
+    assert.equal(commandEventRequests, 0);
     console.log(
         'PASS Modbus stress integration: 4096 max points + >1.5 MiB SSE, all 9 data types R/W, malformed MBAP/PDU resilience, 32-client cap + 33rd reject + slot recovery, concurrent 401 single-flight refresh, HTTP 4xx/5xx error isolation, writeTimeout lock release'
     );

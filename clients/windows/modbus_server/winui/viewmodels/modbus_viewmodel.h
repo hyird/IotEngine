@@ -3,6 +3,7 @@
 #include <array>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,7 +32,6 @@ bool isLosslessWritableRegisterType(const Json& source, int typeIndex);
 Json makeDefaultSlave(int index, std::string address = "127.0.0.1", int port = 502, int unit = 1);
 
 struct SlaveDraft {
-    std::string name;
     std::string address = "127.0.0.1";
     int port = 502;
     int unit = 1;
@@ -43,6 +43,16 @@ struct SlaveDeviceBinding {
     bool mixed = false;
 
     bool allows(std::string_view id) const;
+};
+
+struct AutoMappingResult {
+    std::size_t added = 0;
+    std::size_t skipped = 0;
+};
+
+struct SlavePresentation {
+    std::string name;
+    std::string status;
 };
 
 class ModbusViewModel {
@@ -81,6 +91,8 @@ class ModbusViewModel {
     void loadSettings(const Json& payload);
 
     void setDevices(Json catalog);
+    bool setDeviceStates(const Json& gatewayState);
+    SlavePresentation describeSlave(const Json& slave) const;
     void setDevicePoints(std::string deviceId, Json catalog);
     void clearCatalog();
 
@@ -93,9 +105,12 @@ class ModbusViewModel {
     void saveSlave(bool editing, SlaveDraft draft);
     void removeActiveSlave();
     bool switchSlave(int index);
+    bool reorderSlaves(const std::vector<int>& order);
 
     int nextAutoAddress(std::string_view area, bool readable, int editIndex = -1) const;
     int savePoint(int editIndex, int pointIndex, int areaIndex, int typeIndex, bool readable, bool writable, int operationIndex);
+    std::vector<int> unmappedPointIndices() const;
+    AutoMappingResult autoMapPoints(std::optional<std::span<const int>> selection = std::nullopt);
     void removePoint(int index);
     int movePoint(int selectedIndex, int delta);
     void reorderPoints(const std::vector<int>& order);
@@ -109,6 +124,7 @@ class ModbusViewModel {
     int activeSlave_ = -1;
     Json devices_ = Json::array();
     Json devicePoints_ = Json::array();
+    Json deviceStates_;
     std::map<std::string, std::string> deviceNames_;
     std::map<std::string, std::string> pointNames_;
     std::string pointsDevice_;

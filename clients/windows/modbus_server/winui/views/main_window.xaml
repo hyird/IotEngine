@@ -130,6 +130,7 @@
                    TextTrimming="CharacterEllipsis"/>
        </StackPanel>
        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <Button x:Name="AutoMapPoints" Content="自动映射"/>
         <Button x:Name="OpenAddPoint" Content="添加映射" Style="{ThemeResource AccentButtonStyle}"/>
         <Button x:Name="OpenEditPoint" Content="编辑"/>
         <Button x:Name="MoveUp" Content="上移"/>
@@ -180,7 +181,7 @@
  </Grid>
 
  <Grid x:Name="SlaveDialogOverlay" Visibility="Collapsed" Background="#66000000">
-  <Border Width="460" MaxHeight="540" Style="{StaticResource DialogCardBorderStyle}">
+  <Border Width="460" MaxHeight="640" Margin="16" Style="{StaticResource DialogCardBorderStyle}">
    <Grid RowSpacing="14">
     <Grid.RowDefinitions>
      <RowDefinition Height="Auto"/>
@@ -191,7 +192,6 @@
                Style="{ThemeResource SubtitleTextBlockStyle}"/>
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
      <StackPanel Spacing="12" Padding="0,0,8,0">
-      <TextBox x:Name="SlaveName" Header="从站名称" PlaceholderText="例如：东区泵站" MaxLength="64"/>
       <ComboBox x:Name="TcpAddress" Header="监听 IP" HorizontalAlignment="Stretch"/>
       <Grid ColumnSpacing="10">
        <Grid.ColumnDefinitions>
@@ -209,10 +209,10 @@
          <ColumnDefinition Width="*"/>
          <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
-        <TextBox x:Name="DeviceSearch" Header="选择平台设备" PlaceholderText="搜索设备名称或编号"/>
+        <TextBox x:Name="DeviceSearch" Header="平台设备" PlaceholderText="搜索设备名称或编号"/>
         <Button x:Name="RefreshDevices" Grid.Column="1" Content="刷新设备" VerticalAlignment="Bottom"/>
        </Grid>
-       <Border Height="112" Style="{StaticResource CardBorderStyle}" CornerRadius="6">
+       <Border Height="232" Style="{StaticResource CardBorderStyle}" CornerRadius="6">
         <Grid>
          <ListView x:Name="DeviceList" SelectionMode="Single"/>
          <TextBlock x:Name="DeviceEmpty" HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -221,7 +221,7 @@
         </Grid>
        </Border>
       </StackPanel>
-      <TextBlock x:Name="SlaveDeviceSelection" Style="{StaticResource SecondaryTextStyle}"/>
+      <TextBlock x:Name="SlaveBoundDevice" Visibility="Collapsed" Style="{StaticResource SecondaryTextStyle}"/>
       <InfoBar x:Name="SlaveDialogError" IsOpen="False" IsClosable="False" Severity="Error"/>
      </StackPanel>
     </ScrollViewer>
@@ -243,6 +243,57 @@
      <Button x:Name="RemoveSlaveConfirm" Content="删除从站"/>
     </StackPanel>
    </StackPanel>
+  </Border>
+ </Grid>
+
+ <Grid x:Name="BulkPointOverlay" Visibility="Collapsed" Background="#66000000">
+  <Border Width="700" Height="540" Style="{StaticResource DialogCardBorderStyle}">
+   <Grid RowSpacing="10">
+    <Grid.RowDefinitions>
+     <RowDefinition Height="Auto"/>
+     <RowDefinition Height="Auto"/>
+     <RowDefinition Height="*"/>
+     <RowDefinition Height="Auto"/>
+     <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <TextBlock Text="添加寄存器映射" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+    <Grid Grid.Row="1" Margin="44,0,12,0" ColumnSpacing="12">
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="2*"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="120"/>
+     </Grid.ColumnDefinitions>
+     <TextBlock Text="点位名称" FontWeight="SemiBold"/>
+     <TextBlock Grid.Column="1" Text="点位编号" FontWeight="SemiBold"/>
+     <TextBlock Grid.Column="2" Text="源数据类型" FontWeight="SemiBold"/>
+    </Grid>
+    <Grid Grid.Row="2">
+     <ListView x:Name="BulkPointList" SelectionMode="Multiple" AutomationProperties.Name="设备点位">
+      <ListView.ItemContainerStyle>
+       <Style TargetType="ListViewItem">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+       </Style>
+      </ListView.ItemContainerStyle>
+     </ListView>
+     <TextBlock x:Name="BulkPointEmpty" HorizontalAlignment="Center" VerticalAlignment="Center"
+                Style="{StaticResource SecondaryTextStyle}"/>
+    </Grid>
+    <InfoBar x:Name="BulkPointError" Grid.Row="3" IsOpen="False" IsClosable="False" Severity="Error"/>
+    <Grid Grid.Row="4" ColumnSpacing="8">
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+     </Grid.ColumnDefinitions>
+     <StackPanel Orientation="Horizontal" Spacing="8">
+      <Button x:Name="ManualAddPoint" Content="手动添加单条"/>
+      <Button x:Name="RetryBulkPoints" Content="重试加载点位" Visibility="Collapsed"/>
+     </StackPanel>
+     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+      <Button x:Name="BulkPointCancel" Content="取消"/>
+      <Button x:Name="BulkPointConfirm" Content="添加所选" Style="{ThemeResource AccentButtonStyle}"/>
+     </StackPanel>
+    </Grid>
+   </Grid>
   </Border>
  </Grid>
 

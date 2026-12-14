@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <ranges>
 #include <stdexcept>
 #include <system_error>
@@ -43,6 +45,24 @@ using namespace Microsoft::UI::Xaml::Media;
 namespace {
 
 enum PointAccess { kReadOnly, kReadWrite, kWriteOnly };
+
+std::vector<int> listOrder(const ListView& list) {
+    const auto items = list.Items();
+    std::vector<int> order;
+    order.reserve(items.Size());
+    for (std::uint32_t i = 0; i < items.Size(); ++i) {
+        const auto row = items.GetAt(i).try_as<FrameworkElement>();
+        if (!row || !row.Tag()) {
+            return {};
+        }
+        order.push_back(unbox_value<int>(row.Tag()));
+    }
+    return order;
+}
+
+auto gatewayStatusVersion(const Json& state) {
+    return std::pair{ state.value("instance", std::int64_t{}), state.value("version", std::uint64_t{}) };
+}
 
 std::string registerLocation(std::string_view area, int address, std::string_view type) {
     return areaLabel(area) + " · 地址 " + formatAddressRange(address, type);
@@ -260,21 +280,16 @@ void MainWindow::updateMappingHeader() {
         return;
     }
     const auto& slave = model_.activeSlave();
-    auto name = slave.value("name", "");
-    if (name.empty()) {
-        name = "从站 " + std::to_string(model_.activeSlaveIndex() + 1);
-    }
-    const auto title = name + " · " + slave.value("address", "127.0.0.1") + ":" +
+    const auto presentation = model_.describeSlave(slave);
+    const auto title = presentation.name + " · " + slave.value("address", "127.0.0.1") + ":" +
         std::to_string(slave.value("port", 502)) + " · 站号 " + std::to_string(slave.value("unit", 1));
     const auto binding = model_.activeDeviceBinding();
     auto subtitle = "共 " + std::to_string(model_.activePoints().size()) + " 项映射";
     if (binding.mixed) {
         subtitle += " · 映射了多台设备，请保留一台设备的映射，其余设备另建从站";
     } else {
-        if (binding.deviceId) {
-            subtitle += " · 已绑定 " + model_.displayDeviceName(*binding.deviceId);
-        } else {
-            subtitle += " · 未绑定平台设备";
+        if (!presentation.status.empty()) {
+            subtitle += " · " + presentation.status;
         }
         subtitle += " · 拖动行调整顺序，只写命令排在同区可读地址之后";
     }
@@ -291,25 +306,14 @@ void MainWindow::renderSlaveList() {
     fillingSelectors_ = true;
     auto list = control<ListView>(L"SlaveList");
     list.Items().Clear();
-    const auto& slaves = model_.slaves();
-    for (std::size_t i = 0; i < slaves.size(); ++i) {
-        const auto& slave = slaves[i];
-        auto name = slave.value("name", "");
-        if (name.empty()) {
-            name = "从站 " + std::to_string(i + 1);
-        }
-        const auto detailText = slave.value("address", "127.0.0.1") + ":" +
-            std::to_string(slave.value("port", 502)) + " · 站号 " +
-            std::to_string(slave.value("unit", 1)) + " · " +
-            std::to_string(slave.at("points").size()) + " 项";
+    for (std::size_t i = 0; i < model_.slaves().size(); ++i) {
         StackPanel row;
+        row.Tag(box_value(static_cast<int>(i)));
         row.Padding({ 4, 6, 4, 6 });
         row.Spacing(2);
         TextBlock title;
-        title.Text(to_hstring(name));
         title.TextTrimming(TextTrimming::CharacterEllipsis);
         TextBlock detail;
-        detail.Text(to_hstring(detailText));
         detail.FontSize(12);
         detail.Opacity(0.72);
         detail.TextTrimming(TextTrimming::CharacterEllipsis);
@@ -319,6 +323,27 @@ void MainWindow::renderSlaveList() {
     }
     list.SelectedIndex(model_.activeSlaveIndex());
     fillingSelectors_ = false;
+    refreshSlavePresentation();
+}
+
+void MainWindow::refreshSlavePresentation() {
+    const auto rows = control<ListView>(L"SlaveList").Items();
+    const auto& slaves = model_.slaves();
+    for (std::uint32_t i = 0; i < rows.Size(); ++i) {
+        const auto row = rows.GetAt(i).as<StackPanel>();
+        const auto index = static_cast<std::size_t>(unbox_value<int>(row.Tag()));
+        if (index >= slaves.size()) {
+            continue;
+        }
+        const auto& slave = slaves[index];
+        const auto presentation = model_.describeSlave(slave);
+        const auto children = row.Children();
+        children.GetAt(0).as<TextBlock>().Text(to_hstring(presentation.name));
+        auto detail = presentation.status.empty() ? std::string{} : presentation.status + " · ";
+        detail += slave.value("address", "127.0.0.1") + ":" +
+            std::to_string(slave.value("port", 502)) + " · 站号 " + std::to_string(slave.value("unit", 1));
+        children.GetAt(1).as<TextBlock>().Text(to_hstring(detail));
+    }
 }
 
 void MainWindow::renderDeviceList() {
@@ -412,10 +437,11 @@ void MainWindow::updateActions() {
     const bool loggedIn = model_.loggedIn();
     const bool running = model_.running();
     const bool editing = loggedIn && !running && !busy_;
+    const bool bulkPointOpen = control<Grid>(L"BulkPointOverlay").Visibility() == Visibility::Visible;
     const bool pointDialogOpen = control<Grid>(L"PointDialogOverlay").Visibility() == Visibility::Visible;
     const bool slaveDialogOpen = control<Grid>(L"SlaveDialogOverlay").Visibility() == Visibility::Visible;
     const bool removeDialogOpen = control<Grid>(L"RemoveSlaveOverlay").Visibility() == Visibility::Visible;
-    const bool dialogOpen = pointDialogOpen || slaveDialogOpen || removeDialogOpen;
+    const bool dialogOpen = bulkPointOpen || pointDialogOpen || slaveDialogOpen || removeDialogOpen;
     const bool editingWorkspace = editing && !dialogOpen;
     const bool choosingPoint = editing && pointDialogOpen;
     const bool hasSlave = model_.activeSlaveIndex() >= 0;
@@ -436,7 +462,13 @@ void MainWindow::updateActions() {
 
     const auto selectedMapping = control<ListView>(L"Points").SelectedIndex();
     const auto mappingSize = hasSlave ? static_cast<int>(model_.activePoints().size()) : 0;
-    control<ListView>(L"SlaveList").IsEnabled(!dialogOpen);
+    const auto slaveList = control<ListView>(L"SlaveList");
+    slaveList.IsEnabled(!dialogOpen && !busy_);
+    const bool reorderSlaves = editingWorkspace && model_.slaves().size() > 1;
+    slaveList.CanDragItems(reorderSlaves);
+    slaveList.CanReorderItems(reorderSlaves);
+    slaveList.AllowDrop(reorderSlaves);
+    control<Button>(L"AutoMapPoints").IsEnabled(editingWorkspace && binding.deviceId);
     control<Button>(L"OpenAddPoint").IsEnabled(editingWorkspace && binding.deviceId);
     control<Button>(L"OpenEditPoint").IsEnabled(editingWorkspace && binding.deviceId && selectedMapping >= 0);
     control<Button>(L"RemovePoint").IsEnabled(editingWorkspace && selectedMapping >= 0);
@@ -459,11 +491,29 @@ void MainWindow::updateActions() {
         deviceEmpty.Text(busy_ ? L"正在加载设备列表…" : model_.devices().empty() ? L"当前账号没有可访问的设备"
                                                                                  : L"没有匹配的设备");
     }
-    if (slaveDialogOpen) {
-        control<TextBlock>(L"SlaveDeviceSelection").Text(slaveDialogDeviceId_.empty() ? (slaveDialogDeviceLocked_ ? L"请移除其他设备的映射，保留一台设备" : L"请选择一台平台设备") : to_hstring((slaveDialogDeviceLocked_ ? "已绑定（有映射时不可更换）：" : "已选设备：") + model_.displayDeviceName(slaveDialogDeviceId_)));
+    const bool showBoundDevice = slaveDialogOpen && slaveDialogDeviceLocked_;
+    const auto boundDevice = control<TextBlock>(L"SlaveBoundDevice");
+    boundDevice.Visibility(showBoundDevice ? Visibility::Visible : Visibility::Collapsed);
+    if (showBoundDevice) {
+        boundDevice.Text(slaveDialogDeviceId_.empty() ? L"请移除其他设备的映射，保留一台设备" :
+            to_hstring("已绑定（有映射时不可更换）：" + model_.displayDeviceName(slaveDialogDeviceId_)));
     }
 
     const bool hasPointCatalog = binding.allows(model_.pointsDevice());
+    if (bulkPointOpen) {
+        const bool choosingPoints = editing && hasPointCatalog;
+        const auto list = control<ListView>(L"BulkPointList");
+        const auto selected = list.SelectedItems().Size();
+        list.IsEnabled(choosingPoints);
+        control<Button>(L"ManualAddPoint").IsEnabled(choosingPoints && selected <= 1);
+        control<Button>(L"BulkPointConfirm").IsEnabled(choosingPoints && selected != 0);
+        control<Button>(L"BulkPointConfirm").Content(box_value(selected == 0 ? hstring{ L"添加所选" } :
+            to_hstring("添加所选（" + std::to_string(selected) + "）")));
+        control<Button>(L"RetryBulkPoints").Visibility(editing && !hasPointCatalog ? Visibility::Visible : Visibility::Collapsed);
+        auto empty = control<TextBlock>(L"BulkPointEmpty");
+        empty.Visibility(list.Items().Size() == 0 ? Visibility::Visible : Visibility::Collapsed);
+        empty.Text(busy_ ? L"正在加载设备点位…" : hasPointCatalog ? L"没有未映射的点位" : L"设备点位未加载");
+    }
     auto pointChoices = control<ComboBox>(L"DevicePoints");
     pointChoices.IsEnabled(choosingPoint && hasPointCatalog && !model_.devicePoints().empty());
     if (pointDialogOpen) {
@@ -551,13 +601,11 @@ void MainWindow::openSlaveDialog(bool editing) {
     control<TextBlock>(L"SlaveDialogTitle").Text(editing ? L"编辑 Modbus 从站" : L"新建 Modbus 从站");
     if (editing) {
         const auto& slave = model_.activeSlave();
-        control<TextBox>(L"SlaveName").Text(to_hstring(slave.value("name", "")));
         renderListenAddresses(slave.value("address", "127.0.0.1"));
         control<NumberBox>(L"TcpPort").Value(static_cast<double>(slave.value("port", 502)));
         control<NumberBox>(L"Unit").Value(static_cast<double>(slave.value("unit", 1)));
     } else {
         const auto draft = model_.suggestNewSlave();
-        control<TextBox>(L"SlaveName").Text(to_hstring(draft.name));
         renderListenAddresses(draft.address);
         control<NumberBox>(L"TcpPort").Value(static_cast<double>(draft.port));
         control<NumberBox>(L"Unit").Value(static_cast<double>(draft.unit));
@@ -583,7 +631,6 @@ void MainWindow::confirmSlaveDialog() {
     try {
         const int ip = control<ComboBox>(L"TcpAddress").SelectedIndex();
         model_.saveSlave(slaveDialogEditing_, {
-                                                  .name = textValue(L"SlaveName"),
                                                   .address = listenAddresses_.at(static_cast<std::size_t>(ip)),
                                                   .port = intValue(L"TcpPort"),
                                                   .unit = intValue(L"Unit"),
@@ -663,6 +710,97 @@ void MainWindow::confirmPointDialog() {
     } catch (const std::exception& error) {
         writeClientLog({ { "event", "mapping-edit-rejected" }, { "registerTypeIndex", control<ComboBox>(L"Type").SelectedIndex() } });
         showDialogError(L"PointDialogError", error.what());
+    }
+}
+
+void MainWindow::openBulkPointDialog() {
+    const auto binding = model_.activeDeviceBinding();
+    if (!binding.deviceId) {
+        return;
+    }
+    const auto deviceId = toLowerAscii(*binding.deviceId);
+    control<Grid>(L"BulkPointOverlay").Visibility(Visibility::Visible);
+    showDialogError(L"BulkPointError", "");
+    if (layoutTest_) {
+        renderBulkPointList();
+        updateActions();
+        return;
+    }
+    fillPoints({}, Json::array());
+    send({ { "command", "points" }, { "deviceId", deviceId } });
+}
+
+void MainWindow::closeBulkPointDialog() {
+    control<Grid>(L"BulkPointOverlay").Visibility(Visibility::Collapsed);
+    control<ListView>(L"BulkPointList").Items().Clear();
+    showDialogError(L"BulkPointError", "");
+    updateActions();
+}
+
+void MainWindow::renderBulkPointList() {
+    const auto items = control<ListView>(L"BulkPointList").Items();
+    fillingSelectors_ = true;
+    items.Clear();
+    for (const int index : model_.unmappedPointIndices()) {
+        const auto& point = model_.devicePoints().at(static_cast<std::size_t>(index));
+        const auto id = point.at("id").get<std::string>();
+        const auto name = point.value("name", id);
+        Grid row;
+        row.Tag(box_value(index));
+        row.ColumnSpacing(12);
+        for (const auto& width : { GridLength{ 2, GridUnitType::Star }, GridLength{ 1, GridUnitType::Star }, GridLength{ 120, GridUnitType::Pixel } }) {
+            ColumnDefinition column;
+            column.Width(width);
+            row.ColumnDefinitions().Append(column);
+        }
+        int column = 0;
+        for (const auto& value : { name.empty() ? id : name, id, point.value("dataType", point.value("data_type", "")) }) {
+            TextBlock cell;
+            cell.Text(to_hstring(value));
+            cell.TextTrimming(TextTrimming::CharacterEllipsis);
+            Grid::SetColumn(cell, column++);
+            row.Children().Append(cell);
+        }
+        items.Append(row);
+    }
+    fillingSelectors_ = false;
+}
+
+void MainWindow::confirmBulkPointDialog() {
+    std::vector<int> selection;
+    for (const auto& item : control<ListView>(L"BulkPointList").SelectedItems()) {
+        selection.push_back(unbox_value<int>(item.as<Grid>().Tag()));
+    }
+    if (!selection.empty()) {
+        applyAutomaticMappings(std::span<const int>{ selection });
+    }
+}
+
+void MainWindow::applyAutomaticMappings(std::optional<std::span<const int>> selection) {
+    try {
+        const auto result = model_.autoMapPoints(selection);
+        if (selection) {
+            if (result.added == 0) {
+                showDialogError(L"BulkPointError", "所选点位无法按默认规则添加，可尝试手动添加单条");
+                return;
+            }
+            closeBulkPointDialog();
+        }
+        if (result.added != 0) {
+            renderPoints();
+            writeClientLog({ { "event", "mappings-automatically-added" }, { "added", result.added }, { "skipped", result.skipped } });
+        }
+        auto message = result.added ? "已自动添加 " + std::to_string(result.added) + " 项映射，请保存配置" : "没有可自动添加的新映射";
+        if (result.skipped != 0) {
+            message += " · " + std::to_string(result.skipped) + " 个点位需手动核对";
+        }
+        showStatus(std::move(message), result.skipped ? InfoBarSeverity::Warning : InfoBarSeverity::Informational);
+    } catch (const std::exception& error) {
+        if (selection) {
+            showDialogError(L"BulkPointError", error.what());
+        } else {
+            showStatus(error.what(), InfoBarSeverity::Error);
+        }
     }
 }
 
@@ -780,6 +918,10 @@ void MainWindow::fillPoints(std::string deviceId, Json catalog) {
         applySourceTypeSuggestion();
         updateOperations();
     }
+    if (control<Grid>(L"BulkPointOverlay").Visibility() == Visibility::Visible) {
+        renderBulkPointList();
+        updateActions();
+    }
     if (loadedDevice) {
         renderPoints(control<ListView>(L"Points").SelectedIndex());
     }
@@ -864,17 +1006,8 @@ void MainWindow::handleDragReorder() {
         if (count != model_.activePoints().size()) {
             return;
         }
-        std::vector<int> order;
-        order.reserve(count);
         const int selectedNow = list.SelectedIndex();
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto element = list.Items().GetAt(i).try_as<FrameworkElement>();
-            if (!element || !element.Tag()) {
-                return;
-            }
-            order.push_back(unbox_value<int>(element.Tag()));
-        }
-        model_.reorderPoints(order);
+        model_.reorderPoints(listOrder(list));
         renderPoints(selectedNow);
         writeClientLog({ { "event", "addresses-reordered" }, { "method", "drag" }, { "mappings", count } });
         if (model_.dirty()) {
@@ -883,6 +1016,22 @@ void MainWindow::handleDragReorder() {
     } catch (const std::exception& error) {
         renderPoints();
         showStatus(error.what(), InfoBarSeverity::Error);
+    }
+}
+
+void MainWindow::finishSlaveReorder() {
+    draggingSlaves_ = false;
+    if (!model_.loggedIn() || model_.running() || busy_) {
+        renderSlaveList();
+        return;
+    }
+    const auto selectedMapping = control<ListView>(L"Points").SelectedIndex();
+    if (model_.reorderSlaves(listOrder(control<ListView>(L"SlaveList")))) {
+        renderPoints(selectedMapping);
+        writeClientLog({ { "event", "slaves-reordered" }, { "slaves", model_.slaves().size() } });
+        showStatus("已调整从站顺序，请保存配置");
+    } else {
+        renderSlaveList();
     }
 }
 
@@ -899,7 +1048,112 @@ void MainWindow::submitLogin() {
     send({ { "command", "login" }, { "username", user }, { "password", std::move(pass) } });
 }
 
-fire_and_forget MainWindow::send(Json request) {
+void MainWindow::showGatewayStatus(const Json& state, std::string message, bool operationSucceeded) {
+    auto severity = state.value("ready", false) || operationSucceeded ? InfoBarSeverity::Success : InfoBarSeverity::Informational;
+    if (state.value("sessionExpired", false)) {
+        severity = InfoBarSeverity::Warning;
+    }
+    for (const auto* field : { "error", "transportError", "writeError" }) {
+        const auto detail = state.value(field, "");
+        if (!detail.empty()) {
+            message += " · " + detail;
+            severity = InfoBarSeverity::Warning;
+        }
+    }
+    control<TextBlock>(L"GatewayState").Text(to_hstring(message));
+    showStatus(std::move(message), severity);
+}
+
+void MainWindow::applyGatewaySession(const Json& state, bool loaded) {
+    const bool wasLoggedIn = model_.loggedIn();
+    const bool nextLoggedIn = state.value("loggedIn", false);
+    model_.setSessionState(loaded, nextLoggedIn, state.value("running", false));
+    const bool deviceStatesChanged = model_.setDeviceStates(state);
+    if (wasLoggedIn && !nextLoggedIn) {
+        closeSlaveDialog();
+        closePointDialog();
+        closeBulkPointDialog();
+        fillDevices(Json::array());
+    } else if (deviceStatesChanged) {
+        refreshSlavePresentation();
+    }
+}
+
+void MainWindow::startStatusWatch() {
+    const auto dispatcher = window_.DispatcherQueue();
+    const auto window = weak_from_this();
+    statusWatch_ = std::jthread([dispatcher, window](std::stop_token stop) {
+        using namespace std::chrono_literals;
+        auto delay = 500ms;
+        bool disconnected = false;
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        while (!stop.stop_requested()) {
+            try {
+                iotvpn::readPipeStream(modbus_server::kStatusEndpoint, stop, [&](const Json& state) {
+                    delay = 500ms;
+                    disconnected = false;
+                    dispatcher.TryEnqueue([window, state] {
+                        if (const auto self = window.lock(); self && !self->closed_) {
+                            self->receiveGatewayStatus(state);
+                        }
+                    });
+                });
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested() && !disconnected) {
+                    disconnected = true;
+                    OutputDebugStringA(error.what());
+                    writeClientLog({ { "event", "status-watch-disconnected" } });
+                    dispatcher.TryEnqueue([window] {
+                        if (const auto self = window.lock(); self && !self->closed_) {
+                            self->statusWatchDisconnected_ = true;
+                            if (!self->busy_) {
+                                self->showStatus("后台状态连接已断开，正在重连", InfoBarSeverity::Warning);
+                            }
+                        }
+                    });
+                }
+            }
+            std::unique_lock lock(mutex);
+            wake.wait_for(lock, stop, delay, [] {
+                return false;
+            });
+            delay = std::min(delay * 2, 8000ms);
+        }
+    });
+}
+
+void MainWindow::receiveGatewayStatus(const Json& state) {
+    try {
+        const auto version = gatewayStatusVersion(state);
+        if (version < displayedStatusVersion_ || (version == displayedStatusVersion_ && !statusWatchDisconnected_)) {
+            return;
+        }
+        if (busy_) {
+            pendingStatus_ = state;
+            return;
+        }
+        const bool wasRunning = model_.running();
+        applyGatewaySession(state, model_.loaded());
+        updatePageVisibility();
+        updateActions();
+        displayedStatusVersion_ = version;
+        statusWatchDisconnected_ = false;
+        writeClientLog({ { "event", "gateway-status" }, { "running", model_.running() }, { "ready", state.value("ready", false) }, { "loggedIn", model_.loggedIn() }, { "sessionExpired", state.value("sessionExpired", false) }, { "startupError", !state.value("error", "").empty() }, { "transportError", !state.value("transportError", "").empty() }, { "writeError", !state.value("writeError", "").empty() } });
+        const auto message = state.value("sessionExpired", false) ? "平台会话已过期，请重新登录" : model_.loggedIn() ? state.value("platform", "")
+                                                                                                                     : "请输入平台账号登录";
+        showGatewayStatus(state, message);
+        if (wasRunning && !model_.running() && model_.loggedIn() && model_.devices().empty()) {
+            send({ { "command", "devices" } });
+        }
+    } catch (const std::exception& error) {
+        showStatus(error.what(), InfoBarSeverity::Error);
+    } catch (const hresult_error& error) {
+        showStatus(to_string(error.message()), InfoBarSeverity::Error);
+    }
+}
+
+fire_and_forget MainWindow::send(Json request, bool automaticMapping) {
     if (busy_ || closed_) {
         co_return;
     }
@@ -951,8 +1205,9 @@ fire_and_forget MainWindow::send(Json request) {
     }
     busy_ = false;
     bool autoLoadDevices = false;
-    const auto* dialogError = command == "points" ? L"PointDialogError" : command == "devices" && control<Grid>(L"SlaveDialogOverlay").Visibility() == Visibility::Visible ? L"SlaveDialogError"
-                                                                                                                                                                           : nullptr;
+    const auto* dialogError = command == "points" && !automaticMapping
+        ? (control<Grid>(L"BulkPointOverlay").Visibility() == Visibility::Visible ? L"BulkPointError" : L"PointDialogError")
+        : command == "devices" && control<Grid>(L"SlaveDialogOverlay").Visibility() == Visibility::Visible ? L"SlaveDialogError" : nullptr;
     try {
         if (!response.value("success", false)) {
             writeClientLog({ { "event", "ipc-failed" }, { "operation", command }, { "elapsedMs", duration }, { "reason", transportError.empty() ? "service-rejected" : transportError }, { "win32Error", win32Error } });
@@ -964,13 +1219,14 @@ fire_and_forget MainWindow::send(Json request) {
         } else {
             const auto& state = response.at("state");
             const bool wasLoaded = model_.loaded();
-            const bool wasLoggedIn = model_.loggedIn();
-            const bool nextRunning = state.value("running", false);
-            const bool nextLoggedIn = state.value("loggedIn", false);
             const bool sessionExpired = state.value("sessionExpired", false);
             const bool nextLoaded = wasLoaded || response.contains("settings");
-            writeClientLog({ { "event", "ipc-completed" }, { "operation", command }, { "elapsedMs", duration }, { "loggedIn", nextLoggedIn }, { "running", nextRunning }, { "sessionExpired", sessionExpired }, { "devices", response.contains("devices") ? response.at("devices").size() : 0 }, { "points", response.contains("points") ? response.at("points").size() : 0 }, { "ready", state.value("ready", false) }, { "startupError", !state.value("error", "").empty() }, { "transportError", !state.value("transportError", "").empty() }, { "writeError", !state.value("writeError", "").empty() } });
-            model_.setSessionState(nextLoaded, nextLoggedIn, nextRunning);
+            writeClientLog({ { "event", "ipc-completed" }, { "operation", command }, { "elapsedMs", duration }, { "loggedIn", state.value("loggedIn", false) }, { "running", state.value("running", false) }, { "sessionExpired", sessionExpired }, { "devices", response.contains("devices") ? response.at("devices").size() : 0 }, { "points", response.contains("points") ? response.at("points").size() : 0 }, { "ready", state.value("ready", false) }, { "startupError", !state.value("error", "").empty() }, { "transportError", !state.value("transportError", "").empty() }, { "writeError", !state.value("writeError", "").empty() } });
+            applyGatewaySession(state, nextLoaded);
+            displayedStatusVersion_ = gatewayStatusVersion(state);
+            if (state.contains("version") && !statusWatch_.joinable()) {
+                startStatusWatch();
+            }
             if (response.contains("settings") && (!wasLoaded || !model_.dirty() || command == "logout")) {
                 const int previousSlave = model_.activeSlaveIndex();
                 model_.loadSettings(response.at("settings"));
@@ -986,11 +1242,9 @@ fire_and_forget MainWindow::send(Json request) {
                 fillDevices(std::move(response.at("devices")));
             } else if (response.contains("points")) {
                 fillPoints(request.at("deviceId").get<std::string>(), std::move(response.at("points")));
-                showDialogError(L"PointDialogError", "");
-            } else if (command == "logout" || (wasLoggedIn && !nextLoggedIn)) {
-                closeSlaveDialog();
-                closePointDialog();
-                fillDevices(Json::array());
+                if (dialogError) {
+                    showDialogError(dialogError, "");
+                }
             }
             if (model_.loggedIn() && !model_.running() && model_.devices().empty() && (command == "status" || command == "stop")) {
                 autoLoadDevices = true;
@@ -1006,24 +1260,12 @@ fire_and_forget MainWindow::send(Json request) {
             } else if (!model_.running()) {
                 message = message.empty() ? "网关已停止" : message;
             }
-            control<TextBlock>(L"GatewayState").Text(to_hstring(message));
 
-            auto severity = state.value("ready", false) ? InfoBarSeverity::Success : InfoBarSeverity::Informational;
-            if (sessionExpired) {
-                severity = InfoBarSeverity::Warning;
-            } else if (command == "save" || command == "login") {
-                severity = InfoBarSeverity::Success;
-            }
-            for (const auto* field : { "error", "transportError", "writeError" }) {
-                const auto detail = state.value(field, "");
-                if (detail.empty()) {
-                    continue;
-                }
-                message += " · " + detail;
-                severity = InfoBarSeverity::Warning;
-            }
             updatePageVisibility();
-            showStatus(message, severity);
+            showGatewayStatus(state, std::move(message), command == "save" || command == "login");
+            if (automaticMapping && response.contains("points")) {
+                applyAutomaticMappings();
+            }
         }
     } catch (const std::exception&) {
         writeClientLog({ { "event", "ipc-invalid-response" }, { "operation", command }, { "elapsedMs", duration } });
@@ -1033,6 +1275,10 @@ fire_and_forget MainWindow::send(Json request) {
         showStatus(to_string(error.message()), InfoBarSeverity::Error);
     }
     updateActions();
+    if (!pendingStatus_.is_null()) {
+        const auto pending = std::exchange(pendingStatus_, Json{});
+        receiveGatewayStatus(pending);
+    }
     if (autoLoadDevices) {
         send({ { "command", "devices" } });
     }
@@ -1046,6 +1292,10 @@ void MainWindow::bindEvents() {
         writeClientLog({ { "event", "client-close" } });
         closed_ = true;
         closing_.request_stop();
+        statusWatch_.request_stop();
+        if (statusWatch_.joinable()) {
+            statusWatch_.join();
+        }
     });
     control<PasswordBox>(L"Password").KeyDown([this](auto&&, Input::KeyRoutedEventArgs const& args) {
         if (args.Key() == Windows::System::VirtualKey::Enter && !busy_ && model_.loaded()) {
@@ -1088,10 +1338,17 @@ void MainWindow::bindEvents() {
         send({ { "command", "save" }, { "settings", model_.settings() } });
     });
 
-    control<ListView>(L"SlaveList").SelectionChanged([this](auto&&, auto&&) {
-        if (!fillingSelectors_ && model_.switchSlave(control<ListView>(L"SlaveList").SelectedIndex())) {
+    const auto slaveList = control<ListView>(L"SlaveList");
+    slaveList.SelectionChanged([this](auto&&, auto&&) {
+        if (!fillingSelectors_ && !draggingSlaves_ && model_.switchSlave(control<ListView>(L"SlaveList").SelectedIndex())) {
             renderPoints();
         }
+    });
+    slaveList.DragItemsStarting([this](auto&&, const DragItemsStartingEventArgs&) {
+        draggingSlaves_ = true;
+    });
+    slaveList.DragItemsCompleted([this](auto&&, const DragItemsCompletedEventArgs&) {
+        finishSlaveReorder();
     });
     bindClick(L"AddSlave", [this] {
         openSlaveDialog(false);
@@ -1101,7 +1358,7 @@ void MainWindow::bindEvents() {
     });
     bindClick(L"RemoveSlave", [this] {
         const auto& slave = model_.activeSlave();
-        control<TextBlock>(L"RemoveSlaveMessage").Text(to_hstring("删除「" + slave.value("name", "") + "」及其 " + std::to_string(model_.activePoints().size()) + " 项寄存器映射？"));
+        control<TextBlock>(L"RemoveSlaveMessage").Text(to_hstring("删除「" + model_.describeSlave(slave).name + "」及其 " + std::to_string(model_.activePoints().size()) + " 项寄存器映射？"));
         control<Grid>(L"RemoveSlaveOverlay").Visibility(Visibility::Visible);
         updateActions();
         control<Button>(L"RemoveSlaveCancel").Focus(FocusState::Programmatic);
@@ -1124,8 +1381,39 @@ void MainWindow::bindEvents() {
         confirmSlaveDialog();
     });
 
+    bindClick(L"AutoMapPoints", [this] {
+        const auto binding = model_.activeDeviceBinding();
+        if (layoutTest_) {
+            applyAutomaticMappings();
+        } else if (binding.deviceId) {
+            send({ { "command", "points" }, { "deviceId", toLowerAscii(*binding.deviceId) } }, true);
+        }
+    });
     bindClick(L"OpenAddPoint", [this] {
+        openBulkPointDialog();
+    });
+    bindClick(L"RetryBulkPoints", [this] {
+        openBulkPointDialog();
+    });
+    bindClick(L"BulkPointCancel", [this] {
+        closeBulkPointDialog();
+    });
+    bindClick(L"BulkPointConfirm", [this] {
+        confirmBulkPointDialog();
+    });
+    bindClick(L"ManualAddPoint", [this] {
+        const auto selected = control<ListView>(L"BulkPointList").SelectedItems();
+        const int index = selected.Size() == 1 ? unbox_value<int>(selected.GetAt(0).as<Grid>().Tag()) : -1;
+        closeBulkPointDialog();
         openPointDialog(-1);
+        if (index >= 0) {
+            control<ComboBox>(L"DevicePoints").SelectedIndex(index);
+        }
+    });
+    control<ListView>(L"BulkPointList").SelectionChanged([this](auto&&, auto&&) {
+        if (!fillingSelectors_) {
+            updateActions();
+        }
     });
     bindClick(L"OpenEditPoint", [this] {
         const auto selected = control<ListView>(L"Points").SelectedIndex();
@@ -1289,7 +1577,7 @@ void MainWindow::runLayoutSelfTest() {
     }
     verifyAddress(1, "127.0.0.1");
     click(L"SlaveDialogCancel");
-    click(L"OpenAddPoint");
+    openPointDialog(-1);
     if (pointDialog.Visibility() != Visibility::Visible) {
         throw std::runtime_error("Point dialog did not open");
     }
@@ -1343,7 +1631,11 @@ void MainWindow::runLayoutSelfTest() {
         }
     };
     const auto rejectOtherDevice = [&](const wchar_t* action) {
-        click(action);
+        if (std::wstring_view{ action } == L"OpenAddPoint") {
+            openPointDialog(-1);
+        } else {
+            click(action);
+        }
         expectPumpOnly();
         const auto before = model_.settings();
         fillPoints(otherDeviceId, otherCatalog); // Simulate a point catalog that does not match the device selection.
@@ -1366,7 +1658,7 @@ void MainWindow::runLayoutSelfTest() {
         throw std::runtime_error("Editing a mapping on its bound device must restore its saved point and register area");
     }
     click(L"PointDialogConfirm");
-    click(L"OpenAddPoint");
+    openPointDialog(-1);
     expectPumpOnly();
     fillPoints(deviceId, deviceCatalog);
     control<ComboBox>(L"DevicePoints").SelectedIndex(3); // Holding UINT16 follows at address 2.
@@ -1380,8 +1672,20 @@ void MainWindow::runLayoutSelfTest() {
         throw std::runtime_error("Auto address recalculation after reorder failed");
     }
     click(L"AddSlave");
-    if (control<Grid>(L"SlaveDialogOverlay").Visibility() != Visibility::Visible) {
-        throw std::runtime_error("Slave dialog did not open");
+    const auto newSlaveDialog = control<Grid>(L"SlaveDialogOverlay");
+    const auto newSlaveConfirm = control<Button>(L"SlaveDialogConfirm");
+    if (newSlaveDialog.Visibility() != Visibility::Visible || newSlaveConfirm.IsEnabled() ||
+        control<TextBlock>(L"SlaveBoundDevice").Visibility() != Visibility::Collapsed) {
+        throw std::runtime_error("The create dialog must wait for a device selection without duplicating the field label");
+    }
+    for (const auto size : { Windows::Foundation::Size{ 1140, 710 }, Windows::Foundation::Size{ 880, 560 } }) {
+        newSlaveDialog.Measure(size);
+        newSlaveDialog.Arrange({ 0, 0, size.Width, size.Height });
+        const auto confirmPosition = newSlaveConfirm.TransformToVisual(newSlaveDialog).TransformPoint({ 0, 0 });
+        if (control<ListView>(L"DeviceList").ActualHeight() < 200 || newSlaveConfirm.ActualHeight() <= 0 ||
+            confirmPosition.Y + newSlaveConfirm.ActualHeight() > size.Height) {
+            throw std::runtime_error("The device list must stay tall without pushing the dialog actions outside the window");
+        }
     }
     const auto selectTemperature = [&] {
         control<TextBox>(L"DeviceSearch").Text(L"TEMP-02");
@@ -1401,7 +1705,7 @@ void MainWindow::runLayoutSelfTest() {
     const auto slaveList = control<ListView>(L"SlaveList");
     const auto firstSlaveBefore = model_.slaves()[0];
     const auto chooseTemperature = [&] {
-        click(L"OpenAddPoint");
+        openPointDialog(-1);
         if (control<TextBlock>(L"PointDevice").Text() != L"已绑定设备：测试温度站" || confirmPoint.IsEnabled()) {
             throw std::runtime_error("Opening a mapping for the second slave must not offer the first slave's point catalog");
         }
@@ -1419,7 +1723,7 @@ void MainWindow::runLayoutSelfTest() {
     if (mappingList.Items().Size() != 2) {
         throw std::runtime_error("Selecting the first slave did not restore its mapping list");
     }
-    click(L"OpenAddPoint");
+    openPointDialog(-1);
     expectPumpOnly();
     if (pointChoices.Items().Size() != 0 || confirmPoint.IsEnabled()) {
         throw std::runtime_error("Switching back to a bound slave must clear the other slave's point catalog");
@@ -1430,7 +1734,7 @@ void MainWindow::runLayoutSelfTest() {
     spelling.at("slaves")[0].at("points")[0]["deviceId"] = "10000000-0000-4000-8000-00000000000A";
     model_.loadSettings(spelling);
     renderPoints();
-    click(L"OpenAddPoint");
+    openPointDialog(-1);
     expectPumpOnly();
     click(L"PointDialogCancel");
     if (model_.settings() != spelling) {
@@ -1444,11 +1748,10 @@ void MainWindow::runLayoutSelfTest() {
 
     const auto slaveDialog = control<Grid>(L"SlaveDialogOverlay");
     const auto slaveError = control<InfoBar>(L"SlaveDialogError");
-    const auto slaveName = control<TextBox>(L"SlaveName");
     const auto port = control<NumberBox>(L"TcpPort");
     const auto unit = control<NumberBox>(L"Unit");
     click(L"EditSlave");
-    if (slaveDialog.Visibility() != Visibility::Visible || slaveName.Text() != L"从站 1" ||
+    if (slaveDialog.Visibility() != Visibility::Visible || root_.FindName(L"SlaveName") ||
         address.SelectedIndex() != 1 || port.Value() != 502 || unit.Value() != 1) {
         throw std::runtime_error("Edit dialog did not show the selected slave's configuration");
     }
@@ -1457,7 +1760,6 @@ void MainWindow::runLayoutSelfTest() {
         throw std::runtime_error("Confirming an unchanged slave must not enable Save");
     }
     click(L"EditSlave");
-    slaveName.Text(L"测试泵站从站");
     unit.Value(2); // Already assigned to the other slave on this listener.
     click(L"SlaveDialogConfirm");
     if (slaveDialog.Visibility() != Visibility::Visible || !slaveError.IsOpen() ||
@@ -1470,29 +1772,72 @@ void MainWindow::runLayoutSelfTest() {
     click(L"SlaveDialogConfirm");
     auto expected = snapshot;
     auto& editedSlave = expected.at("slaves")[0];
-    editedSlave["name"] = "测试泵站从站";
     editedSlave["port"] = 1502;
     editedSlave["unit"] = 7;
     if (slaveDialog.Visibility() != Visibility::Collapsed || slaveError.IsOpen() ||
         !model_.dirty() || model_.settings() != expected || slaveList.SelectedIndex() != 0 ||
-        control<TextBlock>(L"MappingTitle").Text() != L"测试泵站从站 · 127.0.0.1:1502 · 站号 7") {
+        control<TextBlock>(L"MappingTitle").Text() != to_hstring(model_.displayDeviceName(deviceId) + " · 127.0.0.1:1502 · 站号 7")) {
         throw std::runtime_error("Valid slave edit did not update the selected slave and preserve its mappings");
     }
 
     mappingList.SelectedIndex(0);
-    model_.setSessionState(true, true, true);
-    updateActions();
+    Json gatewayState{ { "instance", 1 }, { "version", 1 }, { "running", true }, { "loggedIn", true }, { "ready", false }, { "platform", "正在连接平台" } };
+    receiveGatewayStatus(gatewayState);
+    const auto workspaceStatus = control<InfoBar>(L"WorkspaceStatus");
+    if (workspaceStatus.Message() != L"正在连接平台") {
+        throw std::runtime_error("The gateway did not display its initial connection state");
+    }
+    const auto connectingState = gatewayState;
+    gatewayState["version"] = 2;
+    gatewayState["ready"] = true;
+    gatewayState["platform"] = "平台数据已同步";
+    gatewayState["deviceStates"] = { { deviceId, { { "name", "平台泵站" }, { "online", false } } } };
+    receiveGatewayStatus(gatewayState);
+    receiveGatewayStatus(connectingState);
+    const auto slaveRow = slaveList.Items().GetAt(0).as<StackPanel>();
+    const auto slaveTitle = slaveRow.Children().GetAt(0).as<TextBlock>();
+    const auto slaveDetail = slaveRow.Children().GetAt(1).as<TextBlock>();
+    if (slaveTitle.Text() != L"平台泵站" || !to_string(slaveDetail.Text()).starts_with("离线") ||
+        to_string(control<TextBlock>(L"MappingSubtitle").Text()).find("离线") == std::string::npos) {
+        throw std::runtime_error("The selected slave did not show its platform device name and offline status");
+    }
+    gatewayState["version"] = 3;
+    gatewayState["deviceStates"][deviceId]["online"] = true;
+    receiveGatewayStatus(gatewayState);
+    if (!to_string(slaveDetail.Text()).starts_with("在线") || slaveList.SelectedIndex() != 0 ||
+        slaveList.Items().GetAt(0).as<StackPanel>() != slaveRow) {
+        throw std::runtime_error("The device state event did not update the existing row in place");
+    }
+    gatewayState["version"] = 4;
+    gatewayState["ready"] = false;
+    gatewayState["deviceStates"] = Json::object();
+    gatewayState["platform"] = "正在连接平台";
+    receiveGatewayStatus(gatewayState);
+    if (!to_string(slaveDetail.Text()).starts_with("状态未知")) {
+        throw std::runtime_error("The last online status survived the loss of the platform connection");
+    }
+    gatewayState["version"] = 5;
+    gatewayState["ready"] = true;
+    gatewayState["platform"] = "平台数据已同步";
+    gatewayState["deviceStates"] = { { deviceId, { { "name", "平台泵站" }, { "online", true } } } };
+    receiveGatewayStatus(gatewayState);
+    if (workspaceStatus.Message() != L"平台数据已同步" || workspaceStatus.Severity() != InfoBarSeverity::Success ||
+        control<TextBlock>(L"GatewayState").Text() != L"平台数据已同步" || model_.settings() != expected || !model_.dirty()) {
+        throw std::runtime_error("The gateway status notification did not update the UI or preserve the draft configuration");
+    }
     for (const auto* name : { L"Save", L"AddSlave", L"EditSlave", L"RemoveSlave",
-                              L"OpenAddPoint", L"OpenEditPoint", L"MoveDown", L"RemovePoint" }) {
+                              L"AutoMapPoints", L"OpenAddPoint", L"OpenEditPoint", L"MoveDown", L"RemovePoint" }) {
         if (control<Button>(name).IsEnabled()) {
             throw std::runtime_error("Editing action remained enabled while running: " + to_string(name));
         }
     }
-    if (mappingList.CanDragItems() || mappingList.CanReorderItems() ||
-        mappingList.AllowDrop() || !control<Button>(L"Stop").IsEnabled()) {
-        throw std::runtime_error("Running workspace must block mapping drag reorder and allow stopping");
+    const auto slaveRows = control<ListView>(L"SlaveList");
+    if (mappingList.CanDragItems() || mappingList.CanReorderItems() || mappingList.AllowDrop() ||
+        slaveRows.CanDragItems() || slaveRows.CanReorderItems() || slaveRows.AllowDrop() || !control<Button>(L"Stop").IsEnabled()) {
+        throw std::runtime_error("Running workspace must block drag reorder and allow stopping");
     }
     model_.setSessionState(true, true, false);
+    model_.setDeviceStates(Json::object());
     updateActions();
 
     click(L"RemovePoint");
@@ -1557,7 +1902,7 @@ void MainWindow::runLayoutSelfTest() {
     if (mappingList.Items().Size() != 1 || model_.settings() != legacy) {
         throw std::runtime_error("Removing a conflicting row must repair the legacy slave without moving it");
     }
-    click(L"OpenAddPoint");
+    openPointDialog(-1);
     expectPumpOnly();
     click(L"PointDialogCancel");
 
@@ -1603,7 +1948,7 @@ void MainWindow::runLayoutSelfTest() {
         { "id", "observed" }, { "dataType", "UINT16" }, { "readable", true }, { "operations", Json::array() },
     });
     const auto beginAdd = [&](int point) {
-        click(L"OpenAddPoint");
+        openPointDialog(-1);
         expectPumpOnly();
         fillPoints(deviceId, commandCatalog);
         pointChoices.SelectedIndex(point);
@@ -1721,6 +2066,60 @@ void MainWindow::runLayoutSelfTest() {
     if (!std::ranges::equal(sparseReads, model_.activePoints() | std::views::take(3)) ||
         model_.activePoints().at(3).at("address") != 11) {
         throw std::runtime_error("Loading a legacy gap and appending a command must not migrate readable addresses");
+    }
+    auto autoMappingSettings = sparseLegacy;
+    auto& autoMappingSlaves = autoMappingSettings.at("slaves");
+    autoMappingSlaves.at(0)["points"] = Json::array();
+    model_.loadSettings(autoMappingSettings);
+    renderPoints();
+    fillPoints(deviceId, deviceCatalog);
+    click(L"OpenAddPoint");
+    const auto bulk = control<ListView>(L"BulkPointList");
+    if (control<Grid>(L"BulkPointOverlay").Visibility() != Visibility::Visible ||
+        bulk.SelectionMode() != ListViewSelectionMode::Multiple || bulk.Items().Size() != 4 ||
+        control<Button>(L"BulkPointConfirm").IsEnabled()) {
+        throw std::runtime_error("Adding mappings must open a selectable table and wait for a selection");
+    }
+    bulk.SelectedItems().Append(bulk.Items().GetAt(0));
+    bulk.SelectedItems().Append(bulk.Items().GetAt(1));
+    click(L"BulkPointConfirm");
+    if (control<Grid>(L"BulkPointOverlay").Visibility() != Visibility::Collapsed ||
+        !save.IsEnabled() || mappingList.Items().Size() != 2 ||
+        model_.activePoints().at(0).at("elementId") != "pressure" ||
+        model_.activePoints().at(1).at("elementId") != "status") {
+        throw std::runtime_error("Bulk add must save only the selected points");
+    }
+    click(L"OpenAddPoint");
+    if (bulk.Items().Size() != 2 || bulk.SelectedItems().Size() != 0) {
+        throw std::runtime_error("Reopening bulk add must exclude existing mappings and reset selection");
+    }
+    bulk.SelectedItems().Append(bulk.Items().GetAt(1));
+    click(L"ManualAddPoint");
+    if (pointDialog.Visibility() != Visibility::Visible || pointChoices.SelectedIndex() != 3) {
+        throw std::runtime_error("Manual add must preselect the chosen point from the table");
+    }
+    click(L"PointDialogCancel");
+    click(L"AutoMapPoints");
+    if (!save.IsEnabled() || mappingList.Items().Size() != 4 ||
+        model_.activePoints().at(0).at("area") != "input" ||
+        model_.activePoints().at(1).at("area") != "discreteInput" ||
+        model_.activePoints().at(2).at("area") != "coil" ||
+        model_.activePoints().at(3).at("area") != "holding") {
+        throw std::runtime_error("Automatic mapping button did not render the matching register areas");
+    }
+    const auto beforeSlaveDrag = model_.slaves();
+    if (!slaveRows.CanDragItems() || !slaveRows.CanReorderItems() || !slaveRows.AllowDrop() ||
+        slaveRows.Items().Size() != 2 || slaveRows.SelectedIndex() != 0) {
+        throw std::runtime_error("The stopped workspace must allow dragging multiple slaves");
+    }
+    draggingSlaves_ = true;
+    const auto movedSlave = slaveRows.Items().GetAt(0);
+    slaveRows.Items().RemoveAt(0);
+    slaveRows.Items().Append(movedSlave);
+    finishSlaveReorder();
+    if (model_.slaves().at(0) != beforeSlaveDrag.at(1) || model_.slaves().at(1) != beforeSlaveDrag.at(0) ||
+        slaveRows.SelectedIndex() != 1 || mappingList.Items().Size() != 4 || !save.IsEnabled()) {
+        throw std::runtime_error("Dragging slaves must retain the selected slave and its mappings");
     }
     window_.DispatcherQueue().TryEnqueue([this] {
         close();

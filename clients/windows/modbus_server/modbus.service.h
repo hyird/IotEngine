@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -92,6 +93,31 @@ class GatewayService {
     GatewayService(const GatewayService&) = delete;
     GatewayService& operator=(const GatewayService&) = delete;
 
+    void watchStatus(std::stop_token stop, const std::function<void(const Json&)>& publish) const {
+        std::uint64_t revision{};
+        Json last;
+        while (!stop.stop_requested()) {
+            {
+                std::unique_lock lock(statusGate_);
+                if (!statusChanged_.wait(lock, stop, [&] {
+                        return last.is_null() || statusRevision_ != revision;
+                    })) {
+                    return;
+                }
+                revision = statusRevision_;
+            }
+            Json state;
+            {
+                std::lock_guard lock(serviceGate_);
+                state = statusLocked();
+            }
+            if (!stop.stop_requested() && state != last) {
+                publish(state);
+                last = std::move(state);
+            }
+        }
+    }
+
     Json execute(const Json& request) {
         const auto command = request.at("command").get<std::string>();
         if (command == "status") {
@@ -100,6 +126,11 @@ class GatewayService {
         }
         cancelStartupRetry();
         std::lock_guard lock(serviceGate_);
+        struct StatusNotification {
+            GatewayService& service;
+
+            ~StatusNotification() { service.notifyStatusChanged(); }
+        } notify{ *this };
         if (command == "save") {
             requireStopped();
             auto settings = request.at("settings");
@@ -195,6 +226,14 @@ class GatewayService {
     }
 
   private:
+    void notifyStatusChanged() {
+        {
+            std::lock_guard lock(statusGate_);
+            ++statusRevision_;
+        }
+        statusChanged_.notify_all();
+    }
+
     class RequestTimeout {
       public:
         RequestTimeout(std::stop_token parent, std::chrono::seconds timeout)
@@ -255,12 +294,17 @@ class GatewayService {
                 }
                 try {
                     start(false);
+                    notifyStatusChanged();
                     return;
                 } catch (const std::invalid_argument& error) {
                     startupError_ = error.what();
+                    notifyStatusChanged();
                     return;
                 } catch (const std::exception& error) {
-                    startupError_ = error.what();
+                    if (startupError_ != error.what()) {
+                        startupError_ = error.what();
+                        notifyStatusChanged();
+                    }
                 }
                 delay = std::min(delay * 2, maxRetryDelay_);
             }
@@ -334,7 +378,10 @@ class GatewayService {
             tokens_,
             storage_.saveRefresh,
             storage_.clearRefresh,
-            sessionRenewalInterval_
+            sessionRenewalInterval_,
+            [this] {
+                notifyStatusChanged();
+            }
         );
         if (persist) {
             storage_.saveConfiguration({ { "settings", configuration_ }, { "enabled", true } });
@@ -369,6 +416,12 @@ class GatewayService {
         value["error"] = startupError_;
         const bool sessionExpired = value.value("sessionExpired", false);
         value["loggedIn"] = !sessionExpired && (runtime_ || !tokens_.refresh.empty());
+        if (value != lastStatus_) {
+            lastStatus_ = value;
+            ++lastStatusVersion_;
+        }
+        value["instance"] = statusInstance_;
+        value["version"] = lastStatusVersion_;
         return value;
     }
 
@@ -379,6 +432,12 @@ class GatewayService {
     std::chrono::milliseconds maxRetryDelay_;
     std::chrono::milliseconds sessionRenewalInterval_;
     mutable std::mutex serviceGate_;
+    mutable std::mutex statusGate_;
+    mutable std::condition_variable_any statusChanged_;
+    std::uint64_t statusRevision_ = 0;
+    const std::int64_t statusInstance_ = std::chrono::steady_clock::now().time_since_epoch().count();
+    mutable Json lastStatus_;
+    mutable std::uint64_t lastStatusVersion_ = 0;
     Json configuration_ = defaultSettings();
     Tokens tokens_;
     std::unique_ptr<ModbusRuntime> runtime_;

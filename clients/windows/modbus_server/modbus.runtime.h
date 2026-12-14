@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <thread>
@@ -35,7 +36,8 @@ class ModbusRuntime {
         Tokens tokens,
         SaveRefresh saveRefresh,
         ClearRefresh clearRefresh = {},
-        std::chrono::milliseconds sessionRenewalInterval = std::chrono::hours(12)
+        std::chrono::milliseconds sessionRenewalInterval = std::chrono::hours(12),
+        std::function<void()> statusChanged = {}
     );
     ~ModbusRuntime();
     Json status() const;
@@ -43,7 +45,7 @@ class ModbusRuntime {
 
   private:
     struct Device {
-        bool online = false;
+        std::optional<bool> online;
         bool canWrite = false;
         std::map<std::string, std::string, std::less<>> values;
     };
@@ -76,8 +78,11 @@ class ModbusRuntime {
     void markSessionExpired();
     void keepSessionAlive(std::stop_token stop);
     void subscribe(std::stop_token stop);
+    void loadDeviceNames(std::string_view access, std::stop_token stop);
     void updateRealtime(std::string_view raw);
     void disconnect(std::string message);
+    void notifyStatusChanged() const;
+    void setStatusMessage(std::string& current, std::string message);
     std::vector<unsigned char> reply(
         const std::string& address,
         unsigned short port,
@@ -87,13 +92,12 @@ class ModbusRuntime {
     );
     Result read(const SlaveMapping& slave, const ModbusRequest& request, RegisterArea area);
     Result write(const SlaveMapping& slave, const ModbusRequest& request, RegisterArea area, std::stop_token stop);
-    bool waitForExecution(const Json& commandIds, std::string_view deviceId, std::string token, std::string& failure, std::stop_token stop);
-    Json request(std::string_view method, std::string_view path, std::string_view token, const Json& body, std::stop_token stop) const;
 
     Settings settings_;
     SaveRefresh saveRefresh_;
     ClearRefresh clearRefresh_;
     std::chrono::milliseconds sessionRenewalInterval_;
+    std::function<void()> statusChanged_;
     mutable std::mutex mutex_;
     std::mutex refreshMutex_;
     std::stop_source runtimeStop_;
@@ -105,6 +109,7 @@ class ModbusRuntime {
     std::string transportError_;
     std::string writeError_;
     std::map<std::string, Device, std::less<>> devices_;
+    std::map<std::string, std::string, std::less<>> deviceNames_;
     // Endpoint and point identifiers borrow the immutable settings_.
     std::map<std::string_view, DeviceBinding, std::less<>> bindings_;
     std::map<SlaveKey, SlaveMapping> slaves_;

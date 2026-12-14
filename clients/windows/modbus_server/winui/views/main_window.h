@@ -3,9 +3,12 @@
 #include <windows.h>
 #undef GetCurrentTime
 
+#include <cstdint>
 #include <memory>
 #include <stop_token>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -60,6 +63,7 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     void updateMappingHeader();
     void updateActions();
     void renderSlaveList();
+    void refreshSlavePresentation();
     void renderDeviceList();
     void renderPoints(int selected = -1);
 
@@ -71,6 +75,11 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     void openPointDialog(int editIndex);
     void closePointDialog();
     void confirmPointDialog();
+    void openBulkPointDialog();
+    void closeBulkPointDialog();
+    void renderBulkPointList();
+    void confirmBulkPointDialog();
+    void applyAutomaticMappings(std::optional<std::span<const int>> selection = std::nullopt);
 
     const Json* selectedSourcePoint() const;
     void applySourceTypeSuggestion();
@@ -83,9 +92,14 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     void areaChanged();
     void typeChanged();
     void handleDragReorder();
+    void finishSlaveReorder();
     void submitLogin();
 
-    winrt::fire_and_forget send(Json request);
+    void showGatewayStatus(const Json& state, std::string message, bool operationSucceeded = false);
+    void applyGatewaySession(const Json& state, bool loaded);
+    void startStatusWatch();
+    void receiveGatewayStatus(const Json& state);
+    winrt::fire_and_forget send(Json request, bool automaticMapping = false);
 
     bool layoutTest_ = false;
     ModbusViewModel model_;
@@ -95,12 +109,17 @@ class MainWindow : public std::enable_shared_from_this<MainWindow> {
     std::vector<std::string> listenAddresses_;
     std::string slaveDialogDeviceId_;
     bool fillingSelectors_ = false;
+    bool draggingSlaves_ = false;
     bool slaveDialogEditing_ = false;
     bool slaveDialogDeviceLocked_ = false;
     int pointDialogEditIndex_ = -1;
     bool closed_ = false;
     bool busy_ = false;
+    bool statusWatchDisconnected_ = false;
+    std::pair<std::int64_t, std::uint64_t> displayedStatusVersion_{};
+    Json pendingStatus_;
     std::stop_source closing_;
+    std::jthread statusWatch_;
 };
 
 } // namespace modbus_server::gui

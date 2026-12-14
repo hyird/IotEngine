@@ -103,38 +103,21 @@ const deviceRow = (value: string, canCommand = true) =>
     );
 type EventStream = ReadableStreamDefaultController<Uint8Array>;
 type CommandElement = { elementId: string; value: string };
-type CommandReceipt = (stream: EventStream, ids: string[]) => void;
-function sendReceipt(stream: EventStream, ids: string[], complete = true, status = 'SUCCEEDED') {
-    stream.enqueue(
-        streamPayload('commands', {
-            code: 0,
-            data: {
-                complete,
-                statuses: ids.map((id) => ({ command_id: id, device_id: device, status })),
-            },
-        })
-    );
-}
-let expectedWrite:
-    | {
-          elements: CommandElement[];
-          receipt: CommandReceipt;
-          commandCount: number;
-          mqttMessageId?: string;
-      }
-    | undefined;
-function expectWrite(
-    elements: CommandElement[],
-    receipt: CommandReceipt = sendReceipt,
-    commandCount = 1,
-    mqttMessageId?: string
-) {
+type WriteExpectation = {
+    beforeResponse?: () => Promise<void>;
+    commandCount?: number;
+    mqttMessageId?: string;
+    acknowledgement?: { status: string; command_ids: string[] };
+};
+let expectedWrite: (WriteExpectation & { elements: CommandElement[] }) | undefined;
+
+function expectWrite(elements: CommandElement[], options: WriteExpectation = {}) {
     assert.equal(
         expectedWrite,
         undefined,
         'the previous expected write must have submitted its command'
     );
-    expectedWrite = { elements, receipt, commandCount, mqttMessageId };
+    expectedWrite = { elements, ...options };
 }
 let realtime: EventStream | null = null;
 let reads = 0;
@@ -147,7 +130,7 @@ let expireNextCommandPost = false;
 let expiredCommandPosts = 0;
 let lastExpiredCommandKey = '';
 let rejectedPosts = 0;
-const commandStreams = new Map<string, (stream: EventStream) => void>();
+let commandEventRequests = 0;
 const requests: unknown[] = [];
 
 const platform = Bun.serve({
@@ -235,49 +218,44 @@ const platform = Bun.serve({
                 lastExpiredCommandKey = '';
             }
             assert.ok(expectedWrite, 'unexpected platform command');
-            const { elements, receipt, commandCount, mqttMessageId } = expectedWrite;
+            const {
+                elements,
+                beforeResponse,
+                commandCount = 1,
+                mqttMessageId,
+                acknowledgement,
+            } = expectedWrite;
             assert.deepEqual(body.elements, elements);
             assert.equal(body.mqttMessageId, mqttMessageId);
             expectedWrite = undefined;
+            await beforeResponse?.();
             const ids = Array.from({ length: commandCount }, () => crypto.randomUUID());
-            commandStreams.set(ids.slice().sort().join(','), (stream) => receipt(stream, ids));
-            return Response.json({ code: 0, data: { status: 'ACCEPTED', command_ids: ids } });
+            return Response.json({
+                code: 0,
+                data: acknowledgement ?? { status: 'ACCEPTED', command_ids: ids },
+            });
+        }
+        if (url.pathname === '/v1/modbus-server/commands/events') {
+            commandEventRequests++;
+            return Response.json({ code: 404 }, { status: 404 });
         }
         assert.equal(request.headers.get('accept'), 'text/event-stream');
-        const id = url.searchParams.get('commandIds');
-        assert.equal(
-            url.pathname,
-            id ? '/v1/modbus-server/commands/events' : '/v1/modbus-server/events'
-        );
-        if (!id)
-            assert.deepEqual(url.searchParams.get('deviceIds')?.split(','), [
-                device,
-                unsharedDevice,
-            ]);
-        if (!id && sessionRevoked) return Response.json({ code: 11006 }, { status: 401 });
-        if (!id && reads && token === 'Bearer test-first')
+        assert.equal(url.pathname, '/v1/modbus-server/events');
+        assert.deepEqual(url.searchParams.get('deviceIds')?.split(','), [device, unsharedDevice]);
+        if (sessionRevoked) return Response.json({ code: 11006 }, { status: 401 });
+        if (reads && token === 'Bearer test-first')
             return Response.json({ code: 11006 }, { status: 401 });
-        const commandStream = id ? commandStreams.get(id.split(',').sort().join(',')) : undefined;
-        if (id)
-            assert.ok(
-                commandStream,
-                'command SSE must subscribe to exactly the accepted command IDs'
-            );
         return new Response(
             new ReadableStream<Uint8Array>({
                 start(controller) {
-                    if (!id) {
-                        reads++;
-                        realtime = controller;
-                        controller.enqueue(
-                            streamPayload('realtime', {
-                                code: 0,
-                                data: { list: reads === 1 ? [] : [deviceRow('15')] },
-                            })
-                        );
-                        return;
-                    }
-                    commandStream!(controller);
+                    reads++;
+                    realtime = controller;
+                    controller.enqueue(
+                        streamPayload('realtime', {
+                            code: 0,
+                            data: { list: reads === 1 ? [] : [deviceRow('15')] },
+                        })
+                    );
                 },
             }),
             { headers: { 'content-type': 'text/event-stream' } }
@@ -589,50 +567,43 @@ try {
     assert.equal(requests.length, 0);
     commandRejection = undefined;
     const setpoint = [{ elementId: 'setpoint', value: '21' }];
-    let reconnects = 0;
-    let releaseFirstCommand: (() => void) | undefined;
-    expectWrite(setpoint, (controller, ids) => {
-        if (reconnects++ === 0) {
-            sendReceipt(controller, ids, false, 'ACCEPTED');
-            releaseFirstCommand = () => controller.close();
-        } else {
-            sendReceipt(controller, ids);
-        }
-    });
-    let replied = false;
-    const first = exchange(write).then((reply) => {
-        replied = true;
-        return reply;
-    });
-    await until(() => !!releaseFirstCommand);
-    assert.equal(replied, false);
-    const closeFirst = releaseFirstCommand!;
-    closeFirst();
-    assert.deepEqual(await first, write);
-    assert.equal(reconnects, 2);
-    assert.deepEqual(requests[0], [{ elementId: 'setpoint', value: '21' }]);
+    expectWrite(setpoint);
+    assert.deepEqual(
+        await exchange(write),
+        write,
+        'the admission response alone acknowledges a write'
+    );
+    assert.equal(commandEventRequests, 0);
+    assert.deepEqual(requests[0], setpoint);
     assert.deepEqual(
         await exchange(read),
         [3, 2, 0, 12],
         'write target must not replace telemetry'
     );
-    expectWrite(setpoint, (controller, ids) =>
-        sendReceipt(controller, ids, true, 'READBACK_MISMATCH')
-    );
+    expectWrite(setpoint, {
+        acknowledgement: { status: 'REJECTED', command_ids: [crypto.randomUUID()] },
+    });
     assert.deepEqual(await exchange(write), [0x86, 4]);
-    expectWrite(setpoint, (controller, ids) => sendReceipt(controller, ids, false, 'ACCEPTED'));
-    assert.deepEqual(await exchange(write), [0x86, 11]);
+    const duplicateId = crypto.randomUUID();
+    expectWrite(setpoint, {
+        acknowledgement: { status: 'ACCEPTED', command_ids: [duplicateId, duplicateId] },
+    });
+    assert.deepEqual(await exchange(write), [0x86, 4]);
     assert.equal(requests.length, 3);
     const stream = realtime as ReadableStreamDefaultController<Uint8Array> | null;
     assert.ok(stream);
-    // Observe the permission update on a separate connection while a write is in flight.
-    let releaseLateCommand: (() => void) | undefined;
-    expectWrite(setpoint, (controller, ids) => {
-        sendReceipt(controller, ids, false, 'ACCEPTED');
-        releaseLateCommand = () => sendReceipt(controller, ids);
+    // A permission change after durable admission affects the next write, even if
+    // the HTTP admission response for this write is still in transit.
+    const lateSubmitted = Promise.withResolvers<void>();
+    const lateResponse = Promise.withResolvers<void>();
+    expectWrite(setpoint, {
+        beforeResponse() {
+            lateSubmitted.resolve();
+            return lateResponse.promise;
+        },
     });
     const late = exchange(write);
-    await until(() => !!releaseLateCommand);
+    await Promise.race([lateSubmitted.promise, late]);
     stream.enqueue(
         streamPayload('realtime', {
             code: 0,
@@ -640,12 +611,8 @@ try {
         })
     );
     await waitForRead([3, 2, 0, 13], observer);
-    releaseLateCommand!();
-    assert.deepEqual(
-        await late,
-        [0x86, 4],
-        'a success event arriving after revocation must not acknowledge a write'
-    );
+    lateResponse.resolve();
+    assert.deepEqual(await late, write, 'an admitted write remains acknowledged after revocation');
     assert.deepEqual(await exchange(read), [3, 2, 0, 13]);
     assert.deepEqual(await exchange(write), [0x86, 2]);
     assert.equal(requests.length, 4, 'revoked command permission must not submit a new write');
@@ -760,39 +727,27 @@ try {
         'an offline device does not prevent reads from another unit'
     );
 
-    let registerSubscriptions = 0;
-    let releaseRegisters: (() => void) | undefined;
+    const registersSubmitted = Promise.withResolvers<void>();
+    const registersAcknowledged = Promise.withResolvers<void>();
     expectWrite(
         [
             { elementId: 'wide', value: '2309737967' },
             { elementId: 'trim', value: '9320' },
         ],
-        (controller, ids) => {
-            if (registerSubscriptions++ === 0) {
-                // Neither an unfinished snapshot nor an incomplete set of IDs
-                // (even one marked complete) proves that the entire write succeeded.
-                sendReceipt(controller, ids, false);
-                sendReceipt(controller, ids.slice(0, 1));
-                controller.close();
-            } else {
-                sendReceipt(controller, ids, false, 'ACCEPTED');
-                releaseRegisters = () => sendReceipt(controller, ids.slice().reverse());
-            }
-        },
-        2
+        {
+            commandCount: 2,
+            beforeResponse() {
+                registersSubmitted.resolve();
+                return registersAcknowledged.promise;
+            },
+        }
     );
     let registerReply: number[] | undefined;
     const registerWrite = exchange([0x10, 0, 3, 0, 3, 6, 0x89, 0xab, 0xcd, 0xef, 0x24, 0x68]).then(
         (reply) => (registerReply = reply)
     );
-    // Re-subscription establishes that the runtime consumed both insufficient snapshots.
-    await until(() => !!releaseRegisters || !!registerReply);
-    assert.equal(
-        registerReply,
-        undefined,
-        '0x10 must wait for complete success for every command ID'
-    );
-    assert.equal(registerSubscriptions, 2);
+    await Promise.race([registersSubmitted.promise, registerWrite]);
+    assert.equal(registerReply, undefined, '0x10 must wait for platform admission');
     const [[busy, offlineRead, offlineWrite], busyAlias] = await Promise.all([
         exchangeFrames(observer, [
             { pdu: write, unit: 1 },
@@ -814,7 +769,7 @@ try {
     assert.deepEqual(
         offlineRead,
         [0x83, 0x0b],
-        'an offline unit returns 0B while another device waits for a write receipt'
+        'an offline unit returns 0B while another device awaits command admission'
     );
     assert.deepEqual(
         offlineWrite,
@@ -824,10 +779,10 @@ try {
     assert.equal(
         requests.length,
         beforeRejectedWrites + 1,
-        'offline and busy writes and command SSE reconnects must not POST again'
+        'offline and busy writes must not reach the platform'
     );
     assert.equal(registerReply, undefined);
-    releaseRegisters!();
+    registersAcknowledged.resolve();
     assert.deepEqual(await registerWrite, [0x10, 0, 3, 0, 3]);
     assert.deepEqual(
         await exchange(readRegisters),
@@ -845,9 +800,7 @@ try {
             { elementId: 'request-number', value: '42' },
             { elementId: 'command-setpoint', value: '300' },
         ],
-        sendReceipt,
-        1,
-        mqttMessageId
+        { mqttMessageId }
     );
     assert.deepEqual(await exchange(writeCommand), [0x10, 0, commandAddress, 0, 2]);
     assert.equal(
@@ -962,8 +915,9 @@ try {
     assert.deepEqual(await exchange(read), [0x83, 10], 'revoked session cannot read');
     assert.deepEqual(await exchange(write), [0x86, 10], 'revoked session cannot write');
     assert.equal(requests.length, 9);
+    assert.equal(commandEventRequests, 0);
     console.log(
-        'PASS TCP and WinHTTP: coils, discrete inputs, single and multiple writes, write-only MQTT commands, TCP framing, unit isolation, offline and busy responses, command receipts, access control and recovery'
+        'PASS TCP and WinHTTP: coils, discrete inputs, single and multiple writes, write-only MQTT commands, TCP framing, unit isolation, offline and busy responses, command admission, access control and recovery'
     );
 } finally {
     socket?.destroy();

@@ -19,7 +19,6 @@ namespace {
 using namespace std::chrono_literals;
 using iotvpn::PlatformHttpError;
 constexpr std::string_view kEvents = "/v1/modbus-server/events";
-constexpr std::string_view kCommandEvents = "/v1/modbus-server/commands/events";
 constexpr std::array kReadAreas{ RegisterArea::coil, RegisterArea::discreteInput, RegisterArea::holding, RegisterArea::input };
 
 Tokens parseTokens(const Json& data) {
@@ -45,11 +44,6 @@ std::string commandKey() {
 bool isSessionInvalid(const PlatformHttpError& error) {
     return error.httpStatus == 401 || error.httpStatus == 403 || error.isTokenExpired() ||
         error.code == 11002 || error.code == 11007 || error.code == 11008;
-}
-
-bool terminal(std::string_view status) {
-    return status == "SUCCEEDED" || status == "FAILED" || status == "REJECTED" ||
-        status == "UNKNOWN" || status == "READBACK_MISMATCH";
 }
 
 bool retryDelay(std::stop_token stop, std::chrono::milliseconds delay) {
@@ -118,10 +112,12 @@ ModbusRuntime::ModbusRuntime(
     Tokens tokens,
     SaveRefresh saveRefresh,
     ClearRefresh clearRefresh,
-    std::chrono::milliseconds sessionRenewalInterval
+    std::chrono::milliseconds sessionRenewalInterval,
+    std::function<void()> statusChanged
 )
     : settings_(std::move(settings)), saveRefresh_(std::move(saveRefresh)), clearRefresh_(std::move(clearRefresh)),
-      sessionRenewalInterval_(sessionRenewalInterval), tokens_(std::move(tokens)), transport_(collectEndpoints(settings_)) {
+      sessionRenewalInterval_(sessionRenewalInterval), statusChanged_(std::move(statusChanged)),
+      tokens_(std::move(tokens)), transport_(collectEndpoints(settings_)) {
     for (const auto& slave : settings_.slaves) {
         auto binding = bindings_.try_emplace(slave.deviceId).first;
         auto& table = slaves_.try_emplace(SlaveKey{ slave.tcp.address, slave.tcp.port, slave.unit }, binding->first, binding->second).first->second.registers;
@@ -151,11 +147,7 @@ ModbusRuntime::ModbusRuntime(
     },
                      [this](std::string error, bool fatal) {
                          std::lock_guard lock(mutex_);
-                         if (fatal) {
-                             fatalTransportError_ = std::move(error);
-                         } else {
-                             transportError_ = std::move(error);
-                         }
+                         setStatusMessage(fatal ? fatalTransportError_ : transportError_, std::move(error));
                      });
 }
 
@@ -175,7 +167,14 @@ ModbusRuntime::~ModbusRuntime() {
 Json ModbusRuntime::status() const {
     std::lock_guard lock(mutex_);
     const auto& transportMessage = !fatalTransportError_.empty() ? fatalTransportError_ : transportError_;
-    return { { "running", true }, { "ready", ready_ }, { "sessionExpired", sessionExpired_ }, { "platform", platformStatus_ }, { "transportError", transportMessage }, { "writeError", writeError_ } };
+    auto states = Json::object();
+    for (const auto& [id, device] : devices_) {
+        const auto name = deviceNames_.find(id);
+        states[id] = { { "name", name != deviceNames_.end() ? name->second : "" },
+                       { "online", device.online ? Json(*device.online) : Json(nullptr) } };
+    }
+    return { { "running", true }, { "ready", ready_ }, { "sessionExpired", sessionExpired_ }, { "platform", platformStatus_ },
+             { "transportError", transportMessage }, { "writeError", writeError_ }, { "deviceStates", std::move(states) } };
 }
 
 Tokens ModbusRuntime::currentTokens() const {
@@ -210,9 +209,17 @@ void logoutSession(const PlatformAddress& address, const Tokens& tokens, std::st
     }
 }
 
-Json ModbusRuntime::request(std::string_view method, std::string_view path, std::string_view token, const Json& body, std::stop_token stop) const {
-    const auto& address = settings_.platform;
-    return iotvpn::requestJson(address.host, address.port, address.tls, method, path, token, &body, stop);
+void ModbusRuntime::notifyStatusChanged() const {
+    if (statusChanged_) {
+        statusChanged_();
+    }
+}
+
+void ModbusRuntime::setStatusMessage(std::string& current, std::string message) {
+    if (current != message) {
+        current = std::move(message);
+        notifyStatusChanged();
+    }
 }
 
 void ModbusRuntime::disconnect(std::string message) {
@@ -220,20 +227,30 @@ void ModbusRuntime::disconnect(std::string message) {
     if (sessionExpired_) {
         return;
     }
+    const bool changed = ready_ || platformStatus_ != message;
     ready_ = false;
     devices_.clear();
+    deviceNames_.clear();
     platformStatus_ = std::move(message);
+    if (changed) {
+        notifyStatusChanged();
+    }
 }
 
 void ModbusRuntime::markSessionExpired() {
     {
         std::lock_guard lock(mutex_);
+        if (sessionExpired_) {
+            return;
+        }
         sessionExpired_ = true;
         ready_ = false;
         devices_.clear();
+        deviceNames_.clear();
         tokens_.access.clear();
         tokens_.refresh.clear();
         platformStatus_ = "平台会话已过期，请重新登录";
+        notifyStatusChanged();
     }
     if (clearRefresh_) {
         try {
@@ -311,6 +328,31 @@ std::string ModbusRuntime::refreshAccessToken(std::string_view failedAccess) {
     }
 }
 
+void ModbusRuntime::loadDeviceNames(std::string_view access, std::stop_token stop) {
+    decltype(deviceNames_) names;
+    try {
+        for (const auto& device : platformDevices(settings_.platform, access, stop)) {
+            const auto& id = device.at("id").get_ref<const std::string&>();
+            if (bindings_.contains(id)) {
+                names.emplace(id, device.value("name", ""));
+            }
+        }
+    } catch (const std::exception& error) {
+        // The catalog supplies labels only. Its failure must not interrupt telemetry.
+        if (!stop.stop_requested()) {
+            OutputDebugStringA(error.what());
+        }
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    if (!stop.stop_requested() && !sessionExpired_ && deviceNames_ != names) {
+        deviceNames_ = std::move(names);
+        if (ready_) {
+            notifyStatusChanged();
+        }
+    }
+}
+
 void ModbusRuntime::subscribe(std::stop_token stop) {
     auto delay = 1s;
     unsigned consecutiveRefreshRetries = 0;
@@ -338,18 +380,24 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
             if (accessToken.empty()) {
                 accessToken = refreshAccessToken({});
             }
-            iotvpn::stream(address.host, address.port, address.tls, path, accessToken, [this, &delay, &consecutiveRefreshRetries](std::string_view event, std::string_view body) {
-                if (event == "error") {
-                    iotvpn::platformEnvelope(body, 200, true);
-                }
-                if (event == "realtime") {
-                    updateRealtime(body);
-                    delay = 1s;
-                    consecutiveRefreshRetries = 0;
-                }
-                return true;
-            },
-                           stop);
+            {
+                std::jthread names([this, &accessToken](std::stop_token catalogStop) {
+                    loadDeviceNames(accessToken, catalogStop);
+                });
+                iotvpn::stream(address.host, address.port, address.tls, path, accessToken,
+                    [this, &delay, &consecutiveRefreshRetries](std::string_view event, std::string_view body) {
+                        if (event == "error") {
+                            iotvpn::platformEnvelope(body, 200, true);
+                        }
+                        if (event == "realtime") {
+                            updateRealtime(body);
+                            delay = 1s;
+                            consecutiveRefreshRetries = 0;
+                        }
+                        return true;
+                    },
+                    stop);
+            }
             if (!stop.stop_requested()) {
                 disconnect("平台事件流已断开，正在重连");
             }
@@ -413,9 +461,11 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
         }
         Device next;
         const auto state = row.find("runtimeState");
-        next.online = state != row.end() && *state == "online";
+        if (state != row.end() && (*state == "online" || *state == "offline")) {
+            next.online = *state == "online";
+        }
         next.canWrite = row.value("can_command", false);
-        if (next.online && row.contains("elements")) {
+        if (next.online == true && row.contains("elements")) {
             for (const auto& element : row.at("elements")) {
                 const auto& id = element.at("id").get_ref<const std::string&>();
                 if (mapped->second.elements.contains(id) && element.value("quality", "") == "good" &&
@@ -430,7 +480,11 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
     if (sessionExpired_) {
         return;
     }
+    bool statusChanged = false;
     if (!delta) {
+        statusChanged = !ready_ || !std::ranges::equal(devices_, changed, [](const auto& left, const auto& right) {
+            return left.first == right.first && left.second.online == right.second.online;
+        });
         devices_ = std::move(changed);
         ready_ = true;
         platformStatus_ = "平台数据已同步";
@@ -440,11 +494,16 @@ void ModbusRuntime::updateRealtime(std::string_view raw) {
             throw std::runtime_error("实时数据增量格式无效");
         }
         for (const auto& id : removed) {
-            devices_.erase(id.get<std::string>());
+            statusChanged = devices_.erase(id.get<std::string>()) != 0 || statusChanged;
         }
         for (auto& [id, row] : changed) {
+            const auto current = devices_.find(id);
+            statusChanged = statusChanged || current == devices_.end() || current->second.online != row.online;
             devices_.insert_or_assign(id, std::move(row));
         }
+    }
+    if (statusChanged) {
+        notifyStatusChanged();
     }
 }
 
@@ -459,7 +518,7 @@ ModbusRuntime::Result ModbusRuntime::read(const SlaveMapping& slave, const Modbu
     std::optional<ModbusError> sampleError;
     if (!ready_) {
         sampleError = ModbusError::gatewayUnavailable;
-    } else if (device == devices_.end() || !device->second.online) {
+    } else if (device == devices_.end() || device->second.online != true) {
         sampleError = ModbusError::gatewayTimeout;
     }
     const bool bits = request.function <= 2;
@@ -548,7 +607,7 @@ ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const Modb
             return ModbusError::gatewayUnavailable;
         }
         const auto found = devices_.find(slave.deviceId);
-        if (found == devices_.end() || !found->second.online) {
+        if (found == devices_.end() || found->second.online != true) {
             return ModbusError::gatewayTimeout;
         }
         if (!found->second.canWrite) {
@@ -569,7 +628,6 @@ ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const Modb
             deadline.request_stop();
         }
     });
-    std::string executionFailure;
     try {
         Json body{ { "elements", std::move(elements) }, { "idempotency_key", commandKey() } };
         if (!operation.empty()) {
@@ -581,147 +639,58 @@ ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const Modb
         Json accepted;
         for (bool refreshed = false;; refreshed = true) {
             try {
-                accepted = this->request("POST", path, token, body, deadline.get_token());
+                const auto& platform = settings_.platform;
+                accepted = iotvpn::requestJson(platform.host, platform.port, platform.tls, "POST", path, token, &body, deadline.get_token());
                 break;
             } catch (const PlatformHttpError& error) {
                 // Only command admission can establish target unavailability; other 409s include idempotency conflicts.
                 if (error.httpStatus == 409 && error.code == 24003) {
                     std::lock_guard lock(mutex_);
-                    writeError_ = "平台拒绝写入：设备离线或命令通道不可用（24003）";
+                    setStatusMessage(writeError_, "平台拒绝写入：设备离线或命令通道不可用（24003）");
                     return ModbusError::gatewayTimeout;
                 }
                 if (refreshed || !error.isTokenExpired()) {
                     throw;
                 }
             }
-            // Auth middleware rejected the expired token before command admission; safe to retry once with refreshed token.
+            // Authentication rejected the request before admission; reuse its idempotency key.
             token = refreshAccessToken(token);
             if (deadline.stop_requested()) {
-                return ModbusError::gatewayTimeout;
+                throw std::runtime_error("命令入队超时");
             }
         }
-        const bool succeeded = waitForExecution(accepted.at("command_ids"), slave.deviceId, token, executionFailure, deadline.get_token());
-        if (succeeded && !deadline.stop_requested()) {
-            std::lock_guard lock(mutex_);
-            const auto current = devices_.find(slave.deviceId);
-            if (!ready_ || current == devices_.end() || !current->second.canWrite) {
-                writeError_ = "平台连接或设备操作权限已变化，无法确认写入";
-                return ModbusError::deviceFailure;
-            }
-            if (!current->second.online) {
-                writeError_ = "设备已离线，无法确认写入";
-                return ModbusError::gatewayTimeout;
-            }
-            writeError_.clear();
-            return writeResponse(request);
-        }
-    } catch (const std::exception&) {
-        // An interrupted POST may have reached the server. Never resubmit it.
-        std::lock_guard lock(mutex_);
-        writeError_ = "写入失败或设备执行结果未确认";
-        return deadline.stop_requested() ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
-    }
-    std::lock_guard lock(mutex_);
-    writeError_ = executionFailure.empty() || deadline.stop_requested()
-        ? "未收到设备执行成功回执"
-        : std::move(executionFailure);
-    return deadline.stop_requested() ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
-}
-
-bool ModbusRuntime::waitForExecution(const Json& commandIds, std::string_view deviceId, std::string token, std::string& failure, std::stop_token stop) {
-    if (!commandIds.is_array() || commandIds.empty() || commandIds.size() > 256) {
-        throw std::runtime_error("命令回执 ID 无效");
-    }
-    std::set<std::string> expected;
-    std::string path = std::string(kCommandEvents) + "?commandIds=";
-    for (const auto& id : commandIds) {
-        const auto command = id.get<std::string>();
-        if (!uuid(command) || !expected.insert(command).second) {
-            throw std::runtime_error("命令回执 ID 无效");
-        }
-        if (expected.size() > 1) {
-            path += "%2C";
-        }
-        path += command;
-    }
-    const auto& endpoint = settings_.platform;
-    bool complete = false;
-    bool success = false;
-    auto delay = 250ms;
-    unsigned consecutiveRefreshRetries = 0;
-    while (!stop.stop_requested()) {
-        try {
-            iotvpn::stream(endpoint.host, endpoint.port, endpoint.tls, path, token, [&](std::string_view event, std::string_view body) {
-                if (event == "error") {
-                    iotvpn::platformEnvelope(body, 200, true);
-                }
-                if (event != "commands") {
-                    return true;
-                }
-                const auto data = iotvpn::platformEnvelope(body, 200);
-                consecutiveRefreshRetries = 0;
-                auto remaining = expected;
-                bool allSucceeded = true;
-                for (const auto& row : data.at("statuses")) {
-                    const auto id = row.at("command_id").get<std::string>();
-                    if (!remaining.erase(id) || row.at("device_id").get_ref<const std::string&>() != deviceId) {
-                        throw std::runtime_error("命令回执身份不匹配");
-                    }
-                    const auto state = row.at("status").get<std::string>();
-                    if (state != "SUCCEEDED") {
-                        allSucceeded = false;
-                    }
-                    if (terminal(state) && state != "SUCCEEDED") {
-                        failure = "设备命令状态：" + state;
-                        complete = true;
-                        return false;
-                    }
-                }
-                if (remaining.empty() && allSucceeded && data.value("complete", false)) {
-                    complete = success = true;
+        const auto& commandIds = accepted.at("command_ids");
+        std::set<std::string_view> seenCommands;
+        if (accepted.value("status", "") != "ACCEPTED" || !commandIds.is_array() || commandIds.empty() || commandIds.size() > 256 ||
+            !std::ranges::all_of(commandIds, [&seenCommands](const Json& id) {
+                if (!id.is_string()) {
                     return false;
                 }
-                return true;
-            },
-                           stop);
-        } catch (const PlatformHttpError& error) {
-            if (error.isTokenExpired()) {
-                try {
-                    token = refreshAccessToken(token);
-                    if (++consecutiveRefreshRetries == 1 && !stop.stop_requested()) {
-                        continue;
-                    }
-                } catch (const PlatformHttpError& refreshError) {
-                    if (isSessionInvalid(refreshError)) {
-                        throw;
-                    }
-                } catch (const std::exception&) {
-                    if (stop.stop_requested()) {
-                        return false;
-                    }
-                }
-            } else if (error.httpStatus == 403 || error.httpStatus == 404 || error.httpStatus < 500) {
-                throw;
-            }
-        } catch (const std::exception&) {
-            consecutiveRefreshRetries = 0;
-            if (stop.stop_requested()) {
-                return false;
-            }
+                const auto& value = id.get_ref<const std::string&>();
+                return uuid(value) && seenCommands.insert(value).second;
+            })) {
+            std::lock_guard lock(mutex_);
+            setStatusMessage(writeError_, "平台返回的命令入队确认无效");
+            return ModbusError::deviceFailure;
         }
-        if (complete) {
-            return success;
-        }
-        if (!retryDelay(stop, delay)) {
-            return false;
-        }
-        delay = std::min(delay * 2, 2000ms);
+    } catch (const PlatformHttpError& error) {
+        const bool timedOut = deadline.stop_requested() || error.httpStatus == 504;
         std::lock_guard lock(mutex_);
-        if (!tokens_.access.empty()) {
-            token = tokens_.access;
-        }
+        setStatusMessage(writeError_, (timedOut ? "等待命令入队确认超时" : "平台未确认命令入队") +
+            std::string("（HTTP ") + std::to_string(error.httpStatus) + "，业务码 " + std::to_string(error.code) + "）");
+        return timedOut ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
+    } catch (const std::exception&) {
+        // A missing response is ambiguous; the POST may already have committed.
+        const bool timedOut = deadline.stop_requested();
+        std::lock_guard lock(mutex_);
+        setStatusMessage(writeError_, timedOut ? "等待命令入队确认超时" : "未收到有效的命令入队确认");
+        return timedOut ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
     }
-    return false;
+    {
+        std::lock_guard lock(mutex_);
+        setStatusMessage(writeError_, {});
+    }
+    return writeResponse(request);
 }
 
 std::vector<unsigned char> ModbusRuntime::reply(
@@ -751,9 +720,7 @@ std::vector<unsigned char> ModbusRuntime::reply(
     }
     {
         std::lock_guard lock(mutex_);
-        if (!transportError_.empty()) {
-            transportError_.clear();
-        }
+        setStatusMessage(transportError_, {});
     }
     return std::get<std::vector<unsigned char>>(std::move(result));
 }

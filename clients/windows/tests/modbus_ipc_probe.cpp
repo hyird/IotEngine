@@ -1,8 +1,11 @@
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "../common/data_protection.h"
@@ -141,9 +144,42 @@ void verifyConfigRestart() {
 void verifyMixedRestart() {
     const auto status = request({ { "command", "status" } });
     const auto& state = status.at("state");
-    require(status.at("settings") == mixedDeviceSettings() && !state.at("running").get<bool>() && state.at("error").get_ref<const std::string&>().find("只能绑定一台设备") != std::string::npos, "An enabled legacy mixed-device configuration must remain intact and must not start");
+    require(status.at("settings") == mixedDeviceSettings() && !state.at("running").get<bool>() &&
+                state.at("error").get_ref<const std::string&>().find("只能绑定一台设备") != std::string::npos,
+            "An enabled legacy mixed-device configuration must remain intact and must not start");
+    std::promise<Json> initial;
+    std::promise<Json> changed;
+    auto initialFrame = initial.get_future();
+    auto changedFrame = changed.get_future();
+    std::jthread statusWatch([&](std::stop_token stop) {
+        bool receivedInitial = false;
+        try {
+            iotvpn::readPipeStream(modbus_server::kStatusEndpoint, stop, [&](const Json& state) {
+                if (!receivedInitial) {
+                    initial.set_value(state);
+                    receivedInitial = true;
+                } else {
+                    changed.set_value(state);
+                }
+            });
+        } catch (...) {
+            if (!stop.stop_requested()) {
+                auto& pending = receivedInitial ? changed : initial;
+                try {
+                    pending.set_exception(std::current_exception());
+                } catch (const std::future_error&) {
+                }
+            }
+        }
+    });
+    using namespace std::chrono_literals;
+    require(initialFrame.wait_for(5s) == std::future_status::ready && initialFrame.get() == state, "Status subscription did not return the current gateway snapshot");
     const auto repaired = request({ { "command", "save" }, { "settings", configuredSettings() } });
-    require(repaired.at("success").get<bool>() && repaired.at("state").at("error").get_ref<const std::string&>().empty(), "A stopped legacy configuration cannot be corrected and saved");
+    require(repaired.at("success").get<bool>() && repaired.at("state").at("error").get_ref<const std::string&>().empty(),
+            "A stopped legacy configuration cannot be corrected and saved");
+    require(changedFrame.wait_for(5s) == std::future_status::ready && changedFrame.get() == repaired.at("state"), "Saving over the legacy error did not push the new gateway status");
+    statusWatch.request_stop();
+    statusWatch.join();
     const auto result = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, modbus_server::kRegistryPath, L"Configuration");
     if (result != ERROR_SUCCESS) {
         iotvpn::win32Error("Remove test configuration", result);
