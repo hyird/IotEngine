@@ -4,7 +4,7 @@
 根 `vcpkg.json` 通过 `builtin-baseline` 固定端口基线提交；CI 的 `vcpkg_revision` 作业读取该固定基线，
 Linux 与 Windows 服务端构建统一检出该提交。Linux 与 Windows 部署包均等待两个平台的服务端构建测试、Windows 客户端安装包与前端检查全部通过，制品内 `build-info.txt` 记录源码提交与 vcpkg 提交。
 Ruvia、ZLMediaKit、FAAC、nanopb 不在 vcpkg 中，仍由 CMake FetchContent 固定获取：
-Ruvia 使用最新提交的固定归档并校验 SHA-256；nanopb 使用正式发布归档并校验 SHA-256。FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
+Ruvia 和 nanopb 使用正式发布归档并校验 SHA-256。FAAC 保持 ZLMediaKit 兼容的 `faac-1.31.1` 归档，ZLMediaKit 固定完整提交；Ruvia 的依赖由本项目清单统一提供。
 `ports/vcpkg/` 仅保留需要固定或调整的 overlay 端口：`asio` 固定官方稳定版 `1.38.2` 及归档 SHA-512（Linux 与 Windows 共用），`usrsctp` 在上游端口基础上修复导出并将内部 `timingsafe_bcmp` 重命名为 `usrsctp_timingsafe_bcmp`。
 
 ## 工具链
@@ -109,7 +109,7 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [`a7261ea`](https://github.com/hyird/Ruvia/commit/a7261ea8057fdc3cfb599ae2710e465fbdbe4816)（`v2.0.0`），校验提交归档的 SHA-256，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
+当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)（提交 `6c2af4e`），不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
 数据库迁移以全新安装基线 `0001_initial` 起步，后续结构变更按顺序追加增量迁移，不支持从基线前的旧版本数据库升级。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；`device_data` 与 `device_data_acquisition` 双超表存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
