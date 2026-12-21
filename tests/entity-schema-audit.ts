@@ -244,24 +244,12 @@ try {
         if (defs.length < 2) continue;
         const first = defs[0];
         for (const other of defs.slice(1)) {
-            for (const col of first.columns) {
-                if (!other.columns.has(col))
-                    findings.push({
-                        file: other.file,
-                        entity: other.entity,
-                        column: col,
-                        issue: `cross-layer entity drift for ${table}: missing column ${col} present in ${first.file}`,
-                    });
-            }
-            for (const col of other.columns) {
-                if (!first.columns.has(col))
-                    findings.push({
-                        file: first.file,
-                        entity: first.entity,
-                        column: col,
-                        issue: `cross-layer entity drift for ${table}: missing column ${col} present in ${other.file}`,
-                    });
-            }
+            findings.push({
+                file: other.file,
+                entity: other.entity,
+                column: '*',
+                issue: `duplicate RUVIA_DB_ENTITY mapping for table ${table}: already defined in ${first.file} (${first.entity})`,
+            });
         }
     }
     // Parse defaults using the real physical type. No values are inserted and

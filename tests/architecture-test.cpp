@@ -861,7 +861,8 @@ void testStorageOwnership() {
     const std::regex entityDeclaration(R"(\bRUVIA_(?:DB|REDIS)_ENTITY\s*\(\s*([A-Za-z_][A-Za-z_0-9]*))");
     for (const auto& path : serviceSourceFiles()) {
         const auto key = pathKey(path);
-        if (!isModulePath(key) && !isFeaturePath(key)) {
+        const bool isCommonEntity = key.starts_with("service/common/") && key.ends_with(".entity.h");
+        if (!isModulePath(key) && !isFeaturePath(key) && !isCommonEntity) {
             continue;
         }
         const auto content = source(key);
