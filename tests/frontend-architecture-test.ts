@@ -245,3 +245,44 @@ test('business query polling stays disabled globally and in individual queries',
         .map(repoPath);
     expect(viewPolling).toEqual([]);
 });
+
+test('management routes keep feature page services lazy-loaded', () => {
+    const routesFile = join(root, 'web/routes/management_routes.tsx');
+    const source = readFileSync(routesFile, 'utf8');
+    const staticPageServiceImports = [
+        ...source.matchAll(/^import\s+[^;]*\sfrom\s+['"](@\/pages\/[^'"]+\.service)['"]/gm),
+    ]
+        .map((match) => match[1])
+        .filter(
+            (spec) =>
+                spec !== '@/pages/login/login.service' && spec !== '@/pages/gb28181/gb28181.service'
+        );
+    expect(staticPageServiceImports).toEqual([]);
+});
+
+test('frontend permission codes match backend PermissionMiddleware declarations', () => {
+    const backendPermissions = new Set<string>();
+    const moduleFiles = walk(join(root, 'service/modules')).filter((file) =>
+        file.endsWith('.controller.h')
+    );
+    for (const file of moduleFiles) {
+        const content = readFileSync(file, 'utf8');
+        for (const match of content.matchAll(/PermissionMiddleware<"([^"]+)">/g)) {
+            backendPermissions.add(match[1]);
+        }
+    }
+    expect(backendPermissions.size).toBeGreaterThan(0);
+
+    const unknownPermissions: string[] = [];
+    for (const file of sources) {
+        const content = readFileSync(file, 'utf8');
+        for (const match of content.matchAll(
+            /(?:\busePermission\s*\(\s*|\bpermission\s*:\s*)['"]([a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]+)['"]/g
+        )) {
+            if (!backendPermissions.has(match[1])) {
+                unknownPermissions.push(`${repoPath(file)}: ${match[1]}`);
+            }
+        }
+    }
+    expect(unknownPermissions).toEqual([]);
+});

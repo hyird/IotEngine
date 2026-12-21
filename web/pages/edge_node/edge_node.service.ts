@@ -3,8 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutationWithMessage, useSaveMutation } from '@/hooks/use_mutation';
 import { useSnapshotQuery } from '@/hooks/use_snapshot_query';
 import { DebugOperationError } from '@/lib/edge_debug_connection';
-import { HttpRequestError } from '@/lib/http';
-import { refreshAccessToken } from '@/pages/login/login.service';
+import { HttpRequestError, refreshSession } from '@/lib/http';
 import { getMessageInstance } from '@/providers/message_context_bridge';
 import { useAuthStore } from '@/store/auth_store';
 import { fetchAllPages } from '@/utils/pagination';
@@ -15,11 +14,8 @@ import {
     closeSerialDebug,
     closeTerminal,
     configureDebugErrorNotification,
-    configureNetwork,
     configureModbusGateway,
-    reorderModbusGateway,
-    getModbusGateway,
-    getModbusGatewayPoints,
+    configureNetwork,
     controlIo,
     createEdgeGroup,
     createEdgeVpnPeer,
@@ -32,6 +28,8 @@ import {
     getEdgeInventory,
     getEdgeVpnState,
     getLogs,
+    getModbusGateway,
+    getModbusGatewayPoints,
     getPlmnNames,
     getSerialEvents,
     getTerminalEvents,
@@ -45,6 +43,7 @@ import {
     queryEdgeList,
     renameEdge,
     reorderEdgeNodes,
+    reorderModbusGateway,
     resizeTerminal,
     reuseFirmware,
     revokeEdgeVpnPeer,
@@ -1056,7 +1055,7 @@ async function restoreDebugConnectionSession(): Promise<void> {
         if (
             error instanceof DebugOperationError &&
             error.code === 11005 &&
-            (await refreshAccessToken())
+            (await refreshSession())
         )
             return;
         if (
@@ -1074,6 +1073,8 @@ export function configureEdgeDebugConnection() {
     });
     edgeDebugConnection.configureSessionRestore(restoreDebugConnectionSession);
 }
+
+configureEdgeDebugConnection();
 
 export const useDtuChannels = (nodeId?: string, enabled = true) =>
     useSnapshotQuery({

@@ -1,5 +1,5 @@
 /**
- * 将 Ant Design App 上下文中的 message 实例暴露给非组件代码（如 Axios 拦截器）
+ * 将 Ant Design App 上下文中的 message 实例暴露给非组件代码（如 HTTP 请求层）
  * 必须在 <App> 内部渲染
  */
 

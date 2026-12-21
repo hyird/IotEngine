@@ -13,11 +13,11 @@ import {
     Empty,
     Flex,
     Input,
+    Result,
     Skeleton,
     Space,
     Tag,
     Tooltip,
-    Result,
 } from 'antd';
 import type { CSSProperties, ReactNode } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -28,8 +28,8 @@ import { useAuthStore } from '@/store/auth_store';
 import { useLinkOptions } from '../link/link.service';
 import type { Link } from '../link/link.types';
 import { DeviceFormModal, type DeviceFormValues } from './components/device_form_modal';
-import { DeviceGroupPanel } from './components/device_group_panel';
 import { DEVICE_CARD_GRID_CLASS, DeviceGrid } from './components/device_grid';
+import { DeviceGroupPanel } from './components/device_group_panel';
 import { DeviceHistoryModal } from './components/device_history_modal';
 import { DeviceShareDrawer } from './components/device_share_drawer';
 import { saveDeviceSchema } from './device.schema';
@@ -311,7 +311,6 @@ const DevicePage = () => {
     } = useDeviceGroupTreeWithCount({ enabled: canQuery });
     const { data: linkOptions = EMPTY_LINK_OPTIONS, refetch: refetchLinks } = useLinkOptions({
         enabled: canQuery,
-        refetchOnWindowFocus: false,
     });
     const saveMutation = useDeviceSave();
     const { mutateAsync: deleteDevice } = useDeviceDelete();

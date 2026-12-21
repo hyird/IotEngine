@@ -1,7 +1,21 @@
 import type { FormInstance } from 'antd';
 import type { NamePath } from 'antd/es/form/interface';
-import type { ZodType } from 'zod';
+import { type ZodType, z } from 'zod';
 import { getMessageInstance } from '@/providers/message_context_bridge';
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(value: string): number {
+    return utf8Encoder.encode(value).byteLength;
+}
+
+export function utf8MaxBytes(maxBytes: number, message: string) {
+    return z.string().refine((value) => utf8ByteLength(value) <= maxBytes, { message });
+}
+
+export function uuidSchema(message = '必须是有效的 UUID') {
+    return z.uuid({ error: message });
+}
 
 export function validateForm<T>(form: FormInstance, schema: ZodType<T>, values: unknown): T | null {
     const result = schema.safeParse(values);

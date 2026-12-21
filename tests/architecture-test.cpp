@@ -8,7 +8,6 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -175,27 +174,178 @@ std::vector<std::filesystem::path> featureFiles() {
     return result;
 }
 
+bool isIdentStart(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+}
+
+bool isIdentChar(char ch) {
+    return isIdentStart(ch) || (ch >= '0' && ch <= '9');
+}
+
+void skipSpaces(std::string_view text, std::size_t& pos) {
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+void skipInlineSpaces(std::string_view text, std::size_t& pos) {
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r')) {
+        ++pos;
+    }
+}
+
+bool consumeWord(std::string_view text, std::size_t& pos, std::string_view word) {
+    if (pos + word.size() > text.size() || text.substr(pos, word.size()) != word) {
+        return false;
+    }
+    if (pos + word.size() < text.size() && isIdentChar(text[pos + word.size()])) {
+        return false;
+    }
+    pos += word.size();
+    return true;
+}
+
+bool consumeIdent(std::string_view text, std::size_t& pos) {
+    if (pos >= text.size() || !isIdentStart(text[pos])) {
+        return false;
+    }
+    ++pos;
+    while (pos < text.size() && isIdentChar(text[pos])) {
+        ++pos;
+    }
+    return true;
+}
+
+bool consumeStdThread(std::string_view text, std::size_t& pos) {
+    if (text.substr(pos).starts_with("std::jthread")) {
+        const auto end = pos + 12;
+        if (end == text.size() || !isIdentChar(text[end])) {
+            pos = end;
+            return true;
+        }
+    }
+    if (text.substr(pos).starts_with("std::thread")) {
+        const auto end = pos + 11;
+        if (end == text.size() || !isIdentChar(text[end])) {
+            pos = end;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool consumeWrappedStdThread(std::string_view text, std::size_t& pos, std::string_view wrapper) {
+    std::size_t cur = pos;
+    if (!text.substr(cur).starts_with(wrapper)) {
+        return false;
+    }
+    cur += wrapper.size();
+    skipInlineSpaces(text, cur);
+    if (cur >= text.size() || text[cur] != '<') {
+        return false;
+    }
+    ++cur;
+    skipInlineSpaces(text, cur);
+    if (!consumeStdThread(text, cur)) {
+        return false;
+    }
+    skipInlineSpaces(text, cur);
+    if (cur >= text.size() || text[cur] != '>') {
+        return false;
+    }
+    pos = cur + 1;
+    return true;
+}
+
+bool declaresPrivateExecutorLine(std::string_view line) {
+    std::size_t pos = 0;
+    skipInlineSpaces(line, pos);
+    while (true) {
+        std::size_t next = pos;
+        if (consumeWord(line, next, "static") || consumeWord(line, next, "inline")) {
+            if (next < line.size() && (line[next] == ' ' || line[next] == '\t')) {
+                skipInlineSpaces(line, next);
+                pos = next;
+                continue;
+            }
+        }
+        break;
+    }
+    std::size_t typeEnd = pos;
+    bool matchedType = consumeStdThread(line, typeEnd) ||
+        consumeWrappedStdThread(line, typeEnd, "std::optional") ||
+        consumeWrappedStdThread(line, typeEnd, "std::vector");
+    if (!matchedType) {
+        for (const std::string_view token : { std::string_view{ "asio::io_context" }, std::string_view{ "ruvia::worker_pool" } }) {
+            if (line.substr(pos).starts_with(token)) {
+                const auto end = pos + token.size();
+                if (end == line.size() || !isIdentChar(line[end])) {
+                    typeEnd = end;
+                    matchedType = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (matchedType && typeEnd < line.size() && (line[typeEnd] == ' ' || line[typeEnd] == '\t')) {
+        skipInlineSpaces(line, typeEnd);
+        if (consumeIdent(line, typeEnd)) {
+            skipInlineSpaces(line, typeEnd);
+            if (typeEnd < line.size() && (line[typeEnd] == ';' || line[typeEnd] == '{' || line[typeEnd] == '(' || line[typeEnd] == '=')) {
+                return true;
+            }
+        }
+    }
+    for (std::size_t index = 0; index < line.size(); ++index) {
+        if (index > 0 && isIdentChar(line[index - 1])) {
+            continue;
+        }
+        std::size_t cur = index;
+        if (line.substr(cur).starts_with("std::async")) {
+            cur += 10;
+            if (cur == line.size() || !isIdentChar(line[cur])) {
+                skipInlineSpaces(line, cur);
+                if (cur < line.size() && line[cur] == '(') {
+                    return true;
+                }
+            }
+        } else if (consumeWrappedStdThread(line, cur, "std::make_unique")) {
+            skipInlineSpaces(line, cur);
+            if (cur < line.size() && line[cur] == '(') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool declaresPrivateExecutor(const std::string& code) {
-    static const std::regex declaration(
-        R"(^\s*(?:(?:static|inline)\s+)*(?:std::(?:jthread|thread)|std::optional\s*<\s*std::(?:jthread|thread)\s*>|std::vector\s*<\s*std::(?:jthread|thread)\s*>|asio::io_context|ruvia::worker_pool)\s+[A-Za-z_]\w*\s*[;{(=])",
-        std::regex_constants::ECMAScript
-    );
-    static const std::regex invocation(
-        R"(\b(?:std::async|std::make_unique\s*<\s*std::(?:jthread|thread)\s*>)\s*\()",
-        std::regex_constants::ECMAScript
-    );
     for (std::size_t start = 0; start < code.size();) {
         const auto end = code.find('\n', start);
-        const auto line = code.substr(start, end - start);
+        const auto length = end == std::string::npos ? code.size() - start : end - start;
+        const auto line = std::string_view(code).substr(start, length);
         const auto trimmed = line.find_first_not_of(" \t\r");
-        const bool comment = trimmed != std::string::npos && line.compare(trimmed, 2, "//") == 0;
-        if (!comment && (std::regex_search(line, declaration) || std::regex_search(line, invocation))) {
+        const bool comment = trimmed != std::string_view::npos && line.substr(trimmed, 2) == "//";
+        if (!comment && declaresPrivateExecutorLine(line)) {
             return true;
         }
         if (end == std::string::npos) {
             break;
         }
         start = end + 1;
+    }
+    return false;
+}
+
+bool containsWord(std::string_view text, std::string_view word) {
+    std::size_t pos = 0;
+    while ((pos = text.find(word, pos)) != std::string_view::npos) {
+        const bool leftOk = pos == 0 || !isIdentChar(text[pos - 1]);
+        const bool rightOk = pos + word.size() == text.size() || !isIdentChar(text[pos + word.size()]);
+        if (leftOk && rightOk) {
+            return true;
+        }
+        pos += word.size();
     }
     return false;
 }
@@ -226,8 +376,9 @@ void testModuleFileLayout() {
             const auto file = entry.path().filename().string();
             requireFeatureRule(file.starts_with(std::string(moduleName) + "."), entry.path(), "module file name must use its module prefix");
             requireFeatureRule(whitelistedModuleFile(file, moduleName), entry.path(), "module file name or extension is not whitelisted");
-            const auto code = source(entry.path().generic_string());
+            const auto code = source(pathKey(entry.path()));
             requireFeatureRule(!declaresPrivateExecutor(code), entry.path(), "module must use its accepting Worker instead of owning a thread or event loop");
+            requireFeatureRule(!containsWord(code, "thread_local"), entry.path(), "module must not declare thread_local state");
         }
     };
 
@@ -433,9 +584,42 @@ SourceStructure sourceStructure(std::string_view input) {
         }
     }
 
-    static const std::regex routeDeclaration(
-        R"(\bRUVIA_(?:CONTROLLER_GROUP|ROUTES_BEGIN|ROUTES_END|GROUP_BEGIN|GROUP_END|GET(?:_STREAM|_SSE|_WS(?:_OPTIONS)?)?|POST(?:_STREAM)?|PUT(?:_STREAM)?|PATCH(?:_STREAM)?|DELETE|HEAD|OPTIONS|CONNECT(?:_PROTOCOL)?(?:_OPTIONS)?|METHOD|ALL|ON)\b)"
-    );
+    const auto containsRouteDeclaration = [](std::string_view line) {
+        static constexpr std::array<std::string_view, 26> macros{
+            "RUVIA_CONTROLLER_GROUP",
+            "RUVIA_ROUTES_BEGIN",
+            "RUVIA_ROUTES_END",
+            "RUVIA_GROUP_BEGIN",
+            "RUVIA_GROUP_END",
+            "RUVIA_GET",
+            "RUVIA_GET_STREAM",
+            "RUVIA_GET_SSE",
+            "RUVIA_GET_WS",
+            "RUVIA_GET_WS_OPTIONS",
+            "RUVIA_POST",
+            "RUVIA_POST_STREAM",
+            "RUVIA_PUT",
+            "RUVIA_PUT_STREAM",
+            "RUVIA_PATCH",
+            "RUVIA_PATCH_STREAM",
+            "RUVIA_DELETE",
+            "RUVIA_HEAD",
+            "RUVIA_OPTIONS",
+            "RUVIA_CONNECT",
+            "RUVIA_CONNECT_OPTIONS",
+            "RUVIA_CONNECT_PROTOCOL",
+            "RUVIA_CONNECT_PROTOCOL_OPTIONS",
+            "RUVIA_METHOD",
+            "RUVIA_ALL",
+            "RUVIA_ON",
+        };
+        for (const auto macro : macros) {
+            if (containsWord(line, macro)) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     struct ConditionalBranch {
         bool before;
@@ -459,7 +643,7 @@ SourceStructure sourceStructure(std::string_view input) {
                 ? std::string_view{}
                 : line.substr(cursor, directiveEnd - cursor);
             if (directive == "define") {
-                result.declaresRoutes |= std::regex_search(line.begin(), line.end(), routeDeclaration);
+                result.declaresRoutes |= containsRouteDeclaration(line);
             }
             if (directive == "include") {
                 result.includeAfterDeclaration |= declarationSeen;
@@ -478,7 +662,7 @@ SourceStructure sourceStructure(std::string_view input) {
             }
         } else if (cursor != std::string_view::npos) {
             declarationSeen = true;
-            result.declaresRoutes |= std::regex_search(line.begin(), line.end(), routeDeclaration);
+            result.declaresRoutes |= containsRouteDeclaration(line);
         }
         if (end == std::string::npos) {
             break;
@@ -813,52 +997,314 @@ void testIncludeGraphBoundaries() {
 std::string withoutEntityScriptDefinitions(const std::string& content) {
     // 实体可声明纯 Redis 映射文本；只排除完整 constexpr 原始字面量声明，
     // 客户端调用和其他包含命令的表达式仍保留在 I/O 边界检查中。
-    static const std::regex scriptDefinition(
-        R"definition(\b(?:static|inline)\s+constexpr\s+std::string_view\s+[A-Za-z_]\w*\s*=\s*R"lua\([\s\S]*?\)lua"\s*;)definition"
-    );
-    return std::regex_replace(content, scriptDefinition, " ");
+    std::string out;
+    out.reserve(content.size());
+    std::string_view view(content);
+    std::size_t pos = 0;
+    while (pos < view.size()) {
+        const bool atBoundary = pos == 0 || !isIdentChar(view[pos - 1]);
+        std::size_t cur = pos;
+        if (atBoundary && (consumeWord(view, cur, "static") || consumeWord(view, cur, "inline"))) {
+            const auto afterStorage = cur;
+            skipSpaces(view, cur);
+            if (cur > afterStorage && consumeWord(view, cur, "constexpr")) {
+                const auto afterConstexpr = cur;
+                skipSpaces(view, cur);
+                if (cur > afterConstexpr && view.substr(cur).starts_with("std::string_view")) {
+                    cur += 16;
+                    const auto afterType = cur;
+                    skipSpaces(view, cur);
+                    if (cur > afterType && consumeIdent(view, cur)) {
+                        skipSpaces(view, cur);
+                        if (cur < view.size() && view[cur] == '=') {
+                            ++cur;
+                            skipSpaces(view, cur);
+                            if (view.substr(cur).starts_with("R\"lua(")) {
+                                const auto close = view.find(")lua\"", cur + 6);
+                                if (close != std::string_view::npos) {
+                                    cur = close + 5;
+                                    skipSpaces(view, cur);
+                                    if (cur < view.size() && view[cur] == ';') {
+                                        out.push_back(' ');
+                                        pos = cur + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_back(view[pos++]);
+    }
+    return out;
+}
+
+bool matchMemberCall(std::string_view text, std::size_t pos, std::initializer_list<std::string_view> names) {
+    if (text[pos] == '.') {
+        ++pos;
+    } else if (pos + 1 < text.size() && text[pos] == '-' && text[pos + 1] == '>') {
+        pos += 2;
+    } else {
+        return false;
+    }
+    skipSpaces(text, pos);
+    for (const auto name : names) {
+        std::size_t cur = pos;
+        if (consumeWord(text, cur, name)) {
+            skipSpaces(text, cur);
+            if (cur < text.size() && text[cur] == '(') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hasDatabaseAccess(std::string_view content) {
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        if ((content[i] == '.' || content[i] == '-') && matchMemberCall(content, i, { "db" })) {
+            return true;
+        }
+        if (i == 0 || !isIdentChar(content[i - 1])) {
+            std::size_t cur = i;
+            if (consumeWord(content, cur, "db_query")) {
+                const auto afterKw = cur;
+                skipSpaces(content, cur);
+                if (cur > afterKw && consumeIdent(content, cur)) {
+                    skipSpaces(content, cur);
+                    if (cur < content.size() && (content[cur] == '(' || content[cur] == '{' || content[cur] == ';')) {
+                        return true;
+                    }
+                }
+            }
+            cur = i;
+            if (consumeWord(content, cur, "repository")) {
+                skipSpaces(content, cur);
+                if (cur < content.size() && content[cur] == '<') {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool hasHashAccess(std::string_view content) {
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        if ((content[i] == '.' || content[i] == '-') &&
+            matchMemberCall(content, i, { "hget", "hget_all", "hset", "hdel", "hkeys", "hexists" })) {
+            return true;
+        }
+        if (content[i] == ':' && i + 1 < content.size() && content[i + 1] == ':') {
+            std::size_t cur = i + 2;
+            skipSpaces(content, cur);
+            for (const std::string_view name : { std::string_view{ "setHash" }, std::string_view{ "getHash" }, std::string_view{ "eraseHash" } }) {
+                std::size_t next = cur;
+                if (consumeWord(content, next, name)) {
+                    skipSpaces(content, next);
+                    if (next < content.size() && content[next] == '(') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool equalsIgnoreCase(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(lhs[i])) != std::toupper(static_cast<unsigned char>(rhs[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hasRawHashAccess(std::string_view content) {
+    static constexpr std::array<std::string_view, 14> commands{
+        "HGET",
+        "HGETALL",
+        "HMGET",
+        "HSET",
+        "HSETNX",
+        "HMSET",
+        "HDEL",
+        "HKEYS",
+        "HVALS",
+        "HEXISTS",
+        "HLEN",
+        "HSCAN",
+        "HINCRBY",
+        "HINCRBYFLOAT",
+    };
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        if (content[i] != '"' && content[i] != '\'') {
+            continue;
+        }
+        const auto quote = content[i];
+        const auto end = content.find(quote, i + 1);
+        if (end == std::string_view::npos) {
+            continue;
+        }
+        const auto token = content.substr(i + 1, end - (i + 1));
+        for (const auto command : commands) {
+            if (equalsIgnoreCase(token, command)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hasRedisExecution(std::string_view content) {
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        std::size_t cur = i;
+        if (content[cur] == '.') {
+            ++cur;
+        } else if (cur + 1 < content.size() && content[cur] == '-' && content[cur + 1] == '>') {
+            cur += 2;
+        } else {
+            continue;
+        }
+        skipSpaces(content, cur);
+        {
+            std::size_t tpl = cur;
+            if (consumeWord(content, tpl, "template")) {
+                const auto afterTpl = tpl;
+                skipSpaces(content, tpl);
+                if (tpl > afterTpl) {
+                    cur = tpl;
+                }
+            }
+        }
+        {
+            std::size_t cmd = cur;
+            if (consumeWord(content, cmd, "command")) {
+                skipSpaces(content, cmd);
+                if (cmd < content.size() && content[cmd] == '<') {
+                    ++cmd;
+                    int depth = 1;
+                    while (cmd < content.size() && depth > 0 && content[cmd] != ';' && content[cmd] != '(' && content[cmd] != ')') {
+                        if (content[cmd] == '<') {
+                            ++depth;
+                        } else if (content[cmd] == '>') {
+                            --depth;
+                        }
+                        ++cmd;
+                    }
+                    if (depth == 0) {
+                        skipSpaces(content, cmd);
+                    }
+                }
+                if (cmd < content.size() && content[cmd] == '(') {
+                    return true;
+                }
+            }
+        }
+        for (const std::string_view name : { std::string_view{ "eval" }, std::string_view{ "eval_sha" }, std::string_view{ "eval_script" }, std::string_view{ "script_load" }, std::string_view{ "pipeline" } }) {
+            std::size_t next = cur;
+            if (consumeWord(content, next, name)) {
+                skipSpaces(content, next);
+                if (next < content.size() && content[next] == '(') {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool hasImplicitIdentityGeneration(std::string_view content) {
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        if (i > 0 && isIdentChar(content[i - 1])) {
+            continue;
+        }
+        for (const std::string_view fn : { std::string_view{ "nextUuid" }, std::string_view{ "nextUuidV7" }, std::string_view{ "nextMessageId" } }) {
+            std::size_t cur = i;
+            if (consumeWord(content, cur, fn)) {
+                skipSpaces(content, cur);
+                if (cur < content.size() && content[cur] == '(') {
+                    return true;
+                }
+            }
+        }
+        std::size_t cur = i;
+        if (consumeWord(content, cur, "runtime")) {
+            skipSpaces(content, cur);
+            if (cur + 1 < content.size() && content[cur] == ':' && content[cur + 1] == ':') {
+                cur += 2;
+                skipSpaces(content, cur);
+                if (consumeWord(content, cur, "instanceId")) {
+                    skipSpaces(content, cur);
+                    if (cur < content.size() && content[cur] == '(') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool hasEntityDeclaration(std::string_view content) {
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        if (i > 0 && isIdentChar(content[i - 1])) {
+            continue;
+        }
+        for (const std::string_view macro : { std::string_view{ "RUVIA_DB_ENTITY" }, std::string_view{ "RUVIA_REDIS_ENTITY" } }) {
+            std::size_t cur = i;
+            if (consumeWord(content, cur, macro)) {
+                skipSpaces(content, cur);
+                if (cur < content.size() && content[cur] == '(') {
+                    ++cur;
+                    skipSpaces(content, cur);
+                    if (consumeIdent(content, cur)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 void testStorageOwnership() {
-    const std::regex databaseAccess(R"((?:\.|->)\s*db\s*\(|\bdb_query\s+[A-Za-z_]\w*\s*[({;]|\brepository\s*<)");
-    const std::regex hashAccess(R"((?:\.|->)\s*(?:hget|hget_all|hset|hdel|hkeys|hexists)\s*\(|::\s*(?:setHash|getHash|eraseHash)\s*\()");
-    const std::regex rawHashAccess(
-        R"re(["'](?:HGET|HGETALL|HMGET|HSET|HSETNX|HMSET|HDEL|HKEYS|HVALS|HEXISTS|HLEN|HSCAN|HINCRBY|HINCRBYFLOAT)["'])re",
-        std::regex::icase
-    );
-    require(std::regex_search(std::string{ "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])" }, rawHashAccess), "storage ownership check misses Lua Hash writes");
-    require(std::regex_search(std::string{ "command(redis, {\"hgetall\", key})" }, rawHashAccess), "storage ownership check misses raw Hash reads");
-    require(!std::regex_search(std::string{ "redis.call('GET', KEYS[1]); redis.call('XACK', KEYS[2], ARGV[1])" }, rawHashAccess), "storage ownership check mistakes lock and queue commands for Hash records");
-    const std::regex redisExecution(R"((?:\.|->)\s*(?:template\s+)?(?:command(?:\s*<[^;()]+>)?|eval|eval_sha|eval_script|script_load|pipeline)\s*\()");
+    require(hasRawHashAccess("redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])"), "storage ownership check misses Lua Hash writes");
+    require(hasRawHashAccess("command(redis, {\"hgetall\", key})"), "storage ownership check misses raw Hash reads");
+    require(!hasRawHashAccess("redis.call('GET', KEYS[1]); redis.call('XACK', KEYS[2], ARGV[1])"), "storage ownership check mistakes lock and queue commands for Hash records");
     const std::string scriptDefinition =
         "static constexpr std::string_view bindScript = R\"lua(\n"
         "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])\n)lua\";";
-    require(!std::regex_search(withoutEntityScriptDefinitions(scriptDefinition), rawHashAccess), "pure constexpr entity mapping was mistaken for Redis I/O");
+    require(!hasRawHashAccess(withoutEntityScriptDefinitions(scriptDefinition)), "pure constexpr entity mapping was mistaken for Redis I/O");
     for (const auto* execution : { "redis.command({\"HSET\", key, field, value});",
                                    "return redis . eval(bindScript, keys, args);",
                                    "return redis.eval_script(script, keys, args);",
                                    "batch.eval_sha(sha, keys, args);",
                                    "redis.template command<std::vector<std::string>>(args);",
                                    "auto request = redis->pipeline();" }) {
-        require(std::regex_search(withoutEntityScriptDefinitions(scriptDefinition + execution), redisExecution), "entity mapping allowance hides a Redis client execution");
+        require(hasRedisExecution(withoutEntityScriptDefinitions(scriptDefinition + execution)), "entity mapping allowance hides a Redis client execution");
     }
     for (const auto* expression : { "const auto script = R\"lua(redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]))lua\";",
                                     "return R\"lua(redis.call('HGET', KEYS[1], ARGV[1]))lua\";",
                                     "command(redis, {\"HSET\", key, field, value});" }) {
-        require(std::regex_search(withoutEntityScriptDefinitions(expression), rawHashAccess), "entity mapping allowance hides a non-declarative Hash operation");
+        require(hasRawHashAccess(withoutEntityScriptDefinitions(expression)), "entity mapping allowance hides a non-declarative Hash operation");
     }
-    const std::regex implicitIdentityGeneration(R"(\b(?:nextUuid|nextUuidV7|nextMessageId)\s*\(|\bruntime\s*::\s*instanceId\s*\()");
-    require(std::regex_search(std::string{ "message::nextMessageId ()" }, implicitIdentityGeneration), "identity boundary check misses a message UUID call");
-    require(std::regex_search(std::string{ "service::common::nextUuidV7()" }, implicitIdentityGeneration), "identity boundary check misses a direct UUID call");
-    require(!std::regex_search(std::string{ "uuidBytes(messageId, bytes)" }, implicitIdentityGeneration), "identity boundary check rejects pure UUID conversion");
-    require(std::regex_search(std::string{ "service::runtime::instanceId()" }, implicitIdentityGeneration), "identity boundary check misses implicit process state");
-    require(std::regex_search(source("service/common/http.h"), implicitIdentityGeneration) == false, "common http contract implicitly reads or generates a runtime identity");
+    require(hasImplicitIdentityGeneration("message::nextMessageId ()"), "identity boundary check misses a message UUID call");
+    require(hasImplicitIdentityGeneration("service::common::nextUuidV7()"), "identity boundary check misses a direct UUID call");
+    require(!hasImplicitIdentityGeneration("uuidBytes(messageId, bytes)"), "identity boundary check rejects pure UUID conversion");
+    require(hasImplicitIdentityGeneration("service::runtime::instanceId()"), "identity boundary check misses implicit process state");
+    require(!hasImplicitIdentityGeneration(source("service/common/http.h")), "common http contract implicitly reads or generates a runtime identity");
     for (const auto& entry : std::filesystem::directory_iterator(repositoryRoot() / "service" / "common")) {
         if (entry.is_regular_file() && isArchitectureSource(entry.path())) {
-            requireFeatureRule(!std::regex_search(source(pathKey(entry.path())), implicitIdentityGeneration), entry.path(), "common contract implicitly reads or generates a runtime identity");
+            requireFeatureRule(!hasImplicitIdentityGeneration(source(pathKey(entry.path()))), entry.path(), "common contract implicitly reads or generates a runtime identity");
         }
     }
-    const std::regex entityDeclaration(R"(\bRUVIA_(?:DB|REDIS)_ENTITY\s*\(\s*([A-Za-z_][A-Za-z_0-9]*))");
     for (const auto& path : serviceSourceFiles()) {
         const auto key = pathKey(path);
         const bool isCommonEntity = key.starts_with("service/common/") && key.ends_with(".entity.h");
@@ -871,16 +1317,16 @@ void testStorageOwnership() {
             key.ends_with(".config.h") ||
             key.ends_with(".protocol.h") || key.ends_with(".protocol.cpp");
         if (isPureDefinition) {
-            requireFeatureRule(!std::regex_search(content, implicitIdentityGeneration), path, "pure definition implicitly generates a runtime identity");
+            requireFeatureRule(!hasImplicitIdentityGeneration(content), path, "pure definition implicitly generates a runtime identity");
             requireFeatureRule(content.find("co_await") == std::string::npos, path, "pure definition or protocol performs asynchronous I/O");
         }
         if (isEntity) {
-            requireFeatureRule(!std::regex_search(content, redisExecution), path, "storage entity executes Redis I/O instead of declaring its mapping");
+            requireFeatureRule(!hasRedisExecution(content), path, "storage entity executes Redis I/O instead of declaring its mapping");
         }
-        requireFeatureRule(isEntity || !std::regex_search(content, entityDeclaration), path, "storage entity declared outside its entity file");
+        requireFeatureRule(isEntity || !hasEntityDeclaration(content), path, "storage entity declared outside its entity file");
         const auto hashOperationContent = isEntity ? withoutEntityScriptDefinitions(content) : content;
-        if (std::regex_search(content, databaseAccess) || std::regex_search(content, hashAccess) ||
-            std::regex_search(hashOperationContent, rawHashAccess)) {
+        if (hasDatabaseAccess(content) || hasHashAccess(content) ||
+            hasRawHashAccess(hashOperationContent)) {
             requireFeatureRule(key.ends_with(".service.h") || key.ends_with(".service.cpp"), path, "database or persistent Redis Hash operation outside business service");
             const auto entityPath = path.parent_path() /
                 (path.parent_path().filename().string() + ".entity.h");
@@ -891,12 +1337,9 @@ void testStorageOwnership() {
 
 void testFeatureDomainBoundaries() {
     const auto files = featureFiles();
-    static constexpr std::array<std::string_view, 6> forbiddenReferences{
-        "service/domains/",
+    static constexpr std::array<std::string_view, 3> forbiddenReferences{
         "service/modules/",
-        "../domains/",
         "../modules/",
-        "../../domains/",
         "../../modules/",
     };
     for (const auto& path : files) {

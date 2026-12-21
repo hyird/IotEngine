@@ -5,7 +5,6 @@ import { Navigate, useRoutes } from 'react-router-dom';
 import { getAppTitle } from '@/config/app';
 import { usePermission } from '@/hooks/use_permission';
 import AdminLayout from '@/layouts/admin_layout';
-import { configureEdgeDebugConnection } from '@/pages/edge_node/edge_node.service';
 import { useGb28181Health } from '@/pages/gb28181/gb28181.service';
 import { useCurrentUser, useLogout } from '@/pages/login/login.service';
 import { DEFAULT_MANAGEMENT_PATH, type ManagementPageId, managementPages } from './navigation';
@@ -42,8 +41,6 @@ const Dlt645ConfigPage = lazy(() =>
         default: m.Dlt645ConfigPage,
     }))
 );
-
-configureEdgeDebugConnection();
 
 const pageFallback = (
     <div className="flex h-full min-h-60 items-center justify-center">
