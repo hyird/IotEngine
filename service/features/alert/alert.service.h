@@ -50,7 +50,7 @@ namespace service::alert::metadata {
 template <typename Context>
 ruvia::task<void> refresh(Context& context);
 
-// KEYS: 设备离线时长哈希、离线截止有序集、共享唤醒流、消费输入通知频道；ARGV[1]: 样本观测时间。
+// KEYS: 设备离线时长哈希、离线截止有序集、离线告警唤醒频道；ARGV[1]: 样本观测时间。
 inline constexpr std::string_view kScheduleScript = R"lua(
 local values = redis.call('HGETALL', KEYS[1])
 if #values == 0 then return 0 end
@@ -73,8 +73,7 @@ for index = 1, #values, 2 do
   end
 end
 if wake then
-  local entry_id = redis.call('XADD', KEYS[3], 'MAXLEN', '~', '100000', '*', 'task', 'freshness-alerts')
-  redis.call('PUBLISH', KEYS[4], entry_id)
+  redis.call('PUBLISH', KEYS[3], '1')
 end
 return changed
 )lua";
@@ -91,7 +90,7 @@ end
 return members
 )lua";
 
-// KEYS: 规则设备集、离线规则标记、就绪标记、离线时长键集合、离线截止有序集、共享唤醒流、消费输入通知频道。
+// KEYS: 规则设备集、离线规则标记、就绪标记、离线时长键集合、离线截止有序集、离线告警唤醒频道。
 // ARGV: <设备数> <设备 ID...> <离线条目数> 每条 <时长键> <成员> <时长ms> <截止ms> <设备运行态键>。
 inline constexpr std::string_view kRefreshScript = R"lua(
 local previous = redis.call('SMEMBERS', KEYS[4])
@@ -124,9 +123,7 @@ end
 redis.call('SET', KEYS[2], offline_count > 0 and '1' or '0')
 redis.call('SET', KEYS[3], '1')
 if had_deadlines or offline_count > 0 then
-  local entry_id = redis.call('XADD', KEYS[6], 'MAXLEN', '~', '100000', '*',
-                              'task', 'freshness-alerts')
-  redis.call('PUBLISH', KEYS[7], entry_id)
+  redis.call('PUBLISH', KEYS[6], '1')
 end
 return offline_count
 )lua";
@@ -150,14 +147,12 @@ template <typename Redis>
 ruvia::task<void> schedule(
     const Redis& redis,
     const service::message::RedisChannelScope& scope,
-    const std::vector<service::message::ParsedDeviceMessage>& messages,
-    std::string_view instance
+    const std::vector<service::message::ParsedDeviceMessage>& messages
 ) {
     if (messages.empty()) {
         co_return;
     }
-    const auto wakeStream = service::message::workerWakeStream(std::nullopt, instance);
-    const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
+    const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kFreshnessAlerts);
     static const ruvia::redis_script script(kScheduleScript);
     (void)co_await service::utils::redis::evalShaPipeline(
         redis,
@@ -168,7 +163,7 @@ ruvia::task<void> schedule(
             const auto& message = messages[index];
             const auto durationKey = offlineDurationKey(message.deviceId);
             const auto observedAt = std::to_string(message.observedAtMs);
-            const std::string_view keys[]{ durationKey, kOfflineDeadlinesBase, wakeStream, wakeChannel };
+            const std::string_view keys[]{ durationKey, kOfflineDeadlinesBase, wakeChannel };
             const std::string_view args[]{ observedAt };
             pipeline.eval_sha(sha, keys, args);
         }
@@ -367,9 +362,8 @@ ruvia::task<void> refresh(Context& context) {
             arguments.push_back(entry.runtimeKey);
         }
         const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        const auto wakeStream = service::message::workerWakeStream(std::nullopt, identity.instanceId);
-        const auto wakeChannel = service::message::consumer::inputChannel(identity.channels, wakeStream);
-        const std::string_view keys[]{ kRuleDevicesKey, kOfflineRulesKey, kReadyKey, kOfflineDurationKeys, kOfflineDeadlinesBase, wakeStream, wakeChannel };
+        const auto wakeChannel = service::message::wake::channel(identity.channels, service::message::wake::kFreshnessAlerts);
+        const std::string_view keys[]{ kRuleDevicesKey, kOfflineRulesKey, kReadyKey, kOfflineDurationKeys, kOfflineDeadlinesBase, wakeChannel };
         const std::vector<std::string_view> views(arguments.begin(), arguments.end());
         static const ruvia::redis_script script(kRefreshScript);
         const auto reply = co_await redis(context).eval_script(script, keys, views);
@@ -407,7 +401,7 @@ class AlertEvaluationService final {
             });
             const auto metadataState = co_await metadata::activity(context, messages);
             if (metadataState.offlineRules) {
-                co_await metadata::schedule(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, messages, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
+                co_await metadata::schedule(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, messages);
             }
             auto active = metadataState.devices;
             std::vector<std::size_t> pendingNonEmpty;
@@ -824,8 +818,7 @@ class AlertEvaluationService final {
                     event.get<"device_id">(),
                     event.get<"device_code">(),
                     event.get<"occurred_at_ms">(),
-                    event.get<"data">(),
-                    identity.instanceId
+                    event.get<"data">()
                 );
             }
         );

@@ -1,10 +1,10 @@
-import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { openSnapshotSubscription } from './sse-fixture';
 import { issueAccessToken } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
+import { openSnapshotSubscription } from './sse-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -121,19 +121,15 @@ try {
     assert(owner?.includes(':session:'));
     const ownerMatch = /^(.*):collector:(\d+):session:/.exec(owner);
     assert(ownerMatch);
-    // Entries written straight into the projection stream need the same wake the
-    // production publication script emits; consumers do not poll the stream.
-    const wakeStream = `iot:service:${ownerMatch[1]}:work-available`;
+    // Entries written straight into the projection stream need the same input
+    // notification the production publication script emits; consumers do not poll.
     async function appendProjection(fields: string[]) {
         return (await redis.send('EVAL', [
             `local id=redis.call('XADD',KEYS[1],'*',unpack(ARGV));
-             local wake=redis.call('XADD',KEYS[2],'MAXLEN','~','1000','*','task','gb28181-projector');
-             redis.call('PUBLISH',KEYS[3],id); redis.call('PUBLISH',KEYS[4],wake); return id`,
-            '4',
+             redis.call('PUBLISH',KEYS[2],id); return id`,
+            '2',
             'iot:gb28181:projection',
-            wakeStream,
             sharedChannel(redisUrl, 'consumer:input:iot:gb28181:projection'),
-            sharedChannel(redisUrl, `consumer:input:${wakeStream}`),
             ...fields,
         ])) as string;
     }
@@ -304,17 +300,24 @@ try {
             });
     };
     const previousSubscribers = new Set((await pubsubClients()).map((client) => client.id));
-    async function renameSubscribers() {
-        const subscribers = (await pubsubClients()).filter(
-            (client) => !previousSubscribers.has(client.id)
-        );
-        assert.deepEqual(
-            subscribers.map((client) => client.subscriptions),
-            [1, 1],
-            'the GB control and projection waiters each own an independent subscription'
-        );
-        return subscribers.map((client) => client.id);
-    }
+    assert.equal(
+        previousSubscribers.size,
+        4,
+        '2 Service Workers + 2 Collector Workers must each maintain exactly 1 multiplexed Pub/Sub connection'
+    );
+    const totalFixtureRedisClients = async () => {
+        const list = (await redis.send('CLIENT', ['LIST'])) as string;
+        const ownId = String(await redis.send('CLIENT', ['ID']));
+        return list
+            .split('\n')
+            .filter((line) => line.includes(` db=${fixtureDb} `) && !line.includes(`id=${ownId} `))
+            .length;
+    };
+    assert.equal(
+        await totalFixtureRedisClients(),
+        10,
+        '3+2 Redis connection budget: 2 Service (2 cmd + 1 pubsub) + 2 Collector (1 cmd + 1 pubsub) = 10 total TCP connections'
+    );
     const receiptLockReady = Promise.withResolvers<void>();
     const releaseReceiptLock = Promise.withResolvers<void>();
     const receiptBlocker = db.begin(async (transaction) => {
@@ -330,7 +333,6 @@ try {
     // Observe rejection immediately; assertions below still await the original.
     void receiptRename.catch(() => undefined);
     let receipt: BlockedRename;
-    let recoveredSubscribers: string[];
     try {
         receipt = await blockedRename(receiptName);
         assert.equal(
@@ -343,8 +345,24 @@ try {
             [1, 1],
             'both receipt topics must be subscribed while the projection is blocked'
         );
-        const subscribers = await renameSubscribers();
-        for (const id of subscribers) {
+        const extraSubscribers = (await pubsubClients()).filter(
+            (client) => !previousSubscribers.has(client.id)
+        );
+        assert.equal(
+            extraSubscribers.length,
+            0,
+            'both Service and Collector waiters must multiplex onto their Worker LiveHub with zero extra Pub/Sub TCP connections'
+        );
+        assert.equal(
+            await totalFixtureRedisClients(),
+            10,
+            'blocked RPC and projection wait must keep total Redis TCP connections flat at 10'
+        );
+        // Kill all 4 persistent Worker LiveHub Pub/Sub connections (2 Service +
+        // 2 Collector) to prove multiplexed recovery re-subscribes dynamic
+        // reply/receipt channels without re-publishing the control command.
+        const allBeforeKill = (await pubsubClients()).map((client) => client.id);
+        for (const id of allBeforeKill) {
             assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', id])), 1);
         }
         await until(
@@ -352,12 +370,17 @@ try {
                 (await subscriberCounts(receipt.topics)).every((count) => count === 1)
                     ? true
                     : undefined,
-            'both waiters must recreate their lost receipt subscriptions',
+            'both multiplexed waiters must recreate their lost receipt subscriptions',
             5000
         );
-        recoveredSubscribers = await renameSubscribers();
+        const allAfterKill = await pubsubClients();
+        assert.equal(
+            allAfterKill.length,
+            4,
+            'recovered workers must restore exactly 4 multiplexed Pub/Sub connections'
+        );
         assert(
-            recoveredSubscribers.every((id) => !subscribers.includes(id)),
+            allAfterKill.every((client) => !allBeforeKill.includes(client.id)),
             'disconnected subscriptions are not reused'
         );
         assert.deepEqual(
@@ -371,19 +394,17 @@ try {
     }
     await receiptRename;
     await until(
-        async () => {
-            const clients = (await redis.send('CLIENT', [
-                'LIST',
-                'ID',
-                ...recoveredSubscribers,
-            ])) as string;
-            return !clients &&
-                (await subscriberCounts(receipt.topics)).every((count) => count === 0)
+        async () =>
+            (await subscriberCounts(receipt.topics)).every((count) => count === 0)
                 ? true
-                : undefined;
-        },
-        'returning the committed result must release both receipt subscriptions',
+                : undefined,
+        'returning the committed result must unsubscribe both receipt topics',
         5000
+    );
+    assert.equal(
+        await totalFixtureRedisClients(),
+        10,
+        'steady-state Redis TCP connections must remain 10 after recovery'
     );
     assert.equal(
         (await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name,
@@ -726,16 +747,12 @@ try {
     ];
     const replay = (await redis.send('EVAL', [
         publishLua,
-        '5',
+        '3',
         'iot:gb28181:projection',
         `iot:gb28181:projection:sent:${projectionId}`,
-        wakeStream,
         sharedChannel(redisUrl, 'consumer:input:iot:gb28181:projection'),
-        sharedChannel(redisUrl, `consumer:input:${wakeStream}`),
         originalOrder,
         originalOrder,
-        'gb28181-projector',
-        '1000',
         ...replayFields,
     ])) as string[];
     assert.equal(replay[0], originalOrder);
@@ -769,22 +786,17 @@ try {
 
     const probeStream = `fixture:gb-projection:${randomUUID()}`;
     const probeSent = `${probeStream}:sent`;
-    const probeWake = `${probeStream}:wake`;
     const probeProjection = randomUUID();
     try {
         const publish = (order = '', current = '') =>
             redis.send('EVAL', [
                 publishLua,
-                '5',
+                '3',
                 probeStream,
                 probeSent,
-                probeWake,
                 sharedChannel(redisUrl, `consumer:input:${probeStream}`),
-                sharedChannel(redisUrl, `consumer:input:${probeWake}`),
                 order,
                 current,
-                'gb28181-projector',
-                '1000',
                 'projection_id',
                 probeProjection,
             ]) as Promise<string[]>;
@@ -814,7 +826,7 @@ try {
         assert.equal(fields[fields.indexOf('projection_order') + 1], first[0]);
         console.log('PASS production publication recovers lost receipts and expired dedup markers');
     } finally {
-        await redis.send('DEL', [probeStream, probeSent, probeWake]);
+        await redis.send('DEL', [probeStream, probeSent]);
     }
 
     const controlKey = `iot:gb28181:control:worker:${ownerMatch[1]}:${ownerMatch[2]}`;

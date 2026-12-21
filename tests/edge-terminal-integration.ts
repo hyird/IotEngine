@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { DebugOperationError, EdgeDebugConnection } from '../web/lib/edge_debug_connection';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { EdgeDebugConnection, DebugOperationError } from '../web/lib/edge_debug_connection';
 import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
+
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
@@ -195,8 +196,8 @@ try {
             );
             assert.equal(
                 outputSubscribers.length,
-                1,
-                'terminal output must own one dedicated subscription'
+                0,
+                'terminal output must multiplex onto the Worker LiveHub without opening a dedicated Redis connection'
             );
             const intruder = new EdgeDebugConnection(
                 () => new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge-nodes/debug')
@@ -275,7 +276,11 @@ try {
                 async () => commands.some((c) => c.tag === 77 && c.fields.get(2) === 1n),
                 'output acknowledgement missing'
             );
-            assert.equal(await redis.send('CLIENT', ['KILL', 'ID', outputSubscribers[0]]), 1);
+            // Kill all Worker LiveHub Pub/Sub connections to prove multiplexed
+            // terminal output recovers and delivers output without dropping the session.
+            for (const subscriberId of await pubsubClients()) {
+                assert.equal(await redis.send('CLIENT', ['KILL', 'ID', subscriberId]), 1);
+            }
             emit(2);
             await until(
                 async () => events.filter((e) => e.kind === 'data').length === 2,

@@ -1,5 +1,5 @@
-import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
+import { sharedChannel } from './redis_channel.fixture';
 
 const redisUrl = Bun.env.ARCHITECTURE_REDIS_URL;
 assert(redisUrl, 'ARCHITECTURE_REDIS_URL must point to a disposable Redis fixture');
@@ -7,19 +7,17 @@ const redis = new Bun.RedisClient(redisUrl);
 const prefix = `iot:test:gb-projection:${crypto.randomUUID()}`;
 const stream = `${prefix}:stream`;
 const marker = `${prefix}:sent`;
-const wake = `${prefix}:wake`;
 const receipt = `${prefix}:receipt`;
 const receipts = `${prefix}:receipts`;
 const group = 'gb-projection-test';
 const inputChannel = sharedChannel(redisUrl, `consumer:input:${stream}`);
-const wakeChannel = sharedChannel(redisUrl, `consumer:input:${wake}`);
 const deadlines = `iot:consumer:pending:${group}:${stream}`;
 const deadlineChannel = sharedChannel(redisUrl, `consumer:deadline:${group}:${stream}`);
 const subscriber = new Bun.RedisClient(redisUrl);
 const notices: { payload: string; channel: string }[] = [];
 const barrierChannel = `${prefix}:barrier`;
 let barrier: (() => void) | undefined;
-for (const channel of [inputChannel, wakeChannel, receipts, deadlineChannel]) {
+for (const channel of [inputChannel, receipts, deadlineChannel]) {
     await subscriber.subscribe(channel, (payload, channel) => notices.push({ payload, channel }));
 }
 await subscriber.subscribe(barrierChannel, () => barrier?.());
@@ -42,20 +40,15 @@ const doneLua = script('kMarkProjectionDoneScript');
 const publish = (order: string, current: string) =>
     redis.send('EVAL', [
         publishLua,
-        '5',
+        '3',
         stream,
         marker,
-        wake,
         inputChannel,
-        wakeChannel,
         order,
         current,
-        'gb28181-projector',
-        '1000',
         'projection_id',
         prefix,
     ]) as Promise<string[]>;
-const wakes = async () => Number(await redis.send('XLEN', [wake]));
 const markDone = async (entry: string, applied: string) =>
     Number(
         await redis.send('EVAL', [
@@ -78,18 +71,9 @@ try {
     const first = await publish('', '');
     assert.equal(first.length, 2);
     assert.equal(first[0], first[1]);
-    assert.equal(await wakes(), 1, 'a new projection entry must wake the Service Workers');
-    const [wakeEntry] = (await redis.send('XRANGE', [wake, '-', '+'])) as unknown as [
-        string,
-        string[],
-    ][];
-    assert.deepEqual(wakeEntry[1], ['task', 'gb28181-projector']);
     assert.deepEqual(
         await drainNotices(),
-        [
-            { payload: first[1], channel: inputChannel },
-            { payload: wakeEntry[0], channel: wakeChannel },
-        ],
+        [{ payload: first[1], channel: inputChannel }],
         'each durable append must publish its actual entry ID'
     );
     assert.deepEqual(await publish('', ''), first);
@@ -97,7 +81,6 @@ try {
     await redis.send('DEL', [marker]);
     assert.deepEqual(await publish(first[0], first[1]), first);
     assert.equal(Number(await redis.send('XLEN', [stream])), 1);
-    assert.equal(await wakes(), 1, 'deduplicated publication must not wake again');
     assert.deepEqual(
         await drainNotices(),
         [],
@@ -107,12 +90,7 @@ try {
     const repaired = await publish(first[0], first[1]);
     assert.equal(repaired[0], first[0]);
     assert.notEqual(repaired[1], first[1]);
-    assert.equal(await wakes(), 2, 'a repair entry must wake the Service Workers');
-    const wakeEntries = (await redis.send('XRANGE', [wake, '-', '+'])) as [string, string[]][];
-    assert.deepEqual(await drainNotices(), [
-        { payload: repaired[1], channel: inputChannel },
-        { payload: wakeEntries[1][0], channel: wakeChannel },
-    ]);
+    assert.deepEqual(await drainNotices(), [{ payload: repaired[1], channel: inputChannel }]);
     assert.deepEqual(await publish(first[0], first[1]), repaired);
     assert.equal(Number(await redis.send('XLEN', [stream])), 1);
     const entries = await redis.send('XRANGE', [stream, repaired[1], repaired[1]]);
@@ -215,7 +193,7 @@ try {
         'PASS GB28181 durable projection receipt, atomic acknowledgement and direct Pub/Sub delivery'
     );
 } finally {
-    await redis.send('DEL', [stream, marker, wake, receipt, receipts, deadlines]);
+    await redis.send('DEL', [stream, marker, receipt, receipts, deadlines]);
     await subscriber.unsubscribe().catch(() => {});
     subscriber.close();
     redis.close();

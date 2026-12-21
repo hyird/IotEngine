@@ -530,7 +530,6 @@ class ProjectionService final {
                             context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                             *prepared,
                             parsed,
-                            context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId,
                             false,
                             true
                         );
@@ -597,7 +596,6 @@ class ProjectionService final {
                                  context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                                  *prepared,
                                  parsed,
-                                 context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId,
                                  true
                              ))
                                 .nextDeadline;
@@ -2252,15 +2250,12 @@ class ProjectionService final {
             fields.push_back({ prefix + "value", actual.has_value() ? protocol::TelemetryValues::scalarText(actual.value()) : std::string{} });
             fields.push_back({ prefix + "unit", actual.unit() });
         }
-        (void)co_await service::messaging::stream::publishAndWake(
+        (void)co_await service::utils::redis::add(
             ruvia::redis(context),
             context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
             message::commandResultStream(),
             fields,
-            std::nullopt,
-            service::message::WorkerStreamTask::CommandResult,
-            10000,
-            context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
+            10000
         );
     }
 

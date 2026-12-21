@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { redisUrl } from './architecture-fixture';
 import { until } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 const redis = new Bun.RedisClient(redisUrl);
 const active = 'iot:config:runtime:active-version';
@@ -20,13 +21,20 @@ async function clone(version: string) {
     return next;
 }
 async function activate(version: string, dropHint = false) {
+    const runtimeTopic = sharedChannel(redisUrl, 'live:topic:runtime-config');
     await redis.send('EVAL', [
         `redis.call('SET',KEYS[1],ARGV[1]);
          local id=redis.call('XADD',KEYS[2],'*','schema_version','2','topic','runtime-config','ids','');
-         if ARGV[2]=='1' then redis.call('XDEL',KEYS[2],id) end; return id`,
-        '2',
+         if ARGV[2]=='1' then
+           redis.call('XDEL',KEYS[2],id)
+         else
+           redis.call('PUBLISH',KEYS[3],'')
+         end;
+         return id`,
+        '3',
         active,
         stream,
+        runtimeTopic,
         version,
         dropHint ? '1' : '0',
     ]);

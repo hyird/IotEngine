@@ -29,9 +29,7 @@ namespace service::message {
 inline constexpr std::string_view kMessageSchemaVersion{ "2" };
 
 inline constexpr std::string_view kConfigStreamPrefix = "iot:channel:config:worker:";
-inline constexpr std::string_view kEgressStreamPrefix = "iot:channel:socket:egress:worker:";
 inline constexpr std::string_view kCommandStreamPrefix = "iot:channel:command:worker:";
-inline constexpr std::string_view kLinkEventStreamPrefix = "iot:channel:link:event:worker:";
 inline constexpr std::string_view kControlStreamPrefix = "iot:channel:control:worker:";
 inline constexpr std::string_view kDeadLetterStreamPrefix = "iot:channel:dead-letter:worker:";
 
@@ -47,20 +45,12 @@ inline std::string parsedStream() {
     return "iot:v3:telemetry";
 }
 
-inline std::string egressStream(std::size_t workerIndex, std::string_view instance) {
-    return workerStream(kEgressStreamPrefix, workerIndex, {}, instance);
-}
-
 inline std::string commandStream(std::size_t workerIndex, bool highPriority, std::string_view instance) {
     return workerStream(kCommandStreamPrefix, workerIndex, highPriority ? ":high" : ":normal", instance);
 }
 
 inline std::string commandResultStream() {
     return "iot:v3:command-result";
-}
-
-inline std::string linkEventStream(std::size_t workerIndex, std::string_view instance) {
-    return workerStream(kLinkEventStreamPrefix, workerIndex, {}, instance);
 }
 
 inline std::string controlStream(std::size_t workerIndex, std::string_view instance) {
@@ -88,18 +78,6 @@ struct StreamMessage {
         }
         return {};
     }
-};
-
-struct EgressPacket {
-    std::string messageId;
-    std::string workerInstanceId;
-    std::string causationId;
-    std::string connectionId;
-    std::uint64_t sessionEpoch = 0;
-    std::int64_t createdAtMs = 0;
-    std::vector<std::uint8_t> payload;
-    std::string replyToPacketId;
-    std::string acquisitionId;
 };
 
 // 协议配置 storageIntervalSeconds 的上限（秒）；协议校验、运行投影与遥测流解码共用。
@@ -272,53 +250,6 @@ inline std::vector<std::vector<std::uint8_t>> rawPayloadsFromJson(std::string_vi
         skipWhitespace();
     }
     return {};
-}
-
-inline std::vector<StreamField> egressFields(const EgressPacket& packet) {
-    return { { "event_id", packet.messageId },
-             { "acquisition_id", packet.acquisitionId },
-             { "reply_to_packet_id", packet.replyToPacketId },
-             { "event_type", "packet.egress" },
-             { "schema_version", std::string(kMessageSchemaVersion) },
-             { "message_id", packet.messageId },
-             { "worker_instance_id", packet.workerInstanceId },
-             { "causation_id", packet.causationId },
-             { "connection_id", packet.connectionId },
-             { "session_epoch", std::to_string(packet.sessionEpoch) },
-             { "created_at_ms", std::to_string(packet.createdAtMs) },
-             { "payload_hex", ruvia::encode_upper_hex(std::as_bytes(std::span(packet.payload))) } };
-}
-
-inline EgressPacket egressFrom(const StreamMessage& message) {
-    const auto require = [&message](std::string_view name) {
-        const auto value = message.get(name);
-        if (value.empty()) {
-            throw std::runtime_error("Missing egress field: " + std::string(name));
-        }
-        return value;
-    };
-    const auto integer = [&require](std::string_view name) {
-        const auto result = ruvia::parse_integer<std::int64_t>(require(name));
-        if (!result || *result < 0) {
-            throw std::runtime_error("Invalid egress integer field: " + std::string(name));
-        }
-        return *result;
-    };
-    EgressPacket packet;
-    packet.acquisitionId = std::string(require("acquisition_id"));
-    packet.replyToPacketId = std::string(message.get("reply_to_packet_id"));
-    packet.messageId = std::string(require("message_id"));
-    packet.workerInstanceId = std::string(require("worker_instance_id"));
-    packet.causationId = std::string(message.get("causation_id"));
-    packet.connectionId = std::string(require("connection_id"));
-    packet.sessionEpoch = static_cast<std::uint64_t>(integer("session_epoch"));
-    packet.createdAtMs = integer("created_at_ms");
-    const auto payload = require("payload_hex");
-    packet.payload = fromHex(payload);
-    if (packet.payload.empty()) {
-        throw std::runtime_error("Invalid or empty egress HEX payload");
-    }
-    return packet;
 }
 
 inline std::vector<StreamField> parsedFields(const ParsedDeviceMessage& message) {

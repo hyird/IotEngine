@@ -58,8 +58,7 @@ ruvia::task<void> publishConfigEnvelope(
     std::string_view action,
     std::string_view schemaVersion,
     std::string_view occurredAtMs,
-    std::size_t serviceWorkerCount,
-    std::string_view instance
+    std::size_t serviceWorkerCount
 ) {
     const bool runtimeChange =
         aggregate == "link" || aggregate == "device" || aggregate == "protocol";
@@ -89,24 +88,22 @@ ruvia::task<void> publishConfigEnvelope(
     const auto catalogEnd = catalogStart + (webhookChange ? serviceWorkerCount : 0);
     (void)co_await service::utils::redis::evalShaPipeline(
         redis,
-        service::messaging::stream::kAddAndWakeScript,
+        service::messaging::stream::kAddStreamScript,
         "publish config change",
         catalogEnd + static_cast<std::size_t>(accessSessionChange),
         [&](auto& pipeline, std::string_view sha, std::size_t index) {
-            using service::message::WorkerStreamTask;
-            using service::messaging::stream::StreamWake;
-            const auto queue = [&](std::string_view stream, StreamWake wake) {
-                service::messaging::stream::encodeAddAndWake(scope, stream, fields, 10000, wake, instance, [&](const auto& keys, const auto& args) {
+            const auto queue = [&](std::string_view stream) {
+                service::messaging::stream::encodeAdd(scope, stream, fields, 10000, [&](const auto& keys, const auto& args) {
                     pipeline.eval_sha(sha, keys, args);
                 });
             };
             if (index < catalogStart) {
-                queue(service::message::configuration::runtimeChangesStream(), { std::nullopt, WorkerStreamTask::Reconciler });
+                queue(service::message::configuration::runtimeChangesStream());
             } else if (index < catalogEnd) {
                 const auto worker = index - catalogStart;
-                queue(service::message::access::stream::catalogChanges(worker), { worker, WorkerStreamTask::Webhook });
+                queue(service::message::access::stream::catalogChanges(worker));
             } else {
-                queue(service::message::access::stream::sessionChanges(), { std::nullopt, WorkerStreamTask::Webhook });
+                queue(service::message::access::stream::sessionChanges());
             }
         }
     );
@@ -270,7 +267,7 @@ class OutboxService {
             }
             co_await service::live::publish(ruvia::redis(context), identity.channels, aggregate, ids);
             if (aggregate == service::message::live::topic::kEdgeIo) {
-                co_await service::messaging::stream::wakeWorker(ruvia::redis(context), identity.channels, std::nullopt, service::message::WorkerStreamTask::EdgeIoDeadline, identity.instanceId);
+                co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kEdgeIoDeadline);
             }
         } else if (aggregate == "command") {
             const auto reply = co_await service::message::access::stream::encodeEventPublication(
@@ -281,7 +278,6 @@ class OutboxService {
                 row.get<"device_code">(),
                 occurredAtMs,
                 row.get<"data">(),
-                identity.instanceId,
                 [&context](const auto& keys, const auto& args) {
                     return ruvia::redis(context).eval_script(service::access::persistence::publishEventScript(), keys, args);
                 }
@@ -289,11 +285,11 @@ class OutboxService {
             if (!reply.is_null() && !reply.is_string()) {
                 service::utils::redis::throwValue("publish open-access event", reply);
             }
-            co_await service::messaging::stream::wakeWorker(ruvia::redis(context), identity.channels, std::nullopt, service::message::WorkerStreamTask::CommandResult, identity.instanceId);
+            co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kCommandDispatch);
         } else {
             const auto version = std::to_string(schemaVersion);
             const auto timestamp = std::to_string(occurredAtMs);
-            co_await publishConfigEnvelope(ruvia::redis(context), identity.channels, eventId, eventType, aggregate, aggregateId, row.get<"action">(), version, timestamp, serviceWorkerCount_, identity.instanceId);
+            co_await publishConfigEnvelope(ruvia::redis(context), identity.channels, eventId, eventType, aggregate, aggregateId, row.get<"action">(), version, timestamp, serviceWorkerCount_);
         }
     }
 

@@ -65,17 +65,18 @@ ruvia::task<void> GbProjectionRuntime::consume(
     const std::string stream(control_protocol::stream::kProjection);
     const auto group = control_protocol::stream::kProjectionGroup;
     const auto consumer = identity_.instanceId + ":service:" + std::to_string(identity_.index);
-    const std::vector<std::string> streams{
-        stream,
-        service::message::sharedWakeStream(identity_.instanceId)
+    const std::vector<std::string> streams{ stream };
+    const std::vector<std::string> extraChannels{
+        service::message::wake::channel(identity_.channels, service::message::wake::kGb28181Owners)
     };
-    for (const auto& input : streams) {
-        co_await service::utils::redis::ensureGroup(redis, input, group);
-    }
+    co_await service::utils::redis::ensureGroup(redis, stream, group);
+    bool checkOwners = true;
+    const auto hub = context.worker_state<std::shared_ptr<service::common::LiveHub>>();
     co_await service::utils::redis::withConsumerNotifications(
         redis,
         identity_.channels,
         context.worker(),
+        hub,
         streams,
         group,
         stop,
@@ -83,15 +84,14 @@ ruvia::task<void> GbProjectionRuntime::consume(
             co_await seedOwnerDeadlines(context);
             ready.set_value();
             bool recovering = true;
-            bool checkOwners = true;
             std::optional<std::chrono::steady_clock::time_point> ownerDeadline;
             while (!stop.stop_requested()) {
                 std::string failure;
                 try {
                     if (checkOwners || (ownerDeadline && std::chrono::steady_clock::now() >= *ownerDeadline)) {
+                        checkOwners = false;
                         const auto wait = co_await expireDueOwners(context);
                         ownerDeadline = wait ? std::optional(ruvia::deadline_after(*wait)) : std::nullopt;
-                        checkOwners = false;
                     }
                     const auto batches = co_await service::utils::redis::consumeGroup(
                         redis,
@@ -103,22 +103,19 @@ ruvia::task<void> GbProjectionRuntime::consume(
                         notifications,
                         stop,
                         ownerDeadline,
-                        kBatchSize
+                        kBatchSize,
+                        std::chrono::minutes(1),
+                        false,
+                        std::nullopt,
+                        &checkOwners
                     );
                     for (const auto& batch : batches) {
                         for (const auto& message : batch.messages) {
                             if (stop.stop_requested()) {
                                 co_return;
                             }
-                            if (batch.stream == stream) {
-                                co_await project(context, redis, batch.stream, message);
-                                checkOwners = true;
-                            } else {
-                                if (message.get("task") == service::message::workerStreamTaskName(service::message::WorkerStreamTask::Gb28181Projector)) {
-                                    checkOwners = true;
-                                }
-                                co_await service::utils::redis::acknowledge(redis, identity_.channels, batch.stream, group, message.id);
-                            }
+                            co_await project(context, redis, batch.stream, message);
+                            checkOwners = true;
                         }
                     }
                 } catch (const std::exception& error) {
@@ -134,7 +131,9 @@ ruvia::task<void> GbProjectionRuntime::consume(
                     (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
                 }
             }
-        }
+        },
+        extraChannels,
+        &checkOwners
     );
 }
 
@@ -214,11 +213,12 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     co_await GbControlService::markProjectionDoneAndAcknowledge(redis, identity_.channels, stream, group, message.id, projectionId, receiptStream, applied);
 }
 
-CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity)
+CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity, std::shared_ptr<service::common::LiveHub> hub)
     : identity_(std::move(identity)), config_(std::move(config)),
       loop_(std::move(loop)),
       worker_(loop_.worker()),
       redis_(std::move(redis)),
+      hub_(std::move(hub)),
       index_(identity_.index),
       scope_(worker_),
       projectionScope_(worker_),
@@ -513,6 +513,72 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
     const auto topic = control_protocol::stream::projectionReceipts(identity_.channels, index_, identity_.instanceId);
     std::string projectionOrder;
     std::string currentEntryId;
+    if (hub_) {
+        service::utils::WorkerWake wake(worker_);
+        service::utils::WorkerWake confirmWake(worker_);
+        service::common::LiveHub::ChannelWatcher watcher(
+            hub_,
+            std::vector<std::string>{ topic },
+            [&wake](std::string_view, std::string_view) {
+                wake.notify();
+            },
+            [&wake, &confirmWake](bool) {
+                confirmWake.notify();
+                wake.notify();
+            }
+        );
+        while (!stop.stop_requested()) {
+            std::string failure;
+            try {
+                while (!watcher.confirmed() && !stop.stop_requested()) {
+                    const auto status = co_await confirmWake.wait({ .stop_token_ = stop });
+                    if (status != ruvia::wait_status::value) {
+                        co_return false;
+                    }
+                }
+                if (stop.stop_requested()) {
+                    break;
+                }
+                // Reconnecting performs one durable recovery read and repairs
+                // the projection entry if needed before waiting on the mux.
+                if (const auto done = co_await GbControlService::projectionReceipt(redis, projectionId)) {
+                    co_return *done;
+                }
+                const auto result = co_await GbControlService::publishProjection(
+                    redis,
+                    identity_.channels,
+                    projectionId,
+                    projectionOrder,
+                    currentEntryId,
+                    fields
+                );
+                if (!projectionOrder.empty() && projectionOrder != result.order) {
+                    throw std::runtime_error("GB28181 projection ordering ID changed during repair");
+                }
+                projectionOrder = result.order;
+                currentEntryId = result.current;
+                while (!stop.stop_requested() && watcher.confirmed()) {
+                    if (const auto done = co_await GbControlService::projectionReceipt(redis, projectionId)) {
+                        co_return *done;
+                    }
+                    const auto status = co_await wake.wait({ .stop_token_ = stop });
+                    if (status != ruvia::wait_status::value) {
+                        break;
+                    }
+                }
+                if (!watcher.confirmed() && !stop.stop_requested()) {
+                    throw std::runtime_error("GB28181 projection receipt subscription disconnected");
+                }
+            } catch (const std::exception& error) {
+                failure = error.what();
+            }
+            if (!stop.stop_requested()) {
+                LOG_WARN << "[GB28181] projection awaits durable storage: " << failure;
+                (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), stop);
+            }
+        }
+        co_return false;
+    }
     while (!stop.stop_requested()) {
         std::string failure;
         try {
@@ -544,8 +610,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
                 projectionId,
                 projectionOrder,
                 currentEntryId,
-                fields,
-                identity_.instanceId
+                fields
             );
             if (!projectionOrder.empty() && projectionOrder != result.order) {
                 throw std::runtime_error("GB28181 projection ordering ID changed during repair");
@@ -740,7 +805,7 @@ ruvia::task<bool> CollectorRuntime::retainOwner(
     try {
         retained = hasLocal && previousToken == token
             ? co_await GbControlService::renewOwnerLease(redis_, key, token, deadlineMember)
-            : co_await GbControlService::claimOwnerLease(redis_, identity_.channels, key, token, previousToken, deadlineMember, identity_.instanceId);
+            : co_await GbControlService::claimOwnerLease(redis_, identity_.channels, key, token, previousToken, deadlineMember);
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181][Collector] owner lease claim failed: "
                  << error.what();
@@ -1032,6 +1097,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
         redis,
         identity_.channels,
         worker_,
+        hub_,
         streams,
         group,
         stop,

@@ -2300,7 +2300,7 @@ void testAtomicStreamFinalizationContract() {
             require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed, "finalization subscription was not confirmed before mutation");
         }
 
-        require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "foreign-consumer", "10-0", "test-process")), "foreign consumer finalized another consumer's pending entry");
+        require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "foreign-consumer", "10-0")), "foreign consumer finalized another consumer's pending entry");
         require(!(co_await redis.exists("dead-letter")) && !(co_await redis.exists("command-result")) && redisInteger(co_await redisCommand(redis, { "XLEN", "command-input" })) == 1, "ownership rejection wrote output or deleted the pending input");
 
         // A later output with the wrong Redis type must fail before any output is written.
@@ -2314,8 +2314,7 @@ void testAtomicStreamFinalizationContract() {
                 "command-input",
                 "collector-group",
                 "collector-0",
-                "10-0",
-                "test-process"
+                "10-0"
             );
         } catch (const std::exception&) {
             rejected = true;
@@ -2325,7 +2324,7 @@ void testAtomicStreamFinalizationContract() {
         require(rejected && !(co_await redis.exists("dead-letter")) && wrongType && *wrongType == "wrong-type" && redisInteger(pendingAfterRejection.array()[0]) == 1, "type preflight partially wrote outputs or acknowledged the input");
         (void)co_await redis.del("command-result");
 
-        require(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "collector-0", "10-0", "test-process"), "owned pending entry was not finalized");
+        require(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "collector-0", "10-0"), "owned pending entry was not finalized");
         const auto deadLetters = co_await redisCommand(redis, { "XRANGE", "dead-letter", "-", "+" });
         const auto results = co_await redisCommand(redis, { "XRANGE", "command-result", "-", "+" });
         const auto pendingAfterFinalization = co_await redisCommand(redis, { "XPENDING", "command-input", "collector-group" });
@@ -2334,7 +2333,7 @@ void testAtomicStreamFinalizationContract() {
         co_await expectPubSub(subscription, resultChannel, results.array()[0].array()[0].string());
         co_await expectPubSub(subscription, deadlineChannel, "10-0");
         require((co_await redisCommand(redis, { "ZSCORE", pendingKey, "10-0" })).kind() == ruvia::redis_value::kind_type::null, "finalization left a pending visibility deadline after ACK");
-        require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "collector-0", "10-0", "test-process")) && redisInteger(co_await redisCommand(redis, { "XLEN", "dead-letter" })) == 1 && redisInteger(co_await redisCommand(redis, { "XLEN", "command-result" })) == 1, "already finalized input produced duplicate output");
+        require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "collector-0", "10-0")) && redisInteger(co_await redisCommand(redis, { "XLEN", "dead-letter" })) == 1 && redisInteger(co_await redisCommand(redis, { "XLEN", "command-result" })) == 1, "already finalized input produced duplicate output");
         (void)co_await redis.publish(deadLetterChannel, "test:finalized");
         co_await expectPubSub(subscription, deadLetterChannel, "test:finalized");
     });
@@ -2505,13 +2504,10 @@ void testRealtimeProjectionContract() {
     const auto scopedKeys = [](std::size_t worker, std::string_view instance) {
         return std::vector<std::string>{
             service::message::configStream(worker, instance),
-            service::message::egressStream(worker, instance),
             service::message::commandStream(worker, true, instance),
             service::message::commandStream(worker, false, instance),
-            service::message::linkEventStream(worker, instance),
             service::message::controlStream(worker, instance),
             service::message::deadLetterStream(worker, instance),
-            service::message::workerWakeStream(worker, instance),
             service::message::worker_metrics::snapshotId(worker, instance),
             service::message::edge::dispatch::stream(worker, instance),
             service::message::edge::projector_stream::stream(worker, instance),
@@ -2522,13 +2518,10 @@ void testRealtimeProjectionContract() {
     const auto keys = scopedKeys(2, "process-a");
     const std::vector<std::string> expected{
         "iot:channel:config:worker:process-a:2",
-        "iot:channel:socket:egress:worker:process-a:2",
         "iot:channel:command:worker:process-a:2:high",
         "iot:channel:command:worker:process-a:2:normal",
-        "iot:channel:link:event:worker:process-a:2",
         "iot:channel:control:worker:process-a:2",
         "iot:channel:dead-letter:worker:process-a:2",
-        "iot:service:worker:process-a:2:wake",
         "process-a:worker:2",
         "iot:v2:edge:dispatch:process-a:2",
         "iot:v3:edge:projector:process-a:2",
@@ -2541,7 +2534,7 @@ void testRealtimeProjectionContract() {
     for (std::size_t index = 0; index < keys.size(); ++index) {
         require(keys[index] != otherWorker[index] && keys[index] != otherProcess[index], "message key collided across Worker or process identity");
     }
-    require(service::message::workerWakeStream(std::nullopt, "process-a") == "iot:service:process-a:work-available" && service::message::sharedWakeStream("process-b") != service::message::sharedWakeStream("process-a"), "shared wake stream lost process isolation");
+    require(service::message::wake::channel(service::message::RedisChannelScope(3), service::message::wake::kFreshness) == "iot:db:3:wake:freshness" && service::message::wake::channel(service::message::RedisChannelScope(3), service::message::wake::kFreshness) != service::message::wake::channel(service::message::RedisChannelScope(4), service::message::wake::kFreshness), "wake channel lost Redis DB isolation");
     collector::RuntimeSnapshot original;
     collector::RealtimeDeviceDefinition device;
     device.id = "019fd9f6-4bd5-7ec3-80ff-0ba381987024";
@@ -2602,27 +2595,17 @@ void testLatestProjectionRejectsRedisErrors() {
 void testEventPublicationNotifiesConsumers() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         const auto stream = service::message::access::stream::event();
-        const auto wake = service::message::workerWakeStream(std::nullopt, "event-process");
         const auto inputChannel = service::message::consumer::inputChannel(kChannels, stream);
-        const auto wakeChannel = service::message::consumer::inputChannel(kChannels, wake);
         auto input = redis.subscription();
-        auto wakes = redis.subscription();
         co_await subscribeConfirmed(input, inputChannel);
-        co_await subscribeConfirmed(wakes, wakeChannel);
         const auto script = co_await redis.script_load(service::access::persistence::kPublishEventScript);
         constexpr std::string_view data{ R"({"source":"telemetry","raw":"a\u0000b"})" };
         auto pipeline = redis.pipeline();
-        service::access::event::queue(pipeline, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data, "event-process");
+        service::access::event::queue(pipeline, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data);
         const auto replies = co_await std::move(pipeline).exec();
         require(replies.size() == 1 && replies.front().is_string(), "event publication did not persist its entry");
         const auto id = replies.front().string();
         co_await expectPubSub(input, inputChannel, id);
-        const auto wakeMessage = co_await wakes.read();
-        const auto* wakeMessageValue = wakeMessage ? wakeMessage->message() : nullptr;
-        require(wakeMessageValue && wakeMessageValue->channel() == wakeChannel, "event publication did not wake its Webhook consumer");
-        const auto wakeId = wakeMessageValue->payload();
-        const auto wakeRows = co_await redisCommand(redis, { "XRANGE", wake, "-", "+" });
-        require(wakeRows.array().size() == 1 && wakeRows.array().front().array().front().string() == wakeId, "wake notification did not identify the durable task");
         co_await service::utils::redis::ensureGroup(redis, stream, "event-delivery");
         const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = ">" } };
         const auto batches = co_await redis.xread_group("event-delivery", "receiver", reads, { .count_ = 1 });
@@ -2637,13 +2620,11 @@ void testEventPublicationNotifiesConsumers() {
         };
         require(event.id() == id && fieldValue("event_id") == "event-atomic" && fieldValue("device_id") == "device-atomic" && fieldValue("data_json") == data, "persisted event identity or JSON changed before delivery");
         auto replay = redis.pipeline();
-        service::access::event::queue(replay, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data, "event-process");
+        service::access::event::queue(replay, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data);
         (void)co_await std::move(replay).exec();
         (void)co_await redis.publish(inputChannel, "event-barrier");
         co_await expectPubSub(input, inputChannel, "event-barrier");
-        (void)co_await redis.publish(wakeChannel, "wake-barrier");
-        co_await expectPubSub(wakes, wakeChannel, "wake-barrier");
-        require(redisInteger(co_await redisCommand(redis, { "XLEN", stream })) == 1 && redisInteger(co_await redisCommand(redis, { "XLEN", wake })) == 1, "idempotent replay duplicated an event or wake task");
+        require(redisInteger(co_await redisCommand(redis, { "XLEN", stream })) == 1, "idempotent replay duplicated an event");
     });
 }
 
@@ -2654,7 +2635,7 @@ void testAlertScheduleSkipsInvalidStoredDuration() {
         message.deviceId = "device-1";
         message.deviceCode = "D1";
         message.observedAtMs = 1700000000000;
-        co_await service::alert::metadata::schedule(redis, kChannels, std::vector{ message }, "collector-test-instance");
+        co_await service::alert::metadata::schedule(redis, kChannels, std::vector{ message });
         const auto deadlines = service::alert::metadata::offlineDeadlinesKey();
         const auto validRuleDeadline = co_await redisCommand(redis, { "ZSCORE", deadlines, "valid-rule" });
         require((co_await redisCommand(redis, { "ZSCORE", deadlines, "invalid-rule" })).kind() == ruvia::redis_value::kind_type::null && validRuleDeadline.string() == "1700000001000" && redisInteger(co_await redisCommand(redis, { "ZCARD", deadlines })) == 1, "alert scheduling did not skip invalid duration while retaining the valid rule");

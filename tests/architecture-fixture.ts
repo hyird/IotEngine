@@ -30,31 +30,35 @@ export const fixtureDirectory = Bun.env.IOT_TEST_FIXTURE_DIRECTORY ?? '';
 if (!fixtureDirectory)
     throw new Error('IOT_TEST_FIXTURE_DIRECTORY is not set; run integration tests through CTest');
 
-// Synthetic integration inputs obey the same durable-entry + wake contract as
-// the real producers. Do not rely on the recovery timer to make tests progress.
+// Synthetic integration inputs obey the same durable-entry + input-channel
+// notification contract as real producers. Do not rely on recovery timers.
 export async function publishFixtureEvent(
     redis: Bun.RedisClient,
     stream: string,
     fields: string[],
-    task: string
+    task?: string
 ) {
-    const wakes = (await redis.send('KEYS', ['iot:service:worker:*:wake'])) as string[];
-    if (!wakes.length)
-        throw new Error('Start disposable API workers before publishing fixture input');
+    const wakeTopic = task === 'command-result' ? 'command-dispatch' : undefined;
+    if (wakeTopic) {
+        return redis.send('EVAL', [
+            `local id=redis.call('XADD',KEYS[1],'*',unpack(ARGV));
+             redis.call('PUBLISH',KEYS[2],id);
+             redis.call('PUBLISH',KEYS[3],'1');
+             return id`,
+            '3',
+            stream,
+            sharedChannel(redisUrl, `consumer:input:${stream}`),
+            sharedChannel(redisUrl, `wake:${wakeTopic}`),
+            ...fields,
+        ]);
+    }
     return redis.send('EVAL', [
-        `local id=redis.call('XADD',KEYS[1],'*',unpack(ARGV,2));
+        `local id=redis.call('XADD',KEYS[1],'*',unpack(ARGV));
          redis.call('PUBLISH',KEYS[2],id);
-         for i=3,#KEYS,2 do
-           local wake=redis.call('XADD',KEYS[i],'*','task',ARGV[1]);
-           redis.call('PUBLISH',KEYS[i+1],wake);
-         end;
          return id`,
-        String((wakes.length + 1) * 2),
-        ...[stream, ...wakes].flatMap((key) => [
-            key,
-            sharedChannel(redisUrl, `consumer:input:${key}`),
-        ]),
-        task,
+        '2',
+        stream,
+        sharedChannel(redisUrl, `consumer:input:${stream}`),
         ...fields,
     ]);
 }

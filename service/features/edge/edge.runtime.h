@@ -87,11 +87,12 @@ class DispatcherRuntime final {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         auto& dispatcher = context.worker_state<SessionDispatcher>();
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-        const std::vector<std::string> streams{ message::edge::dispatch::stream(identity.index, identity.instanceId), message::workerWakeStream(std::nullopt, identity.instanceId) };
+        const std::vector<std::string> streams{ message::edge::dispatch::stream(identity.index, identity.instanceId) };
+        const std::vector<std::string> extraChannels{
+            message::wake::channel(identity.channels, message::wake::kEdgeIoDeadline)
+        };
         const auto consumer = "service-edge-dispatcher-" + std::to_string(identity.index);
-        for (const auto& stream : streams) {
-            co_await utils::redis::ensureGroup(redis, stream, message::edge::dispatch::kGroup);
-        }
+        co_await utils::redis::ensureGroup(redis, streams.front(), message::edge::dispatch::kGroup);
         dispatcher.activate(identity.index);
 
         struct SessionCleanup final {
@@ -100,49 +101,71 @@ class DispatcherRuntime final {
             ~SessionCleanup() { dispatcher.clear(); }
         } cleanup{ dispatcher };
 
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, message::edge::dispatch::kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
-            ready.set_value();
-            bool recovering = true;
-            auto expiresAt = std::optional(std::chrono::steady_clock::now());
-            while (!stop.stop_requested()) {
-                bool failed = false;
-                try {
-                    if (expiresAt && std::chrono::steady_clock::now() >= *expiresAt) {
-                        const auto delay = co_await EdgeControlService::expirePendingIo(context);
-                        expiresAt = delay ? std::optional(ruvia::deadline_after(std::max(std::chrono::milliseconds(1), *delay))) : std::nullopt;
-                    }
-                    auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, message::edge::dispatch::kGroup, consumer, recovering, notifications, stop, expiresAt);
-                    for (const auto& batch : batches) {
-                        for (const auto& item : batch.messages) {
-                            if (batch.stream != streams.front()) {
-                                if (item.get("task") == message::workerStreamTaskName(message::WorkerStreamTask::EdgeIoDeadline)) {
-                                    expiresAt = std::chrono::steady_clock::now();
-                                }
-                                co_await utils::redis::acknowledge(redis, identity.channels, batch.stream, message::edge::dispatch::kGroup, item.id);
-                                continue;
-                            }
-                            const auto event = message::edge::dispatch::eventFrom(item);
-                            if (event.kind == message::edge::dispatch::kNodeKind &&
-                                !event.nodeId.empty() && !dispatcher.deliver(event.nodeId)) {
-                                throw std::runtime_error("edge session wake failed");
-                            }
-                            co_await utils::redis::acknowledgeAndDelete(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, message::edge::dispatch::kGroup, item.id);
+        bool checkExpiry = true;
+        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        co_await utils::redis::withConsumerNotifications(
+            redis,
+            identity.channels,
+            context.worker(),
+            hub,
+            streams,
+            message::edge::dispatch::kGroup,
+            stop,
+            [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+                ready.set_value();
+                bool recovering = true;
+                std::optional<std::chrono::steady_clock::time_point> expiresAt;
+                while (!stop.stop_requested()) {
+                    bool failed = false;
+                    try {
+                        if (checkExpiry || (expiresAt && std::chrono::steady_clock::now() >= *expiresAt)) {
+                            checkExpiry = false;
+                            const auto delay = co_await EdgeControlService::expirePendingIo(context);
+                            expiresAt = delay ? std::optional(ruvia::deadline_after(std::max(std::chrono::milliseconds(1), *delay))) : std::nullopt;
                         }
+                        auto batches = co_await utils::redis::consumeGroup(
+                            redis,
+                            identity.channels,
+                            streams,
+                            message::edge::dispatch::kGroup,
+                            consumer,
+                            recovering,
+                            notifications,
+                            stop,
+                            expiresAt,
+                            256,
+                            std::chrono::minutes(1),
+                            false,
+                            std::nullopt,
+                            &checkExpiry
+                        );
+                        for (const auto& batch : batches) {
+                            for (const auto& item : batch.messages) {
+                                const auto event = message::edge::dispatch::eventFrom(item);
+                                if (event.kind == message::edge::dispatch::kNodeKind &&
+                                    !event.nodeId.empty() && !dispatcher.deliver(event.nodeId)) {
+                                    throw std::runtime_error("edge session wake failed");
+                                }
+                                co_await utils::redis::acknowledgeAndDelete(redis, identity.channels, batch.stream, message::edge::dispatch::kGroup, item.id);
+                            }
+                        }
+                    } catch (const std::exception& error) {
+                        if (stop.stop_requested()) {
+                            break;
+                        }
+                        LOG_ERROR << "edge dispatch failed: " << error.what();
+                        recovering = true;
+                        checkExpiry = true;
+                        failed = true;
                     }
-                } catch (const std::exception& error) {
-                    if (stop.stop_requested()) {
-                        break;
+                    if (failed) {
+                        (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
                     }
-                    LOG_ERROR << "edge dispatch failed: " << error.what();
-                    recovering = true;
-                    expiresAt = std::chrono::steady_clock::now();
-                    failed = true;
                 }
-                if (failed) {
-                    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
-                }
-            }
-        });
+            },
+            extraChannels,
+            &checkExpiry
+        );
     }
 
     std::unique_ptr<ruvia::stop_source> stop_;

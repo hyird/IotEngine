@@ -47,10 +47,12 @@ auto ProjectionRuntime::run(ruvia::web_worker_context& context, service::utils::
         while (active(context)) {
             const auto revision = reads.revision;
             const auto notificationStreams = reads.streams;
+            const auto hub = context.worker_state<std::shared_ptr<service::common::LiveHub>>();
             co_await service::utils::redis::withConsumerNotifications(
                 ruvia::redis(context),
-                context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+                identity.channels,
                 context.worker(),
+                hub,
                 notificationStreams,
                 kIngressGroup,
                 stop_,

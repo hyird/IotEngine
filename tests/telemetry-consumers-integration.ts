@@ -1,8 +1,9 @@
-import { sharedChannel } from './redis_channel.fixture';
-import { databaseUrl, redisUrl, publishFixtureEvent } from './architecture-fixture';
 // Fault injection uses only the disposable local PostgreSQL/Redis fixture.
 import assert from 'node:assert/strict';
+import { databaseUrl, publishFixtureEvent, redisUrl } from './architecture-fixture';
 import { ADMIN_USER_ID, until } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
+
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const id = () => crypto.randomUUID();
@@ -209,8 +210,8 @@ try {
 
     const source = await Bun.file('service/features/telemetry/telemetry.service.h').text();
     const lua = source.match(/kFanoutScript = R"lua\(([\s\S]*?)\)lua"/)![1];
-    // KEYS: six actual streams (five consumers and the wake stream), their six input channels, then one receipt per entry.
-    const streams = Array.from({ length: 6 }, (_, i) => `test:fanout:${event}:${i}`);
+    // KEYS: five consumer streams, their five input channels, then one receipt per entry.
+    const streams = Array.from({ length: 5 }, (_, i) => `test:fanout:${event}:${i}`);
     const channels = streams.map((stream) => sharedChannel(redisUrl, `consumer:input:${stream}`));
     const keys = [...streams, ...channels, `test:fanout:${event}:receipt`];
     const subscriber = new Bun.RedisClient(redisUrl);
@@ -252,35 +253,24 @@ try {
             lua,
             String(keys.length),
             ...keys,
-            '100000',
-            'telemetry-alerts',
             String(selectedFields.length),
             ...selectedFields,
         ]);
     const derivedKeys = [
         `test:derived:${event}:state`,
         `test:derived:${event}:samples`,
-        `test:derived:${event}:wake`,
         `test:derived:${event}:samples-channel`,
-        `test:derived:${event}:wake-channel`,
         `test:derived:${event}:receipt`,
     ];
     const latestDevice = id();
     const latestRuntime = `iot:v2:runtime:device:${latestDevice}`;
     const latestHash = `iot:v2:device:${latestDevice}:latest`;
-    const latestKeys = [
-        `test:latest:${event}:deadlines`,
-        `test:latest:${event}:wake`,
-        `test:latest:${event}:wake-channel`,
-    ];
+    const latestKeys = [`test:latest:${event}:deadlines`, `test:latest:${event}:wake-channel`];
     try {
         for (const channel of channels) await subscribe(channel);
         await redis.send('SET', [keys[2], 'wrong-type']);
         await assert.rejects(fanout());
-        assert.equal(
-            await redis.send('EXISTS', [keys[0], keys[1], keys[3], keys[4], keys[5], keys[12]]),
-            0
-        );
+        assert.equal(await redis.send('EXISTS', [keys[0], keys[1], keys[3], keys[4], keys[10]]), 0);
         assert.deepEqual(await received(), [], 'failed append must not notify');
         await redis.send('DEL', [keys[2]]);
         assert.equal(await fanout(), 1);
@@ -312,7 +302,7 @@ try {
         const derivedLua = derivedSource.match(
             /kStateTransitionScript = R"lua\(([\s\S]*?)\)lua"/
         )![1];
-        for (const channel of derivedKeys.slice(3, 5)) await subscribe(channel);
+        await subscribe(derivedKeys[2]);
         const transition = (before: string, after: string, publish: string) =>
             redis.send('EVAL', [
                 derivedLua,
@@ -329,17 +319,14 @@ try {
         assert.deepEqual(await received(), beforeDerived, 'failed CAS does not notify');
         assert.equal(await transition('', 'next', '1'), 1);
         assert.equal(await transition('', 'next', '1'), 2);
-        const derivedAppends = [
-            ...(await appended(derivedKeys[1], derivedKeys[3])),
-            ...(await appended(derivedKeys[2], derivedKeys[4])),
-        ];
-        assert.equal(derivedAppends.length, 2);
+        const derivedAppends = await appended(derivedKeys[1], derivedKeys[2]);
+        assert.equal(derivedAppends.length, 1);
         assert.deepEqual(
             await received(),
             [...beforeDerived, ...derivedAppends],
             'derived receipt retry does not notify'
         );
-        await redis.send('DEL', [derivedKeys[5]]);
+        await redis.send('DEL', [derivedKeys[3]]);
         assert.equal(await transition('next', 'silent', '0'), 1);
         assert.equal(await redis.send('GET', [derivedKeys[0]]), 'silent');
         const beforeLatest = await received();
@@ -353,7 +340,7 @@ try {
             'service/features/telemetry/latest/latest.service.h'
         ).text();
         const latestLua = latestSource.match(/kUpdateLatestScript = R"lua\(([\s\S]*?)\)lua"/)![1];
-        await subscribe(latestKeys[2]);
+        await subscribe(latestKeys[1]);
         await redis.send('HSET', [latestRuntime, 'device_id', latestDevice]);
         const updateLatest = () =>
             redis.send('EVAL', [
@@ -371,12 +358,10 @@ try {
             ]);
         assert.equal(await updateLatest(), 1);
         assert.equal(await updateLatest(), 1);
-        const latestAppends = await appended(latestKeys[1], latestKeys[2]);
-        assert.equal(latestAppends.length, 1);
         assert.deepEqual(
             await received(),
-            [...beforeLatest, ...latestAppends],
-            'freshness signals only an actual wake append'
+            [...beforeLatest, { channel: latestKeys[1], entry: '1' }],
+            'freshness signals only an actual earlier deadline wake'
         );
     } finally {
         await subscriber.unsubscribe().catch(() => {});

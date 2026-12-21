@@ -113,7 +113,8 @@ class DeliveryRuntime final {
             co_await utils::redis::ensureGroup(redis, streamName, kGroup);
             streams.push_back(streamName);
         }
-        co_await utils::redis::withConsumerNotifications(redis, identity.channels, context.worker(), streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        co_await utils::redis::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             DeliveryClient http(context.worker());
             co_await session::ensure(context);
             auto loadedCatalogRevision = (co_await redis.get(service::message::access::session::kCatalogRevisionKey)).value_or(std::string{});
@@ -475,11 +476,7 @@ class DeliveryRuntime final {
             std::exception_ptr failure;
             try {
                 for (auto index = offset; index < end; ++index) {
-                    scope.spawn([this, &context, &http, target = targets[index], &delivery, &retryScheduled, token = batchStop.token()]() -> ruvia::task<void> {
-                        if (co_await deliverTarget(context, http, *target, delivery, token)) {
-                            retryScheduled = true;
-                        }
-                    }());
+                    scope.spawn(deliverTargetTracked(context, http, *targets[index], delivery, retryScheduled, batchStop.token()));
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -567,12 +564,11 @@ class DeliveryRuntime final {
     }
 
     // A failed target moves to the retry queue, so the event stream keeps flowing.
-    ruvia::task<bool> deliverTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
+    ruvia::task<void> deliverTargetTracked(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, bool& retryScheduled, ruvia::stop_token stop) {
         if (!co_await attemptTarget(context, http, target, delivery, stop)) {
             co_await delivery::DeliveryService::scheduleRetry(context, target, delivery);
-            co_return true;
+            retryScheduled = true;
         }
-        co_return false;
     }
 
     // Runs claimed due retries concurrently. Returns when to claim next: now

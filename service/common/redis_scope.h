@@ -58,46 +58,16 @@ inline std::string deadlineChannel(const RedisChannelScope& scope, std::string_v
 }
 } // namespace service::message::consumer
 
-namespace service::message {
+namespace service::message::wake {
 
-enum class WorkerStreamTask : std::uint8_t {
-    Telemetry,
-    TelemetryHistory,
-    TelemetryLatest,
-    TelemetryAlerts,
-    TelemetryDelivery,
-    Freshness,
-    FreshnessAlerts,
-    CommandResult,
-    Webhook,
-    Reconciler,
-    EdgeProjector,
-    EdgeDispatcher,
-    Gb28181Projector,
-    EdgeIoDeadline,
-    Count,
-};
+inline constexpr std::string_view kFreshness{ "freshness" };
+inline constexpr std::string_view kFreshnessAlerts{ "freshness-alerts" };
+inline constexpr std::string_view kCommandDispatch{ "command-dispatch" };
+inline constexpr std::string_view kGb28181Owners{ "gb28181-owners" };
+inline constexpr std::string_view kEdgeIoDeadline{ "edge-io-deadline" };
 
-inline constexpr std::string_view kWorkerWakeStreamPrefix{ "iot:service:worker:" };
-inline constexpr std::size_t kWorkerWakeCapacity = 100000;
-
-inline std::string workerWakeStream(std::size_t workerIndex, std::string_view instance) {
-    return std::string(kWorkerWakeStreamPrefix) + std::string(instance) + ":" + std::to_string(workerIndex) + ":wake";
+inline std::string channel(const RedisChannelScope& scope, std::string_view topic) {
+    return scope.name({ "wake:", topic });
 }
 
-inline std::string sharedWakeStream(std::string_view instance) {
-    return "iot:service:" + std::string(instance) + ":work-available";
-}
-
-inline std::string workerWakeStream(std::optional<std::size_t> workerIndex, std::string_view instance) {
-    return workerIndex ? workerWakeStream(*workerIndex, instance) : sharedWakeStream(instance);
-}
-
-inline constexpr std::array<std::string_view, static_cast<std::size_t>(WorkerStreamTask::Count)>
-    kWorkerStreamTaskNames{ "telemetry", "telemetry-history", "telemetry-latest", "telemetry-alerts", "telemetry-delivery", "freshness", "freshness-alerts", "command-result", "webhook", "reconciler", "edge-projector", "edge-dispatcher", "gb28181-projector", "edge-io-deadline" };
-
-inline constexpr std::string_view workerStreamTaskName(WorkerStreamTask task) {
-    return kWorkerStreamTaskNames.at(static_cast<std::size_t>(task));
-}
-
-} // namespace service::message
+} // namespace service::message::wake

@@ -1,6 +1,6 @@
-import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { redisUrl } from './architecture-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 // This test deliberately talks to Redis through the same stream, consumer
 // group, lease, and registry keys used by the Edge projector.  It is intended
@@ -18,12 +18,10 @@ const oldStream = `iot:v3:edge:projector:${oldInstance}:${oldWorker}`;
 const activeStream = `iot:v3:edge:projector:${activeInstance}:${activeWorker}`;
 const oldLease = `iot:v3:edge:projector:lease:${oldInstance}:${oldWorker}`;
 const activeLease = `iot:v3:edge:projector:lease:${activeInstance}:${activeWorker}`;
-const wake = `iot:service:worker:${recoveryInstance}:${oldWorker}:wake`;
 const oldToken = `${oldInstance}:${oldWorker}`;
 const activeToken = `${activeInstance}:${activeWorker}`;
 const recoveryToken = `${recoveryInstance}:recovery:${oldWorker}:${oldInstance}:${oldWorker}`;
 const inputChannel = sharedChannel(redisUrl, `consumer:input:${oldStream}`);
-const wakeChannel = sharedChannel(redisUrl, `consumer:input:${wake}`);
 const pendingDeadlines = `iot:consumer:pending:${group}:${oldStream}`;
 const deadlineChannel = sharedChannel(redisUrl, `consumer:deadline:${group}:${oldStream}`);
 const recoveryDeadlines = `iot:v3:edge:projector:deadlines:${suffix}`;
@@ -31,7 +29,7 @@ const subscriber = new Bun.RedisClient(redisUrl);
 const notices: { payload: string; channel: string }[] = [];
 const barrierChannel = `iot:test:edge-recovery:${suffix}:barrier`;
 let barrier: (() => void) | undefined;
-for (const channel of [inputChannel, wakeChannel, deadlineChannel]) {
+for (const channel of [inputChannel, deadlineChannel]) {
     await subscriber.subscribe(channel, (payload, channel) => notices.push({ payload, channel }));
 }
 await subscriber.subscribe(barrierChannel, () => barrier?.());
@@ -181,17 +179,13 @@ try {
     // rejected atomically after recovery claims the lease.
     const staleWrite = await redis.send('EVAL', [
         fencedPublish,
-        '6',
+        '4',
         oldLease,
         oldStream,
         registry,
-        wake,
         inputChannel,
-        wakeChannel,
         oldToken,
         '100000',
-        '100000',
-        'edge-projector',
         'kind',
         'ingress',
         'wire',
@@ -264,17 +258,13 @@ try {
     await redis.send('PEXPIRE', [oldLease, '5000']);
     const capacityFirst = await redis.send('EVAL', [
         fencedPublish,
-        '6',
+        '4',
         oldLease,
         oldStream,
         registry,
-        wake,
         inputChannel,
-        wakeChannel,
         recoveryToken,
         '1',
-        '100000',
-        'edge-projector',
         'kind',
         'ingress',
         'wire',
@@ -283,28 +273,20 @@ try {
         String(Date.now()),
     ]);
     assert.notEqual(String(capacityFirst), '0');
-    const [wakeEntry] = (await redis.send('XRANGE', [wake, '-', '+'])) as [string, string[]][];
     assert.deepEqual(
         await drainNotices(),
-        [
-            { payload: String(capacityFirst), channel: inputChannel },
-            { payload: wakeEntry[0], channel: wakeChannel },
-        ],
-        'durable data and task appends must each publish their actual ID'
+        [{ payload: String(capacityFirst), channel: inputChannel }],
+        'durable data append must publish its actual ID'
     );
     const capacitySecond = await redis.send('EVAL', [
         fencedPublish,
-        '6',
+        '4',
         oldLease,
         oldStream,
         registry,
-        wake,
         inputChannel,
-        wakeChannel,
         recoveryToken,
         '1',
-        '100000',
-        'edge-projector',
         'kind',
         'ingress',
         'wire',
@@ -348,7 +330,6 @@ try {
         activeStream,
         oldLease,
         activeLease,
-        wake,
         pendingDeadlines,
         recoveryDeadlines,
         `iot:v3:edge:projector:${suffix}:missing`,

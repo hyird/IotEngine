@@ -31,6 +31,7 @@
 
 #include "service/common/advisory_lock.h"
 #include "service/common/http.h"
+#include "service/common/live_hub.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
 #include "service/common/redis_scope.h"
@@ -45,6 +46,7 @@
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
+#include "service/utils/worker_task.h"
 
 namespace service::gb28181 {
 
@@ -74,12 +76,10 @@ return 0
 // The first stream ID is the actor's ordering cursor.  A later repair may need
 // a new Redis entry after the old one has been acknowledged/deleted, but it
 // must carry this original order so a retry cannot move the DB cursor backwards
-// or reapply an older event over a newer one.  Every new entry wakes the
-// Service Workers of the publishing process.
-// KEYS[1]=projection stream, KEYS[2]=sent marker, KEYS[3]=Service wake stream.
-// KEYS[4]=projection input channel, KEYS[5]=Service wake input channel.
-// ARGV[1]=local order ID, ARGV[2]=local entry ID, ARGV[3]=wake task,
-// ARGV[4]=wake stream capacity, ARGV[5..]=projection fields.
+// or reapply an older event over a newer one.  Every new entry publishes its
+// stream input notification.
+// KEYS[1]=projection stream, KEYS[2]=sent marker, KEYS[3]=projection input channel.
+// ARGV[1]=local order ID, ARGV[2]=local entry ID, ARGV[3..]=projection fields.
 inline constexpr std::string_view kPublishProjectionScript = R"lua(
 local function valid_id(id)
   return id ~= nil and string.match(id, '^%d+%-%d+$') ~= nil
@@ -127,7 +127,7 @@ if current ~= '' then
 end
 
 local values = {}
-for index = 5, #ARGV do
+for index = 3, #ARGV do
   values[#values + 1] = ARGV[index]
 end
 if order ~= '' then
@@ -139,9 +139,7 @@ if order == '' then
   order = id
 end
 redis.call('SET', KEYS[2], order .. '|' .. id, 'EX', 86400)
-local wake = redis.call('XADD', KEYS[3], 'MAXLEN', '~', ARGV[4], '*', 'task', ARGV[3])
-redis.call('PUBLISH', KEYS[4], id)
-redis.call('PUBLISH', KEYS[5], wake)
+redis.call('PUBLISH', KEYS[3], id)
 return { order, id }
 )lua";
 
@@ -166,13 +164,11 @@ return acknowledged
 )lua";
 
 // Owner leases also maintain the owner deadline set scored by Redis time.  A
-// deadline earlier than every tracked deadline wakes the local Service Workers,
-// whose expiry wait was computed from the previous earliest deadline.
-// KEYS[1]=owner key, KEYS[2]=owner deadline set, KEYS[3]=Service wake stream.
-// KEYS[4]=Service wake input channel.
+// deadline earlier than every tracked deadline wakes Service Workers via the
+// shared Pub/Sub wake channel so their expiry wait is recomputed.
+// KEYS[1]=owner key, KEYS[2]=owner deadline set, KEYS[3]=owner wake channel.
 // ARGV[1]=token, ARGV[2]=previous token ('' claims only a free owner),
-// ARGV[3]=lease milliseconds, ARGV[4]=deadline member ('' for session owners),
-// ARGV[5]=wake task, ARGV[6]=wake stream capacity.
+// ARGV[3]=lease milliseconds, ARGV[4]=deadline member ('' for session owners).
 inline constexpr std::string_view kClaimOwnerLeaseScript = R"lua(
 local function track()
   if ARGV[4] == '' then return end
@@ -181,8 +177,7 @@ local function track()
   local first = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
   redis.call('ZADD', KEYS[2], deadline, ARGV[4])
   if #first == 0 or deadline < tonumber(first[2]) then
-    local id = redis.call('XADD', KEYS[3], 'MAXLEN', '~', ARGV[6], '*', 'task', ARGV[5])
-    redis.call('PUBLISH', KEYS[4], id)
+    redis.call('PUBLISH', KEYS[3], '1')
   end
 end
 local current = redis.call('GET', KEYS[1])
@@ -923,21 +918,15 @@ class GbControlService final {
         const std::string& projectionId,
         std::string_view projectionOrder,
         std::string_view currentEntryId,
-        std::span<const service::message::StreamField> fields,
-        std::string_view instanceId
+        std::span<const service::message::StreamField> fields
     ) {
         const auto sentKey = control_protocol::stream::projectionSent(projectionId);
-        const auto wakeStream = service::message::sharedWakeStream(instanceId);
-        const auto wakeCapacity = std::to_string(service::message::kWorkerWakeCapacity);
         const auto inputChannel = service::message::consumer::inputChannel(scope, control_protocol::stream::kProjection);
-        const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
-        const std::string_view keys[]{ control_protocol::stream::kProjection, sentKey, wakeStream, inputChannel, wakeChannel };
+        const std::string_view keys[]{ control_protocol::stream::kProjection, sentKey, inputChannel };
         std::vector<std::string_view> args;
-        args.reserve(4 + fields.size() * 2);
+        args.reserve(2 + fields.size() * 2);
         args.push_back(projectionOrder);
         args.push_back(currentEntryId);
-        args.push_back(service::message::workerStreamTaskName(service::message::WorkerStreamTask::Gb28181Projector));
-        args.push_back(wakeCapacity);
         for (const auto& field : fields) {
             args.push_back(field.name);
             args.push_back(field.value);
@@ -992,19 +981,15 @@ class GbControlService final {
 
     // `deadlineMember` is empty for preview session owners, which have no
     // durable aggregate to reconcile.
-    static ruvia::task<bool> claimOwnerLease(const ruvia::redis_executor& connection, const service::message::RedisChannelScope& scope, std::string_view key, std::string_view token, std::string_view previousToken, std::string_view deadlineMember, std::string_view instanceId) {
+    static ruvia::task<bool> claimOwnerLease(const ruvia::redis_executor& connection, const service::message::RedisChannelScope& scope, std::string_view key, std::string_view token, std::string_view previousToken, std::string_view deadlineMember) {
         const auto redis = connection.with_options({ .timeout_ = std::chrono::seconds(3) });
-        const auto wakeStream = service::message::sharedWakeStream(instanceId);
-        const auto wakeCapacity = std::to_string(service::message::kWorkerWakeCapacity);
-        const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
-        const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines, wakeStream, wakeChannel };
+        const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kGb28181Owners);
+        const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines, wakeChannel };
         const std::string_view arguments[]{
             token,
             previousToken,
             kOwnerLeaseMs,
             deadlineMember,
-            service::message::workerStreamTaskName(service::message::WorkerStreamTask::Gb28181Projector),
-            wakeCapacity,
         };
         static const ruvia::redis_script script{ kClaimOwnerLeaseScript };
         const auto reply = co_await redis.eval_script(script, keys, arguments);
@@ -1328,6 +1313,55 @@ class GbControlService final {
         ruvia::stop_token stop
     ) {
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
+        std::shared_ptr<service::common::LiveHub> hub;
+        if constexpr (requires { context.template worker_state<std::shared_ptr<service::common::LiveHub>>(); }) {
+            hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        }
+        if (hub) {
+            service::utils::WorkerWake wake(context.worker());
+            service::common::LiveHub::ChannelWatcher watcher(
+                hub,
+                std::vector<std::string>{ std::string(topic) },
+                [&wake](std::string_view, std::string_view) {
+                    wake.notify();
+                },
+                [&wake](bool) {
+                    wake.notify();
+                }
+            );
+            while (!watcher.confirmed() && !stop.stop_requested()) {
+                const auto status = co_await wake.wait({ .stop_token_ = stop });
+                if (status != ruvia::wait_status::value) {
+                    co_return std::nullopt;
+                }
+            }
+            if (stop.stop_requested()) {
+                co_return std::nullopt;
+            }
+            co_await GbControlService::publishControlCommand(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
+            while (!stop.stop_requested()) {
+                bool transientError = false;
+                try {
+                    if (auto result = co_await GbControlService::loadControlResult(redis, resultKey)) {
+                        co_return result;
+                    }
+                } catch (const ruvia::redis_error& error) {
+                    if (stop.stop_requested() || error.code() != ruvia::backend_error_code::io_error) {
+                        throw;
+                    }
+                    transientError = true;
+                }
+                if (transientError) {
+                    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(50), stop);
+                    continue;
+                }
+                const auto status = co_await wake.wait({ .stop_token_ = stop });
+                if (status != ruvia::wait_status::value) {
+                    break;
+                }
+            }
+            co_return std::nullopt;
+        }
         const std::string_view channels[]{ topic };
         bool publishAttempted = false;
         bool published = false;

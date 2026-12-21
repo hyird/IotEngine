@@ -165,22 +165,17 @@ inline std::string eventPublicationKey(std::string_view eventId, std::string_vie
 
 // 回调仅同步编码命令；不可保留指向事件或局部参数的视图。
 template <typename Encode>
-auto encodeEventPublication(const RedisChannelScope& scope, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson, std::string_view instance, Encode encode) {
+auto encodeEventPublication(const RedisChannelScope& scope, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson, Encode encode) {
     const auto stream = event();
     const auto receipt = eventPublicationKey(eventId, eventType);
-    const auto wake = workerWakeStream(std::nullopt, instance);
     const auto channel = consumer::inputChannel(scope, stream);
-    const auto wakeChannel = consumer::inputChannel(scope, wake);
     const auto capacity = std::to_string(kEventCapacity);
     const auto ttl = std::to_string(kEventPublicationTtlSeconds);
-    const auto wakeCapacity = std::to_string(kWorkerWakeCapacity);
     const auto timestamp = std::to_string(occurredAtMs);
-    const std::string_view keys[]{ stream, receipt, wake, channel, wakeChannel };
+    const std::string_view keys[]{ stream, receipt, channel };
     const std::string_view arguments[]{
         capacity,
         ttl,
-        wakeCapacity,
-        workerStreamTaskName(WorkerStreamTask::Webhook),
         "event_id",
         eventId,
         "event_type",

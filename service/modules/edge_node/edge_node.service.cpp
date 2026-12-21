@@ -538,20 +538,34 @@ ruvia::task<void> EdgeService::writeTerminalInput(debug::EventContext& c, debug:
 }
 
 ruvia::task<void> EdgeService::writeTerminalChunk(debug::EventContext& c, debug::TerminalSession& session, const std::string& content, std::uint64_t next) {
+    const auto hub = c.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+    if (!hub) {
+        throw std::runtime_error("edge terminal input ack watcher requires LiveHub");
+    }
     const auto topic = service::message::terminal::terminalAckTopic(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session.node, session.id);
     const ruvia::operation_deadline deadline{ std::chrono::seconds(15) };
+    service::utils::WorkerWake wake(c.worker());
+    service::utils::WorkerWake confirmWake(c.worker());
+    service::common::LiveHub::ChannelWatcher watcher(
+        hub,
+        std::vector<std::string>{ topic },
+        [&wake](std::string_view, std::string_view) {
+            wake.notify();
+        },
+        [&wake, &confirmWake](bool) {
+            confirmWake.notify();
+            wake.notify();
+        }
+    );
     bool sent = false;
     while (!c.stop_token().stop_requested() && !deadline.expired()) {
-        auto acknowledged = redis(c).with_options({ .timeout_ = deadline.timeout() }).subscription();
-        try {
-            co_await debug::confirmSubscription(acknowledged, topic);
-        } catch (const ruvia::redis_error& error) {
-            if (error.code() != ruvia::backend_error_code::timeout || !deadline.expired()) {
-                throw;
+        while (!watcher.confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
+            const auto status = co_await confirmWake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
+            if (status != ruvia::wait_status::value) {
+                break;
             }
-            break;
         }
-        if (deadline.expired()) {
+        if (!watcher.confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
             break;
         }
         if (!sent) {
@@ -560,20 +574,29 @@ ruvia::task<void> EdgeService::writeTerminalChunk(debug::EventContext& c, debug:
             });
             sent = true;
         }
-        while (!deadline.expired()) {
-            if (co_await terminalInputAcknowledged(c, session, next)) {
-                co_return;
-            }
+        while (!c.stop_token().stop_requested() && !deadline.expired() && watcher.confirmed()) {
+            bool transientError = false;
             try {
-                if (!co_await acknowledged.read()) {
-                    service::common::fail(17022, "终端输入已取消", 409);
+                if (co_await terminalInputAcknowledged(c, session, next)) {
+                    co_return;
                 }
             } catch (const ruvia::redis_error& error) {
                 if (error.code() != ruvia::backend_error_code::io_error &&
                     error.code() != ruvia::backend_error_code::timeout) {
                     throw;
                 }
-                LOG_DEBUG << "edge terminal input subscription interrupted: " << error.what();
+                LOG_DEBUG << "edge terminal input ack check interrupted: " << error.what();
+                transientError = true;
+            }
+            if (transientError) {
+                (void)co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(50), c.stop_token());
+                continue;
+            }
+            const auto status = co_await wake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
+            if (status == ruvia::wait_status::cancelled) {
+                service::common::fail(17022, "终端输入已取消", 409);
+            }
+            if (status != ruvia::wait_status::value) {
                 break;
             }
         }
@@ -725,13 +748,37 @@ DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websoc
       identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
 
 ruvia::task<void> DebugConnection::run() {
-    // Authorization loss fails closed; every connection owns its receiver.
-    auto authorization = ruvia::redis(context_).with_options({ .stop_token_ = stop_.token() }).subscription();
+    // Authorization loss fails closed; watch the Worker's LiveHub static auth channel.
+    const auto hub = context_.worker_state<std::shared_ptr<service::common::LiveHub>>();
+    if (!hub) {
+        throw std::runtime_error("edge debug authorization watcher requires LiveHub");
+    }
     const auto authTopic = service::message::live::channel(context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAuth);
-    co_await debug::confirmSubscription(authorization, authTopic);
+    service::utils::WorkerWake authWake(context_.worker());
+    service::utils::WorkerWake authConfirm(context_.worker());
+    service::common::LiveHub::ChannelWatcher authWatcher(
+        hub,
+        std::vector<std::string>{ authTopic },
+        [&authWake](std::string_view, std::string_view) {
+            authWake.notify();
+        },
+        [&authWake, &authConfirm](bool) {
+            authConfirm.notify();
+            authWake.notify();
+        }
+    );
+    while (!authWatcher.confirmed()) {
+        if (stop_.token().stop_requested()) {
+            co_return;
+        }
+        const auto status = co_await authConfirm.wait({ .stop_token_ = stop_.token() });
+        if (status != ruvia::wait_status::value) {
+            co_return;
+        }
+    }
     bool malformed = false;
     try {
-        tasks_.spawn(watchResourceAuthorization(authorization));
+        tasks_.spawn(watchResourceAuthorization(authWake, authConfirm, authWatcher));
         tasks_.spawn(watchTokenExpiry());
         while (!closing_) {
             auto frame = co_await socket_.read();
@@ -881,13 +928,45 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                 }
             }
         }
+        const auto topic = subscription ? subscriptionTopic(context_.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, request) : std::string{};
+        service::utils::WorkerWake topicWake(context_.worker());
+        service::utils::WorkerWake confirmWake(context_.worker());
+        bool topicLost = false;
+        std::optional<service::common::LiveHub::ChannelWatcher> watcher;
+        if (subscription) {
+            const auto hub = context_.worker_state<std::shared_ptr<service::common::LiveHub>>();
+            if (!hub) {
+                throw std::runtime_error("edge debug subscription requires LiveHub");
+            }
+            watcher.emplace(
+                hub,
+                std::vector<std::string>{ topic },
+                [&topicWake](std::string_view, std::string_view) {
+                    topicWake.notify();
+                },
+                [&topicWake, &confirmWake, &topicLost](bool ready) {
+                    if (!ready) {
+                        topicLost = true;
+                    }
+                    confirmWake.notify();
+                    topicWake.notify();
+                }
+            );
+        }
         bool reconnect = false;
         do {
             reconnect = false;
-            auto notification = ruvia::redis(context_).with_options({ .stop_token_ = stop }).subscription();
-            const auto topic = subscription ? subscriptionTopic(context_.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, request) : std::string{};
             if (subscription) {
-                co_await debug::confirmSubscription(notification, topic);
+                while (!watcher->confirmed() && !stop.stop_requested()) {
+                    const auto status = co_await confirmWake.wait({ .stop_token_ = stop });
+                    if (status != ruvia::wait_status::value) {
+                        break;
+                    }
+                }
+                if (stop.stop_requested()) {
+                    break;
+                }
+                topicLost = false;
             }
             do {
                 const auto revision = identity_.revision;
@@ -946,13 +1025,16 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                 if (result.more) {
                     continue;
                 }
-                try {
-                    co_await awaitTopic(notification, result.topic, stop);
-                } catch (const ruvia::redis_error& error) {
-                    if (error.code() != ruvia::backend_error_code::io_error) {
-                        throw;
-                    }
-                    LOG_DEBUG << "edge debug subscription reconnecting: " << error.what();
+                if (topicLost || !watcher->confirmed()) {
+                    reconnect = true;
+                    break;
+                }
+                const auto status = co_await topicWake.wait({ .stop_token_ = stop });
+                if (status != ruvia::wait_status::value) {
+                    break;
+                }
+                if (topicLost || !watcher->confirmed()) {
+                    LOG_DEBUG << "edge debug subscription reconnecting";
                     reconnect = true;
                     break;
                 }
@@ -1003,21 +1085,6 @@ std::string DebugConnection::subscriptionTopic(const service::message::RedisChan
     throw debug::EventError(10003, "未知调试订阅");
 }
 
-ruvia::task<void> DebugConnection::awaitTopic(ruvia::redis_subscription& notification, std::string_view topic, ruvia::stop_token stop) {
-    while (!stop.stop_requested()) {
-        const auto event = co_await notification.read();
-        if (!event) {
-            if (stop.stop_requested()) {
-                co_return;
-            }
-            throw ruvia::redis_error(ruvia::backend_error_code::io_error, "edge debug subscription ended");
-        }
-        if (const auto* message = event->message(); message && message->channel() == topic) {
-            co_return;
-        }
-    }
-}
-
 ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner) {
     std::vector<std::pair<std::string, std::shared_ptr<debug::ConnectionResource>>> closing;
     for (const auto& [id, resource] : resources_) {
@@ -1042,16 +1109,33 @@ ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner
     }
 }
 
-ruvia::task<void> DebugConnection::watchResourceAuthorization(ruvia::redis_subscription& notification) {
+ruvia::task<void> DebugConnection::watchResourceAuthorization(
+    service::utils::WorkerWake& wake,
+    service::utils::WorkerWake& confirmWake,
+    const service::common::LiveHub::ChannelWatcher& watcher
+) {
     const auto stop = tasks_.token();
     try {
         while (!stop.stop_requested()) {
-            const auto wake = co_await notification.read();
-            if (!wake || stop.stop_requested()) {
-                break;
-            }
-            if (!wake->message()) {
-                continue;
+            if (!watcher.confirmed()) {
+                const ruvia::operation_deadline reconnectDeadline{ std::chrono::seconds(5) };
+                while (!watcher.confirmed() && !stop.stop_requested() && !reconnectDeadline.expired()) {
+                    const auto status = co_await confirmWake.wait({ .timeout_ = reconnectDeadline.timeout(), .stop_token_ = stop });
+                    if (status != ruvia::wait_status::value) {
+                        break;
+                    }
+                }
+                if (!watcher.confirmed()) {
+                    break;
+                }
+            } else {
+                const auto status = co_await wake.wait({ .stop_token_ = stop });
+                if (status != ruvia::wait_status::value || stop.stop_requested()) {
+                    break;
+                }
+                if (!watcher.confirmed()) {
+                    continue;
+                }
             }
             if (resources_.empty()) {
                 continue;

@@ -182,8 +182,6 @@ ruvia::task<void> notifyNode(const Redis& redis, const service::message::RedisCh
         fields,
         10000
     );
-    const std::vector<service::message::StreamField> wakeFields{ { "task", "edge-dispatcher" } };
-    (void)co_await service::utils::redis::add(redis, scope, service::message::workerWakeStream(owner->workerIndex, owner->instanceId), wakeFields, 10000);
 }
 
 template <typename Redis>

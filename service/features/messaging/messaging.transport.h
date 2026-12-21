@@ -1,12 +1,10 @@
 #pragma once
 
 #include <cstddef>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <ruvia/redis_executor.h>
@@ -19,33 +17,20 @@
 
 namespace service::messaging::stream {
 
-inline const ruvia::redis_script kAddAndWakeScript{ R"lua(
-local arguments = {'MAXLEN', '~', ARGV[1], '*'}
-for index = 4, #ARGV do arguments[#arguments + 1] = ARGV[index] end
-local id = redis.call('XADD', KEYS[1], unpack(arguments))
-local wake = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[2], '*', 'task', ARGV[3])
-redis.call('PUBLISH', KEYS[3], id)
-redis.call('PUBLISH', KEYS[4], wake)
-return id
-)lua" };
+inline const ruvia::redis_script kAddStreamScript{ service::utils::redis::kAddStreamScript };
 
 // Ruvia 在返回任务或加入管道前同步编码所有视图。
 template <typename Encode>
-auto encodeAddAndWake(const service::message::RedisChannelScope& scope, std::string_view stream, std::span<const service::message::StreamField> fields, std::size_t maxLength, StreamWake wake, std::string_view instance, Encode encode) {
+auto encodeAdd(const service::message::RedisChannelScope& scope, std::string_view stream, std::span<const service::message::StreamField> fields, std::size_t maxLength, Encode encode) {
     if (fields.empty()) {
         throw std::invalid_argument("Redis Stream message must contain fields");
     }
-    const auto wakeStream = service::message::workerWakeStream(wake.workerIndex, instance);
     const auto streamChannel = service::message::consumer::inputChannel(scope, stream);
-    const auto wakeChannel = service::message::consumer::inputChannel(scope, wakeStream);
     const auto maxLengthText = std::to_string(maxLength == 0 ? 10000 : maxLength);
-    const auto wakeCapacityText = std::to_string(service::message::kWorkerWakeCapacity);
-    const std::string_view keys[]{ stream, wakeStream, streamChannel, wakeChannel };
+    const std::string_view keys[]{ stream, streamChannel };
     std::vector<std::string_view> arguments;
-    arguments.reserve(3 + fields.size() * 2);
+    arguments.reserve(1 + fields.size() * 2);
     arguments.push_back(maxLengthText);
-    arguments.push_back(wakeCapacityText);
-    arguments.push_back(service::message::workerStreamTaskName(wake.task));
     for (const auto& field : fields) {
         arguments.push_back(field.name);
         arguments.push_back(field.value);
@@ -54,29 +39,8 @@ auto encodeAddAndWake(const service::message::RedisChannelScope& scope, std::str
 }
 
 template <typename Redis>
-ruvia::task<void> wakeWorker(const Redis& redis, const service::message::RedisChannelScope& scope, std::optional<std::size_t> workerIndex, service::message::WorkerStreamTask task, std::string_view instance) {
-    const std::vector<service::message::StreamField> fields{ { "task", std::string(service::message::workerStreamTaskName(task)) } };
-    (void)co_await service::utils::redis::add(redis, scope, service::message::workerWakeStream(workerIndex, instance), fields, service::message::kWorkerWakeCapacity);
-}
-
-template <typename Redis>
-ruvia::task<std::string> publishAndWake(
-    const Redis& redis,
-    const service::message::RedisChannelScope& scope,
-    std::string_view stream,
-    const std::vector<service::message::StreamField>& fields,
-    std::optional<std::size_t> workerIndex,
-    service::message::WorkerStreamTask task,
-    std::size_t maxLength,
-    std::string_view instance
-) {
-    auto reply = co_await encodeAddAndWake(scope, stream, fields, maxLength, { workerIndex, task }, instance, [&redis](const auto& keys, const auto& args) {
-        return redis.eval_script(kAddAndWakeScript, keys, args);
-    });
-    if (!reply.is_string()) {
-        service::utils::redis::throwValue("atomic XADD/wake", reply);
-    }
-    co_return std::move(reply).take_string();
+ruvia::task<void> publishWake(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view topic) {
+    (void)co_await redis.publish(service::message::wake::channel(scope, topic), "1");
 }
 
 template <typename Redis>
@@ -87,8 +51,7 @@ ruvia::task<bool> publishAllAndAcknowledge(
     std::string_view inputStream,
     std::string_view inputGroup,
     std::string_view inputConsumer,
-    std::string_view inputId,
-    std::string_view instance
+    std::string_view inputId
 ) {
     if (publications.empty()) {
         throw std::invalid_argument("Redis Stream transaction must contain publications");
@@ -102,50 +65,33 @@ ruvia::task<bool> publishAllAndAcknowledge(
 local input_key = KEYS[#KEYS - 2]
 local pending = redis.call('XPENDING', input_key, ARGV[1], ARGV[2], ARGV[2], 1)
 if #pending == 0 or pending[1][2] ~= ARGV[3] then return 0 end
-local output_count = (#KEYS - 3) / 4
+local output_count = (#KEYS - 3) / 2
 local deadline_type = redis.call('TYPE', KEYS[#KEYS - 1]).ok
 if deadline_type ~= 'none' and deadline_type ~= 'zset' then
   return redis.error_reply('pending deadline key is not a sorted set')
 end
-local argument = 4
 for output = 1, output_count do
-  local output_key = KEYS[(output - 1) * 4 + 1]
-  local wake_key = KEYS[(output - 1) * 4 + 2]
+  local output_key = KEYS[(output - 1) * 2 + 1]
   local output_type = redis.call('TYPE', output_key).ok
   if output_type ~= 'none' and output_type ~= 'stream' then
     return redis.error_reply('output key is not a stream')
   end
-  local field_count = tonumber(ARGV[argument + 1])
-  local wake_task = ARGV[argument + 2]
-  if wake_task ~= '' then
-    local wake_type = redis.call('TYPE', wake_key).ok
-    if wake_type ~= 'none' and wake_type ~= 'stream' then
-      return redis.error_reply('wake key is not a stream')
-    end
-  end
-  argument = argument + 3 + field_count * 2
 end
 
-argument = 4
+local argument = 4
 for output = 1, output_count do
   local maximum = ARGV[argument]
   local field_count = tonumber(ARGV[argument + 1])
-  local wake_task = ARGV[argument + 2]
-  argument = argument + 3
+  argument = argument + 2
   local fields = {}
   for field = 1, field_count do
     fields[#fields + 1] = ARGV[argument]
     fields[#fields + 1] = ARGV[argument + 1]
     argument = argument + 2
   end
-  local id = redis.call('XADD', KEYS[(output - 1) * 4 + 1],
+  local id = redis.call('XADD', KEYS[(output - 1) * 2 + 1],
              'MAXLEN', '~', maximum, '*', unpack(fields))
-  redis.call('PUBLISH', KEYS[(output - 1) * 4 + 3], id)
-  if wake_task ~= '' then
-    local wake = redis.call('XADD', KEYS[(output - 1) * 4 + 2],
-               'MAXLEN', '~', '100000', '*', 'task', wake_task)
-    redis.call('PUBLISH', KEYS[(output - 1) * 4 + 4], wake)
-  end
+  redis.call('PUBLISH', KEYS[(output - 1) * 2 + 2], id)
 end
 
 local acknowledged = redis.call('XACK', input_key, ARGV[1], ARGV[2])
@@ -160,13 +106,10 @@ return 1
 )lua";
 
     std::vector<std::string> ownedKeys;
-    ownedKeys.reserve(publications.size() * 4 + 3);
+    ownedKeys.reserve(publications.size() * 2 + 3);
     for (const auto& publication : publications) {
         ownedKeys.emplace_back(publication.stream);
-        const auto wakeStream = publication.wake ? service::message::workerWakeStream(publication.wake->workerIndex, instance) : std::string(publication.stream);
-        ownedKeys.push_back(wakeStream);
         ownedKeys.push_back(service::message::consumer::inputChannel(scope, publication.stream));
-        ownedKeys.push_back(service::message::consumer::inputChannel(scope, wakeStream));
     }
     ownedKeys.emplace_back(inputStream);
     ownedKeys.push_back(service::message::consumer::deadlineKey(inputStream, inputGroup));
@@ -175,7 +118,7 @@ return 1
 
     std::size_t argumentCount = 3;
     for (const auto& publication : publications) {
-        argumentCount += 3 + publication.fields.size() * 2;
+        argumentCount += 2 + publication.fields.size() * 2;
     }
     std::vector<std::string> numberStore;
     numberStore.reserve(publications.size() * 2);
@@ -191,11 +134,6 @@ return 1
         arguments.push_back(numberStore.back());
         numberStore.push_back(std::to_string(publication.fields.size()));
         arguments.push_back(numberStore.back());
-        arguments.push_back(
-            publication.wake
-                ? service::message::workerStreamTaskName(publication.wake->task)
-                : std::string_view{}
-        );
         for (const auto& field : publication.fields) {
             arguments.push_back(field.name);
             arguments.push_back(field.value);
@@ -219,11 +157,9 @@ ruvia::task<bool> publishAndAcknowledge(
     std::string_view inputStream,
     std::string_view inputGroup,
     std::string_view inputConsumer,
-    std::string_view inputId,
-    std::optional<StreamWake> wake,
-    std::string_view instance
+    std::string_view inputId
 ) {
-    const StreamPublication publication{ outputStream, outputFields, outputMaxLength, wake };
+    const StreamPublication publication{ outputStream, outputFields, outputMaxLength };
     co_return co_await publishAllAndAcknowledge(
         redis,
         scope,
@@ -231,8 +167,7 @@ ruvia::task<bool> publishAndAcknowledge(
         inputStream,
         inputGroup,
         inputConsumer,
-        inputId,
-        instance
+        inputId
     );
 }
 

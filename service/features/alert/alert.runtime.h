@@ -86,10 +86,12 @@ class AlertRuntime final {
         const auto consumer = consumerName(identity);
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
         bool recovering = true;
+        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
         co_await service::utils::redis::withConsumerNotifications(
             redis,
-            context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+            identity.channels,
             context.worker(),
+            hub,
             streams,
             kTelemetryGroup,
             stop,
@@ -136,13 +138,13 @@ class AlertRuntime final {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         const auto redis = ruvia::redis(context);
         const std::vector<std::string> streams{
-            std::string(service::message::alert::kMetadataChangesStream),
-            service::message::workerWakeStream(std::nullopt, identity.instanceId)
+            std::string(service::message::alert::kMetadataChangesStream)
+        };
+        const std::vector<std::string> extraChannels{
+            service::message::wake::channel(identity.channels, service::message::wake::kFreshnessAlerts)
         };
         const auto consumer = consumerName(identity);
-        for (const auto& stream : streams) {
-            co_await service::utils::redis::ensureGroup(redis, stream, kMetadataGroup);
-        }
+        co_await service::utils::redis::ensureGroup(redis, streams.front(), kMetadataGroup);
         co_await service::utils::initializeOnce(
             context,
             service::message::lock::kAlertStartup,
@@ -152,13 +154,15 @@ class AlertRuntime final {
                 co_await AlertEvaluationService::drainOutbox(workerContext);
             }
         );
-        auto deadline = co_await metadata::nextOfflineDeadline(redis);
+        std::optional<std::int64_t> deadline;
         bool recovering = true;
-        bool scheduleChanged = false;
+        bool scheduleChanged = true;
+        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
         co_await service::utils::redis::withConsumerNotifications(
             redis,
             identity.channels,
             context.worker(),
+            hub,
             streams,
             kMetadataGroup,
             stop,
@@ -168,8 +172,8 @@ class AlertRuntime final {
                     bool failed = false;
                     try {
                         if (scheduleChanged) {
-                            deadline = co_await metadata::nextOfflineDeadline(redis);
                             scheduleChanged = false;
+                            deadline = co_await metadata::nextOfflineDeadline(redis);
                         }
                         std::optional<std::chrono::steady_clock::time_point> wakeAt;
                         if (deadline) {
@@ -177,7 +181,7 @@ class AlertRuntime final {
                             if (*deadline <= nowMs) {
                                 // The shared deadline queue atomically claims each due member.
                                 co_await AlertEvaluationService::evaluateOfflineDue(context);
-                                deadline = co_await metadata::nextOfflineDeadline(redis);
+                                scheduleChanged = true;
                                 continue;
                             }
                             wakeAt = ruvia::deadline_after(std::chrono::milliseconds(*deadline - nowMs));
@@ -191,29 +195,20 @@ class AlertRuntime final {
                             recovering,
                             notifications,
                             stop,
-                            wakeAt
+                            wakeAt,
+                            256,
+                            std::chrono::minutes(1),
+                            false,
+                            std::nullopt,
+                            &scheduleChanged
                         );
                         for (const auto& batch : batches) {
                             if (stop.stop_requested()) {
                                 break;
                             }
-                            if (batch.stream == streams.front()) {
-                                co_await metadata::refresh(context);
-                                co_await service::utils::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kMetadataGroup, batch.messages);
-                                scheduleChanged = true;
-                            } else {
-                                for (const auto& message : batch.messages) {
-                                    // Preserve the shared wake entry while completing this group's claim.
-                                    co_await service::utils::redis::acknowledge(redis, identity.channels, batch.stream, kMetadataGroup, message.id);
-                                    if (message.get("task") == service::message::workerStreamTaskName(service::message::WorkerStreamTask::FreshnessAlerts)) {
-                                        scheduleChanged = true;
-                                    }
-                                }
-                            }
-                        }
-                        if (scheduleChanged) {
-                            deadline = co_await metadata::nextOfflineDeadline(redis);
-                            scheduleChanged = false;
+                            co_await metadata::refresh(context);
+                            co_await service::utils::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kMetadataGroup, batch.messages);
+                            scheduleChanged = true;
                         }
                     } catch (const std::exception& error) {
                         if (stop.stop_requested()) {
@@ -221,13 +216,16 @@ class AlertRuntime final {
                         }
                         LOG_ERROR << "alert maintenance failed for service worker " << identity.index << ": " << error.what();
                         recovering = true;
+                        scheduleChanged = true;
                         failed = true;
                     }
                     if (failed) {
                         (void)co_await ruvia::sleep_for(context.worker(), kFailureBackoff, stop);
                     }
                 }
-            }
+            },
+            extraChannels,
+            &scheduleChanged
         );
     }
 

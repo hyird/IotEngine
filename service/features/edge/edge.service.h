@@ -362,8 +362,7 @@ auto rejectBuildQuery(Database&& database, std::string_view message, std::string
 // lease lifecycle and recovery of dead Streams.
 namespace service::edge::projector_stream {
 
-// KEYS[1]=lease, KEYS[2]=data stream, KEYS[3]=registry, KEYS[4]=task wake stream,
-// KEYS[5]=data input channel, KEYS[6]=task wake input channel.
+// KEYS[1]=lease, KEYS[2]=data stream, KEYS[3]=registry, KEYS[4]=data input channel.
 inline constexpr std::string_view kFencedPublishScript = R"lua(
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 -- Data entries may not be trimmed before the projector persists them.  A full
@@ -371,12 +370,10 @@ if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 -- protocol acknowledgement and retries after reconnecting.
 if redis.call('XLEN', KEYS[2]) >= tonumber(ARGV[2]) then return 0 end
 local arguments = {'*'}
-for index = 5, #ARGV do arguments[#arguments + 1] = ARGV[index] end
+for index = 3, #ARGV do arguments[#arguments + 1] = ARGV[index] end
 local id = redis.call('XADD', KEYS[2], unpack(arguments))
 redis.call('SADD', KEYS[3], KEYS[2])
-local wake = redis.call('XADD', KEYS[4], 'MAXLEN', '~', ARGV[3], '*', 'task', ARGV[4])
-redis.call('PUBLISH', KEYS[5], id)
-redis.call('PUBLISH', KEYS[6], wake)
+redis.call('PUBLISH', KEYS[4], id)
 return id
 )lua";
 
@@ -389,16 +386,12 @@ ruvia::task<bool> publishFenced(const Redis& redis, const service::message::Redi
     const auto lease = service::message::edge::projector_stream::leaseKey(workerIndex, instance);
     const auto streamName = service::message::edge::projector_stream::stream(workerIndex, instance);
     constexpr auto registry = service::message::edge::projector_stream::kStreamRegistry;
-    const auto wake = service::message::workerWakeStream(workerIndex, instance);
-    const auto wakeCapacity = std::to_string(service::message::kWorkerWakeCapacity);
-    const auto task = service::message::workerStreamTaskName(service::message::WorkerStreamTask::EdgeProjector);
     const auto token = service::message::edge::projector_stream::ownerToken(workerIndex, instance);
     const auto inputChannel = service::message::consumer::inputChannel(scope, streamName);
-    const auto wakeChannel = service::message::consumer::inputChannel(scope, wake);
-    const std::string_view keys[]{ lease, streamName, registry, wake, inputChannel, wakeChannel };
+    const std::string_view keys[]{ lease, streamName, registry, inputChannel };
     std::vector<std::string_view> arguments;
-    arguments.reserve(4 + fields.size());
-    arguments.insert(arguments.end(), { token, kMaximumLength, wakeCapacity, task });
+    arguments.reserve(2 + fields.size());
+    arguments.insert(arguments.end(), { token, kMaximumLength });
     arguments.insert(arguments.end(), fields.begin(), fields.end());
     static const ruvia::redis_script script{ kFencedPublishScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);

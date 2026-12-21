@@ -63,6 +63,7 @@
 #include "service/common/database.h"
 #include "service/common/feature_ports.h"
 #include "service/common/http.h"
+#include "service/common/live_hub.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
@@ -86,18 +87,9 @@
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/uuid.h"
+#include "service/utils/worker_task.h"
 
 namespace service::edge_node::debug {
-
-inline ruvia::task<void> confirmSubscription(ruvia::redis_subscription& subscription, std::string_view topic) {
-    const std::array<std::string_view, 1> channels{ topic };
-    co_await subscription.subscribe(channels);
-    const auto event = co_await subscription.read();
-    const auto* confirmation = event ? event->confirmation() : nullptr;
-    if (!confirmation || confirmation->kind() != ruvia::redis_pubsub_confirmation_kind::subscribed || confirmation->name() != topic) {
-        throw std::runtime_error("edge debug subscription was not confirmed");
-    }
-}
 
 // Event operations borrow the upgraded session only on its accepting Worker.
 class EventContext final : public service::middleware::RequestContext {
@@ -1994,40 +1986,50 @@ class EdgeService {
         co_return result;
     }
 
-    // Confirm the dedicated reply subscription before sending the request.
+    // Confirm the reply watcher on this Worker's LiveHub before sending the request.
     // Lost notifications are recovered from the persisted result, never by
     // issuing the control request twice.
     template <typename Context, typename Request>
     static ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(Context& c, std::string_view nodeId, std::string_view operation, const Request& request, const std::string& key) {
+        const auto hub = c.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        if (!hub) {
+            throw std::runtime_error("edge node result watcher requires LiveHub");
+        }
         const ruvia::operation_deadline deadline{ std::chrono::seconds(10) };
+        service::utils::WorkerWake wake(c.worker());
+        service::utils::WorkerWake confirmWake(c.worker());
+        service::common::LiveHub::ChannelWatcher watcher(
+            hub,
+            std::vector<std::string>{ key },
+            [&wake](std::string_view, std::string_view) {
+                wake.notify();
+            },
+            [&wake, &confirmWake](bool) {
+                confirmWake.notify();
+                wake.notify();
+            }
+        );
         bool requested = false;
         std::optional<entities::NodeResultRecord> result;
         while (!c.stop_token().stop_requested() && !deadline.expired()) {
-            auto subscription = redis(c).with_options({ .timeout_ = deadline.timeout() }).subscription();
-            try {
-                co_await debug::confirmSubscription(subscription, key);
-            } catch (const ruvia::redis_error& error) {
-                if (error.code() != ruvia::backend_error_code::timeout || !deadline.expired()) {
-                    throw;
+            while (!watcher.confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
+                const auto status = co_await confirmWake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
+                if (status != ruvia::wait_status::value) {
+                    break;
                 }
-                break;
             }
-            if (deadline.expired()) {
+            if (!watcher.confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
                 break;
             }
             if (!requested) {
                 co_await queueControl(c, nodeId, operation, request);
                 requested = true;
             }
-            bool disconnected = false;
-            while (!deadline.expired()) {
-                if (auto payload = co_await redis(c).get(key)) {
-                    result.emplace(entities::NodeResultRecord{ std::move(*payload) });
-                    break;
-                }
+            while (!c.stop_token().stop_requested() && !deadline.expired() && watcher.confirmed()) {
+                bool transientError = false;
                 try {
-                    const auto event = co_await subscription.read();
-                    if (!event) {
+                    if (auto payload = co_await redis(c).get(key)) {
+                        result.emplace(entities::NodeResultRecord{ std::move(*payload) });
                         break;
                     }
                 } catch (const ruvia::redis_error& error) {
@@ -2035,12 +2037,19 @@ class EdgeService {
                         error.code() != ruvia::backend_error_code::timeout) {
                         throw;
                     }
-                    LOG_DEBUG << "edge node result subscription interrupted: " << error.what();
-                    disconnected = true;
+                    LOG_DEBUG << "edge node result read interrupted: " << error.what();
+                    transientError = true;
+                }
+                if (transientError) {
+                    (void)co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(50), c.stop_token());
+                    continue;
+                }
+                const auto status = co_await wake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
+                if (status != ruvia::wait_status::value) {
                     break;
                 }
             }
-            if (result || !disconnected) {
+            if (result) {
                 break;
             }
         }
@@ -2884,11 +2893,13 @@ class DebugConnection final {
 
     static std::string subscriptionTopic(const service::message::RedisChannelScope& scope, const debug::Request& request);
 
-    ruvia::task<void> awaitTopic(ruvia::redis_subscription& notification, std::string_view topic, ruvia::stop_token stop);
-
     ruvia::task<void> closeResources(std::string_view retainedOwner);
 
-    ruvia::task<void> watchResourceAuthorization(ruvia::redis_subscription& notification);
+    ruvia::task<void> watchResourceAuthorization(
+        service::utils::WorkerWake& wake,
+        service::utils::WorkerWake& confirmWake,
+        const service::common::LiveHub::ChannelWatcher& watcher
+    );
 
     ruvia::task<void> watchTokenExpiry();
 

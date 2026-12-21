@@ -959,11 +959,16 @@ void testLifecycleRollback() {
 }
 
 void testMessageEnvelope() {
-    service::message::EgressPacket packet;
-    packet.messageId = "event-1";
-    packet.connectionId = "connection-1";
-    packet.payload = { 0x01 };
-    const auto fields = service::message::egressFields(packet);
+    service::message::ProtocolTask task;
+    task.messageId = "event-1";
+    task.groupKey = "group-1";
+    task.protocol = "Modbus";
+    task.transport = "TCP";
+    task.kind = "command";
+    task.linkId = "link-1";
+    task.connectionId = "connection-1";
+    task.payload = "01";
+    const auto fields = service::message::protocolTaskFields(task);
     const auto field = [&](std::string_view name) {
         for (const auto& item : fields) {
             if (item.name == name) {
@@ -972,9 +977,9 @@ void testMessageEnvelope() {
         }
         return std::string{};
     };
-    require(field("event_id") == packet.messageId, "message envelope has no event id");
+    require(field("event_id") == task.messageId, "message envelope has no event id");
     require(field("schema_version") == "2", "message envelope has no schema version");
-    require(field("event_type") == "packet.egress", "message envelope has no event type");
+    require(field("event_type") == "protocol.task", "message envelope has no event type");
 }
 
 void testOperationalAlerts() {

@@ -21,53 +21,41 @@
 namespace service::telemetry::derived {
 
 // 状态与派生样本同一事务提交；重试不会重复计入样本，下游按不可变消息 ID 去重。
-// KEYS: 状态、样本流、唤醒流、样本输入频道、唤醒输入频道，以及可选复制回执。
+// KEYS: 状态、样本流、样本输入频道，以及可选复制回执。
 inline constexpr std::string_view kStateTransitionScript = R"lua(
 local current=redis.call('GET',KEYS[1]) or ''
-if #KEYS>5 and redis.call('EXISTS',KEYS[6])==1 then return 2 end
+if #KEYS>3 and redis.call('EXISTS',KEYS[4])==1 then return 2 end
 if current~=ARGV[1] then return 0 end
-for i=2,3 do
- local kind=redis.call('TYPE',KEYS[i]).ok
- if kind~='none' and kind~='stream' then return redis.error_reply('derived output must be a stream') end
-end
+local kind=redis.call('TYPE',KEYS[2]).ok
+if kind~='none' and kind~='stream' then return redis.error_reply('derived output must be a stream') end
 if ARGV[3]=='1' then
  local fields={'*'}
  for i=4,#ARGV do fields[#fields+1]=ARGV[i] end
  local id=redis.call('XADD',KEYS[2],unpack(fields))
- redis.call('PUBLISH',KEYS[4],id)
- local wake=redis.call('XADD',KEYS[3],'MAXLEN','~','100000','*','task','telemetry')
- redis.call('PUBLISH',KEYS[5],wake)
+ redis.call('PUBLISH',KEYS[3],id)
 end
 redis.call('SET',KEYS[1],ARGV[2],'EX',172800)
-if #KEYS>5 then redis.call('SET',KEYS[6],'1','EX',604800) end
+if #KEYS>3 then redis.call('SET',KEYS[4],'1','EX',604800) end
 return 1
 )lua";
 
 // 跨来源的原始采样和设备派生结果使用各自的时间及身份，但必须与状态原子提交。
 inline constexpr std::string_view kMultiSourceTransitionScript = R"lua(
 local current=redis.call('GET',KEYS[1]) or ''
-if #KEYS>5 and redis.call('EXISTS',KEYS[6])==1 then return 2 end
+if #KEYS>3 and redis.call('EXISTS',KEYS[4])==1 then return 2 end
 if current~=ARGV[1] then return 0 end
-for i=2,3 do
- local kind=redis.call('TYPE',KEYS[i]).ok
- if kind~='none' and kind~='stream' then return redis.error_reply('derived output must be a stream') end
-end
+local kind=redis.call('TYPE',KEYS[2]).ok
+if kind~='none' and kind~='stream' then return redis.error_reply('derived output must be a stream') end
 local cursor=4
-local published=false
 for n=1,tonumber(ARGV[3]) do
  local size=tonumber(ARGV[cursor]); cursor=cursor+1
  local fields={'*'}
  for i=1,size do fields[#fields+1]=ARGV[cursor]; cursor=cursor+1 end
  local id=redis.call('XADD',KEYS[2],unpack(fields))
- redis.call('PUBLISH',KEYS[4],id)
- published=true
-end
-if published then
- local wake=redis.call('XADD',KEYS[3],'MAXLEN','~','100000','*','task','telemetry')
- redis.call('PUBLISH',KEYS[5],wake)
+ redis.call('PUBLISH',KEYS[3],id)
 end
 redis.call('SET',KEYS[1],ARGV[2],'EX',172800)
-if #KEYS>5 then redis.call('SET',KEYS[6],'1','EX',604800) end
+if #KEYS>3 then redis.call('SET',KEYS[4],'1','EX',604800) end
 return 1
 )lua";
 
@@ -115,9 +103,9 @@ class DerivedService final {
     }
 
     template <class Redis>
-    static ruvia::task<Result> append(const Redis& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, std::string_view instanceId, bool expiration = false, bool deduplicate = false) {
+    static ruvia::task<Result> append(const Redis& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, bool expiration = false, bool deduplicate = false) {
         if (device.multipleSources) {
-            co_return co_await appendMultipleSources(redis, scope, device, message, instanceId, expiration, deduplicate);
+            co_return co_await appendMultipleSources(redis, scope, device, message, expiration, deduplicate);
         }
         const auto& calculation = device.calculation;
         const auto& definitions = calculation.definitions();
@@ -141,11 +129,9 @@ class DerivedService final {
             });
         }
         const auto stream = message::parsedStream();
-        const auto wake = message::workerWakeStream(std::nullopt, instanceId);
         const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
         const auto inputChannel = message::consumer::inputChannel(scope, stream);
-        const auto wakeChannel = message::consumer::inputChannel(scope, wake);
-        std::vector<std::string_view> keys{ device.stateKey, stream, wake, inputChannel, wakeChannel };
+        std::vector<std::string_view> keys{ device.stateKey, stream, inputChannel };
         if (deduplicate) {
             keys.push_back(receipt);
         }
@@ -344,14 +330,12 @@ class DerivedService final {
     }
 
     template <class Redis>
-    static ruvia::task<Result> appendMultipleSources(const Redis& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, std::string_view instanceId, bool expiration, bool deduplicate) {
+    static ruvia::task<Result> appendMultipleSources(const Redis& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, bool expiration, bool deduplicate) {
         const auto incoming = inputSamples(device, message, expiration);
         const auto stream = message::parsedStream();
-        const auto wake = message::workerWakeStream(std::nullopt, instanceId);
         const auto inputChannel = message::consumer::inputChannel(scope, stream);
-        const auto wakeChannel = message::consumer::inputChannel(scope, wake);
         const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
-        std::vector<std::string_view> keys{ device.stateKey, stream, wake, inputChannel, wakeChannel };
+        std::vector<std::string_view> keys{ device.stateKey, stream, inputChannel };
         if (deduplicate) {
             keys.push_back(receipt);
         }

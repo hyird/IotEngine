@@ -25,6 +25,7 @@
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
+#include "service/common/live_hub.h"
 #include "service/common/message_envelope.h"
 #include "service/common/worker.h"
 #include "service/features/collector/collector.service.h"
@@ -40,6 +41,7 @@
 #include "service/features/collector/tcp/tcp.transport.h"
 #include "service/utils/log.h"
 #include "service/utils/uuid.h"
+#include "service/utils/worker_task.h"
 
 namespace service::collector {
 
@@ -56,15 +58,16 @@ inline void logShutdownFailure(std::string_view step) noexcept {
 
 class CollectorWorker final {
   public:
-    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity)
+    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LiveHub> hub)
         : identity_(std::move(identity)),
           workerInstanceId_(service::utils::nextUuid(uuidState_)),
           consumer_("collector-" + std::to_string(identity_.index)),
           loop_(std::move(loop)),
           workerHandle_(loop_.worker()),
           redisClient_(std::move(redisClient)),
-          redisBlocking_(redisClient_->executor()),
-          redis_(redisBlocking_.with_options({ .timeout_ = std::chrono::seconds(30) })),
+          redis_(redisClient_->executor().with_options({ .timeout_ = std::chrono::seconds(30) })),
+          hub_(std::move(hub)),
+          workWake_(workerHandle_),
           commands_(redis_, uuidState_, identity_, collectorGroup(), consumer_, message::deadLetterStream(identity_.index, identity_.instanceId)),
           derived_(redis_, uuidState_, identity_),
           packets_(identity_.index, loadedSnapshot_, networkConnections_, routes_),
@@ -88,8 +91,13 @@ class CollectorWorker final {
               },
               [this](LinkState state) {
                   if (!stopping_) {
-                      linkStates_.insert_or_assign(state.linkId, state);
-                      scope_.spawn(publishLinkEvent(std::move(state)));
+                      const auto linkId = state.linkId;
+                      linkStates_.insert_or_assign(linkId, std::move(state));
+                      dirtyLinkStates_.insert(linkId);
+                      if (!flushingLinkStates_) {
+                          flushingLinkStates_ = true;
+                          scope_.spawn(flushLinkStates());
+                      }
                   }
               },
               [this](std::string linkId, std::string targetId, std::string connectionId, std::function<void(bool)> completed) {
@@ -121,7 +129,7 @@ class CollectorWorker final {
 
     [[nodiscard]] ruvia::event_loop_ref eventLoop() const { return loop_; }
 
-    [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisBlocking_; }
+    [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisClient_->executor(); }
 
     [[nodiscard]] ruvia::task<void> shutdownRedis() {
         return redisClient_->shutdown();
@@ -153,10 +161,6 @@ class CollectorWorker final {
 
     [[nodiscard]] std::string configGroup() const { return collectorGroup(); }
 
-    [[nodiscard]] std::string egressGroup() const { return collectorGroup(); }
-
-    [[nodiscard]] std::string linkEventGroup() const { return collectorGroup(); }
-
     [[nodiscard]] std::string configStream() const { return message::configStream(identity_.index, identity_.instanceId); }
 
     [[nodiscard]] std::string commandStream(bool high) const {
@@ -166,12 +170,6 @@ class CollectorWorker final {
     [[nodiscard]] std::string commandGroup() const { return collectorGroup(); }
 
     [[nodiscard]] std::string controlStream() const { return message::controlStream(identity_.index, identity_.instanceId); }
-
-    [[nodiscard]] std::string egressStream() const { return message::egressStream(identity_.index, identity_.instanceId); }
-
-    [[nodiscard]] std::string linkEventStream() const {
-        return message::linkEventStream(identity_.index, identity_.instanceId);
-    }
 
     [[nodiscard]] const DeviceDefinition* findDevice(std::string_view deviceId) const noexcept {
         return loadedSnapshot_->findDevice(deviceId);
@@ -350,7 +348,7 @@ class CollectorWorker final {
                     }
                     packets_.parsed(action.parsed);
                     if (!co_await calculateDerived(action.parsed, action.connectionId)) {
-                        co_await CollectorTelemetryService::publishParsed(redis_, identity_.channels, action.parsed, identity_.instanceId);
+                        co_await CollectorTelemetryService::publishParsed(redis_, identity_.channels, action.parsed);
                     }
                     co_await applyActions(action.connectionId, engine_.parsedPublished(action.connectionId, action.publicationToken), false, {}, action.parsed.rawPacketIds.empty() ? std::string{} : action.parsed.rawPacketIds.front(), action.parsed.acquisitionId);
                     break;
@@ -436,9 +434,7 @@ class CollectorWorker final {
 
     [[nodiscard]] std::vector<message::StreamField> linkStateFields(const LinkState& state);
 
-    ruvia::task<void> publishLinkEvent(LinkState state);
-
-    ruvia::task<bool> consumeLinkEvent();
+    ruvia::task<void> flushLinkStates();
 
     // 入站内存队列上限沿用原入站流容量；超出时关闭该连接，由设备重连。
     static constexpr std::size_t kIngressCapacity = 100000;
@@ -448,8 +444,6 @@ class CollectorWorker final {
     static constexpr auto kConfigRecoveryWindow = std::chrono::seconds(60);
     static constexpr auto kFailureDelay = std::chrono::milliseconds(250);
     static constexpr std::size_t kCommandConsumeBatch = 16;
-    static constexpr std::size_t kEgressStreamCapacity = 10000;
-    static constexpr std::size_t kLinkEventStreamCapacity = 1000;
 
     // 声明顺序按析构逆序排列：tcp_ / scope_ / engine_ / scheduler_ 先停止销毁，
     // 其回调与协程引用的状态容器及依赖在之后销毁，避免析构期悬空引用。
@@ -460,8 +454,10 @@ class CollectorWorker final {
     ruvia::event_loop_ref loop_;
     ruvia::worker_ref workerHandle_;
     std::unique_ptr<ruvia::redis_client> redisClient_;
-    ruvia::redis_executor redisBlocking_;
     ruvia::redis_executor redis_;
+    std::shared_ptr<service::common::LiveHub> hub_;
+    service::utils::WorkerWake workWake_;
+    std::optional<service::common::LiveHub::ChannelWatcher> workWatcher_;
     CollectorCommandService commands_;
     CollectorDerivedService derived_;
     std::map<std::pair<std::string, std::uint64_t>, DeadlineScheduler::Token> protocolDeadlines_;
@@ -470,11 +466,12 @@ class CollectorWorker final {
     std::map<std::pair<std::string, std::string>, std::uint64_t> routeEpochs_;
     std::map<std::string, ProtocolConnectionInfo, std::less<>> networkConnections_;
     std::map<std::string, LinkState, std::less<>> linkStates_;
+    std::set<std::string, std::less<>> dirtyLinkStates_;
+    bool flushingLinkStates_ = false;
     std::map<std::string, std::uint64_t, std::less<>> connectionEpochs_;
     std::map<ClientTargetKey, std::string> targetLeases_;
     std::map<std::string, TargetLeaseDeadline, std::less<>> targetLeaseDeadlines_;
     DeadlineScheduler::Token targetRenewalToken_ = 0;
-    std::map<std::string, std::vector<message::StreamMessage>, std::less<>> readyMessages_;
     DeadlineScheduler::Token tickToken_ = 0;
     std::string loadedConfigVersion_;
     std::string desiredConfigVersion_;
@@ -490,7 +487,6 @@ class CollectorWorker final {
     bool highRecovering_ = true;
     bool normalRecovering_ = true;
     bool controlRecovering_ = true;
-    bool linkEventRecovering_ = true;
     bool ingressDraining_ = false;
     std::deque<IngressWork> ingressWork_;
     bool stopping_ = false;

@@ -945,7 +945,7 @@ class CollectorCommandService final {
     static ruvia::task<void> rejectMessage(const Redis& redis, const message::RedisChannelScope& scope, std::size_t workerIndex, std::string_view instanceId, std::string_view consumer, const message::StreamMessage& message, std::string_view reason, std::string_view detail, std::string_view inputStream, std::string_view inputGroup) {
         auto fields = deadLetterFields(message.fields, message.id, reason, detail, workerIndex);
         const auto outputStream = message::deadLetterStream(workerIndex, instanceId);
-        (void)co_await service::messaging::stream::publishAndAcknowledge(redis, scope, outputStream, fields, kDeadLetterCapacity, inputStream, inputGroup, consumer, message.id, std::nullopt, instanceId);
+        (void)co_await service::messaging::stream::publishAndAcknowledge(redis, scope, outputStream, fields, kDeadLetterCapacity, inputStream, inputGroup, consumer, message.id);
     }
 
     CollectorCommandService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const service::common::WorkerIdentity& identity, std::string group, std::string consumer, std::string deadLetterStream)
@@ -1140,9 +1140,7 @@ class CollectorCommandService final {
             stream,
             group_,
             consumer_,
-            entryId,
-            std::nullopt,
-            identity_.instanceId
+            entryId
         );
         co_return true;
     }
@@ -1177,9 +1175,7 @@ class CollectorCommandService final {
                 inputStream,
                 group_,
                 consumer_,
-                inputEntryId,
-                service::messaging::stream::StreamWake{ std::nullopt, message::WorkerStreamTask::CommandResult },
-                identity_.instanceId
+                inputEntryId
             );
             co_return;
         }
@@ -1194,11 +1190,7 @@ class CollectorCommandService final {
         auto deadFields = deadLetterFields(message::protocolTaskFields(task), inputEntryId, reason, {}, identity_.index);
         const std::array publications{
             service::messaging::stream::StreamPublication{ deadLetterStream_, deadFields, kDeadLetterCapacity },
-            service::messaging::stream::StreamPublication{
-                resultStream,
-                results,
-                kCommandResultCapacity,
-                service::messaging::stream::StreamWake{ std::nullopt, message::WorkerStreamTask::CommandResult } }
+            service::messaging::stream::StreamPublication{ resultStream, results, kCommandResultCapacity }
         };
         (void)co_await service::messaging::stream::publishAllAndAcknowledge(
             redis_,
@@ -1207,8 +1199,7 @@ class CollectorCommandService final {
             inputStream,
             group_,
             consumer_,
-            inputEntryId,
-            identity_.instanceId
+            inputEntryId
         );
     }
 
@@ -1271,7 +1262,7 @@ class CollectorDerivedService final {
         }
         // 持有本次使用的解析结果；等待 Redis 期间快照更新不会使其失效。
         const auto entry = current->second;
-        const auto result = co_await telemetry::derived::DerivedService::append(redis_, identity_.channels, *entry.calculation, parsed, identity_.instanceId);
+        const auto result = co_await telemetry::derived::DerivedService::append(redis_, identity_.channels, *entry.calculation, parsed);
         co_return Outcome{ result.published, result.nextDeadline, entry.revision };
     }
 
@@ -1300,7 +1291,7 @@ class CollectorDerivedService final {
         parsed.valuesJson = "{\"values\":{}}";
         Outcome outcome{ .revision = entry.revision };
         try {
-            const auto result = co_await telemetry::derived::DerivedService::append(redis_, identity_.channels, *entry.calculation, parsed, identity_.instanceId, true);
+            const auto result = co_await telemetry::derived::DerivedService::append(redis_, identity_.channels, *entry.calculation, parsed, true);
             outcome.published = result.published;
             outcome.nextDeadline = result.nextDeadline;
         } catch (const std::exception& error) {
@@ -1360,7 +1351,7 @@ class CollectorStateService final {
             ? std::string(reply.array()[1].string())
             : std::string{};
         const auto oldInstance = std::string(reply.array()[2].string());
-        co_await service::messaging::stream::wakeWorker(redis, scope, std::nullopt, message::WorkerStreamTask::Freshness, instanceId);
+        co_await service::messaging::stream::publishWake(redis, scope, message::wake::kFreshness);
         co_return DeviceRouteOwner{ oldWorker, oldConnection, oldInstance };
     }
 
@@ -1683,29 +1674,6 @@ class CollectorPacketService final {
         packet_log::write(packet_log::Level::Error, "PARSE_ERROR", ingressLogContext(packet, codes), packet.payload, failure);
     }
 
-    void egressInvalid(const message::StreamMessage& message, std::string_view reason) const {
-        packet_log::Context context;
-        context.workerIndex = workerIndex_;
-        context.direction = "TX";
-        context.operation = "decode_egress";
-        context.connectionId = message.get("connection_id");
-        context.messageId = message.get("message_id");
-        context.causationId = message.get("causation_id");
-        packet_log::write(packet_log::Level::Error, "TX_REJECTED", context, {}, reason);
-    }
-
-    void egressRejected(const message::EgressPacket& packet, std::string_view reason) const {
-        packet_log::Context context;
-        context.workerIndex = workerIndex_;
-        context.direction = "TX";
-        context.operation = "transport";
-        context.connectionId = packet.connectionId;
-        context.messageId = packet.messageId;
-        context.causationId = packet.causationId;
-        context.sessionEpoch = packet.sessionEpoch;
-        packet_log::write(packet_log::Level::Warn, "TX_REJECTED", context, {}, reason);
-    }
-
     void sending(const EgressLogContext& egress) const {
         packet_log::write(packet_log::Level::Debug, "TX_BYTES", egressLogContext(egress), egress.debugPayload);
     }
@@ -1893,8 +1861,8 @@ class CollectorPacketService final {
 class CollectorTelemetryService final {
   public:
     template <typename Redis>
-    static ruvia::task<void> publishParsed(const Redis& redis, const message::RedisChannelScope& scope, const message::ParsedDeviceMessage& parsed, std::string_view instanceId) {
-        (void)co_await service::messaging::stream::publishAndWake(redis, scope, message::parsedStream(), message::parsedFields(parsed), std::nullopt, message::WorkerStreamTask::Telemetry, 10000, instanceId);
+    static ruvia::task<void> publishParsed(const Redis& redis, const message::RedisChannelScope& scope, const message::ParsedDeviceMessage& parsed) {
+        (void)co_await utils::redis::add(redis, scope, message::parsedStream(), message::parsedFields(parsed), 10000);
     }
 };
 

@@ -1,5 +1,5 @@
-import { sharedChannel } from './redis_channel.fixture';
 import assert from 'node:assert/strict';
+import { sharedChannel } from './redis_channel.fixture';
 
 const redisUrl = Bun.env.ARCHITECTURE_REDIS_URL;
 assert(redisUrl, 'ARCHITECTURE_REDIS_URL must point to a disposable Redis fixture');
@@ -9,8 +9,7 @@ const ownerPrefix = `${prefix}:owner:`;
 const key = `${ownerPrefix}camera-1`;
 const otherKey = `${ownerPrefix}camera-2`;
 const deadlines = `${prefix}:deadlines`;
-const wake = `${prefix}:wake`;
-const wakeChannel = sharedChannel(redisUrl, `consumer:input:${wake}`);
+const wakeChannel = sharedChannel(redisUrl, `wake:${prefix}`);
 const subscriber = new Bun.RedisClient(redisUrl);
 const notices: string[] = [];
 const barrierChannel = `${prefix}:barrier`;
@@ -49,17 +48,14 @@ const claim = async (
     Number(
         await redis.send('EVAL', [
             claimLua,
-            '4',
+            '3',
             owner,
             deadlines,
-            wake,
             wakeChannel,
             token,
             previous,
             lease,
             deadlineMember,
-            'gb28181-projector',
-            '1000',
         ])
     );
 const renew = async (token: string, lease = '15000', deadlineMember = member) =>
@@ -77,7 +73,6 @@ const claimDue = async () =>
     ])) as string[];
 const score = async (deadlineMember: string) =>
     Number(await redis.send('ZSCORE', [deadlines, deadlineMember]));
-const wakes = async () => Number(await redis.send('XLEN', [wake]));
 
 try {
     // Owner fencing: replacement, renewal and release only by the current token.
@@ -97,21 +92,10 @@ try {
 
     // The first tracked deadline wakes the Service Workers; later deadlines,
     // replacements and renewals only move a deadline later and stay silent.
-    assert.equal(await wakes(), 1);
-    const [entry] = (await redis.send('XRANGE', [wake, '-', '+'])) as unknown as [
-        string,
-        string[],
-    ][];
-    assert.deepEqual(entry[1], ['task', 'gb28181-projector']);
-    assert.deepEqual(
-        await drainNotices(),
-        [entry[0]],
-        'only the appended wake entry emits an input notification'
-    );
+    assert.deepEqual(await drainNotices(), ['1'], 'first tracked deadline emits one Pub/Sub wake');
     const renewed = await score(member);
     assert(renewed > Date.now() + 10000);
     assert.equal(await claim('other', '', '60000', otherKey, otherMember), 1);
-    assert.equal(await wakes(), 1, 'a later deadline must not wake Service Workers');
     assert.equal(await claim('session', '', '15000', `${ownerPrefix}session`, ''), 1);
     assert.equal(
         Number(await redis.send('ZCARD', [deadlines])),
@@ -121,12 +105,10 @@ try {
     assert.deepEqual(
         await drainNotices(),
         [],
-        'later deadlines and session claims must not emit input notifications'
+        'later deadlines and session claims must not emit wake notifications'
     );
     assert.equal(await claim('short', '', '100', `${ownerPrefix}camera-3`, 'device:camera-3'), 1);
-    assert.equal(await wakes(), 2, 'an earlier deadline must wake Service Workers');
-    const wakeEntries = (await redis.send('XRANGE', [wake, '-', '+'])) as [string, string[]][];
-    assert.deepEqual(await drainNotices(), [wakeEntries[1][0]]);
+    assert.deepEqual(await drainNotices(), ['1'], 'an earlier deadline must wake Service Workers');
     console.log('PASS GB28181 owner deadline tracking and wake on earlier deadline');
 
     // Release without a durable offline projection keeps the deadline; release
@@ -180,7 +162,6 @@ try {
         `${ownerPrefix}session`,
         `${ownerPrefix}camera-3`,
         deadlines,
-        wake,
     ]);
     await subscriber.unsubscribe().catch(() => {});
     redis.close();

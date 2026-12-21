@@ -7,10 +7,33 @@ namespace service::collector {
 
 auto CollectorWorker::initialize() -> ruvia::task<void> {
     co_await utils::redis::ensureGroup(redis_, configStream(), configGroup());
-    co_await utils::redis::ensureGroup(redis_, linkEventStream(), linkEventGroup());
     co_await utils::redis::ensureGroup(redis_, commandStream(true), commandGroup());
     co_await utils::redis::ensureGroup(redis_, commandStream(false), commandGroup());
     co_await utils::redis::ensureGroup(redis_, controlStream(), collectorGroup());
+    if (hub_) {
+        std::vector<std::string> channels{
+            message::consumer::inputChannel(identity_.channels, configStream()),
+            message::consumer::inputChannel(identity_.channels, controlStream()),
+            message::consumer::inputChannel(identity_.channels, commandStream(true)),
+            message::consumer::inputChannel(identity_.channels, commandStream(false)),
+        };
+        workWatcher_.emplace(
+            hub_,
+            std::move(channels),
+            [this](std::string_view, std::string_view) {
+                workWake_.notify();
+            },
+            [this](bool ready) {
+                if (ready) {
+                    configRecovering_ = true;
+                    highRecovering_ = true;
+                    normalRecovering_ = true;
+                    controlRecovering_ = true;
+                    workWake_.notify();
+                }
+            }
+        );
+    }
     loadedConfigVersion_ = co_await config::activeVersion(redis_);
     desiredConfigVersion_ = loadedConfigVersion_;
     desiredSnapshot_ = co_await config::load(redis_, desiredConfigVersion_);
@@ -34,6 +57,7 @@ auto CollectorWorker::shutdown() -> ruvia::task<void> {
     }
     shutdownStarted_ = true;
     stopping_ = true;
+    workWatcher_.reset();
     if (tickToken_ != 0) {
         scheduler_.cancel(tickToken_);
     }
@@ -280,7 +304,6 @@ auto CollectorWorker::recoverClaimedMessages(std::string error) -> void {
     highRecovering_ = true;
     normalRecovering_ = true;
     controlRecovering_ = true;
-    linkEventRecovering_ = true;
     scheduleTick(kFailureDelay);
 }
 
@@ -288,7 +311,6 @@ auto CollectorWorker::tick() -> ruvia::task<void> {
     try {
         bool handled = co_await consumeConfig();
         handled = co_await consumeControl() || handled;
-        handled = co_await consumeLinkEvent() || handled;
         handled = co_await consumeCommand(true) || handled;
         handled = co_await consumeCommand(false) || handled;
         if (handled) {
@@ -845,50 +867,21 @@ auto CollectorWorker::appendStreamMessages(std::vector<message::StreamMessage>& 
 
 auto CollectorWorker::waitForWork() -> ruvia::task<void> {
     try {
-        const std::array streams{
-            configStream(),
-            controlStream(),
-            commandStream(true),
-            commandStream(false),
-            linkEventStream()
-        };
-        std::array<ruvia::redis_stream_read_view, streams.size()> reads;
-        for (std::size_t index = 0; index < streams.size(); ++index) {
-            reads[index] = { .stream_ = streams[index], .id_ = ">" };
-        }
         while (!stopping_) {
             auto deadline = (std::min)(nextStateRefresh_, nextConfigRecovery_);
             if (nextOwnershipRefresh_) {
                 deadline = (std::min)(deadline, *nextOwnershipRefresh_);
             }
-            // Redis BLOCK 0 waits indefinitely, even when the refresh is already due.
-            const auto until = (std::max)(std::chrono::milliseconds(1), *ruvia::operation_deadline(deadline).remaining());
-            const auto batches = co_await redisBlocking_.with_options({ .stop_token_ = scope_.token() }).xread_group(collectorGroup(), consumer_, reads, { .count_ = 1, .block_ = ruvia::redis_block_wait::for_duration(until) });
+            const auto remaining = *ruvia::operation_deadline(deadline).remaining();
+            const auto status = remaining <= std::chrono::milliseconds(0)
+                ? ruvia::wait_status::timed_out
+                : co_await workWake_.wait({ .timeout_ = remaining, .stop_token_ = scope_.token() });
             if (stopping_) {
                 co_return;
             }
-            if (batches) {
-                bool received = false;
-                for (const auto& batch : *batches) {
-                    const auto entries = batch.entries();
-                    if (entries.empty()) {
-                        continue;
-                    }
-                    const auto stream = batch.stream();
-                    auto ready = readyMessages_.find(stream);
-                    if (ready == readyMessages_.end()) {
-                        std::vector<message::StreamMessage> messages;
-                        appendStreamMessages(messages, entries);
-                        readyMessages_.try_emplace(std::string(stream), std::move(messages));
-                    } else {
-                        appendStreamMessages(ready->second, entries);
-                    }
-                    received = true;
-                }
-                if (received) {
-                    scheduleTick();
-                    co_return;
-                }
+            if (status == ruvia::wait_status::value) {
+                scheduleTick();
+                co_return;
             }
             const auto now = std::chrono::steady_clock::now();
             if (nextOwnershipRefresh_ && now >= *nextOwnershipRefresh_) {
@@ -910,17 +903,12 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
         }
     } catch (...) {
         if (!stopping_) {
-            recoverClaimedMessages("unknown_blocking_read_exception");
+            recoverClaimedMessages("unknown_wait_exception");
         }
     }
 }
 
 auto CollectorWorker::readAvailable(std::string_view stream, std::string_view group, bool& recovering, std::size_t count) -> ruvia::task<std::vector<message::StreamMessage>> {
-    if (auto ready = readyMessages_.find(stream); ready != readyMessages_.end()) {
-        auto messages = std::move(ready->second);
-        readyMessages_.erase(ready);
-        co_return messages;
-    }
     const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = recovering ? "0" : ">" } };
     const auto batches = co_await redis_.xread_group(group, consumer_, reads, { .count_ = count });
     std::vector<message::StreamMessage> messages;
@@ -1166,34 +1154,25 @@ auto CollectorWorker::linkStateFields(const LinkState& state) -> std::vector<mes
     return fields;
 }
 
-auto CollectorWorker::publishLinkEvent(LinkState state) -> ruvia::task<void> {
-    (void)co_await utils::redis::add(
-        redis_,
-        identity_.channels,
-        linkEventStream(),
-        linkStateFields(state),
-        kLinkEventStreamCapacity
-    );
-}
-
-auto CollectorWorker::consumeLinkEvent() -> ruvia::task<bool> {
-    const auto stream = linkEventStream();
-    const auto group = linkEventGroup();
-    const auto messages =
-        co_await readAvailable(stream, group, linkEventRecovering_, 32);
-    for (const auto& message : messages) {
-        const auto linkId = message.get("link_id");
-        const auto workerId = message.get("worker_id");
-        const auto workerInstanceId = message.get("worker_instance_id");
-        if (linkId.empty() || workerId != std::to_string(identity_.index) ||
-            workerInstanceId != workerInstanceId_) {
-            co_await CollectorCommandService::rejectMessage(redis_, identity_.channels, identity_.index, identity_.instanceId, consumer_, message, "link_event_invalid", {}, stream, group);
+auto CollectorWorker::flushLinkStates() -> ruvia::task<void> {
+    while (!stopping_ && !dirtyLinkStates_.empty()) {
+        const auto next = dirtyLinkStates_.begin();
+        const auto linkId = *next;
+        dirtyLinkStates_.erase(next);
+        const auto state = linkStates_.find(linkId);
+        if (state == linkStates_.end()) {
             continue;
         }
-        co_await CollectorStateService::storeLinkEvent(redis_, message, identity_.index, identity_.instanceId);
-        co_await utils::redis::acknowledgeAndDelete(redis_, identity_.channels, stream, group, message.id);
+        try {
+            const message::StreamMessage event{ {}, linkStateFields(state->second) };
+            co_await CollectorStateService::storeLinkEvent(redis_, event, identity_.index, identity_.instanceId);
+        } catch (const std::exception& error) {
+            if (!stopping_) {
+                LOG_WARN << "[Collector] link state write failed for " << linkId << ": " << error.what();
+            }
+        }
     }
-    co_return !messages.empty();
+    flushingLinkStates_ = false;
 }
 
 } // namespace service::collector

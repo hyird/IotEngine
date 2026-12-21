@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { DebugOperationError, EdgeDebugConnection } from '../web/lib/edge_debug_connection';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { EdgeDebugConnection, DebugOperationError } from '../web/lib/edge_debug_connection';
 import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
+
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
@@ -273,7 +274,11 @@ try {
     const outputSubscribers = [...(await pubsubClients())].filter(
         (id) => !existingSubscribers.has(id)
     );
-    assert.equal(outputSubscribers.length, 1, 'serial output must own one dedicated subscription');
+    assert.equal(
+        outputSubscribers.length,
+        0,
+        'serial output must multiplex onto the Worker LiveHub without opening a dedicated Redis connection'
+    );
     const intruder = new EdgeDebugConnection(
         () => new WebSocket(apiBase.replace('http:', 'ws:') + '/v1/edge-nodes/debug')
     );
@@ -316,7 +321,11 @@ try {
     emit('sent', 3, true);
     await until(async () => events.some((e) => e.kind === 'sent'), 'write acknowledgement missing');
     assert(events.some((e) => e.hex === '00FF0A80'));
-    assert.equal(await redis.send('CLIENT', ['KILL', 'ID', outputSubscribers[0]]), 1);
+    // Kill all Worker LiveHub Pub/Sub connections to prove multiplexed serial
+    // output recovers and drains all burst data without dropping the session.
+    for (const subscriberId of await pubsubClients()) {
+        assert.equal(await redis.send('CLIENT', ['KILL', 'ID', subscriberId]), 1);
+    }
     for (let index = 0; index < 40; index++) emit('data', 0, true, Buffer.alloc(1024, index));
     await until(
         async () => events.filter((event) => event.kind === 'data').length === 41,

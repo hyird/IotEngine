@@ -23,6 +23,7 @@
 #include <ruvia/task_group.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/live_hub.h"
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
 #include "service/utils/log.h"
@@ -274,10 +275,201 @@ return {batches, nearest, now}
 )lua";
 
 template <typename Redis>
+ruvia::task<void> pumpPubSubControlWrites(
+    std::shared_ptr<service::common::LiveHub> hub,
+    ruvia::redis_subscription& subscription,
+    WorkerWake& controlWake,
+    std::exception_ptr& writerFailure,
+    ruvia::stop_token token
+) {
+    std::vector<std::string> toSub;
+    std::vector<std::string> toUnsub;
+    try {
+        while (!token.stop_requested()) {
+            hub->takePendingControl(toSub, toUnsub);
+            if (!toSub.empty()) {
+                std::vector<std::string_view> views;
+                views.reserve(toSub.size());
+                for (const auto& name : toSub) {
+                    views.emplace_back(name);
+                }
+                co_await subscription.subscribe(views);
+            }
+            if (!toUnsub.empty()) {
+                std::vector<std::string_view> views;
+                views.reserve(toUnsub.size());
+                for (const auto& name : toUnsub) {
+                    views.emplace_back(name);
+                }
+                co_await subscription.unsubscribe(views);
+            }
+            if (toSub.empty() && toUnsub.empty()) {
+                (void)co_await controlWake.wait({ .stop_token_ = token });
+            }
+        }
+    } catch (...) {
+        if (!token.stop_requested()) {
+            writerFailure = std::current_exception();
+        }
+        subscription.abort();
+    }
+}
+
+// Drives one Worker-local LiveHub over a single Redis Pub/Sub TCP connection
+// with dynamic SUBSCRIBE/UNSUBSCRIBE multiplexing and automatic reconnect.
+// Shared by Service Workers (with optional session pattern) and Collector
+// Workers (no pattern).
+template <typename Redis>
+ruvia::task<void> runPubSubMux(
+    Redis redis,
+    ruvia::worker_ref worker,
+    std::shared_ptr<service::common::LiveHub> hub,
+    std::vector<std::string> staticChannels,
+    std::optional<std::string> sessionPattern,
+    std::function<void()> onInitialReady,
+    ruvia::stop_token stop
+) {
+    if (!hub) {
+        if (onInitialReady) {
+            onInitialReady();
+            onInitialReady = {};
+        }
+        co_return;
+    }
+    const auto notifyInitialReady = [&onInitialReady] {
+        if (onInitialReady) {
+            auto callback = std::move(onInitialReady);
+            onInitialReady = {};
+            callback();
+        }
+    };
+
+    bool connectedOnce = false;
+    while (!stop.stop_requested()) {
+        bool interrupted = false;
+        try {
+            auto subscription = redis.with_options({ .stop_token_ = stop }).subscription();
+            auto initialChannels = staticChannels;
+            auto dynamicChannels = hub->beginConnection();
+            initialChannels.insert(initialChannels.end(), std::make_move_iterator(dynamicChannels.begin()), std::make_move_iterator(dynamicChannels.end()));
+            if (!initialChannels.empty()) {
+                std::vector<std::string_view> channelViews;
+                channelViews.reserve(initialChannels.size());
+                for (const auto& name : initialChannels) {
+                    channelViews.emplace_back(name);
+                }
+                co_await subscription.subscribe(channelViews);
+            }
+            if (sessionPattern && !sessionPattern->empty()) {
+                const std::string_view patterns[]{ *sessionPattern };
+                co_await subscription.psubscribe(patterns);
+            }
+
+            ruvia::task_group writers(worker);
+            const ruvia::stop_group writerStop({ stop, writers.token() });
+            WorkerWake controlWake(worker);
+            std::exception_ptr writerFailure;
+
+            struct ControlGuard final {
+                service::common::LiveHub* hub;
+
+                ~ControlGuard() {
+                    if (hub) {
+                        hub->setControlNotify({});
+                    }
+                }
+            } controlGuard{ hub.get() };
+
+            hub->setControlNotify([&controlWake] {
+                controlWake.notify();
+            });
+            writers.spawn(pumpPubSubControlWrites<Redis>(hub, subscription, controlWake, writerFailure, writerStop.token()));
+
+            std::set<std::string, std::less<>> pendingStatic(staticChannels.begin(), staticChannels.end());
+            bool patternConfirmed = !sessionPattern || sessionPattern->empty();
+            bool readyMarked = false;
+            if (pendingStatic.empty() && patternConfirmed) {
+                readyMarked = true;
+                const bool recovered = connectedOnce;
+                connectedOnce = true;
+                hub->onSubscriptionReady(recovered);
+                notifyInitialReady();
+            }
+            std::exception_ptr readFailure;
+            try {
+                while (const auto event = co_await subscription.read()) {
+                    if (const auto* conf = event->confirmation()) {
+                        if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed && conf->name()) {
+                            const auto name = *conf->name();
+                            if (!readyMarked) {
+                                if (const auto it = pendingStatic.find(name); it != pendingStatic.end()) {
+                                    pendingStatic.erase(it);
+                                }
+                            }
+                            hub->onChannelConfirmed(name);
+                            if (!readyMarked && pendingStatic.empty() && patternConfirmed) {
+                                readyMarked = true;
+                                const bool recovered = connectedOnce;
+                                connectedOnce = true;
+                                hub->onSubscriptionReady(recovered);
+                                notifyInitialReady();
+                            }
+                        } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::pattern_subscribed && conf->name() && sessionPattern && *conf->name() == *sessionPattern) {
+                            patternConfirmed = true;
+                            if (!readyMarked && pendingStatic.empty()) {
+                                readyMarked = true;
+                                const bool recovered = connectedOnce;
+                                connectedOnce = true;
+                                hub->onSubscriptionReady(recovered);
+                                notifyInitialReady();
+                            }
+                        } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed && conf->name()) {
+                            hub->onChannelUnsubscribed(*conf->name());
+                        }
+                    } else if (const auto* msg = event->message()) {
+                        hub->dispatch(msg->channel(), msg->payload());
+                    }
+                }
+            } catch (...) {
+                readFailure = std::current_exception();
+            }
+
+            hub->setControlNotify({});
+            writers.request_stop();
+            subscription.abort();
+            co_await writers.join();
+            if (readFailure) {
+                std::rethrow_exception(readFailure);
+            }
+            if (writerFailure) {
+                std::rethrow_exception(writerFailure);
+            }
+            if (!stop.stop_requested()) {
+                throw std::runtime_error("Pub/Sub multiplexer subscription ended");
+            }
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            LOG_WARN << "Redis Pub/Sub multiplexer interrupted: " << error.what();
+            hub->onSubscriptionLost();
+            notifyInitialReady();
+            interrupted = true;
+        }
+        if (interrupted) {
+            (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(200), stop);
+        }
+    }
+    hub->onSubscriptionLost();
+}
+
+template <typename Redis>
 ruvia::task<void> forwardConsumerNotifications(
     Redis redis,
     const ruvia::worker_ref& worker,
     std::vector<std::string> channels,
+    std::size_t extraStart,
+    bool* externalWake,
     WorkerWake& wake,
     WorkerCompletionSender<std::exception_ptr> ready,
     ruvia::stop_token stop
@@ -310,6 +502,9 @@ ruvia::task<void> forwardConsumerNotifications(
                 initialized = true;
                 (void)ready.complete(nullptr);
             }
+            if (externalWake) {
+                *externalWake = true;
+            }
             wake.notify(); // Reconnect always drains durable state once.
             backoff = std::chrono::milliseconds(250);
             while (!stop.stop_requested()) {
@@ -320,7 +515,16 @@ ruvia::task<void> forwardConsumerNotifications(
                     }
                     throw std::runtime_error("consumer subscription disconnected");
                 }
-                if (event->message()) {
+                if (const auto* message = event->message()) {
+                    if (externalWake && extraStart < channels.size()) {
+                        const auto channel = message->channel();
+                        for (std::size_t index = extraStart; index < channels.size(); ++index) {
+                            if (channels[index] == channel) {
+                                *externalWake = true;
+                                break;
+                            }
+                        }
+                    }
                     wake.notify(); // Coalesces notifications, not data.
                 }
             }
@@ -352,29 +556,84 @@ ruvia::task<void> forwardConsumerNotifications(
     wake.close();
 }
 
-// One runtime invocation owns this structured notification scope. Healthy
-// subscription reads never time out; only the local wake waits for deadlines.
+// One runtime invocation owns this structured notification scope. When a
+// Worker-local LiveHub is supplied (all Service Workers), channels are
+// multiplexed onto the Worker's single Pub/Sub connection with zero extra TCP
+// connections or background tasks. Standalone loops (Collector / tests) keep a
+// direct subscription.
 template <typename Redis, typename Operation>
 ruvia::task<void> withConsumerNotifications(
     const Redis& redis,
     const service::message::RedisChannelScope& scope,
     const ruvia::worker_ref& worker,
+    const std::shared_ptr<service::common::LiveHub>& hub,
     std::span<const std::string> streams,
     std::string_view group,
     ruvia::stop_token stop,
-    Operation operation
+    Operation operation,
+    std::span<const std::string> extraChannels = {},
+    bool* externalWake = nullptr
 ) {
     std::vector<std::string> channels;
-    channels.reserve(streams.size() * 2);
+    channels.reserve(streams.size() * 2 + extraChannels.size());
     for (const auto& stream : streams) {
         channels.push_back(service::message::consumer::inputChannel(scope, stream));
         channels.push_back(service::message::consumer::deadlineChannel(scope, stream, group));
     }
+    const auto extraStart = channels.size();
+    for (const auto& channel : extraChannels) {
+        channels.push_back(channel);
+    }
+    if (hub) {
+        WorkerWake wake(worker);
+        WorkerWake confirmWake(worker);
+        std::vector<std::string> extras(extraChannels.begin(), extraChannels.end());
+        service::common::LiveHub::ChannelWatcher watcher(
+            hub,
+            std::move(channels),
+            [&wake, externalWake, extras = std::move(extras)](std::string_view channel, std::string_view) {
+                if (externalWake) {
+                    for (const auto& extra : extras) {
+                        if (extra == channel) {
+                            *externalWake = true;
+                            break;
+                        }
+                    }
+                }
+                wake.notify();
+            },
+            [&wake, &confirmWake, externalWake](bool ready) {
+                confirmWake.notify();
+                if (ready) {
+                    if (externalWake) {
+                        *externalWake = true;
+                    }
+                    wake.notify();
+                }
+            }
+        );
+        while (!watcher.confirmed()) {
+            if (stop.stop_requested()) {
+                throw std::runtime_error("consumer subscription startup interrupted");
+            }
+            const auto status = co_await confirmWake.wait({ .stop_token_ = stop });
+            if (status != ruvia::wait_status::value) {
+                throw std::runtime_error("consumer subscription startup interrupted");
+            }
+        }
+        if (externalWake) {
+            *externalWake = true;
+        }
+        wake.notify();
+        co_await operation(wake);
+        co_return;
+    }
+
     WorkerWake wake(worker);
     auto [ready, initialized] = makeWorkerCompletion<std::exception_ptr>(worker);
     ruvia::task_group tasks(worker);
     const ruvia::stop_group combined({ stop, tasks.token() });
-    tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), wake, std::move(ready), combined.token()));
+    tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), extraStart, externalWake, wake, std::move(ready), combined.token()));
     std::exception_ptr failure;
     try {
         auto result = co_await initialized.wait({ .stop_token_ = combined.token() });
@@ -395,6 +654,20 @@ ruvia::task<void> withConsumerNotifications(
     }
 }
 
+template <typename Redis, typename Operation>
+ruvia::task<void> withConsumerNotifications(
+    const Redis& redis,
+    const service::message::RedisChannelScope& scope,
+    const ruvia::worker_ref& worker,
+    std::span<const std::string> streams,
+    std::string_view group,
+    ruvia::stop_token stop,
+    Operation operation
+) {
+    static const std::shared_ptr<service::common::LiveHub> kNoHub;
+    return withConsumerNotifications(redis, scope, worker, kNoHub, streams, group, std::move(stop), std::move(operation));
+}
+
 template <typename Redis>
 ruvia::task<std::vector<StreamBatch>> consumeGroup(
     const Redis& redis,
@@ -409,7 +682,8 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
     std::size_t count = 256,
     std::chrono::milliseconds minIdle = std::chrono::minutes(1),
     bool newOnly = false,
-    std::optional<std::chrono::seconds> streamTtl = std::nullopt
+    std::optional<std::chrono::seconds> streamTtl = std::nullopt,
+    const bool* externalWake = nullptr
 ) {
     const auto businessDeadline = deadline ? ruvia::operation_deadline(*deadline) : ruvia::operation_deadline{};
     std::vector<std::string> storage;
@@ -451,7 +725,7 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
                 }
                 wait = std::chrono::milliseconds(std::max<std::int64_t>(0, reply.array()[1].integer() - reply.array()[2].integer()));
             }
-            if (businessDeadline.expired()) {
+            if (businessDeadline.expired() || (externalWake && *externalWake)) {
                 co_return batches;
             }
             if (wait && *wait <= std::chrono::milliseconds(0)) {
@@ -461,6 +735,9 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
             if (wakeStatus != ruvia::wait_status::value && !stop.stop_requested() &&
                 wakeStatus != ruvia::wait_status::timed_out) {
                 throw std::runtime_error("consumer notification reader closed");
+            }
+            if (externalWake && *externalWake) {
+                co_return batches;
             }
         } catch (const ruvia::redis_error& error) {
             recovering = true;
@@ -708,46 +985,6 @@ ruvia::task<std::vector<redis_value>> evalShaPipeline(
     }
     co_return replies;
 }
-
-class ZsetDeadlineScheduler final {
-  public:
-    static inline constexpr std::string_view kScheduleIfEarlierScript = R"lua(
-local current = redis.call('ZSCORE', KEYS[1], ARGV[1])
-if current and tonumber(current) <= tonumber(ARGV[2]) then
-  return 0
-end
-redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
-local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-if #first == 2 and first[1] == ARGV[1] and KEYS[2] ~= '' then
-  redis.call('PUBLISH', KEYS[2], first[2])
-end
-return 1
-)lua";
-
-    template <typename Redis>
-    static ruvia::task<bool> scheduleIfEarlier(
-        const Redis& redis,
-        std::string_view key,
-        std::string_view wakeChannel,
-        std::string_view member,
-        std::int64_t deadlineMs
-    ) {
-        const auto score = std::to_string(deadlineMs);
-        const std::string_view keys[]{ key, wakeChannel };
-        const std::string_view args[]{ member, score };
-        static const ruvia::redis_script script{ kScheduleIfEarlierScript };
-        const auto reply = co_await redis.eval_script(script, keys, args);
-        if (reply.kind() != redis_value::kind_type::integer) {
-            throwValue("ZSET deadline schedule", reply);
-        }
-        co_return reply.integer() != 0;
-    }
-
-    template <typename Redis>
-    static ruvia::task<void> remove(const Redis& redis, std::string_view key, std::string_view member) {
-        (void)co_await redis.zrem(key, member);
-    }
-};
 
 class RedisLeaseSet final {
   public:

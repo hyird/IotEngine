@@ -648,18 +648,13 @@ class DeliveryService final {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         const auto resultStream = service::message::access::stream::deliveryResult();
         const auto progressKey = deliveryProgressKey(delivery.eventType, delivery.id);
-        const auto wakeStream = service::message::workerWakeStream(std::nullopt, identity.instanceId);
         const auto resultInputChannel = service::message::consumer::inputChannel(identity.channels, resultStream);
-        const auto wakeInputChannel = service::message::consumer::inputChannel(identity.channels, wakeStream);
         const std::string_view keys[]{
             resultStream,
             progressKey,
-            wakeStream,
-            resultInputChannel,
-            wakeInputChannel
+            resultInputChannel
         };
         const auto ttlSeconds = std::to_string(kDeliveryProgressTtlSeconds);
-        const auto wakeCapacity = std::to_string(service::message::kWorkerWakeCapacity);
         const auto targetUrl = target.mqtt ? target.url + "/" + service::message::openMqttTopic(delivery.deviceId) : target.url;
         const auto httpStatus = std::to_string(response.status);
         const auto completedAt = std::to_string(service::message::utcNowMilliseconds());
@@ -667,8 +662,6 @@ class DeliveryService final {
             target.id,
             "100000",
             ttlSeconds,
-            wakeCapacity,
-            service::message::workerStreamTaskName(service::message::WorkerStreamTask::Webhook),
             markCompleted ? "1" : "0",
             "log_id",
             logId,
@@ -818,7 +811,7 @@ namespace service::access::event {
 
 // 将一条开放接入事件按 service::message::access::stream 契约加入 pipeline（scriptSha 为 kPublishEventScript）。
 template <typename Pipeline>
-void queue(Pipeline& pipeline, const service::message::RedisChannelScope& scope, std::string_view scriptSha, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson, std::string_view instanceId) {
+void queue(Pipeline& pipeline, const service::message::RedisChannelScope& scope, std::string_view scriptSha, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson) {
     service::message::access::stream::encodeEventPublication(
         scope,
         eventId,
@@ -827,7 +820,6 @@ void queue(Pipeline& pipeline, const service::message::RedisChannelScope& scope,
         deviceCode,
         occurredAtMs,
         dataJson,
-        instanceId,
         [&](const auto& keys, const auto& args) {
             pipeline.eval_sha(scriptSha, keys, args);
         }
@@ -838,8 +830,7 @@ template <typename Redis>
 ruvia::task<void> publishMany(
     const Redis& redis,
     const service::message::RedisChannelScope& scope,
-    const std::vector<message::ParsedDeviceMessage>& messages,
-    std::string_view instanceId
+    const std::vector<message::ParsedDeviceMessage>& messages
 ) {
     if (messages.empty()) {
         co_return;
@@ -852,7 +843,7 @@ ruvia::task<void> publishMany(
         [&](auto& pipeline, std::string_view scriptSha, std::size_t index) {
             const auto& parsed = messages[index];
             const auto eventType = parsed.eventKind == "image" ? "device.image.reported" : "device.data.reported";
-            queue(pipeline, scope, scriptSha, parsed.messageId, eventType, parsed.deviceId, parsed.deviceCode, parsed.observedAtMs, parsed.valuesJson, instanceId);
+            queue(pipeline, scope, scriptSha, parsed.messageId, eventType, parsed.deviceId, parsed.deviceCode, parsed.observedAtMs, parsed.valuesJson);
         }
     );
 }
@@ -864,7 +855,7 @@ namespace service::access::audit {
 inline constexpr std::size_t kCapacity = 100000;
 
 template <typename Redis>
-ruvia::task<void> publish(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view logId, std::string_view action, std::string_view accessKeyId, std::string_view method, std::string_view target, std::string_view requestIp, std::int64_t httpStatus, std::string_view instanceId, std::string_view deviceId = {}, std::string_view requestPayload = "{}", std::string_view responsePayload = "{}") {
+ruvia::task<void> publish(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view logId, std::string_view action, std::string_view accessKeyId, std::string_view method, std::string_view target, std::string_view requestIp, std::int64_t httpStatus, std::string_view deviceId = {}, std::string_view requestPayload = "{}", std::string_view responsePayload = "{}") {
     const std::vector<service::message::StreamField> fields{
         { "log_id", std::string(logId) },
         { "access_key_id", std::string(accessKeyId) },
@@ -878,15 +869,12 @@ ruvia::task<void> publish(const Redis& redis, const service::message::RedisChann
         { "response_payload", std::string(responsePayload) },
         { "used_at_ms", std::to_string(service::message::utcNowMilliseconds()) },
     };
-    (void)co_await service::messaging::stream::publishAndWake(
+    (void)co_await service::utils::redis::add(
         redis,
         scope,
         service::message::access::stream::audit(),
         fields,
-        std::nullopt,
-        service::message::WorkerStreamTask::Webhook,
-        kCapacity,
-        instanceId
+        kCapacity
     );
 }
 
@@ -925,7 +913,6 @@ class AccessOperationService final {
             target,
             requestIp,
             status,
-            identity.instanceId,
             deviceId,
             requestPayload,
             responsePayload

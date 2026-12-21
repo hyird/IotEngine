@@ -65,8 +65,8 @@ inline std::string consumerStream(Consumer consumer) {
 }
 
 // 一批遥测的复制回执与五份消费者副本在一个脚本内原子提交；消费者流从不修剪待确认条目，各消费者自行 XACK+XDEL。
-// KEYS[1..5]: history、latest、alerts、delivery、sync 消费者流；KEYS[6]: 本实例共享唤醒流；KEYS[7..12]: 对应流的输入通知频道；KEYS[13..]: 每条遥测的复制回执键。
-// ARGV[1]: 唤醒流容量；ARGV[2]: 告警消费者的唤醒任务名；之后按条目顺序依次为 <字段名值个数> <name> <value> ...
+// KEYS[1..5]: history、latest、alerts、delivery、sync 消费者流；KEYS[6..10]: 对应流的输入通知频道；KEYS[11..]: 每条遥测的复制回执键。
+// ARGV: 按条目顺序依次为 <字段名值个数> <name> <value> ...
 // 回执已存在时不重复复制；若重复投递携带原始帧身份（raw_packet_ids 非空），只向 history 追加以补记原始帧关联。
 // 每条遥测只解析、规范化与修复 UTF-8 一次，整批一次 EVAL 复制到全部消费者流；每条受影响流在整批结束时至多 PUBLISH 一次最新条目 ID。
 inline constexpr std::string_view kFanoutScript = R"lua(
@@ -78,8 +78,8 @@ for i=1,5 do
 end
 local copied = 0
 local published = {}
-local cursor = 3
-for entry=13,#KEYS do
+local cursor = 1
+for entry=11,#KEYS do
  local count = tonumber(ARGV[cursor])
  if not count then return redis.error_reply('telemetry fanout field count is missing') end
  local fields = {'*'}
@@ -107,19 +107,15 @@ for entry=13,#KEYS do
 end
 for i=1,5 do
  if published[i] then
-  redis.call('PUBLISH',KEYS[i+6],published[i])
+  redis.call('PUBLISH',KEYS[i+5],published[i])
  end
-end
-if copied > 0 then
- local id = redis.call('XADD',KEYS[6],'MAXLEN','~',ARGV[1],'*','task',ARGV[2])
- redis.call('PUBLISH',KEYS[12],id)
 end
 return copied
 )lua";
 
 // 每条遥测只解析、规范化与修复 UTF-8 一次，整批一次 EVAL 复制到全部消费者流。
 template <class Redis>
-ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChannelScope& scope, const std::vector<message::StreamMessage>& messages, std::string_view instanceId) {
+ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChannelScope& scope, const std::vector<message::StreamMessage>& messages) {
     if (messages.empty()) {
         co_return;
     }
@@ -142,27 +138,24 @@ ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChanne
         argumentCount += 1 + fields.size() * 2;
         entries.push_back(std::move(fields));
     }
-    const auto wakeStream = message::workerWakeStream(std::nullopt, instanceId);
     const std::string inputChannels[]{
         message::consumer::inputChannel(scope, message::telemetry::kHistoryStream),
         message::consumer::inputChannel(scope, message::telemetry::kLatestStream),
         message::consumer::inputChannel(scope, message::telemetry::kAlertsStream),
         message::consumer::inputChannel(scope, message::telemetry::kDeliveryStream),
-        message::consumer::inputChannel(scope, message::telemetry::kSyncStream),
-        message::consumer::inputChannel(scope, wakeStream)
+        message::consumer::inputChannel(scope, message::telemetry::kSyncStream)
     };
     std::vector<std::string_view> keys;
-    keys.reserve(12 + receipts.size());
-    keys.insert(keys.end(), { message::telemetry::kHistoryStream, message::telemetry::kLatestStream, message::telemetry::kAlertsStream, message::telemetry::kDeliveryStream, message::telemetry::kSyncStream, wakeStream });
+    keys.reserve(10 + receipts.size());
+    keys.insert(keys.end(), { message::telemetry::kHistoryStream, message::telemetry::kLatestStream, message::telemetry::kAlertsStream, message::telemetry::kDeliveryStream, message::telemetry::kSyncStream });
     for (const auto& channel : inputChannels) {
         keys.push_back(channel);
     }
     for (const auto& receipt : receipts) {
         keys.push_back(receipt);
     }
-    const auto wakeCapacity = std::to_string(message::kWorkerWakeCapacity);
-    std::vector<std::string_view> arguments{ wakeCapacity, message::workerStreamTaskName(message::WorkerStreamTask::TelemetryAlerts) };
-    arguments.reserve(2 + argumentCount);
+    std::vector<std::string_view> arguments;
+    arguments.reserve(argumentCount);
     for (std::size_t index = 0; index < entries.size(); ++index) {
         arguments.push_back(counts[index]);
         for (const auto& field : entries[index]) {
@@ -229,7 +222,7 @@ class TelemetryService {
     }
 
     static ruvia::task<void> ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
-        co_await fanout(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, messages, context.worker_state<std::optional<common::WorkerIdentity>>().value().instanceId);
+        co_await fanout(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, messages);
     }
 
     // 消费者副本已由 Dispatch 规范化并修复 UTF-8；这里只解码流字段，并对升级前未修复的副本按需修复（合法文本不复制）。
@@ -286,10 +279,10 @@ class TelemetryService {
                     break;
                 }
                 case Consumer::Latest:
-                    co_await latest::update(redis, scope, parsedMessages, context.worker_state<std::optional<common::WorkerIdentity>>().value().instanceId);
+                    co_await latest::update(redis, scope, parsedMessages);
                     break;
                 case Consumer::Delivery:
-                    co_await service::access::event::publishMany(redis, scope, parsedMessages, context.worker_state<std::optional<common::WorkerIdentity>>().value().instanceId);
+                    co_await service::access::event::publishMany(redis, scope, parsedMessages);
                     break;
                 case Consumer::Dispatch:
                     break;

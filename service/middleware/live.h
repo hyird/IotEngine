@@ -275,11 +275,6 @@ class LiveSubscription final {
         return std::exchange(scopeChanged_, false);
     }
 
-    ruvia::task<void> read(ruvia::stop_token) {
-        syncFromHub();
-        co_return;
-    }
-
     AuthorizationCache authorization;
 
   private:
@@ -350,32 +345,18 @@ class LiveSubscription final {
     bool connectedOnce_ = false;
 };
 
-// Always stop and join the reader before its subscription, pending values and
-// request context are destroyed, including when a query or socket write fails.
+// Wait for the Worker's multiplexed LiveHub to be ready, then run the SSE loop.
 template <typename Serve>
 ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve, std::optional<std::string> sessionChannel = std::nullopt) {
     LiveSubscription subscription(context, std::move(topics), std::move(cancellation), std::move(sessionChannel));
     const auto stop = subscription.stop_token();
-    ruvia::task_group reader(context.worker());
-    const ruvia::stop_group readerStop({ reader.token(), stop });
-    reader.spawn(subscription.read(readerStop.token()));
-    std::exception_ptr failure;
-    try {
-        while (!subscription.ready() && !stop.stop_requested()) {
-            if (co_await subscription.wait(std::chrono::seconds(15)) == LiveWait::Stopped) {
-                break;
-            }
+    while (!subscription.ready() && !stop.stop_requested()) {
+        if (co_await subscription.wait(std::chrono::seconds(15)) == LiveWait::Stopped) {
+            break;
         }
-        if (subscription.ready() && !stop.stop_requested()) {
-            co_await serve(subscription);
-        }
-    } catch (...) {
-        failure = std::current_exception();
     }
-    reader.request_stop();
-    co_await reader.join();
-    if (failure) {
-        std::rethrow_exception(failure);
+    if (subscription.ready() && !stop.stop_requested()) {
+        co_await serve(subscription);
     }
 }
 

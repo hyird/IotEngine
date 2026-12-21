@@ -23,6 +23,7 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/live_hub.h"
 #include "service/common/message_envelope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
@@ -47,7 +48,7 @@ class CollectorRuntime final {
   public:
     using OwnerIndex = std::size_t;
 
-    CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity);
+    CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity, std::shared_ptr<service::common::LiveHub> hub = {});
     CollectorRuntime(const CollectorRuntime&) = delete;
     CollectorRuntime& operator=(const CollectorRuntime&) = delete;
     ~CollectorRuntime();
@@ -79,6 +80,7 @@ class CollectorRuntime final {
     ruvia::event_loop_ref loop_;
     ruvia::worker_ref worker_;
     ruvia::redis_executor redis_;
+    std::shared_ptr<service::common::LiveHub> hub_;
     OwnerIndex index_{ 0 };
     ruvia::task_group scope_;
     ruvia::task_group projectionScope_;

@@ -600,15 +600,12 @@ class ConfigurationService final {
         }
         if (deviceChanged) {
             const std::vector<service::message::StreamField> fields{ { "aggregate", "device" } };
-            (void)co_await service::messaging::stream::publishAndWake(
+            (void)co_await service::utils::redis::add(
                 redis(context),
                 context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                 service::message::alert::kMetadataChangesStream,
                 fields,
-                std::nullopt,
-                service::message::WorkerStreamTask::FreshnessAlerts,
-                10000,
-                context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId
+                10000
             );
         }
         co_await service::messaging::idempotency::markProcessed(context, consumer, eventIds);

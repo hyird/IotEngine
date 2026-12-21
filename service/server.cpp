@@ -373,6 +373,8 @@ class CollectorWorkers final {
     struct Owner {
         std::unique_ptr<service::collector::CollectorWorker> collector;
         std::unique_ptr<service::gb28181::CollectorRuntime> gb28181;
+        std::shared_ptr<service::common::LiveHub> pubSubHub;
+        std::unique_ptr<ruvia::task_group> pubSubScope;
     };
 
     static ruvia::task<void> shutdown(Owner& owner) {
@@ -391,6 +393,16 @@ class CollectorWorkers final {
             }
         }
         owner.gb28181.reset();
+        if (owner.pubSubScope) {
+            owner.pubSubScope->request_stop();
+            try {
+                co_await owner.pubSubScope->join();
+            } catch (...) {
+                service::collector::logShutdownFailure("pubsub_mux");
+            }
+            owner.pubSubScope.reset();
+        }
+        owner.pubSubHub.reset();
         if (owner.collector) {
             try {
                 co_await owner.collector->shutdownRedis();
@@ -416,17 +428,41 @@ class CollectorWorkers final {
         try {
             redis = std::make_unique<ruvia::redis_client>(loop, redisConfig);
             co_await redis->connect();
+            owner.pubSubHub = std::make_shared<service::common::LiveHub>();
+            std::vector<std::string> collectorChannels{
+                service::message::consumer::inputChannel(identity.channels, service::message::configStream(identity.index, identity.instanceId)),
+                service::message::consumer::inputChannel(identity.channels, service::message::controlStream(identity.index, identity.instanceId)),
+                service::message::consumer::inputChannel(identity.channels, service::message::commandStream(identity.index, true, identity.instanceId)),
+                service::message::consumer::inputChannel(identity.channels, service::message::commandStream(identity.index, false, identity.instanceId)),
+            };
+            owner.pubSubHub->configureChannels({}, {}, collectorChannels);
+            owner.pubSubScope = std::make_unique<ruvia::task_group>(loop.worker());
+            auto [pubSubReadySender, pubSubReady] = service::utils::makeWorkerCompletion<void>(loop.worker());
+            auto readySender = std::make_shared<std::optional<service::utils::WorkerCompletionSender<void>>>(std::move(pubSubReadySender));
+            owner.pubSubScope->spawn(service::utils::redis::runPubSubMux(redis->executor(), loop.worker(), owner.pubSubHub, std::move(collectorChannels), std::nullopt, [readySender] {
+                if (*readySender) {
+                    (void)(*readySender)->complete();
+                    readySender->reset();
+                }
+            },
+                                                                         owner.pubSubScope->token()));
+            const auto readyWait = co_await pubSubReady.wait({ .stop_token_ = stopped });
+            if (!readyWait.has_value()) {
+                throw std::runtime_error("Collector Pub/Sub multiplexer startup interrupted");
+            }
             owner.collector = std::make_unique<service::collector::CollectorWorker>(
                 loop,
                 std::move(redis),
-                identity
+                identity,
+                owner.pubSubHub
             );
             if (gbConfig.enabled) {
                 owner.gb28181 = std::make_unique<service::gb28181::CollectorRuntime>(
                     loop,
                     owner.collector->redisExecutor(),
                     std::move(gbConfig),
-                    identity
+                    identity,
+                    owner.pubSubHub
                 );
                 co_await owner.gb28181->initialize();
             }
@@ -493,8 +529,12 @@ ApplicationComponents createComponents(
     components.database = std::move(process.database);
     components.serviceRedis = std::move(process.redis);
     components.collectorRedis = components.serviceRedis;
-    components.collectorRedis.blocking_pool_size_per_worker_ = gb28181.enabled ? 3 : 1;
-    components.serviceRedis.blocking_pool_size_per_worker_ = 4;
+    // 3 + 2 Redis connection architecture:
+    // - Service Worker: 2 command pool + 1 LiveHub Pub/Sub mux + 0 blocking
+    // - Collector Worker: 1 command pool + 1 LiveHub Pub/Sub mux + 0 blocking
+    // Ruvia validates blocking_pool_size_per_worker_ >= 1 and connects lazily (0 TCP sockets).
+    components.collectorRedis.blocking_pool_size_per_worker_ = 1;
+    components.serviceRedis.blocking_pool_size_per_worker_ = 1;
     components.edge = std::move(edge);
     components.host = std::move(process.host);
     components.port = process.port;

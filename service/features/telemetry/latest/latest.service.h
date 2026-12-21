@@ -125,18 +125,16 @@ ruvia::task<void> eraseDevice(const Redis& redis, const service::message::RedisC
 }
 
 template <typename Redis>
-ruvia::task<void> signalFreshness(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view instance) {
-    co_await service::messaging::stream::wakeWorker(
+ruvia::task<void> signalFreshness(const Redis& redis, const service::message::RedisChannelScope& scope) {
+    co_await service::messaging::stream::publishWake(
         redis,
         scope,
-        std::nullopt,
-        service::message::WorkerStreamTask::Freshness,
-        instance
+        service::message::wake::kFreshness
     );
 }
 
 // Applies one parsed message to the device's latest/runtime hashes.
-// KEYS: online deadlines, freshness wake stream, wake input channel. ARGV: device id, code,
+// KEYS: online deadlines, freshness wake channel. ARGV: device id, code,
 // protocol, observed at, updated at, source, online window, values JSON, publication sequence.
 // A point is replaced by a later observation; at the same observation time the
 // later publication sequence wins, so successive derived outputs keep calculation order.
@@ -201,9 +199,7 @@ if ARGV[6] ~= 'derived' and observed_at >= current_report then
     '_state', state_json, '_updated_at_ms', ARGV[5])
   redis.call('ZADD', deadlines_key, online_until, ARGV[1])
   if wake then
-    local id = redis.call('XADD', KEYS[2],
-                          'MAXLEN', '~', '100000', '*', 'task', 'freshness')
-    redis.call('PUBLISH', KEYS[3], id)
+    redis.call('PUBLISH', KEYS[2], '1')
   end
 end
 local count = 0
@@ -269,16 +265,15 @@ return 0
 )lua";
 
 template <typename Redis>
-ruvia::task<void> update(const Redis& redis, const service::message::RedisChannelScope& scope, const std::vector<service::message::ParsedDeviceMessage>& messages, std::string_view instance) {
+ruvia::task<void> update(const Redis& redis, const service::message::RedisChannelScope& scope, const std::vector<service::message::ParsedDeviceMessage>& messages) {
     if (messages.empty()) {
         co_return;
     }
     static const ruvia::redis_script script{ kUpdateLatestScript };
     const auto deadlinesKey = onlineDeadlinesKey();
-    const auto wakeStream = service::message::workerWakeStream(std::nullopt, instance);
-    const auto inputChannel = service::message::consumer::inputChannel(scope, wakeStream);
+    const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kFreshness);
     const auto nowText = std::to_string(co_await service::utils::redis::clockMilliseconds(redis));
-    const std::string_view keys[]{ deadlinesKey, wakeStream, inputChannel };
+    const std::string_view keys[]{ deadlinesKey, wakeChannel };
     const auto touched = co_await service::utils::redis::evalShaPipeline(redis, script, "device latest update", messages.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
         const auto& parsed = messages[index];
         const auto observed = std::to_string(parsed.observedAtMs);
@@ -737,7 +732,7 @@ return 1
         (void)co_await std::move(reportPipeline).template exec_each<std::int64_t>();
     }
     if (notify) {
-        co_await signalFreshness(redisExecutor, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
+        co_await signalFreshness(redisExecutor, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
         std::vector<std::string> projectedIds;
         projectedIds.reserve(devices.size());
         for (const auto& row : devices) {
@@ -784,7 +779,7 @@ inline ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context) {
         }
     }
     if (projected) {
-        co_await signalFreshness(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId);
+        co_await signalFreshness(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
         co_await publishRealtimeChange(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
     }
 }

@@ -127,7 +127,7 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectQuiet(redis, subscription, channel);
 
     // device-c has no runtime projection, so the batch must leave it untouched.
-    co_await latest::update(redis, kChannels, { report("device-a", now), report("device-a", now + 1), report("device-c", now) }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { report("device-a", now), report("device-a", now + 1), report("device-c", now) });
     co_await expectMessage(subscription, channel, "device-a");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "state")) == "online" && (co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "last_report_at_ms")) == std::to_string(now + 1) && !(co_await field(redis, service::message::telemetry::latestKey("device-a"), "pressure")).empty(), "update notification did not expose committed latest telemetry");
     require(!(co_await redis.exists(service::message::telemetry::runtimeKey("device-c"))) && !(co_await redis.exists(service::message::telemetry::latestKey("device-c"))), "unconfigured device acquired a realtime projection");
@@ -135,18 +135,18 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
 
     // A stale report touches nothing and publishes nothing.
     const auto pressure = co_await field(redis, service::message::telemetry::latestKey("device-a"), "pressure");
-    co_await latest::update(redis, kChannels, { report("device-a", now - 600000) }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { report("device-a", now - 600000) });
     co_await expectQuiet(redis, subscription, channel);
     require((co_await field(redis, service::message::telemetry::latestKey("device-a"), "pressure")) == pressure && (co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "last_report_at_ms")) == std::to_string(now + 1), "older report changed persisted telemetry");
 
     // The cached SHA survives a flushed script cache: NOSCRIPT reloads and retries once.
     (void)co_await command(redis, { "SCRIPT", "FLUSH" });
-    co_await latest::update(redis, kChannels, { report("device-b", now + 2) }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { report("device-b", now + 2) });
     co_await expectMessage(subscription, channel, "device-b");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-b"), "last_report_at_ms")) == std::to_string(now + 2), "script-cache recovery did not persist the report");
     co_await expectQuiet(redis, subscription, channel);
 
-    co_await latest::update(redis, kChannels, { report("device-b", now + 4), report("device-a", now + 3), report("device-a", now + 3) }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { report("device-b", now + 4), report("device-a", now + 3), report("device-a", now + 3) });
     co_await expectMessage(subscription, channel, "device-a,device-b");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "last_report_at_ms")) == std::to_string(now + 3) && (co_await field(redis, service::message::telemetry::runtimeKey("device-b"), "last_report_at_ms")) == std::to_string(now + 4), "multi-device batch notification did not expose every persisted report");
     co_await expectQuiet(redis, subscription, channel);
@@ -158,7 +158,7 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     auto typed = report("device-a", now + 5);
     typed.source = "derived";
     typed.valuesJson = R"({"values":{"wide":{"value":18446744073709549568,"value_text":"18446744073709549568","dataType":"UNSIGNED","derived":true,"quality":"good"},"float":{"value":0.10000000149011612,"value_text":"0.10000000149011612","dataType":"FLOAT32","derived":true,"quality":"good"}}})";
-    co_await latest::update(redis, kChannels, { typed }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { typed });
     co_await expectMessage(subscription, channel, "device-a");
     const auto wideText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "wide");
     const auto wide = ruvia::json_value::parse(wideText).value();
@@ -177,16 +177,16 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     auto partial = complete;
     partial.sequence = service::message::streamSequence("1700000000000-9");
     partial.valuesJson = R"({"values":{"sum":{"value":null,"derived":true,"quality":"missing"}}})";
-    co_await latest::update(redis, kChannels, { complete }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { complete });
     co_await expectMessage(subscription, channel, "device-a");
-    co_await latest::update(redis, kChannels, { partial }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { partial });
     co_await expectMessage(subscription, channel, "device-a");
     const auto sum = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
     require(sum.get<ruvia::model_string>("value").take_value()->view() == "16" && sum.get<ruvia::model_string>("quality").take_value()->view() == "good", "an earlier publication at the same observation time replaced the latest derived value");
     auto replacement = complete;
     replacement.sequence = service::message::streamSequence("1700000000001-0");
     replacement.valuesJson = R"({"values":{"sum":{"value":17,"value_text":"17","derived":true,"quality":"good"}}})";
-    co_await latest::update(redis, kChannels, { replacement }, "collector-test-instance");
+    co_await latest::update(redis, kChannels, { replacement });
     co_await expectMessage(subscription, channel, "device-a");
     const auto replaced = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
     require(replaced.get<ruvia::model_string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
