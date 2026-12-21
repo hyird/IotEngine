@@ -94,11 +94,11 @@ struct StateRecord final {
                 result.scalar = *result.value;
             }
         }
-        if (const auto unit = value.get<ruvia::string>("unit").take_value()) {
+        if (const auto unit = value.get<ruvia::model_string>("unit").take_value()) {
             result.unit = unit->view();
         }
         result.quality = result.value ? "good" : "missing";
-        if (const auto quality = value.get<ruvia::string>("quality").take_value()) {
+        if (const auto quality = value.get<ruvia::model_string>("quality").take_value()) {
             result.quality = quality->view();
         }
         return result;
@@ -124,7 +124,7 @@ struct StateRecord final {
         if (const auto windows = value.get<ruvia::json_value>("windows").take_value()) {
             (void)windows->for_each_field([&](std::string_view id, const ruvia::json_value& item) {
                 auto& window = state.windows[std::string(id)];
-                if (const auto unit = item.get<ruvia::string>("unit").take_value()) {
+                if (const auto unit = item.get<ruvia::model_string>("unit").take_value()) {
                     window.unit = unit->view();
                 }
                 if (const auto overflow = item.get<std::int64_t>("overflowUntil").take_value()) {

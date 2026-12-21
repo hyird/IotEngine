@@ -52,7 +52,7 @@ DeviceAccessLevel DeviceAccessService::rank(std::int64_t parsed) {
     return DeviceAccessLevel::none;
 }
 
-ruvia::task<ruvia::boxed_array<ModbusPoint>> DeviceService::modbusPoints(service::middleware::RequestContext& c, std::string_view id) {
+ruvia::task<ruvia::model_boxed_array<ModbusPoint>> DeviceService::modbusPoints(service::middleware::RequestContext& c, std::string_view id) {
     MqttUnreportedPoints unreported;
     const auto device = co_await loadDetail(c, id, &unreported);
     if (str(device.get<"status">()) != "enabled") {
@@ -79,7 +79,7 @@ ruvia::task<ruvia::boxed_array<ModbusPoint>> DeviceService::modbusPoints(service
             }
         }
     }
-    ruvia::boxed_array<ModbusPoint> result;
+    ruvia::model_boxed_array<ModbusPoint> result;
     if (const auto& elements = device.get<"elements">()) {
         for (const auto& element : *elements) {
             const auto pointId = str(element.get<"id">());
@@ -88,7 +88,7 @@ ruvia::task<ruvia::boxed_array<ModbusPoint>> DeviceService::modbusPoints(service
             }
             const auto mqttPoint = unreported.find(pointId);
             const bool readable = mqttPoint == unreported.end() || mqttPoint->second.first;
-            ruvia::boxed_array<ModbusPointOperation> operations;
+            ruvia::model_boxed_array<ModbusPointOperation> operations;
             if (const auto found = operationsByPoint.find(pointId); found != operationsByPoint.end()) {
                 for (const auto& [operationId, name] : found->second) {
                     const bool legacyAllowed = mqttPoint == unreported.end() || mqttPoint->second.second;
@@ -217,7 +217,7 @@ std::string_view DeviceService::redisArrayField(const ruvia::redis_value& value,
 }
 
 std::optional<std::string> DeviceService::jsonString(const ruvia::json_value& object, std::string_view field) {
-    const auto value = object.template get<ruvia::string>(field).take_value();
+    const auto value = object.template get<ruvia::model_string>(field).take_value();
     if (!value) {
         return std::nullopt;
     }

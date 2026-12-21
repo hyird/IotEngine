@@ -57,7 +57,7 @@ class OperationsController final {
     ruvia::task<ruvia::http_response> metrics(ruvia::context& context) {
         requireInternalAccess(context);
         auto text = co_await OperationsService::metrics(context);
-        auto response = context.body(std::move(text));
+        auto response = context.response_body(std::move(text));
         response.header("Content-Type", "text/plain; version=0.0.4; charset=UTF-8");
         co_return response;
     }

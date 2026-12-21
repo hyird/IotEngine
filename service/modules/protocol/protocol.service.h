@@ -19,7 +19,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -70,7 +70,7 @@ class ProtocolService {
     static bool validateDerivedPoints(const ruvia::json_value& config, std::span<const ruvia::json_value> sources = {});
 
   private:
-    static void validateMqttTopicProperties(std::string_view topic, const ruvia::array<service::common::DeviceParameterDefinition>& properties, bool controlPoints = false);
+    static void validateMqttTopicProperties(std::string_view topic, const ruvia::model_array<service::common::DeviceParameterDefinition>& properties, bool controlPoints = false);
 
     struct ConfigField {
         std::string_view name;
@@ -224,7 +224,7 @@ class ProtocolService {
     // Expose that model explicitly while retaining unknown JSON fields and point IDs.
     static std::string externalIoConfigJson(std::string_view text);
 
-    static ruvia::array<ExternalIoHardwareModel> externalIoModels();
+    static ruvia::model_array<ExternalIoHardwareModel> externalIoModels();
 
     static void validateExternalIoCapability(const ExternalIoConfig& model, std::string_view nodeModel, const ruvia::json_value& capability);
 

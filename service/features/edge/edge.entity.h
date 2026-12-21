@@ -22,7 +22,7 @@ namespace service::edge::persistence {
 
 // Redis ORM does not expose its encoded physical key for a fenced Lua write.
 // This fixed-key JSON mapping is used by GET and the atomic compare-and-publish.
-RUVIA_MODEL(IoStateEntity, RUVIA_OPTIONAL_FIELD(sequence, ruvia::string), RUVIA_REQUIRED_FIELD(node_id, ruvia::string), RUVIA_REQUIRED_FIELD(session, ruvia::string), RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(snapshot, ruvia::string));
+RUVIA_MODEL(IoStateEntity, RUVIA_OPTIONAL_FIELD(sequence, ruvia::model_string), RUVIA_REQUIRED_FIELD(node_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(session, ruvia::model_string), RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(snapshot, ruvia::model_string));
 
 inline constexpr std::string_view kSaveIoStateScript = R"lua(
 if redis.call('GET',KEYS[2]) ~= ARGV[2] then return 0 end

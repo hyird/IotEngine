@@ -15,18 +15,18 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/channel.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/redis_subscription.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
 #include "service/utils/log.h"
+#include "service/utils/worker_task.h"
 
 namespace service::utils::redis {
 
@@ -278,8 +278,8 @@ ruvia::task<void> forwardConsumerNotifications(
     Redis redis,
     const ruvia::worker_ref& worker,
     std::vector<std::string> channels,
-    ruvia::channel_sender<std::uint8_t> sender,
-    ruvia::one_shot_completion<std::exception_ptr> ready,
+    WorkerWake& wake,
+    WorkerCompletionSender<std::exception_ptr> ready,
     ruvia::stop_token stop
 ) {
     bool initialized = false;
@@ -310,7 +310,7 @@ ruvia::task<void> forwardConsumerNotifications(
                 initialized = true;
                 (void)ready.complete(nullptr);
             }
-            (void)sender.send(1); // Reconnect always drains durable state once.
+            wake.notify(); // Reconnect always drains durable state once.
             backoff = std::chrono::milliseconds(250);
             while (!stop.stop_requested()) {
                 const auto event = co_await subscription.read();
@@ -321,13 +321,13 @@ ruvia::task<void> forwardConsumerNotifications(
                     throw std::runtime_error("consumer subscription disconnected");
                 }
                 if (event->message()) {
-                    (void)sender.send(1); // Capacity one coalesces notifications, not data.
+                    wake.notify(); // Coalesces notifications, not data.
                 }
             }
         } catch (...) {
             if (!initialized) {
                 (void)ready.complete(std::current_exception());
-                sender.close();
+                wake.close();
                 co_return;
             }
             if (!stop.stop_requested()) {
@@ -349,11 +349,11 @@ ruvia::task<void> forwardConsumerNotifications(
     if (!initialized) {
         (void)ready.complete(std::make_exception_ptr(std::runtime_error("consumer subscription startup cancelled")));
     }
-    sender.close();
+    wake.close();
 }
 
 // One runtime invocation owns this structured notification scope. Healthy
-// subscription reads never time out; only the local channel waits for deadlines.
+// subscription reads never time out; only the local wake waits for deadlines.
 template <typename Redis, typename Operation>
 ruvia::task<void> withConsumerNotifications(
     const Redis& redis,
@@ -370,11 +370,11 @@ ruvia::task<void> withConsumerNotifications(
         channels.push_back(service::message::consumer::inputChannel(scope, stream));
         channels.push_back(service::message::consumer::deadlineChannel(scope, stream, group));
     }
-    auto [sender, receiver] = ruvia::make_channel<std::uint8_t>(worker, { .capacity_ = 1 });
-    auto [ready, initialized] = ruvia::make_one_shot<std::exception_ptr>(worker);
-    ruvia::task_scope tasks(worker);
+    WorkerWake wake(worker);
+    auto [ready, initialized] = makeWorkerCompletion<std::exception_ptr>(worker);
+    ruvia::task_group tasks(worker);
     const ruvia::stop_group combined({ stop, tasks.token() });
-    tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), std::move(sender), std::move(ready), combined.token()));
+    tasks.spawn(forwardConsumerNotifications(redis, worker, std::move(channels), wake, std::move(ready), combined.token()));
     std::exception_ptr failure;
     try {
         auto result = co_await initialized.wait({ .stop_token_ = combined.token() });
@@ -384,7 +384,7 @@ ruvia::task<void> withConsumerNotifications(
         if (auto error = std::move(result).take_value()) {
             std::rethrow_exception(error);
         }
-        co_await operation(receiver);
+        co_await operation(wake);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -403,7 +403,7 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
     std::string_view group,
     std::string_view consumer,
     bool& recovering,
-    ruvia::channel_receiver<std::uint8_t>& notifications,
+    WorkerWake& notifications,
     ruvia::stop_token stop,
     std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt,
     std::size_t count = 256,
@@ -457,9 +457,9 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
             if (wait && *wait <= std::chrono::milliseconds(0)) {
                 continue;
             }
-            const auto wake = co_await notifications.receive({ .timeout_ = businessDeadline.constrained_by(wait).timeout(), .stop_token_ = stop });
-            if (!wake.has_value() && !stop.stop_requested() &&
-                wake.status() != ruvia::wait_status::timed_out) {
+            const auto wakeStatus = co_await notifications.wait({ .timeout_ = businessDeadline.constrained_by(wait).timeout(), .stop_token_ = stop });
+            if (wakeStatus != ruvia::wait_status::value && !stop.stop_requested() &&
+                wakeStatus != ruvia::wait_status::timed_out) {
                 throw std::runtime_error("consumer notification reader closed");
             }
         } catch (const ruvia::redis_error& error) {

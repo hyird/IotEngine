@@ -65,7 +65,7 @@ class CommandProcessingRuntime final {
         for (const auto& stream : streams) {
             co_await utils::redis::ensureGroup(redis, stream, kGroup);
         }
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             ready.set_value();
             const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
             bool recovering = true;

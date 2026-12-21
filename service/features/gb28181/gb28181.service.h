@@ -18,13 +18,14 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/redis_subscription.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -1142,7 +1143,7 @@ class GbControlService final {
         if (operation == control_protocol::kDevicesOperation) {
             GbControlService::requireEnabled(enabled);
             const auto snapshot = co_await GbProjectionService::loadSnapshot(context);
-            ruvia::boxed_array<service::message::gb28181::Device> items;
+            ruvia::model_boxed_array<service::message::gb28181::Device> items;
             for (const auto& device : snapshot.devices) {
                 items.emplace_back(control_protocol::deviceJson(device));
             }
@@ -1430,7 +1431,7 @@ class GbControlService final {
             { "deadline_ms", std::to_string(deadlineMs) }
         };
         ruvia::stop_source expired;
-        ruvia::task_scope timer(context.worker());
+        ruvia::task_group timer(context.worker());
         const ruvia::stop_group timerStop{ stop, context.stop_token() };
         const ruvia::stop_group operationStop{ timerStop.token(), expired.token() };
         const ruvia::stop_group deadlineStop{ timerStop.token(), timer.token() };

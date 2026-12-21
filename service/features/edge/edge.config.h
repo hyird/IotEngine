@@ -7,9 +7,9 @@
 #include <utility>
 
 #include <ruvia/env.h>
+#include <ruvia/model_scalars.h>
 
 #include "service/common/message_edge.h"
-#include <ruvia/model_value.h>
 
 namespace service::edge::config {
 

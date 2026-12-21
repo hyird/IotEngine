@@ -11,7 +11,7 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -262,7 +262,7 @@ class AlertService final {
             const std::array<std::string_view, 12> createdColumns{ service::alert::entities::AlertRuleEntity::column_name<"id">(), service::alert::entities::AlertRuleEntity::column_name<"name">(), service::alert::entities::AlertRuleEntity::column_name<"device_id">(), service::alert::entities::AlertRuleEntity::column_name<"severity">(), service::alert::entities::AlertRuleEntity::column_name<"conditions">(), service::alert::entities::AlertRuleEntity::column_name<"logic">(), service::alert::entities::AlertRuleEntity::column_name<"silence_duration">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_condition">(), service::alert::entities::AlertRuleEntity::column_name<"recovery_wait_seconds">(), service::alert::entities::AlertRuleEntity::column_name<"status">(), service::alert::entities::AlertRuleEntity::column_name<"remark">(), service::alert::entities::AlertRuleEntity::column_name<"created_by">() };
             createdBuilder.insert_from(createdColumns, source).with("selected", selected).with("requested", requested).returning({ { "id", entities::AlertRuleEntity::column<"id">().to_expr().cast(Type::text) } });
             auto ids = co_await createdBuilder.get_scalars<std::string>();
-            ruvia::array<ruvia::string> createdIds;
+            ruvia::model_array<ruvia::model_string> createdIds;
             createdIds.reserve(ids.size());
             for (auto& id : ids) {
                 if (!id.empty()) {
@@ -274,7 +274,7 @@ class AlertService final {
                         id
                     );
                 }
-                createdIds.push_back(ruvia::string(std::move(id)));
+                createdIds.push_back(ruvia::model_string(std::move(id)));
             }
             ApplyTemplateResult response;
             response.set<"success">(static_cast<std::int64_t>(ids.size()))
@@ -304,7 +304,7 @@ class AlertService final {
             throw std::runtime_error("alert record page has no list");
         }
         (void)list->for_each_element([&page](const ruvia::json_value& record) {
-            const auto id = record.template get<ruvia::string>("id").take_value();
+            const auto id = record.template get<ruvia::model_string>("id").take_value();
             if (!id) {
                 throw std::runtime_error("alert record without id");
             }
@@ -521,14 +521,14 @@ class AlertService final {
         co_return (co_await resultBuilder.template get_scalar<std::string>()).value_or("{}");
     }
 
-    static void appendTextFilter(const std::optional<ruvia::string>& value, Query& query, const ruvia::db_expr& column, bool contains = false) {
+    static void appendTextFilter(const std::optional<ruvia::model_string>& value, Query& query, const ruvia::db_expr& column, bool contains = false) {
         if (!value || value->view().empty()) {
             return;
         }
         query.and_where(contains ? ruvia::pg_expr::ilike(column, "%" + std::string(value->view()) + "%") : column == value->view());
     }
 
-    static void appendUuidFilter(const std::optional<ruvia::string>& value, std::string_view parameter, Query& query, const ruvia::db_expr& column) {
+    static void appendUuidFilter(const std::optional<ruvia::model_string>& value, std::string_view parameter, Query& query, const ruvia::db_expr& column) {
         if (!value || value->view().empty()) {
             return;
         }

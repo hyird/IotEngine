@@ -79,7 +79,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
         streams,
         group,
         stop,
-        [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             co_await seedOwnerDeadlines(context);
             ready.set_value();
             bool recovering = true;
@@ -214,7 +214,7 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     co_await GbControlService::markProjectionDoneAndAcknowledge(redis, identity_.channels, stream, group, message.id, projectionId, receiptStream, applied);
 }
 
-CollectorRuntime::CollectorRuntime(ruvia::event_loop loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity)
+CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity)
     : identity_(std::move(identity)), config_(std::move(config)),
       loop_(std::move(loop)),
       worker_(loop_.worker()),
@@ -269,7 +269,7 @@ std::string CollectorRuntime::streamOwnerToken(const media::StreamStatus& stream
 }
 
 CollectorRuntime::~CollectorRuntime() {
-    // A task_scope owns coroutine frames that capture this object.  Releasing
+    // A task_group owns coroutine frames that capture this object.  Releasing
     // the object while they are still active would turn a failed shutdown
     // into a use-after-free, so make lifecycle misuse fail closed.
     if (started_.load() || sdk_ || scope_.size() != 0 || projectionScope_.size() != 0) {
@@ -493,8 +493,8 @@ void CollectorRuntime::enqueueBarrier(ProjectionCompletion completion, std::uint
 }
 
 ruvia::task<bool> CollectorRuntime::waitForProjection(ruvia::stop_token stop, std::uint64_t after) {
-    auto [completion, receiver] = ruvia::make_one_shot<bool>(worker_);
-    auto shared = std::make_shared<ruvia::one_shot_completion<bool>>(std::move(completion));
+    auto [completion, receiver] = service::utils::makeWorkerCompletion<bool>(worker_);
+    auto shared = std::make_shared<service::utils::WorkerCompletionSender<bool>>(std::move(completion));
     enqueueBarrier([shared](bool success) {
         (void)shared->complete(success);
     },
@@ -1035,7 +1035,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
         streams,
         group,
         stop,
-        [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             bool recovering = true;
             auto refreshAt = std::chrono::steady_clock::now() + kCollectorStreamRefresh;
             while (!stop.stop_requested()) {

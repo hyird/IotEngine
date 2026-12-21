@@ -13,10 +13,11 @@
 #include <ruvia/controller.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_query.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/http_client.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/middleware/request_context.h"
 
@@ -25,7 +26,7 @@
 
 namespace {
 
-RUVIA_MODEL(OperationMemoryResult, RUVIA_REQUIRED_FIELD(value, ruvia::string));
+RUVIA_MODEL(OperationMemoryResult, RUVIA_REQUIRED_FIELD(value, ruvia::model_string));
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -40,7 +41,7 @@ bool adjacent(const void* first, const void* second) {
     return left + 1 == right || right + 1 == left;
 }
 
-ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop loop, std::uint16_t databasePort, std::uint16_t redisPort) {
+ruvia::task<void> coldOperationsUseClientStorage(ruvia::event_loop_ref loop, std::uint16_t databasePort, std::uint16_t redisPort) {
     std::array<std::byte, 64 * 1024> buffer{};
     std::pmr::monotonic_buffer_resource request(buffer.data(), buffer.size());
 
@@ -170,11 +171,11 @@ class OperationMemoryController final {
     }
 };
 
-ruvia::task<void> verifyHttpRequest(ruvia::event_loop loop, std::uint16_t port) {
+ruvia::task<void> verifyHttpRequest(ruvia::event_loop_ref loop, std::uint16_t port) {
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = std::chrono::seconds(5) });
     {
-        const auto http = client.ref();
+        const auto http = client.executor();
         auto responseResult = co_await http.get("/operation-memory").send();
         check(responseResult.has_value(), "operation-memory HTTP request failed");
         auto response = std::move(*responseResult);
@@ -204,11 +205,11 @@ void requestStorageSurvives() {
     auto& app = ruvia::app();
     std::promise<void> ready;
     auto started = ready.get_future();
-    app.listen({ .address_ = "127.0.0.1", .http_ = port })
-        .workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
+    app.append_listener({ .address_ = "127.0.0.1", .http_ = port })
+        .set_workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .install(ruvia::use_db(databaseConfig))
         .install(ruvia::use_redis(redisConfig))
-        .on_start([&] {
+        .add_start_hook([&] {
             ready.set_value();
         });
     std::exception_ptr serverError;
@@ -228,7 +229,7 @@ void requestStorageSurvives() {
             throw std::runtime_error("operation memory app startup timed out");
         }
         started.get();
-        ruvia::event_loop_pool clients({ .loop_count_ = 1 });
+        ruvia::worker_pool clients({ .loop_count_ = 1 });
         clients.start();
         clients.loop(0).submit(verifyHttpRequest(clients.loop(0), port)).take_value().take_value();
         clients.request_stop();
@@ -249,7 +250,7 @@ void requestStorageSurvives() {
 
 int main() {
     try {
-        ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+        ruvia::worker_pool pool({ .loop_count_ = 1 });
         test::PostgreSqlReplyServer database;
         test::RedisReplyServer redis("+PONG\r\n");
         pool.start();

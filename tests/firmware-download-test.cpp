@@ -1,7 +1,5 @@
-#include <ruvia/app.h>
 #include <asio.hpp>
 #include <chrono>
-#include <ruvia/controller.h>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -12,6 +10,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
 
 namespace {
 
@@ -89,13 +90,13 @@ void serveAndVerify(const std::filesystem::path& path, const std::string& conten
     std::promise<void> ready;
     auto started = ready.get_future();
     // Linux file reads use the same asynchronous I/O pool as the application.
-    app.blocking_pool({ .thread_count_ = 1 })
-        .listen({ .address_ = "127.0.0.1", .http_ = port })
-        .workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
+    app.set_blocking_pool({ .thread_count_ = 1 })
+        .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+        .set_workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .use_worker_state<std::filesystem::path>([path] {
             return path;
         })
-        .on_start([&] {
+        .add_start_hook([&] {
             ready.set_value();
         });
     std::exception_ptr serverError;

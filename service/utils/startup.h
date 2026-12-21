@@ -6,7 +6,7 @@
 #include <utility>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 

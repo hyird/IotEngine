@@ -12,8 +12,9 @@
 
 #include <ruvia/app.h>
 #include <ruvia/controller.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/http_client.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/middleware/request_context.h"
 #include "service/modules/link/link.service.h"
@@ -152,11 +153,11 @@ class PublicIpTestController final {
     }
 };
 
-ruvia::task<void> verifyPublicIp(ruvia::event_loop loop, std::uint16_t port, Origin* origin) {
+ruvia::task<void> verifyPublicIp(ruvia::event_loop_ref loop, std::uint16_t port, Origin* origin) {
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s });
     {
-        const auto http = client.ref();
+        const auto http = client.executor();
         if (!origin) {
             auto response = co_await http.get("/test/ip").send();
             require(response && response->status().value() == 200, "disabled public IP lookup must succeed");
@@ -199,12 +200,12 @@ int main(int argc, char** argv) {
         reservation.close();
         std::promise<void> ready;
         auto started = ready.get_future();
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
+        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .http_ = port }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
         if (origin) {
             const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin->port());
-            app.http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" });
+            app.register_http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" });
         }
-        app.on_start([&] {
+        app.add_start_hook([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -220,7 +221,7 @@ int main(int argc, char** argv) {
         });
         require(started.wait_for(10s) == std::future_status::ready, "test app startup timed out");
         started.get();
-        ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+        ruvia::worker_pool pool({ .loop_count_ = 1 });
         pool.start();
         pool.loop(0).submit(verifyPublicIp(pool.loop(0), port, origin ? &*origin : nullptr)).take_value().take_value();
         pool.request_stop();

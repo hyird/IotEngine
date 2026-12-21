@@ -21,7 +21,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/crypto.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -1023,7 +1023,7 @@ class ConfigService final {
             const auto protocols = co_await capabilityBuilder.template get_scalar<std::string>();
             std::set<std::string, std::less<>> declared;
             if (protocols) {
-                if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(*protocols); parsed.has_value()) {
+                if (const auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(*protocols); parsed.has_value()) {
                     for (const auto& entry : parsed.value()) {
                         declared.emplace(entry.view());
                     }
@@ -1164,7 +1164,7 @@ class ConfigService final {
                 throw std::runtime_error("invalid snapshot device policy");
             }
             const auto& config = parsedConfig.value();
-            const auto policy = config.get<ruvia::string>("storagePolicy").take_value();
+            const auto policy = config.get<ruvia::model_string>("storagePolicy").take_value();
             const auto protocol = protocol::TelemetryValues::protocolName(device.protocol());
             if (!policy || (policy->view() != "report" && policy->view() != "change") || protocol.empty()) {
                 throw std::runtime_error("invalid snapshot device policy");

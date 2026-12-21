@@ -818,7 +818,7 @@ ruvia::task<void> DebugConnection::accept(debug::Request request) {
     }
     if (request.event == "subscription.cancel") {
         const auto data = std::move(ruvia::json_value::parse(request.data)).value();
-        const auto target = data.get<ruvia::string>("subscriptionId").take_value();
+        const auto target = data.get<ruvia::model_string>("subscriptionId").take_value();
         if (!target || !ruvia::uuid::try_parse(target->view())) {
             co_await reject(request.id, 10001, "订阅编号无效");
             co_return;
@@ -833,7 +833,7 @@ ruvia::task<void> DebugConnection::accept(debug::Request request) {
             operation->stop.request_stop();
             // Acknowledge only after the subscription has released its
             // notification receiver and finished any in-flight response.
-            (void)co_await operation->completion.second.receive({ .stop_token_ = tasks_.token() });
+            (void)co_await operation->completion.wait({ .stop_token_ = tasks_.token() });
         }
         co_await reply(request.id, "null");
         co_return;
@@ -981,7 +981,7 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
         }
     }
     operations_.erase(request.id);
-    operation->completion.first.close();
+    operation->completion.close();
 }
 
 std::string DebugConnection::subscriptionTopic(const service::message::RedisChannelScope& scope, const debug::Request& request) {

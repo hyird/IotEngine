@@ -382,7 +382,7 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
         if (!array.has_value() || !array.value().is_array()) {
             throw std::runtime_error("Invalid raw packet IDs");
         }
-        const auto ids = array.value().get<ruvia::array<ruvia::string>>();
+        const auto ids = array.value().get<ruvia::model_array<ruvia::model_string>>();
         if (!ids) {
             throw std::runtime_error("Invalid raw packet IDs");
         }

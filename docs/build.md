@@ -109,7 +109,7 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)（提交 `6c2af4e`），不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
+当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)（提交 `195aec0`），不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
 数据库迁移以全新安装基线 `0001_initial` 起步，后续结构变更按顺序追加增量迁移，不支持从基线前的旧版本数据库升级。Ruvia 迁移器要求非空计划覆盖历史表中全部已应用 id，PostgreSQL 迁移锁按数据库名与历史表名区分；`sys_schema_migrations` 只记录 schema 迁移；`device_data` 与 `device_data_acquisition` 双超表存储策略不写迁移历史，schema 迁移完成后在持有 advisory lock 的单个事务中比对 TimescaleDB 实际的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
@@ -147,7 +147,7 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 `RUVIA_ROUTES_BEGIN(Type)` 声明路由；Middleware 使用 `invoke(context&, next&)`，不继承框架类型。`context::state().bind()` 在作用域内绑定状态，`state().get<T>()` 读取已绑定值：全局校验中间件绑定默认错误码，路由中间件可覆盖；管理 SSE 由认证中间件绑定用户快照能力，未请求快照时不查询。
 既有路由、权限及字段校验顺序保持一致，入口通过公开 `ruvia::exception_text` 记录 UTF-8 失败原因。
 
-`document_root` 默认驻留不超过 64 KiB 的文件，
+`set_static_root` 默认驻留不超过 64 KiB 的文件，
 总预算为 16 MiB；默认每秒在 Worker 外重建快照，各 Worker 在请求之间采纳，验收须覆盖入口资源、条件请求和固件 Range 下载。
 连接、请求体、HTTP 客户端及 WebSocket 接收使用公开的 `http_io_buffer` 管理准备、提交与消费，
 项目不依赖此前的字符串覆盖写入实现；静态根目录绑定已打开的目录句柄，文件响应读取后复核身份。
@@ -156,9 +156,9 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
 数据库主连接池每个 Service Worker 6 条连接，`coordination`、`fence`、`background` 别名各 2 条，启动时全部建立，取连接最多等待 5 秒；迁移使用独立连接。部署时 PostgreSQL `max_connections` 须覆盖各实例的 Service Worker 数 × 12 条连接。保留 30 秒逐语句查询超时，显式禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
-独立 PostgreSQL 和 Redis 客户端通过 `executor()` 获取操作能力，独立 HTTP 客户端使用 `ref()`。应用通过 `app.install(ruvia::use_db(...))`、`app.install(ruvia::use_redis(...))` 和 `app.http_client()` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
-句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
-`event_loop::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。
+独立 PostgreSQL、Redis 和 HTTP 客户端统一通过 `executor()` 获取操作能力。应用通过 `app.install(ruvia::use_db(...))`、`app.install(ruvia::use_redis(...))` 和 `app.register_http_client()` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
+句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop_ref` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
+`event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/utils/worker_task.h` 的 `WorkerWake` / `WorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。
 JWT 验证通过 `verify_jwt()` 的结果判断令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。固件上传通过 `context::body_stream()` 分块读取；媒体 POST 用 `read_body()` 获取正文。HTTP 客户端通过 `send()`、`bytes()` 和 `body().pipe_to()` 的结果判断发送、缓冲读取和流式转发是否成功。WebSocket 升级后，处理器接收 `upgraded_context&` 与 `websocket&`，继续在接入 Worker 上复核权限。
 
 ### Worker 装配与启动认领

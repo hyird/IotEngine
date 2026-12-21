@@ -93,7 +93,7 @@ flowchart LR
 | `transport` | 协议类型、网络、第三方 SDK（不反向引 `service`/`runtime`/`controller`） |
 | `server.cpp` | 公开装配入口 |
 
-- **跨层隔离硬约束**：依赖无环，不访他组件内部状态，公共代码不反向依赖业务或页面。Controller 管管理请求接入，Transport 管设备协议接入（使用 Ruvia 唯一路由注册入口，不复制协议判断），Runtime 驱动连接与任务，Service 管业务与数据库操作（不接管生命周期，模块内禁自建线程/`io_context`/`event_loop_pool`）。`modules` 与 `features` 互不直接 `#include` 或直接调用：同 Worker 进程内的跨域协作只能通过 `service/common/` 中的无 I/O 契约端口（`*Port`，由 `server.cpp` 在 `use_worker_state` 装配绑定）或 DB/Redis 通信，跨 Worker/跨进程仅经 Redis 消息或数据库（不借全局对象、静态单例或绕过边界的私有回调直调）；双方共享的消息格式、Redis 键名与 Stream、任务投递契约、advisory lock ID 及版本仅在 `service/common/` 对应分域契约头定义一次，禁重复字面量。前端会话状态仅负责读写，认证刷新归所属 Service 并在应用入口注入请求层。
+- **跨层隔离硬约束**：依赖无环，不访他组件内部状态，公共代码不反向依赖业务或页面。Controller 管管理请求接入，Transport 管设备协议接入（使用 Ruvia 唯一路由注册入口，不复制协议判断），Runtime 驱动连接与任务，Service 管业务与数据库操作（不接管生命周期，模块内禁自建线程/`io_context`/`worker_pool`）。`modules` 与 `features` 互不直接 `#include` 或直接调用：同 Worker 进程内的跨域协作只能通过 `service/common/` 中的无 I/O 契约端口（`*Port`，由 `server.cpp` 在 `use_worker_state` 装配绑定）或 DB/Redis 通信，跨 Worker/跨进程仅经 Redis 消息或数据库（不借全局对象、静态单例或绕过边界的私有回调直调）；双方共享的消息格式、Redis 键名与 Stream、任务投递契约、advisory lock ID 及版本仅在 `service/common/` 对应分域契约头定义一次，禁重复字面量。前端会话状态仅负责读写，认证刷新归所属 Service 并在应用入口注入请求层。
 
 ## 2. Worker 并发、生命期与内存安全
 
@@ -121,7 +121,7 @@ flowchart LR
 
 ### 协程、并发同步与调度
 
-- **协程寿命与反过度包装**：仅真异步挂起返 `ruvia::task<T>`，纯计算/解析/校验保持同步，不把单次挂起前后的小辅助拆碎协程；无局部跨挂起保活且不改异常/取消语义的透传直接 `return inner();`（**禁无意义 `co_return co_await` 套娃**）；同步就绪快路径优先不先起协程帧；`co_await` 不卸载阻塞。**成员协程不保活 `this`**，引用参数不取得所有权，lambda 按值捕获也不保活闭包；可能稍后才被等待的冷任务须在返回前取得所需数据所有权，复杂异步流程用按值接参的具名协程，确需借用时用 `ruvia::task_scope` / `ruvia::operation_scope` 跟踪并等结束后再销毁或复用资源。**逃逸（异步/留存/跨线程）lambda 禁默认捕获 `[&]`/`[=]`**（防隐式捕获 `this` 或悬垂引用，须显式捕获并拥有化）。
+- **协程寿命与反过度包装**：仅真异步挂起返 `ruvia::task<T>`，纯计算/解析/校验保持同步，不把单次挂起前后的小辅助拆碎协程；无局部跨挂起保活且不改异常/取消语义的透传直接 `return inner();`（**禁无意义 `co_return co_await` 套娃**）；同步就绪快路径优先不先起协程帧；`co_await` 不卸载阻塞。**成员协程不保活 `this`**，引用参数不取得所有权，lambda 按值捕获也不保活闭包；可能稍后才被等待的冷任务须在返回前取得所需数据所有权，复杂异步流程用按值接参的具名协程，确需借用时用 `ruvia::task_group` / `ruvia::capability_scope` 跟踪并等结束后再销毁或复用资源。**逃逸（异步/留存/跨线程）lambda 禁默认捕获 `[&]`/`[=]`**（防隐式捕获 `this` 或悬垂引用，须显式捕获并拥有化）。
 - **回调契约与防重入**：新增回调入口须写清由谁持有、在哪个执行上下文调用、一次性还是持续订阅；一次性回调在调用用户代码前从槽位摘下；持久订阅明示解绑后已排队回调是否仍交付；取消请求不等于回调已退出，观察对象须活到最后一次可能访问结束。若回调可同步关闭会话，先摘除注册并在栈上快照完成所需数据，回调返回后禁访可能已销毁的宿主；成员按析构逆序声明（取消解链放末位）。
 - **线程、锁、原子与条件变量**：线程优先 `std::jthread` 且禁随意 `detach()`；单线程 Worker 或无共享状态内禁滥用 `mutex`/`atomic`。互斥锁与所护数据同域声明并注明关联，用 `std::scoped_lock`/`std::unique_lock` 管锁（禁裸 `lock`/`unlock`，多锁同时获取或固定加锁顺序防死锁）；共享非原子须明示 happens-before（`relaxed` 限纯计数，发布/消费标志须 `release`/`acquire` 配对）。**线程互斥锁严禁跨越可能挂起的 `co_await`**；锁内只更新状态或 `std::exchange` 取出对象，可能重入的 SDK/用户回调、移动与析构一律解锁后执行，同线程唤醒延至下轮循环防栈递归。**条件变量等待状态，不等待通知**：用同一互斥锁读写谓词并调 `cv.wait(lock, pred)`；多次等待共用超时预算时先算截止点用 `wait_until`，不让虚假唤醒重置预算。
 - **卸载与背压**：确需卸载阻塞或 CPU 密集任务时经 `ruvia::blocking_pool` 只传独立拥有的数据或不可变快照，结果回所属 Worker 消费，禁传连接、事务或可变业务对象。有界队列先取得槽位再移动负载；若队满允许重试，拒绝投递必须把完整负载留给调用方。

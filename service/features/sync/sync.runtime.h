@@ -10,8 +10,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/worker_timer.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/worker.h"
@@ -84,7 +84,7 @@ class SyncRuntime final {
             streams,
             kTelemetryGroup,
             stop,
-            [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+            [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
                 ready.set_value();
                 while (!stop.stop_requested()) {
                     bool failed = false;

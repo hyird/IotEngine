@@ -62,7 +62,7 @@ inline std::optional<Ipv4Cidr> mappedVirtualCidr(const Ipv4Cidr& real) noexcept 
 namespace service::message::vpn {
 
 // vpn.reconcile reply.
-RUVIA_MODEL(RuntimeStatus, RUVIA_REQUIRED_FIELD(platformSupported, bool), RUVIA_REQUIRED_FIELD(configured, bool), RUVIA_REQUIRED_FIELD(code, ruvia::string), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(runtimePeerCount, std::int64_t));
+RUVIA_MODEL(RuntimeStatus, RUVIA_REQUIRED_FIELD(platformSupported, bool), RUVIA_REQUIRED_FIELD(configured, bool), RUVIA_REQUIRED_FIELD(code, ruvia::model_string), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(runtimePeerCount, std::int64_t));
 
 inline constexpr std::string_view kRpcComponent{ "vpn" };
 inline constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
@@ -82,7 +82,7 @@ inline constexpr std::string_view kSyncEdgeRoutesOperation{ "sync-edge-routes" }
 
 // Reconcile vpn_route with the Edge bridge inventory of one edge peer.
 // actorId becomes vpn_route.created_by of newly mapped routes.
-RUVIA_MODEL(EdgeRouteSync, RUVIA_REQUIRED_FIELD(peerId, ruvia::string), RUVIA_REQUIRED_FIELD(networkId, ruvia::string), RUVIA_REQUIRED_FIELD(edgeNodeId, ruvia::string), RUVIA_REQUIRED_FIELD(actorId, ruvia::string));
+RUVIA_MODEL(EdgeRouteSync, RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string), RUVIA_REQUIRED_FIELD(networkId, ruvia::model_string), RUVIA_REQUIRED_FIELD(edgeNodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(actorId, ruvia::model_string));
 
 // The Edge projector commits these operations with the source change.
 // Outbox delivery through the local VPN port is at least once.
@@ -92,11 +92,11 @@ inline constexpr std::string_view kEdgeConfigResultOperation{ "edge-config-resul
 // An approved EdgeNode reported VPN support with a managed WireGuard public key
 // (common/wireguard.h validManagedKey). The VPN feature activates the edge peer,
 // synchronizes bridge routes, queues the VPN config and reconciles the Hub.
-RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(publicKey, ruvia::string), RUVIA_REQUIRED_FIELD(sessionEpoch, ruvia::string));
+RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(publicKey, ruvia::model_string), RUVIA_REQUIRED_FIELD(sessionEpoch, ruvia::model_string));
 
 // A VPN config task reached a terminal state on the Edge side. edge_task has
 // already been transitioned by the Edge projector; the VPN feature projects the
 // result onto vpn_route when configVersion still equals vpn_peer.config_revision.
-RUVIA_MODEL(EdgeConfigResult, RUVIA_REQUIRED_FIELD(peerId, ruvia::string), RUVIA_REQUIRED_FIELD(configVersion, std::int64_t), RUVIA_REQUIRED_FIELD(enabled, bool), RUVIA_REQUIRED_FIELD(applied, bool), RUVIA_REQUIRED_FIELD(errorMessage, ruvia::string));
+RUVIA_MODEL(EdgeConfigResult, RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string), RUVIA_REQUIRED_FIELD(configVersion, std::int64_t), RUVIA_REQUIRED_FIELD(enabled, bool), RUVIA_REQUIRED_FIELD(applied, bool), RUVIA_REQUIRED_FIELD(errorMessage, ruvia::model_string));
 
 } // namespace service::message::vpn

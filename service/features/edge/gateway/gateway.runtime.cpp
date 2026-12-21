@@ -116,7 +116,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
     std::optional<std::pair<ruvia::websocket_close_code, std::string_view>> closeFrame;
     // Egress must not wait for the node to speak first. This worker's own
     // dispatcher wakes only sessions accepted by this worker.
-    ruvia::task_scope egressScope(c.worker());
+    ruvia::task_group egressScope(c.worker());
     auto live = std::make_shared<LiveSession>(LiveSession{
         .context = &c,
         .socket = &socket,

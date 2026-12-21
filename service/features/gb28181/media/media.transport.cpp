@@ -151,7 +151,7 @@ thread_local ZlmSdk::OwnerIndex ZlmSdk::actorOwner_ = ZlmSdk::kUnassignedOwner;
 
 struct SdkSupervisor::Route final
     : std::enable_shared_from_this<SdkSupervisor::Route> {
-    Route(ruvia::event_loop value, CollectorCallbacks valueCallbacks)
+    Route(ruvia::event_loop_ref value, CollectorCallbacks valueCallbacks)
         : worker(value.worker()), callbacks(std::move(valueCallbacks)) {}
 
     void streamChanged(std::string app, std::string stream, std::string schema, bool online, int readerCount) {
@@ -400,7 +400,7 @@ bool SdkSupervisor::started() const noexcept {
 }
 
 std::shared_ptr<ZlmSdk>
-SdkSupervisor::registerCollector(OwnerIndex owner, ruvia::event_loop loop, CollectorCallbacks callbacks) {
+SdkSupervisor::registerCollector(OwnerIndex owner, ruvia::event_loop_ref loop, CollectorCallbacks callbacks) {
     if (!loop.valid() || !loop.worker().valid()) {
         throw std::invalid_argument(
             "ZLMediaKit SDK collector route requires a valid EventLoop"

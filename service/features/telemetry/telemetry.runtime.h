@@ -81,7 +81,7 @@ class PersistenceRuntime final {
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         const std::vector<std::string> streams{ consumerStream(route.consumer) };
         co_await utils::redis::ensureGroup(redis, streams.front(), group);
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, group, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, group, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             ready.set_value();
             bool recovering = true;
             while (!stop.stop_requested()) {
@@ -119,7 +119,7 @@ class PersistenceRuntime final {
         for (const auto& stream : streams) {
             co_await utils::redis::ensureGroup(redis, stream, group);
         }
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, group, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, group, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             auto deadline = co_await TelemetryService::retireExpiredFreshness(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
             ready.set_value();
             bool changed = false;

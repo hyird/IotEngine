@@ -9,6 +9,7 @@
 #include <string_view>
 #include <utility>
 
+#include <ruvia/connection_info.h>
 #include <ruvia/context.h>
 #include <ruvia/crypto.h>
 #include <ruvia/decimal_text.h>
@@ -21,7 +22,7 @@
 
 namespace service::common {
 
-RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
+RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
 
 inline constexpr std::int64_t kValidationErrorCode{ 10001 };
 inline constexpr std::int64_t kBadRequestErrorCode{ 10002 };
@@ -38,7 +39,7 @@ inline constexpr std::int64_t kTokenExpiredErrorCode{ 11005 };
 inline constexpr std::int64_t kTokenInvalidErrorCode{ 11006 };
 inline constexpr std::int64_t kPermissionDeniedErrorCode{ 11007 };
 
-RUVIA_MODEL(ErrorResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string));
+RUVIA_MODEL(ErrorResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
 
 struct Page final {
     std::int64_t page{ 1 };

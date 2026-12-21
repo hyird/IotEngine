@@ -15,7 +15,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -159,7 +159,7 @@ class CommandService final {
             }
             if (const auto& actualJson = row.template get<"actual_values">(); !actualJson.empty() && actualJson != "[]") {
                 if (auto parsed = ruvia::json_value::parse(actualJson); parsed.has_value() && parsed.value().is_array()) {
-                    ruvia::boxed_array<service::device::DeviceCommandActualValueDto> actualValues;
+                    ruvia::model_boxed_array<service::device::DeviceCommandActualValueDto> actualValues;
                     std::size_t actualCount = 0;
                     (void)parsed.value().for_each_element([&](const ruvia::json_value& entry) {
                         if (actualCount >= 8) {
@@ -170,7 +170,7 @@ class CommandService final {
                             return true;
                         }
                         const auto fieldText = [&](std::string_view key) -> std::string {
-                            if (const auto v = entry.get<ruvia::string>(key).take_value()) {
+                            if (const auto v = entry.get<ruvia::model_string>(key).take_value()) {
                                 return std::string(v->view());
                             }
                             if (const auto v = entry.get<std::int64_t>(key).take_value()) {
@@ -213,7 +213,7 @@ class CommandService final {
             context.userId
         );
 
-        ruvia::boxed_array<service::device::DeviceCommandStatusDto> statuses;
+        ruvia::model_boxed_array<service::device::DeviceCommandStatusDto> statuses;
         bool complete = true;
         for (const auto id : parsedIds) {
             const auto found = byId.find(id);
@@ -267,7 +267,7 @@ class CommandService final {
         if (mqttMessage) {
             request.template set<"mqttMessageId">(mqttMessage->view());
         }
-        ruvia::array<ruvia::array<ruvia::string>> pairs;
+        ruvia::model_array<ruvia::model_array<ruvia::model_string>> pairs;
         for (const auto& [elementId, value] : elements) {
             auto& pair = pairs.emplace_back();
             pair.emplace_back(std::string_view(elementId));
@@ -279,7 +279,7 @@ class CommandService final {
         if (submitted.template get<"commandIds">().empty()) {
             common::fail(service::common::kBadGatewayErrorCode, "Invalid command submission result", 502);
         }
-        ruvia::boxed_array<ruvia::string> ids;
+        ruvia::model_boxed_array<ruvia::model_string> ids;
         for (const auto& id : submitted.template get<"commandIds">()) {
             ids.emplace_back(id.view());
         }
@@ -290,7 +290,7 @@ class CommandService final {
 
     template <typename Body>
     static std::vector<std::pair<std::string, std::string>> normalize(const Body& body) {
-        const auto* elements = [&]() -> const ruvia::array<service::device::DeviceCommandElementBody>* {
+        const auto* elements = [&]() -> const ruvia::model_array<service::device::DeviceCommandElementBody>* {
             if constexpr (std::is_same_v<Body, SubmitCommandBody>) {
                 return &body.template get<"elements">();
             } else {

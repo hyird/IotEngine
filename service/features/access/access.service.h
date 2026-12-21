@@ -19,7 +19,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -474,15 +474,15 @@ class DeliveryService final {
                 if (!item.is_object()) {
                     return true;
                 }
-                const auto type = item.get<ruvia::string>("type").take_value();
+                const auto type = item.get<ruvia::model_string>("type").take_value();
                 const auto value = item.get<ruvia::json_value>("value").take_value();
-                const auto text = item.get<ruvia::string>("value").take_value();
+                const auto text = item.get<ruvia::model_string>("value").take_value();
                 const bool jpeg = type && type->view() == "JPEG";
                 const bool dataUrl = text && text->view().starts_with("data:image/");
                 if (!value || (!jpeg && !dataUrl)) {
                     return true;
                 }
-                const auto name = item.get<ruvia::string>("name").take_value();
+                const auto name = item.get<ruvia::model_string>("name").take_value();
                 image = "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" +
                     service::utils::jsonQuoted(name ? name->view() : std::string_view("image")) +
                     ",\"data\":" + std::string(value->view()) +
@@ -898,7 +898,7 @@ class AccessOperationService final {
   public:
     template <typename Context>
     static ruvia::task<void> audit(Context& context, const service::message::access::AuditRequest& request) {
-        const auto text = [](const std::optional<ruvia::string>& value) {
+        const auto text = [](const std::optional<ruvia::model_string>& value) {
             return value ? std::string(value->view()) : std::string{};
         };
         const auto json = [](const std::optional<ruvia::json_value>& value) {

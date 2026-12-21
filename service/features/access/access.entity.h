@@ -259,20 +259,20 @@ struct LatestValuesRecord final {
             }
             Point point;
             point.id.assign(field);
-            if (const auto value = parsed.get<ruvia::string>("id").take_value()) {
+            if (const auto value = parsed.get<ruvia::model_string>("id").take_value()) {
                 point.id.assign(value->view());
             }
             point.name = point.id;
-            if (const auto value = parsed.get<ruvia::string>("name").take_value()) {
+            if (const auto value = parsed.get<ruvia::model_string>("name").take_value()) {
                 point.name.assign(value->view());
             }
-            if (const auto value = parsed.get<ruvia::string>("unit").take_value()) {
+            if (const auto value = parsed.get<ruvia::model_string>("unit").take_value()) {
                 point.unit.assign(value->view());
             }
-            if (const auto value = parsed.get<ruvia::string>("dataType").take_value()) {
+            if (const auto value = parsed.get<ruvia::model_string>("dataType").take_value()) {
                 point.dataType.assign(value->view());
             }
-            if (const auto value = parsed.get<ruvia::string>("encode").take_value()) {
+            if (const auto value = parsed.get<ruvia::model_string>("encode").take_value()) {
                 point.encode.assign(value->view());
             }
             if (const auto value = parsed.get<std::int64_t>("sort").take_value()) {
@@ -287,7 +287,7 @@ struct LatestValuesRecord final {
                     point.dataType
                 );
             }
-            if (const auto value = parsed.get<ruvia::string>("access").take_value(); value && value->view() == "rw") {
+            if (const auto value = parsed.get<ruvia::model_string>("access").take_value(); value && value->view() == "rw") {
                 point.access = "rw";
             }
             latest.insert_or_assign(point.id, std::move(point));

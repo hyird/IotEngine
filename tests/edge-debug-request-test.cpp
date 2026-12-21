@@ -21,7 +21,7 @@ void require(bool condition, const char* reason) {
     }
 }
 
-RUVIA_MODEL(EchoBody, RUVIA_REQUIRED_FIELD(value, ruvia::string, RUVIA_MIN_BYTES(2, "short")));
+RUVIA_MODEL(EchoBody, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_MIN_BYTES(2, "short")));
 
 class EventProbe final {
   public:
@@ -147,12 +147,12 @@ int main() {
         const auto url = "http://127.0.0.1:" + std::to_string(port);
         auto& app = ruvia::app();
         std::exception_ptr failure;
-        app.blocking_pool(nullptr)
-            .listen({ .address_ = "127.0.0.1", .http_ = port })
-            .workers({ .worker_count_ = 1 })
-            .http_client({ .alias_ = "probe", .base_url_ = url, .request_timeout_ = std::chrono::seconds(5) })
+        app.disable_blocking_pool()
+            .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+            .set_workers({ .worker_count_ = 1 })
+            .register_http_client({ .alias_ = "probe", .base_url_ = url, .request_timeout_ = std::chrono::seconds(5) })
             .use_worker_state<service::common::UuidV7State>()
-            .on_start([&app, &failure, id] {
+            .add_start_hook([&app, &failure, id] {
                 const auto result = app.worker_for("probe").post([&app, &failure, id](ruvia::web_worker_context& worker) -> ruvia::task<void> {
                     try {
                         co_await exerciseEvents(worker, id);

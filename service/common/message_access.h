@@ -73,7 +73,7 @@ inline std::vector<std::string> parseStringArray(std::string_view json) {
     if (!array.has_value() || !array.value().is_array()) {
         throw std::runtime_error("invalid projected access-session array");
     }
-    const auto parsed = array.value().get<ruvia::array<ruvia::string>>();
+    const auto parsed = array.value().get<ruvia::model_array<ruvia::model_string>>();
     if (!parsed) {
         throw std::runtime_error("invalid projected access-session array");
     }
@@ -205,6 +205,6 @@ inline constexpr std::string_view kRefreshOperation{ "refresh" };
 inline constexpr std::string_view kAuditOperation{ "audit" };
 
 // access.audit: open-access request audit forwarded by the module to the feature.
-RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string), RUVIA_OPTIONAL_FIELD(method, ruvia::string), RUVIA_OPTIONAL_FIELD(target, ruvia::string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));
+RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::model_string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(method, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::model_string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));
 
 } // namespace service::message::access

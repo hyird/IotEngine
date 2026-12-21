@@ -255,7 +255,7 @@ class TerminalService final {
             co_return "{}";
         }
         if (operation == "terminal-events") {
-            ruvia::boxed_array<service::message::terminal::Event> events;
+            ruvia::model_boxed_array<service::message::terminal::Event> events;
             const auto outputKey = service::message::terminal::terminalOutputKey(node, id);
             const auto& after = input.get<"after">();
             const auto& ready = input.get<"ready">();

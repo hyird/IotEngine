@@ -10,7 +10,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 
 #include "service/common/database.h"
@@ -63,7 +63,7 @@ class DeptService {
             .offset((page - 1) * pageSize);
         const auto [rows, count] = co_await query.template get_many_and_count<entities::DepartmentDetails>();
         const auto total = static_cast<std::int64_t>(count);
-        ruvia::boxed_array<DeptItemDto> departments;
+        ruvia::model_boxed_array<DeptItemDto> departments;
         for (const auto& row : rows) {
             auto& item = departments.emplace_back();
             fill(item, row);
@@ -78,14 +78,14 @@ class DeptService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeptOptionDto>> options(Context& c) {
+    ruvia::task<ruvia::model_boxed_array<DeptOptionDto>> options(Context& c) {
         ruvia::db_find_options options;
         options.where_ = entities::DeptEntity::column<"deleted_at">().is_null();
 
         const std::array<ruvia::db_order_term, 2> findOrder1{ { { entities::DeptEntity::column<"sort_order">() }, { entities::DeptEntity::column<"id">() } } };
         options.order_ = findOrder1;
         const auto rows = co_await db(c).template repository<entities::DeptEntity>().find(options);
-        ruvia::boxed_array<DeptOptionDto> result;
+        ruvia::model_boxed_array<DeptOptionDto> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.set<"id">(row.template get<"id">())

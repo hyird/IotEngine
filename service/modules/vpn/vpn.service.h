@@ -19,10 +19,9 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
 
@@ -45,6 +44,7 @@
 #include "service/utils/network.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
+#include "service/utils/worker_task.h"
 
 namespace service::vpn {
 
@@ -865,16 +865,16 @@ return 1
     ruvia::task<void> closeDesktopSession(Context& c, std::string_view peerId, std::string_view connectionId) {
         // A request-bound executor retains the HTTP stop token even after
         // with_options(). Close the lease in an independent job on its owner.
-        auto [complete, done] = ruvia::make_one_shot<std::exception_ptr>(c.worker());
+        auto [complete, done] = service::utils::makeWorkerCompletion<std::exception_ptr>(c.worker());
         const auto posted = c.template worker_state<ruvia::web_worker_ref>().post(
-            [complete = std::move(complete), peerId = std::string(peerId), connectionId = std::string(connectionId)](ruvia::web_worker_context& worker) -> ruvia::task<void> {
+            [complete = std::move(complete), peerId = std::string(peerId), connectionId = std::string(connectionId)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
                 std::exception_ptr failure;
                 try {
                     co_await closeDesktopSessionOnWorker(worker, peerId, connectionId);
                 } catch (...) {
                     failure = std::current_exception();
                 }
-                if (!complete.complete(failure).accepted() && failure) {
+                if (!complete.complete(failure) && failure) {
                     std::rethrow_exception(failure);
                 }
             }

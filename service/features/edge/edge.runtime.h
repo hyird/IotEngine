@@ -100,7 +100,7 @@ class DispatcherRuntime final {
             ~SessionCleanup() { dispatcher.clear(); }
         } cleanup{ dispatcher };
 
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, message::edge::dispatch::kGroup, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, message::edge::dispatch::kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             ready.set_value();
             bool recovering = true;
             auto expiresAt = std::optional(std::chrono::steady_clock::now());

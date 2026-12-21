@@ -251,7 +251,7 @@ class JsonValueTemplate final {
                 node.elements.push_back(parse(child, allowed, sparse, unique, depth + 1, maxDepth, prefixes));
                 return true;
             });
-        } else if (const auto text = raw.get<ruvia::string>(); text && text->view().starts_with('$')) {
+        } else if (const auto text = raw.get<ruvia::model_string>(); text && text->view().starts_with('$')) {
             const auto token = text->view();
             const bool named = std::any_of(prefixes.begin(), prefixes.end(), [&](const auto& prefix) {
                 return token.starts_with(prefix) && token.size() > prefix.size();

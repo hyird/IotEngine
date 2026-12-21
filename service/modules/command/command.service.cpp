@@ -317,11 +317,11 @@ ruvia::task<void> CommandService::fillOperationsForDb(
         if (item == items.end()) {
             continue;
         }
-        ruvia::boxed_array<service::device::DeviceCommandOperationDto> operationDtos;
+        ruvia::model_boxed_array<service::device::DeviceCommandOperationDto> operationDtos;
         for (const auto& operation : operations) {
             auto& operationDto = operationDtos.emplace_back();
             operationDto.template set<"name">(operation.name);
-            ruvia::boxed_array<service::device::DeviceCommandOperationElementDto> elementDtos;
+            ruvia::model_boxed_array<service::device::DeviceCommandOperationElementDto> elementDtos;
             for (const auto& elementDto : operation.elements) {
                 auto& outElement = elementDtos.emplace_back();
                 outElement.template set<"elementId">(elementDto.id).template set<"name">(elementDto.name).template set<"value">("");
@@ -347,7 +347,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
                     outElement.template set<"digits">(*elementDto.digits);
                 }
                 if (!elementDto.options.empty()) {
-                    ruvia::boxed_array<service::device::DeviceCommandOptionDto> optionDtos;
+                    ruvia::model_boxed_array<service::device::DeviceCommandOptionDto> optionDtos;
                     for (const auto& option : elementDto.options) {
                         optionDtos.emplace_back().template set<"label">(option.label).template set<"value">(option.value);
                     }
@@ -375,7 +375,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
         if (!config.template get<"commands">() || !config.template get<"points">()) {
             continue;
         }
-        ruvia::boxed_array<service::device::DeviceCommandOperationDto> operations;
+        ruvia::model_boxed_array<service::device::DeviceCommandOperationDto> operations;
         service::utils::JsonValueTemplate::Tokens allowed{};
         for (const auto& point : *config.template get<"points">()) {
             allowed.emplace("$point:" + std::string(point.template get<"name">().view()));
@@ -393,7 +393,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
             }
             auto& operation = operations.emplace_back();
             operation.template set<"name">(command.template get<"name">().view()).template set<"mqttMessageId">(command.template get<"id">().view());
-            ruvia::boxed_array<service::device::DeviceCommandOperationElementDto> elements;
+            ruvia::model_boxed_array<service::device::DeviceCommandOperationElementDto> elements;
             for (const auto& point : *config.template get<"points">()) {
                 if (!message.references("$point:" + std::string(point.template get<"name">().view())) && !topicNames.contains(point.template get<"name">().view())) {
                     continue;
@@ -404,7 +404,7 @@ ruvia::task<void> CommandService::fillOperationsForDb(
                     outElement.template set<"unit">(point.template get<"unit">()->view());
                 }
                 if (point.template get<"dataType">().view() == "BOOL") {
-                    ruvia::boxed_array<service::device::DeviceCommandOptionDto> options;
+                    ruvia::model_boxed_array<service::device::DeviceCommandOptionDto> options;
                     for (const auto value : { "1", "0" }) {
                         options.emplace_back().template set<"label">(value).template set<"value">(value);
                     }

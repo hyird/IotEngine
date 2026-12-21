@@ -91,7 +91,7 @@ class AlertRuntime final {
             streams,
             kTelemetryGroup,
             stop,
-            [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+            [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
                 ready.set_value();
                 while (!stop.stop_requested()) {
                     bool failed = false;
@@ -153,7 +153,7 @@ class AlertRuntime final {
             streams,
             kMetadataGroup,
             stop,
-            [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+            [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
                 ready.set_value();
                 while (!stop.stop_requested()) {
                     bool failed = false;

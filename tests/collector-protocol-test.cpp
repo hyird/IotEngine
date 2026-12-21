@@ -28,8 +28,10 @@
 #include <vector>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/redis_subscription.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
@@ -72,7 +74,7 @@ inline const service::message::RedisChannelScope kChannels{ 0 };
 
 template <typename Result>
 Result runTask(ruvia::task<Result> task) {
-    ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+    ruvia::worker_pool pool({ .loop_count_ = 1 });
     pool.start();
     auto completion = pool.loop(0).submit(std::move(task)).take_value();
     if constexpr (std::is_void_v<Result>) {
@@ -150,7 +152,7 @@ ruvia::task<void> expectPubSub(
 }
 
 template <typename Test>
-ruvia::task<void> runRedisTask(ruvia::event_loop loop, std::uint16_t port, Test test) {
+ruvia::task<void> runRedisTask(ruvia::event_loop_ref loop, std::uint16_t port, Test test) {
     ruvia::redis_config configuration;
     configuration.host_ = "127.0.0.1";
     configuration.port_ = port;
@@ -174,7 +176,7 @@ ruvia::task<void> runRedisTask(ruvia::event_loop loop, std::uint16_t port, Test 
 template <typename Test>
 void runRedisTest(Test test) {
     test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
-    ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+    ruvia::worker_pool pool({ .loop_count_ = 1 });
     pool.start();
     auto completion = pool.loop(0).submit(runRedisTask(pool.loop(0), redis.port(), std::move(test))).take_value();
     try {

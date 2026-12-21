@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 
 #include "service/common/database.h"
@@ -66,7 +66,7 @@ class UserService {
         const auto [rows, count] = co_await query.template get_many_and_count<entities::UserDetails>();
         const auto total = static_cast<std::int64_t>(count);
 
-        ruvia::boxed_array<UserItemDto> users;
+        ruvia::model_boxed_array<UserItemDto> users;
         for (const auto& row : rows) {
             auto& item = users.emplace_back();
             fillBase(item, row);
@@ -82,7 +82,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<UserOptionDto>> options(Context& c, std::optional<std::string_view> keyword) {
+    ruvia::task<ruvia::model_boxed_array<UserOptionDto>> options(Context& c, std::optional<std::string_view> keyword) {
         auto where = entities::UserEntity::column<"deleted_at">().is_null() &&
             entities::UserEntity::column<"status">() == "enabled";
         if (keyword && !keyword->empty()) {
@@ -96,7 +96,7 @@ class UserService {
         options.order_ = findOrder1;
         options.limit_ = 100;
         const auto rows = co_await db(c).template repository<entities::UserEntity>().find(options);
-        ruvia::boxed_array<UserOptionDto> result;
+        ruvia::model_boxed_array<UserOptionDto> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.set<"id">(row.template get<"id">())
@@ -193,7 +193,7 @@ class UserService {
             changes.push_back({ column, ruvia::db_expr::value(value) });
             changed = true;
         };
-        auto appendNullable = [&](std::string_view column, bool isNull, const std::optional<ruvia::string>& value) {
+        auto appendNullable = [&](std::string_view column, bool isNull, const std::optional<ruvia::model_string>& value) {
             if (isNull || !value) {
                 changes.push_back({ column, ruvia::db_expr::null() });
             } else {
@@ -324,7 +324,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<service::role::RoleOptionDto>>
+    ruvia::task<ruvia::model_boxed_array<service::role::RoleOptionDto>>
     loadRoles(Context& c, std::string_view userId) {
         auto query = db(c).template repository<service::role::entities::RoleEntity>().query_builder("r");
         query.select({ { "id" }, { "name" }, { "code" } })
@@ -333,7 +333,7 @@ class UserService {
             .and_where(service::role::entities::RoleEntity::column<"deleted_at">().is_null())
             .order_by(ruvia::db_expr::column(service::role::entities::RoleEntity::column_name<"id">()));
         const auto rows = co_await query.get_many();
-        ruvia::boxed_array<service::role::RoleOptionDto> roles;
+        ruvia::model_boxed_array<service::role::RoleOptionDto> roles;
         for (const auto& row : rows) {
             auto& role = roles.emplace_back();
             role.set<"id">(row.template get<"id">())
@@ -412,7 +412,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<void> validateRoles(Context& c, const ruvia::array<ruvia::string>& roleIds, std::string_view operatorId) {
+    ruvia::task<void> validateRoles(Context& c, const ruvia::model_array<ruvia::model_string>& roleIds, std::string_view operatorId) {
         const bool operatorIsSuperadmin = co_await isUserSuperadmin(c, operatorId);
         std::optional<std::set<std::string, std::less<>>> operatorPermissions;
         std::set<std::string_view, std::less<>> seenRoleIds;
@@ -462,7 +462,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<void> validateDepartment(Context& c, const std::optional<ruvia::string>& departmentId) {
+    ruvia::task<void> validateDepartment(Context& c, const std::optional<ruvia::model_string>& departmentId) {
         if (!departmentId || departmentId->view().empty()) {
             co_return;
         }
@@ -475,7 +475,7 @@ class UserService {
     }
 
     template <typename Context>
-    ruvia::task<bool> containsSuperadmin(Context& c, const ruvia::array<ruvia::string>& roleIds) {
+    ruvia::task<bool> containsSuperadmin(Context& c, const ruvia::model_array<ruvia::model_string>& roleIds) {
         for (const auto& roleId : roleIds) {
             ruvia::db_find_options options;
             options.where_ =
@@ -500,7 +500,7 @@ class UserService {
         );
     }
 
-    static ruvia::task<void> replaceRoles(ruvia::db_transaction& tx, std::string_view userId, const ruvia::array<ruvia::string>& roleIds, service::common::UuidV7State& uuidState) {
+    static ruvia::task<void> replaceRoles(ruvia::db_transaction& tx, std::string_view userId, const ruvia::model_array<ruvia::model_string>& roleIds, service::common::UuidV7State& uuidState) {
         (void)co_await tx.template repository<entities::UserRoleEntity>().delete_by(
             entities::UserRoleEntity::column<"user_id">() == userId
         );

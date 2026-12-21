@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "service/common/uuid.h"
 #include "service/features/gb28181/device/device.protocol.h"
@@ -37,7 +37,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     using ViewerCountObserver =
         std::function<void(const std::string& streamId, unsigned int viewerCount)>;
 
-    SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop ioLoop, ViewerCountObserver viewerCountObserver = {}, media::ZlmSdk::OwnerIndex owner = media::ZlmSdk::kUnassignedOwner);
+    SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver = {}, media::ZlmSdk::OwnerIndex owner = media::ZlmSdk::kUnassignedOwner);
     ~SipServer();
 
     void start();
@@ -163,7 +163,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     ViewerCountObserver viewerCountObserver_;
     media::ZlmSdk::OwnerIndex owner_{ media::ZlmSdk::kUnassignedOwner };
     std::atomic_bool running_{ false };
-    ruvia::event_loop ioLoop_;
+    ruvia::event_loop_ref ioLoop_;
     std::unique_ptr<asio::ip::udp::socket> udpSocket_;
     std::unique_ptr<asio::ip::tcp::acceptor> tcpAcceptor_;
     std::unique_ptr<asio::steady_timer> deadlineTimer_;

@@ -1,19 +1,194 @@
 #pragma once
 
-#include <ruvia/event_loop.h>
 #include <exception>
 #include <future>
+#include <memory>
 #include <optional>
 #include <stdexcept>
-#include <ruvia/stop_token.h>
 #include <system_error>
-#include <ruvia/task.h>
+#include <type_traits>
 #include <utility>
+#include <variant>
+
+#include <ruvia/event_loop_ref.h>
+#include <ruvia/operation_options.h>
+#include <ruvia/pool_lease.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+#include <ruvia/wait_result.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_ref.h>
 
 #include "service/utils/log.h"
 
 namespace service::utils {
+
+// Single-worker coalescing wake latch backed by a 1-slot pool_lease_scheduler.
+// Slot 0 stays held while idle and is released on notify(); close() resolves
+// current and future waits with wait_status::closed.
+class WorkerWake final {
+  public:
+    explicit WorkerWake(ruvia::worker_ref worker)
+        : scheduler_(1, std::move(worker)) {
+        (void)scheduler_.try_acquire();
+    }
+
+    ~WorkerWake() {
+        if (held_) {
+            scheduler_.release(0);
+        }
+    }
+
+    WorkerWake(const WorkerWake&) = delete;
+    WorkerWake& operator=(const WorkerWake&) = delete;
+    WorkerWake(WorkerWake&&) = delete;
+    WorkerWake& operator=(WorkerWake&&) = delete;
+
+    void notify() noexcept {
+        if (!scheduler_.closed() && held_) {
+            held_ = false;
+            scheduler_.release(0);
+        }
+    }
+
+    void close() noexcept { (void)scheduler_.close(); }
+
+    [[nodiscard]] ruvia::task<ruvia::wait_status> wait(ruvia::operation_options options = {}) {
+        const auto result = co_await scheduler_.acquire(std::move(options));
+        if (result.has_value()) {
+            held_ = true;
+        }
+        co_return result.status();
+    }
+
+  private:
+    ruvia::pool_lease_scheduler scheduler_;
+    bool held_{ true };
+};
+
+template <typename T>
+struct WorkerCompletionState final {
+    explicit WorkerCompletionState(ruvia::worker_ref worker) : wake(std::move(worker)) {}
+
+    WorkerWake wake;
+    [[no_unique_address]] std::conditional_t<std::is_void_v<T>, std::monostate, std::optional<T>> value{};
+    bool settled{ false };
+    bool receiverAttached{ true };
+};
+
+template <typename T>
+class WorkerCompletionSender final {
+  public:
+    explicit WorkerCompletionSender(std::shared_ptr<WorkerCompletionState<T>> state) noexcept
+        : state_(std::move(state)) {}
+
+    WorkerCompletionSender(const WorkerCompletionSender&) = delete;
+    WorkerCompletionSender& operator=(const WorkerCompletionSender&) = delete;
+    WorkerCompletionSender(WorkerCompletionSender&&) noexcept = default;
+
+    WorkerCompletionSender& operator=(WorkerCompletionSender&& other) noexcept {
+        if (this != &other) {
+            abandon();
+            state_ = std::move(other.state_);
+        }
+        return *this;
+    }
+
+    ~WorkerCompletionSender() { abandon(); }
+
+    template <typename Value = T>
+        requires(!std::is_void_v<T> && std::convertible_to<Value&&, T>)
+    [[nodiscard]] bool complete(Value&& value) noexcept(std::is_nothrow_constructible_v<T, Value&&>) {
+        if (!state_ || state_->settled) {
+            return false;
+        }
+        state_->value.emplace(std::forward<Value>(value));
+        state_->settled = true;
+        const bool accepted = state_->receiverAttached;
+        state_->wake.notify();
+        state_.reset();
+        return accepted;
+    }
+
+    [[nodiscard]] bool complete() noexcept
+        requires std::is_void_v<T>
+    {
+        if (!state_ || state_->settled) {
+            return false;
+        }
+        state_->settled = true;
+        const bool accepted = state_->receiverAttached;
+        state_->wake.notify();
+        state_.reset();
+        return accepted;
+    }
+
+  private:
+    void abandon() noexcept {
+        if (state_ && !state_->settled) {
+            state_->settled = true;
+            state_->wake.close();
+        }
+    }
+
+    std::shared_ptr<WorkerCompletionState<T>> state_;
+};
+
+template <typename T>
+class WorkerCompletionReceiver final {
+  public:
+    explicit WorkerCompletionReceiver(std::shared_ptr<WorkerCompletionState<T>> state) noexcept
+        : state_(std::move(state)) {}
+
+    WorkerCompletionReceiver(const WorkerCompletionReceiver&) = delete;
+    WorkerCompletionReceiver& operator=(const WorkerCompletionReceiver&) = delete;
+    WorkerCompletionReceiver(WorkerCompletionReceiver&&) noexcept = default;
+
+    WorkerCompletionReceiver& operator=(WorkerCompletionReceiver&& other) noexcept {
+        if (this != &other) {
+            detach();
+            state_ = std::move(other.state_);
+            consumed_ = std::exchange(other.consumed_, false);
+        }
+        return *this;
+    }
+
+    ~WorkerCompletionReceiver() { detach(); }
+
+    [[nodiscard]] ruvia::task<ruvia::wait_result<T>> wait(ruvia::operation_options options = {}) & {
+        const auto state = state_;
+        if (!state || std::exchange(consumed_, true)) {
+            throw std::logic_error("worker completion cannot be awaited twice");
+        }
+        const auto status = co_await state->wake.wait(std::move(options));
+        if (status == ruvia::wait_status::value) {
+            if constexpr (std::is_void_v<T>) {
+                co_return ruvia::wait_result<void>::from_value();
+            } else {
+                co_return ruvia::wait_result<T>::from_value(std::move(*state->value));
+            }
+        }
+        co_return ruvia::wait_result<T>::from_status(status);
+    }
+
+    ruvia::task<ruvia::wait_result<T>> wait(ruvia::operation_options = {}) && = delete;
+
+  private:
+    void detach() noexcept {
+        if (state_) {
+            state_->receiverAttached = false;
+        }
+    }
+
+    std::shared_ptr<WorkerCompletionState<T>> state_;
+    bool consumed_{ false };
+};
+
+template <typename T>
+[[nodiscard]] std::pair<WorkerCompletionSender<T>, WorkerCompletionReceiver<T>> makeWorkerCompletion(ruvia::worker_ref worker) {
+    auto state = std::make_shared<WorkerCompletionState<T>>(std::move(worker));
+    return { WorkerCompletionSender<T>(state), WorkerCompletionReceiver<T>(state) };
+}
 
 // Borrowed startup signal; the Worker callback owns its promise.
 class WorkerReady final {

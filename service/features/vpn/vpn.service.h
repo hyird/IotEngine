@@ -22,7 +22,7 @@
 #include <ruvia/blocking_pool.h>
 #include <ruvia/crypto.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>

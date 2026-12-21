@@ -85,15 +85,15 @@ inline void normalize(message::ParsedDeviceMessage& input) {
         (void)point.for_each_field([&](std::string_view key, const ruvia::json_value& field) {
             if (key == "value") {
                 valueKind = field.kind();
-                const auto text = field.get<ruvia::string>();
+                const auto text = field.get<ruvia::model_string>();
                 invalidText = text && text->view() == "INVALID_JPEG";
             } else if (key == "type") {
-                const auto text = field.get<ruvia::string>();
+                const auto text = field.get<ruvia::model_string>();
                 image = text && text->view() == "JPEG";
             } else if (key == "derived") {
                 derived = field.get<bool>();
             } else if (key == "quality") {
-                const auto text = field.get<ruvia::string>();
+                const auto text = field.get<ruvia::model_string>();
                 reportedQuality = text ? std::optional<std::string>(text->view()) : std::nullopt;
             } else if (key == "sample_time_ms") {
                 reportedSampleTime = field.get<std::int64_t>();

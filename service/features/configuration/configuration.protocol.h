@@ -18,7 +18,7 @@
 
 namespace service::configuration {
 
-inline std::string configText(const std::optional<ruvia::string>& value, std::string_view fallback = {}) {
+inline std::string configText(const std::optional<ruvia::model_string>& value, std::string_view fallback = {}) {
     return value ? std::string(value->view()) : std::string(fallback);
 }
 
@@ -118,7 +118,7 @@ inline std::int64_t configInteger(const std::optional<ruvia::json_value>& value,
     if (value->is_number()) {
         return configIntegerText(value->view(), fallback);
     }
-    if (const auto text = value->get<ruvia::string>()) {
+    if (const auto text = value->get<ruvia::model_string>()) {
         return configIntegerText(text->view(), fallback);
     }
     return fallback;
@@ -137,7 +137,7 @@ inline bool configWritable(const std::optional<ruvia::json_value>& value) {
             std::tolower(static_cast<unsigned char>(text[2])) == 'u' &&
             std::tolower(static_cast<unsigned char>(text[3])) == 'e';
     };
-    if (const auto text = value->get<ruvia::string>()) {
+    if (const auto text = value->get<ruvia::model_string>()) {
         return trueText(text->view());
     }
     return trueText(value->view());
@@ -162,7 +162,7 @@ inline void decodeSl651Position(collector::ElementDefinition& element, const Ele
             throw invalidPosition();
         }
     } else if (element.positionMode == "GUIDE" && position) {
-        element.guideHex = configText(position->get<ruvia::string>());
+        element.guideHex = configText(position->get<ruvia::model_string>());
         if (element.guideHex.size() != 4 && element.guideHex.size() != 6) {
             throw invalidPosition();
         }
@@ -177,10 +177,7 @@ inline void decodeSl651Position(collector::ElementDefinition& element, const Ele
                 if (element.length == 0 || element.length != (last >> 3U) || element.digits != (last & 7U)) {
                     throw invalidPosition();
                 }
-            } else if (last != lead ||
-                       (lead == 0xf0 && element.length != 5) ||
-                       (lead == 0xf1 && element.length != 6) ||
-                       (lead > 0xf3 && element.length == 0)) {
+            } else if (last != lead || (lead == 0xf0 && element.length != 5) || (lead == 0xf1 && element.length != 6) || (lead > 0xf3 && element.length == 0)) {
                 throw invalidPosition();
             }
         }
@@ -212,7 +209,7 @@ inline void decodeModelElements(DeviceModel& model) {
             element.byteOrder = configText(source.get<"byteOrder">(), device.protocol == "MC" ? "LITTLE_ENDIAN" : "BIG_ENDIAN");
         }
         if (device.protocol == "Modbus" && !source.get<"byteOrder">()) {
-            const auto byteOrder = config.get<ruvia::string>("byteOrder").take_value();
+            const auto byteOrder = config.get<ruvia::model_string>("byteOrder").take_value();
             element.byteOrder = byteOrder ? std::string(byteOrder->view()) : "BIG_ENDIAN";
         }
         element.registerType = configText(source.get<"registerType">());
@@ -266,7 +263,7 @@ inline void decodeModelElements(DeviceModel& model) {
         }
     } else if (device.protocol == "SL651") {
         if (const auto raw = config.get<ruvia::json_value>("funcs").take_value()) {
-            const auto functions = raw->get<ruvia::array<FunctionConfig>>();
+            const auto functions = raw->get<ruvia::model_array<FunctionConfig>>();
             if (!functions) {
                 throw InvalidSl651Configuration("invalid SL651 functions");
             }
@@ -295,7 +292,7 @@ inline void decodeModelElements(DeviceModel& model) {
         const auto arrayKey = device.protocol == "Modbus" ? "registers" : device.protocol == "S7" ? "areas"
                                                                                                   : "points";
         if (const auto raw = config.get<ruvia::json_value>(arrayKey).take_value()) {
-            const auto elements = raw->get<ruvia::array<ElementConfig>>();
+            const auto elements = raw->get<ruvia::model_array<ElementConfig>>();
             if (!elements) {
                 throw std::invalid_argument("invalid protocol elements");
             }
@@ -306,7 +303,7 @@ inline void decodeModelElements(DeviceModel& model) {
         }
     }
     if (const auto raw = config.get<ruvia::json_value>("derivedPoints").take_value()) {
-        const auto points = raw->get<ruvia::array<service::common::DerivedPointConfig>>();
+        const auto points = raw->get<ruvia::model_array<service::common::DerivedPointConfig>>();
         if (!points) {
             throw std::invalid_argument("invalid derived points");
         }

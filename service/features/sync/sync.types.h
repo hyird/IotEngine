@@ -122,7 +122,7 @@ inline std::optional<SourceValue> sourceValue(std::string_view valuesJson, std::
             return sourceValueFromText(value->view());
         }
         if (value->is_string()) {
-            return sourceValueFromText(value->get<ruvia::string>()->view());
+            return sourceValueFromText(value->get<ruvia::model_string>()->view());
         }
         return std::nullopt;
     };

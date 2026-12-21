@@ -144,7 +144,7 @@ class Service final {
                 service::common::fail(17019, "节点已断开或重新连接", 409);
             }
             const auto items = co_await ruvia::redis(c).lrange(service::message::serial_debug::outputKey(node, id), 0, -1);
-            ruvia::boxed_array<service::message::serial_debug::Event> events;
+            ruvia::model_boxed_array<service::message::serial_debug::Event> events;
             auto cursor = *after;
             for (const auto& item : items) {
                 auto parsedEvent = ruvia::parse_json<service::message::serial_debug::Event>(item);

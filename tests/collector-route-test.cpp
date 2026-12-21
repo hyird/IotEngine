@@ -11,10 +11,12 @@
 #include <tuple>
 #include <utility>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/redis_subscription.h>
+#include <ruvia/task_group.h>
 #include <ruvia/timeout_duration.h>
+#include <ruvia/worker_pool.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/message_collector.h"
@@ -231,21 +233,31 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     require((co_await field(redis, runtime, "last_report_at_ms")) == "1700000000456" && (co_await field(redis, latest, "pressure")) == "{\"value\":42}" && (co_await field(redis, latest, "_state")) == "retained-telemetry-state", "disconnect altered the latest telemetry");
 }
 
-ruvia::task<void> expireOnWorker(ruvia::event_loop loop, std::uint16_t port) {
-    ruvia::redis_config configuration;
-    configuration.port_ = port;
-    configuration.pool_size_per_worker_ = 1;
-    configuration.tls_.mode_ = ruvia::client_tls_mode::disabled;
-    ruvia::redis_client client(loop, configuration);
-    co_await client.connect();
-    {
-        const auto redis = client.executor();
-        co_await service::telemetry::latest::expireConnections(redis, kChannels);
+struct PeerExpiryState final {
+    ruvia::stop_source done;
+    std::exception_ptr failure;
+};
+
+ruvia::task<void> expireOnWorker(ruvia::event_loop_ref loop, std::uint16_t port, std::shared_ptr<PeerExpiryState> state) {
+    try {
+        ruvia::redis_config configuration;
+        configuration.port_ = port;
+        configuration.pool_size_per_worker_ = 1;
+        configuration.tls_.mode_ = ruvia::client_tls_mode::disabled;
+        ruvia::redis_client client(loop, configuration);
+        co_await client.connect();
+        {
+            const auto redis = client.executor();
+            co_await service::telemetry::latest::expireConnections(redis, kChannels);
+        }
+        co_await client.shutdown();
+    } catch (...) {
+        state->failure = std::current_exception();
     }
-    co_await client.shutdown();
+    (void)state->done.request_stop();
 }
 
-ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker, ruvia::event_loop peer, std::uint16_t port) {
+ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker, ruvia::event_loop_ref peer, std::uint16_t port) {
     constexpr std::string_view device = "natural-expiry-device";
     constexpr std::string_view link = "natural-expiry-link";
     constexpr std::size_t index = 9;
@@ -305,9 +317,14 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
     std::cout << "waiting for the actual 15 second Redis lease expiry\n";
     (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(service::message::collector::kConnectionTtlMilliseconds + 100));
     require(integer(co_await command(redis, { "EXISTS", route, workerKey, linkKey })) == 0, "abnormal worker exit retained a route or diagnostic snapshot beyond its lease");
-    auto concurrentExpiry = peer.submit(expireOnWorker(peer, port)).take_value();
+    auto peerState = std::make_shared<PeerExpiryState>();
+    auto concurrentExpiry = peer.submit(expireOnWorker(peer, port, peerState)).take_value();
     co_await service::telemetry::latest::expireConnections(redis, kChannels);
-    co_await std::move(concurrentExpiry).await(worker);
+    service::utils::WorkerWake peerWait(worker);
+    (void)co_await peerWait.wait({ .stop_token_ = peerState->done.token() });
+    if (peerState->failure) {
+        std::rethrow_exception(peerState->failure);
+    }
     co_await expectMessage(subscription, channel, device);
     co_await expectQuiet(redis, subscription, channel);
     co_await service::telemetry::latest::expireConnections(redis, kChannels);
@@ -332,7 +349,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
     co_await ensureGroup(redis, streams.front(), group);
     require(integer(co_await redis.command("PTTL", streams.front())) == -1, "persistent consumer group unexpectedly acquired stream expiry");
     ruvia::stop_source stop;
-    co_await withConsumerNotifications(redis, kChannels, worker, streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+    co_await withConsumerNotifications(redis, kChannels, worker, streams, group, stop.token(), [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
         const auto first = co_await redis.command("XADD", streams.front(), "*", "value", "pending");
         require(first.is_string(), "cannot seed pending stream entry");
         const auto owned = co_await redis.xread_group(group, "old-owner", reads, { .count_ = 1 });
@@ -423,14 +440,14 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         auto idlePeer = [&](std::size_t index) -> ruvia::task<void> {
             ruvia::stop_source peerStop;
             const auto name = "idle-peer-" + std::to_string(index);
-            co_await withConsumerNotifications(redis, kChannels, worker, streams, group, peerStop.token(), [&](ruvia::channel_receiver<std::uint8_t>& peerNotifications) -> ruvia::task<void> {
+            co_await withConsumerNotifications(redis, kChannels, worker, streams, group, peerStop.token(), [&](service::utils::WorkerWake& peerNotifications) -> ruvia::task<void> {
                 bool replay = true;
                 const auto empty = co_await consumeGroup(redis, kChannels, streams, group, name, replay, peerNotifications, peerStop.token(), ruvia::deadline_after(std::chrono::milliseconds(20)));
                 require(empty.empty(), "idle peer consumed an already acknowledged item");
                 completed[index] = true;
             });
         };
-        ruvia::task_scope peers(worker);
+        ruvia::task_group peers(worker);
         const auto peersStarted = std::chrono::steady_clock::now();
         for (std::size_t index = 0; index < completed.size(); ++index) {
             peers.spawn(idlePeer(index));
@@ -449,7 +466,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         (void)co_await redis.persist(expiringStreams.front());
         co_await ensureGroup(redis, expiringStreams.front(), group, streamTtl);
         require(integer(co_await redis.command("PTTL", expiringStreams.front())) > 0, "existing consumer group renewal did not restore stream expiry");
-        co_await withConsumerNotifications(redis, kChannels, worker, expiringStreams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& expiryNotifications) -> ruvia::task<void> {
+        co_await withConsumerNotifications(redis, kChannels, worker, expiringStreams, group, stop.token(), [&](service::utils::WorkerWake& expiryNotifications) -> ruvia::task<void> {
             (void)co_await redis.del(expiringStreams.front());
             bool repair = true;
             const auto empty = co_await consumeGroup(redis, kChannels, expiringStreams, group, "expiring-owner", repair, expiryNotifications, stop.token(), std::chrono::steady_clock::now(), 32, std::chrono::minutes(1), false, streamTtl);
@@ -469,7 +486,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         const ruvia::redis_stream_read_view backlogReads[]{ { .stream_ = backlogStreams.front(), .id_ = ">" } };
         const auto legacy = co_await redis.xread_group(group, "dead-legacy-owner", backlogReads, { .count_ = 300 });
         require(legacy && legacy->size() == 1 && legacy->front().entries().size() == 300, "legacy owner did not acquire the multi-page pending backlog");
-        co_await withConsumerNotifications(redis, kChannels, worker, backlogStreams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& backlogNotifications) -> ruvia::task<void> {
+        co_await withConsumerNotifications(redis, kChannels, worker, backlogStreams, group, stop.token(), [&](service::utils::WorkerWake& backlogNotifications) -> ruvia::task<void> {
             bool bootstrap = true;
             std::size_t recoveredCount = 0;
             while (recoveredCount < 300) {
@@ -487,7 +504,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
             require(recoveredCount == 300 && pendingSummary.array()[0].integer() == 0, "multi-page pending recovery duplicated or abandoned entries");
         });
 
-        ruvia::task_scope cancellation(worker);
+        ruvia::task_group cancellation(worker);
         auto cancelRead = [&]() -> ruvia::task<void> {
             (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(20));
             stop.request_stop();
@@ -564,7 +581,7 @@ ruvia::task<void> subscribeSharedChannels(ruvia::redis_subscription& subscriptio
     }
 }
 
-ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvia::redis_config& configuration, const ruvia::redis_executor& redis) {
+ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop_ref loop, const ruvia::redis_config& configuration, const ruvia::redis_executor& redis) {
     auto otherConfiguration = configuration;
     otherConfiguration.database_ = 1;
     ruvia::redis_client sameDatabase(loop, configuration);
@@ -613,7 +630,7 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
         require(integer(co_await other.command("XLEN", stream)) == 0, "a foreign database acquired another database's durable input");
         co_await service::utils::redis::ensureGroup(redis, stream, group);
         ruvia::stop_source stop;
-        co_await service::utils::redis::withConsumerNotifications(redis, localScope, loop.worker(), streams, group, stop.token(), [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await service::utils::redis::withConsumerNotifications(redis, localScope, loop.worker(), streams, group, stop.token(), [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             bool recovering = true;
             const auto batches = co_await service::utils::redis::consumeGroup(redis, localScope, streams, group, "scope-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now());
             require(batches.size() == 1 && batches.front().messages.size() == 1 && batches.front().messages.front().id == id && batches.front().messages.front().get("value") == "owned-value", "scoped consumer lost its owned durable input");
@@ -648,7 +665,7 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop loop, const ruvi
     }
 }
 
-ruvia::task<void> verifyRoutes(ruvia::event_loop loop, ruvia::event_loop peer, std::uint16_t port) {
+ruvia::task<void> verifyRoutes(ruvia::event_loop_ref loop, ruvia::event_loop_ref peer, std::uint16_t port) {
     ruvia::redis_config configuration;
     configuration.host_ = "127.0.0.1";
     configuration.port_ = port;
@@ -688,7 +705,7 @@ int main() {
     }
     try {
         test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
-        ruvia::event_loop_pool pool({ .loop_count_ = 2 });
+        ruvia::worker_pool pool({ .loop_count_ = 2 });
         pool.start();
         pool.loop(0).submit(verifyRoutes(pool.loop(0), pool.loop(1), redis.port())).take_value().take_value();
         pool.request_stop();

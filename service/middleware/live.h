@@ -16,15 +16,13 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/channel.h>
 #include <ruvia/controller.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/model_json.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/streaming.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -37,6 +35,7 @@
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
+#include "service/utils/worker_task.h"
 
 namespace service::middleware {
 
@@ -204,7 +203,7 @@ class LiveSubscription final {
         sessionChannel_(std::move(sessionChannel)),
         combinedStop_({ std::move(cancellation), revokedStop_.token() }),
         stopToken_(combinedStop_.token()),
-        wake_(ruvia::make_channel<int>(context.worker(), { .capacity_ = 1 })) {
+        wake_(context.worker()) {
         if (!hub_) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "实时订阅服务未装配", 503);
         }
@@ -255,15 +254,15 @@ class LiveSubscription final {
         if (ready_ && (!pending_.empty() || scopeChanged_)) {
             co_return LiveWait::Changed;
         }
-        const auto result = co_await wake_.second.receive({ .timeout_ = timeout, .stop_token_ = stopToken_ });
+        const auto status = co_await wake_.wait({ .timeout_ = timeout, .stop_token_ = stopToken_ });
         syncFromHub();
         if (subscriber_ && subscriber_->revoked()) {
             co_return LiveWait::Stopped;
         }
-        if (result.has_value()) {
+        if (status == ruvia::wait_status::value) {
             co_return LiveWait::Changed;
         }
-        co_return result.status() == ruvia::wait_status::timed_out ? LiveWait::TimedOut : LiveWait::Stopped;
+        co_return status == ruvia::wait_status::timed_out ? LiveWait::TimedOut : LiveWait::Stopped;
     }
 
     [[nodiscard]] service::message::live::ChangeSet take() {
@@ -284,7 +283,7 @@ class LiveSubscription final {
     AuthorizationCache authorization;
 
   private:
-    void notify() { (void)wake_.first.send(1); }
+    void notify() { wake_.notify(); }
 
     void syncFromHub() {
         if (!hub_ || !subscriber_) {
@@ -343,7 +342,7 @@ class LiveSubscription final {
     ruvia::stop_source revokedStop_;
     ruvia::stop_group combinedStop_;
     ruvia::stop_token stopToken_;
-    std::pair<ruvia::channel_sender<int>, ruvia::channel_receiver<int>> wake_;
+    service::utils::WorkerWake wake_;
     std::unique_ptr<service::common::LiveHub::Subscriber> subscriber_;
     service::message::live::ChangeSet pending_;
     bool scopeChanged_ = false;
@@ -357,7 +356,7 @@ template <typename Serve>
 ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve, std::optional<std::string> sessionChannel = std::nullopt) {
     LiveSubscription subscription(context, std::move(topics), std::move(cancellation), std::move(sessionChannel));
     const auto stop = subscription.stop_token();
-    ruvia::task_scope reader(context.worker());
+    ruvia::task_group reader(context.worker());
     const ruvia::stop_group readerStop({ reader.token(), stop });
     reader.spawn(subscription.read(readerStop.token()));
     std::exception_ptr failure;
@@ -402,14 +401,14 @@ inline service::message::live::ChangeSet relevant(const service::message::live::
 inline ruvia::task<void> deleteSessionOnWorker(ruvia::context& context, std::string sessionKey) {
     // Request-bound executors retain the cancelled HTTP stop token even after
     // with_options(). Clean up the session key on an independent job on the same Worker.
-    auto [complete, done] = ruvia::make_one_shot<int>(context.worker());
+    auto [complete, done] = service::utils::makeWorkerCompletion<void>(context.worker());
     const auto posted = context.template worker_state<ruvia::web_worker_ref>().post(
         [complete = std::move(complete), key = std::move(sessionKey)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
             try {
                 (void)co_await ruvia::redis(worker).with_options({ .timeout_ = std::chrono::seconds(1) }).del(key);
             } catch (const std::exception&) {
             }
-            (void)complete.complete(1);
+            (void)complete.complete();
         }
     );
     if (!posted.accepted()) {

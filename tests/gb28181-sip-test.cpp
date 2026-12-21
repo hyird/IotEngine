@@ -20,7 +20,8 @@
 #include <thread>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/timestamp.h"
 #include "service/features/gb28181/device/device.protocol.h"
@@ -357,7 +358,7 @@ void verifySipRegistrationGeneration(
     );
 }
 
-void verifyKeepaliveExpiry(service::common::UuidV7State& uuidState, std::shared_ptr<SipServer>& server, SipConfig sip, const MediaConfig& media, DeviceRegistry& devices, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop& loop, asio::io_context& clientContext) {
+void verifyKeepaliveExpiry(service::common::UuidV7State& uuidState, std::shared_ptr<SipServer>& server, SipConfig sip, const MediaConfig& media, DeviceRegistry& devices, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop_ref& loop, asio::io_context& clientContext) {
     server->stop();
     server.reset();
 
@@ -404,8 +405,8 @@ void verifyKeepaliveExpiry(service::common::UuidV7State& uuidState, std::shared_
 }
 
 void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& media, const std::shared_ptr<ZlmSdk>& zlm) {
-    ruvia::event_loop_pool dualPool(
-        ruvia::event_loop_pool_options{ .loop_count_ = 2, .queue_capacity_ = 128 }
+    ruvia::worker_pool dualPool(
+        ruvia::worker_pool_options{ .loop_count_ = 2, .queue_capacity_ = 128 }
     );
     dualPool.start();
 
@@ -982,8 +983,8 @@ void verifySipRequestHeadBytes() {
 
 int main() {
     service::common::UuidV7State uuidState;
-    ruvia::event_loop_pool pool(
-        ruvia::event_loop_pool_options{ .loop_count_ = 1, .queue_capacity_ = 128 }
+    ruvia::worker_pool pool(
+        ruvia::worker_pool_options{ .loop_count_ = 1, .queue_capacity_ = 128 }
     );
     std::shared_ptr<SipServer> server;
     std::unique_ptr<DeviceRegistry> devices;

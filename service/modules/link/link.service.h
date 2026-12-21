@@ -21,7 +21,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/http_client.h>
@@ -195,7 +195,7 @@ class LinkService {
             .offset(static_cast<std::uint64_t>((page - 1) * pageSize));
         const auto rows = co_await query.template get_many<entities::LinkDetails>();
 
-        ruvia::boxed_array<LinkItemDto> links{};
+        ruvia::model_boxed_array<LinkItemDto> links{};
         co_await fillMany(c, links, rows);
         LinkPageDataDto result{};
         result.set<"list">(std::move(links))
@@ -208,8 +208,8 @@ class LinkService {
 
     // Links among `ids` that pass the list filters, in the list row shape (live updates).
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<LinkItemDto>> listByIds(Context& c, const std::vector<std::string>& ids, std::optional<std::string> keyword, std::optional<std::string> mode, std::optional<std::string> protocol, std::optional<std::string> status) {
-        ruvia::boxed_array<LinkItemDto> links{};
+    ruvia::task<ruvia::model_boxed_array<LinkItemDto>> listByIds(Context& c, const std::vector<std::string>& ids, std::optional<std::string> keyword, std::optional<std::string> mode, std::optional<std::string> protocol, std::optional<std::string> status) {
+        ruvia::model_boxed_array<LinkItemDto> links{};
         auto query = linkSelect(db(c));
         const auto values = service::common::changeUuids(ids);
         if (values.empty()) {
@@ -244,7 +244,7 @@ class LinkService {
         if (!row) {
             service::common::fail(15001, "链路不存在", 404);
         }
-        ruvia::boxed_array<LinkItemDto> items{};
+        ruvia::model_boxed_array<LinkItemDto> items{};
         co_await fillMany(c, items, std::span(&*row, 1));
         if (!c.userId.empty()) {
             const auto ownerId = items.front().template get<"createdBy">() ? items.front().template get<"createdBy">()->view() : std::string_view{};
@@ -328,7 +328,7 @@ class LinkService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<LinkDebugAcquisitionDto>> debugPackets(Context& c, std::string_view id) {
+    ruvia::task<ruvia::model_boxed_array<LinkDebugAcquisitionDto>> debugPackets(Context& c, std::string_view id) {
         const auto link = co_await detail(c, id);
         const auto ownerId = link.template get<"createdBy">() ? link.template get<"createdBy">()->view() : std::string_view{};
         const auto edgeNodeId = link.template get<"edgeNodeId">() ? link.template get<"edgeNodeId">()->view() : std::string_view{};
@@ -342,7 +342,7 @@ class LinkService {
     }
 
     template <typename AcquisitionDto = LinkDebugAcquisitionDto, typename PacketDto = LinkDebugPacketDto, typename Context>
-    static ruvia::task<ruvia::boxed_array<AcquisitionDto>> readDebugPackets(Context& c, std::string_view indexKey) {
+    static ruvia::task<ruvia::model_boxed_array<AcquisitionDto>> readDebugPackets(Context& c, std::string_view indexKey) {
         // 有界 ZSET 索引与报文 Hash 的一致性读取需要 Lua，ORM 无原子跨键读取接口。
         static const ruvia::redis_script readPackets{ R"lua(
 local result={}
@@ -375,7 +375,7 @@ return result
         if (reply.kind() != ruvia::redis_value::kind_type::array) {
             service::utils::redis::throwValue("read debug packets", reply);
         }
-        ruvia::boxed_array<AcquisitionDto> result{};
+        ruvia::model_boxed_array<AcquisitionDto> result{};
         for (const auto& row : reply.array()) {
             if (row.kind() != ruvia::redis_value::kind_type::array || row.array().size() != 3) {
                 continue;
@@ -402,7 +402,7 @@ return result
                     acquisition.template set<"deviceId">(value);
                 }
             }
-            ruvia::boxed_array<PacketDto> packets{};
+            ruvia::model_boxed_array<PacketDto> packets{};
             for (const auto& packetRow : row.array()[2].array()) {
                 const auto fields = packetRow.array()[1].array();
                 std::string eventId(packetRow.array()[0].string());
@@ -786,9 +786,9 @@ return result
     }
 
   private:
-    static std::string required(const std::optional<ruvia::string>& value, std::string_view message);
+    static std::string required(const std::optional<ruvia::model_string>& value, std::string_view message);
 
-    static const ruvia::array<LinkTargetBody>& requiredTargets(const LinkEndpointBody& endpoint);
+    static const ruvia::model_array<LinkTargetBody>& requiredTargets(const LinkEndpointBody& endpoint);
 
     static void validateStatus(std::string_view status);
 
@@ -959,7 +959,7 @@ return result
     static void fillEndpointFromJson(LinkEndpointDto& endpoint, const ruvia::json_value& parsed);
 
     template <typename Context>
-    ruvia::task<void> fillMany(Context& c, ruvia::boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
+    ruvia::task<void> fillMany(Context& c, ruvia::model_boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
         if (rows.empty()) {
             co_return;
         }
@@ -969,7 +969,7 @@ return result
             const auto& runtime = runtimes[rowIndex];
             auto& item = out.emplace_back();
 
-            ruvia::boxed_array<ruvia::string> clients{};
+            ruvia::model_boxed_array<ruvia::model_string> clients{};
             const auto clientText = runtime.text("clients");
             std::size_t start = 0;
             while (start < clientText.size()) {
@@ -1015,7 +1015,7 @@ return result
                     fillEndpointFromJson(endpoint, parsed.value());
                 }
             } else {
-                endpoint.set<"targets">(ruvia::boxed_array<LinkTargetDto>{});
+                endpoint.set<"targets">(ruvia::model_boxed_array<LinkTargetDto>{});
             }
             item.set<"endpoint">(std::move(endpoint));
         }
@@ -1162,7 +1162,7 @@ return res
 
     static std::map<std::string, std::string, std::less<>> extractStoredMqttPasswords(std::string_view endpointJson);
 
-    static ruvia::boxed_array<LinkTargetDto> loadTargetsFromJson(const ruvia::json_value& parsed, const entities::LinkRuntimeRecord& runtime);
+    static ruvia::model_boxed_array<LinkTargetDto> loadTargetsFromJson(const ruvia::json_value& parsed, const entities::LinkRuntimeRecord& runtime);
 
     template <typename Targets>
     static std::string serializeTargets(

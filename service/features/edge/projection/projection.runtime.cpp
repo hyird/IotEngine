@@ -17,7 +17,7 @@ auto ProjectionRuntime::start(ruvia::web_worker_ref worker) -> void {
     try {
         service::utils::startWorkerTask(worker, stopSource_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
             stop_ = stop;
-            leaseScope_ = std::make_unique<ruvia::task_scope>(context.worker());
+            leaseScope_ = std::make_unique<ruvia::task_group>(context.worker());
             return run(context, ready);
         });
     } catch (...) {
@@ -54,7 +54,7 @@ auto ProjectionRuntime::run(ruvia::web_worker_context& context, service::utils::
                 notificationStreams,
                 kIngressGroup,
                 stop_,
-                [this, &context, &reads, &ready, revision](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+                [this, &context, &reads, &ready, revision](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
                     ready.set_value();
                     co_await consume(context, reads, notifications, revision);
                 }
@@ -100,7 +100,7 @@ auto ProjectionRuntime::acquire(ruvia::web_worker_context& context, ReadSet& rea
     reads.nextDiscovery = std::chrono::steady_clock::now();
 }
 
-auto ProjectionRuntime::consume(ruvia::web_worker_context& context, ReadSet& reads, ruvia::channel_receiver<std::uint8_t>& notifications, std::size_t revision) -> ruvia::task<void> {
+auto ProjectionRuntime::consume(ruvia::web_worker_context& context, ReadSet& reads, service::utils::WorkerWake& notifications, std::size_t revision) -> ruvia::task<void> {
     const auto redis = ruvia::redis(context);
     const auto consumer = instance_ + ":service-" + std::to_string(workerIndex_);
     while (active(context)) {
@@ -165,7 +165,7 @@ auto ProjectionRuntime::consume(ruvia::web_worker_context& context, ReadSet& rea
     }
 }
 
-auto ProjectionRuntime::read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<std::optional<std::vector<service::utils::redis::StreamBatch>>> {
+auto ProjectionRuntime::read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, service::utils::WorkerWake& notifications) -> ruvia::task<std::optional<std::vector<service::utils::redis::StreamBatch>>> {
     std::optional<std::vector<service::utils::redis::StreamBatch>> batches;
     try {
         const auto deadline = reads.dead.empty() ? reads.nextDiscovery : std::chrono::steady_clock::now();

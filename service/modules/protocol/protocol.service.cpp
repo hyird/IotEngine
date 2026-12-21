@@ -17,7 +17,7 @@ void ProtocolService::validateMqttDeviceValues(const ruvia::json_value& config, 
     }
     for (const auto& report : service::common::mqttReportConfigurations(config)) {
         const auto parsed = std::move(ruvia::json_value::parse(std::string_view(report))).value();
-        if (const auto topic = parsed.get<ruvia::string>("topic").take_value()) {
+        if (const auto topic = parsed.get<ruvia::model_string>("topic").take_value()) {
             (void)service::common::mqttPropertyTopic(topic->view(), values);
         }
     }
@@ -160,7 +160,7 @@ bool ProtocolService::validateDerivedPoints(const ruvia::json_value& config, std
     return hasDerivedPoints;
 }
 
-void ProtocolService::validateMqttTopicProperties(std::string_view topic, const ruvia::array<service::common::DeviceParameterDefinition>& properties, bool controlPoints) {
+void ProtocolService::validateMqttTopicProperties(std::string_view topic, const ruvia::model_array<service::common::DeviceParameterDefinition>& properties, bool controlPoints) {
     for (const auto level : utils::splitPayload(topic, "/")) {
         if (level.starts_with("{param:") && level.ends_with('}')) {
             const auto name = level.substr(7, level.size() - 8);
@@ -210,7 +210,7 @@ std::string_view ProtocolService::externalIoModel(const ExternalIoConfig& config
 
 std::string ProtocolService::externalIoConfigJson(std::string_view text) {
     const auto config = std::move(ruvia::json_value::parse(text)).value();
-    if (config.get<ruvia::string>("edgeNodeModel").take_value()) {
+    if (config.get<ruvia::model_string>("edgeNodeModel").take_value()) {
         return std::string(text);
     }
     std::string result = "{\"edgeNodeModel\":" + service::utils::jsonQuoted(kLegacyExternalIoModel);
@@ -224,9 +224,9 @@ std::string ProtocolService::externalIoConfigJson(std::string_view text) {
     return result + '}';
 }
 
-ruvia::array<ExternalIoHardwareModel> ProtocolService::externalIoModels() {
-    ruvia::array<ExternalIoHardwareModel> result{};
-    ruvia::array<ExternalIoHardwareChannel> channels{};
+ruvia::model_array<ExternalIoHardwareModel> ProtocolService::externalIoModels() {
+    ruvia::model_array<ExternalIoHardwareModel> result{};
+    ruvia::model_array<ExternalIoHardwareChannel> channels{};
     for (const auto& range : kEcm30IoChannels) {
         for (int index = 0; index < range.count; ++index) {
             channels.emplace_back().set<"channel">(std::string(range.prefix) + std::to_string(index)).set<"kind">(range.kind).set<"controllable">(range.kind == "DO");
@@ -249,8 +249,8 @@ void ProtocolService::validateExternalIoCapability(const ExternalIoConfig& model
     for (const auto& point : *points) {
         bool supported = false;
         (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-            const auto name = channel.get<ruvia::string>("channel").take_value();
-            const auto kind = channel.get<ruvia::string>("kind").take_value();
+            const auto name = channel.get<ruvia::model_string>("channel").take_value();
+            const auto kind = channel.get<ruvia::model_string>("kind").take_value();
             if (name && kind && name->view() == point.get<"channel">().view() && kind->view() == point.get<"kind">().view()) {
                 supported = kind->view() != "DO" || static_cast<bool>(channel.get<bool>("controllable").take_value().value_or(false));
             }
@@ -617,7 +617,7 @@ bool ProtocolService::sl651ElementValid(const Sl651Element& element) {
         const auto offset = position ? kSl651ByteOffset.value(*position) : std::nullopt;
         return offset && *length >= 1 && *offset + *length <= 8388608;
     }
-    const auto guide = position ? position->get<ruvia::string>() : std::nullopt;
+    const auto guide = position ? position->get<ruvia::model_string>() : std::nullopt;
     if (!guide || !(HexText{ .minimum = 4, .maximum = 4 }(*guide) || HexText{ .minimum = 6, .maximum = 6 }(*guide))) {
         return false;
     }
@@ -711,7 +711,7 @@ void ProtocolService::validateDlt645(const ruvia::json_value& config) {
     if (!numberValid(connection.get<"wakeupBytes">(), kDlt645WakeupBytes)) {
         fail(kDlt645ConnectionInvalid);
     }
-    const auto text = [](const std::optional<ruvia::string>& value, std::string_view fallback = {}) {
+    const auto text = [](const std::optional<ruvia::model_string>& value, std::string_view fallback = {}) {
         return value ? value->view() : fallback;
     };
     const auto version = text(connection.get<"version">(), "2007");
@@ -981,8 +981,8 @@ MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
         const auto& requestedCode = body.get<"deviceCode">();
         const auto selected = std::find_if(reports.begin(), reports.end(), [&](const std::string& wire) {
             const auto report = std::move(ruvia::json_value::parse(std::string_view(wire))).value();
-            const auto topic = report.get<ruvia::string>("topic").take_value();
-            return topic && service::common::mqttReportTopicMatches(topic->view(), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::string>("identityProperty").take_value()->view());
+            const auto topic = report.get<ruvia::model_string>("topic").take_value();
+            return topic && service::common::mqttReportTopicMatches(topic->view(), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::model_string>("identityProperty").take_value()->view());
         });
         if (selected == reports.end()) {
             throw std::invalid_argument("示例 Topic 未匹配上报消息");
@@ -1026,24 +1026,24 @@ MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         const auto records = service::common::decodeMqttReport(layout, topic, payload, deviceCode, option(body.get<"timezone">(), service::message::device::kDefaultTimezone), now);
         MqttPreviewResult result;
-        ruvia::array<MqttPreviewRecord> output;
+        ruvia::model_array<MqttPreviewRecord> output;
         for (const auto& record : records) {
             MqttPreviewRecord row;
-            ruvia::array<ruvia::string> errors;
-            ruvia::array<MqttPreviewPoint> points;
+            ruvia::model_array<ruvia::model_string> errors;
+            ruvia::model_array<MqttPreviewPoint> points;
             if (record.deviceCode.empty()) {
-                errors.push_back(ruvia::string("未提取到设备编码"));
+                errors.push_back(ruvia::model_string("未提取到设备编码"));
             } else if (!deviceCode.empty() && record.deviceCode != deviceCode) {
-                errors.push_back(ruvia::string("设备编码与测试设备不匹配，实际接入将跳过此记录"));
+                errors.push_back(ruvia::model_string("设备编码与测试设备不匹配，实际接入将跳过此记录"));
             }
             if (!record.timeValid) {
-                errors.push_back(ruvia::string("设备时间无效，实际接入将跳过此记录"));
+                errors.push_back(ruvia::model_string("设备时间无效，实际接入将跳过此记录"));
             }
             for (std::size_t index = 0; index < layout.points.size(); ++index) {
                 const auto& point = layout.points[index];
                 const auto& value = record.values[index];
                 if (!value) {
-                    errors.push_back(ruvia::string(point.name + "：字段缺失或类型转换失败"));
+                    errors.push_back(ruvia::model_string(point.name + "：字段缺失或类型转换失败"));
                     continue;
                 }
                 MqttPreviewPoint preview;

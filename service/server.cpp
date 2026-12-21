@@ -16,13 +16,13 @@
 #include <ruvia/blocking_pool.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_migration.h>
-#include <ruvia/db_pg.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/db_pg_query.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/http_client_ip.h>
 #include <ruvia/http_error.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
+#include <ruvia/worker_pool.h>
 #include <ruvia/worker_ref.h>
 
 #include "service/common/advisory_lock.h"
@@ -139,7 +139,7 @@ ruvia::task<DatabaseMigrationReport> migrateDatabaseOnLoop(
 ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
     const auto storagePolicy = service::config::deviceDataStoragePolicy(env);
     // One loop whose blocking pool resolves a DNS database host.
-    ruvia::event_loop_pool loops({ .loop_count_ = 1 });
+    ruvia::worker_pool loops({ .loop_count_ = 1 });
     ruvia::db_client client(loops.loop(0), db);
     const ruvia::db_migrator migrator(loops.loop(0), db, { .table_ = service::config::kSchemaMigrationTable });
     auto migration = migrateDatabaseOnLoop(client, migrator, storagePolicy);
@@ -246,7 +246,7 @@ void bootstrapInitialAdmin(const ruvia::db_config& db, const ruvia::env& env) {
     const auto configured = env.get("IOT_INITIAL_ADMIN_PASSWORD");
     const bool generated = !configured.has_value();
     const std::string password = configured ? std::string(*configured) : generateInitialAdminPassword();
-    ruvia::event_loop_pool loops({ .loop_count_ = 1 });
+    ruvia::worker_pool loops({ .loop_count_ = 1 });
     ruvia::db_client client(loops.loop(0), db);
     auto task = bootstrapInitialAdminOnLoop(client, password, generated);
     loops.start();
@@ -260,7 +260,7 @@ struct ServiceWorkerComponents {
     ruvia::worker_shutdown_registration shutdownRegistration;
     ruvia::stop_source backgroundStop;
 
-    // The dispatcher closes channels before the Web Worker stop hook runs.
+    // The dispatcher ends worker waits before the Web Worker stop hook runs.
     // Cancel business tasks before the dispatcher terminates their waits.
     void worker_stopping() noexcept { backgroundStop.request_stop(); }
 
@@ -300,8 +300,8 @@ class CollectorWorkers final {
         // Standalone Redis clients resolve DNS hosts on their loop's blocking
         // pool; these loops run no other blocking work.
         hostLookups_.emplace(ruvia::blocking_pool_options{ .thread_count_ = 1 });
-        pool_ = std::make_unique<ruvia::event_loop_pool>(
-            ruvia::event_loop_pool_options{ .loop_count_ = count, .queue_capacity_ = 8192, .blocking_pool_ = &*hostLookups_ }
+        pool_ = std::make_unique<ruvia::worker_pool>(
+            ruvia::worker_pool_options{ .loop_count_ = count, .queue_capacity_ = 8192, .blocking_pool_ = &*hostLookups_ }
         );
         try {
             pool_->start();
@@ -310,7 +310,7 @@ class CollectorWorkers final {
             readiness.reserve(count);
             for (std::size_t index = 0; index < count; ++index) {
                 const auto loop = pool_->loop(index);
-                auto [stop, stopped] = ruvia::make_one_shot<bool>(loop.worker());
+                auto stop = std::make_unique<ruvia::stop_source>();
                 std::promise<void> ready;
                 readiness.push_back(ready.get_future());
                 auto submitted = loop.submit(run(
@@ -319,12 +319,12 @@ class CollectorWorkers final {
                     gb28181,
                     service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } },
                     std::move(ready),
-                    std::move(stopped)
+                    stop->token()
                 ));
                 if (!submitted.accepted()) {
                     throw std::runtime_error("Collector Worker rejected startup");
                 }
-                tasks_.emplace_back(std::move(stop), std::move(submitted).take_value());
+                tasks_.push_back(CollectorTask{ std::move(stop), std::move(submitted).take_value() });
             }
             for (auto& ready : readiness) {
                 ready.get();
@@ -339,8 +339,8 @@ class CollectorWorkers final {
         if (!pool_) {
             return;
         }
-        for (const auto& task : tasks_) {
-            (void)task.stop.complete(true);
+        for (auto& task : tasks_) {
+            (void)task.stop->request_stop();
         }
         for (auto& task : tasks_) {
             try {
@@ -353,7 +353,7 @@ class CollectorWorkers final {
         try {
             pool_->join();
         } catch (...) {
-            service::collector::logShutdownFailure("event_loop_pool");
+            service::collector::logShutdownFailure("worker_pool");
         }
         tasks_.clear();
         pool_.reset();
@@ -367,7 +367,7 @@ class CollectorWorkers final {
 
   private:
     struct CollectorTask {
-        ruvia::one_shot_completion<bool> stop;
+        std::unique_ptr<ruvia::stop_source> stop;
         ruvia::root_task<void> completion;
     };
 
@@ -403,12 +403,12 @@ class CollectorWorkers final {
     }
 
     static ruvia::task<void> run(
-        ruvia::event_loop loop,
+        ruvia::event_loop_ref loop,
         ruvia::redis_config redisConfig,
         service::gb28181::Config gbConfig,
         service::common::WorkerIdentity identity,
         std::promise<void> ready,
-        ruvia::one_shot_receiver<bool> stopped
+        ruvia::stop_token stopped
     ) {
         Owner owner;
         std::unique_ptr<ruvia::redis_client> redis;
@@ -434,7 +434,8 @@ class CollectorWorkers final {
             co_await owner.collector->initialize();
             ready.set_value();
             initialized = true;
-            (void)co_await stopped.wait();
+            service::utils::WorkerWake idle(loop.worker());
+            (void)co_await idle.wait({ .stop_token_ = stopped });
         } catch (...) {
             if (initialized) {
                 failure = std::current_exception();
@@ -456,7 +457,7 @@ class CollectorWorkers final {
     }
 
     std::optional<ruvia::blocking_pool> hostLookups_;
-    std::unique_ptr<ruvia::event_loop_pool> pool_;
+    std::unique_ptr<ruvia::worker_pool> pool_;
     std::vector<CollectorTask> tasks_;
 };
 
@@ -571,12 +572,12 @@ void configureWeb(ruvia::application& app, const std::filesystem::path& runtime)
     if (!std::filesystem::is_directory(webRoot)) {
         return;
     }
-    ruvia::document_root_config config;
+    ruvia::static_root_publisher_config config;
     config.root_ = webRoot;
     config.static_options_.index_file_ = "index.html";
     config.static_options_.cache_control_ = "no-cache";
     config.static_options_.file_types_.kind_ = ruvia::static_file_type_policy::kind::all;
-    app.document_root(std::move(config));
+    app.set_static_root(std::move(config));
 }
 
 ruvia::task<ruvia::http_response> handleError(
@@ -833,7 +834,7 @@ void configureServer(
     // 请求、SSE 快照与 Worker 业务任务共用主池；容量覆盖并发请求峰值，避免取连接超时。
     components.database.pool_size_per_worker_ = 6;
     if (components.accessLog) {
-        app.callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
+        app.set_callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
     }
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
@@ -888,29 +889,29 @@ void configureServer(
         .install(ruvia::use_db(std::move(components.database)))
         .install(ruvia::use_redis(std::move(components.serviceRedis)));
     if (!components.publicIpEndpoint.empty()) {
-        app.http_client({
+        app.register_http_client({
             .alias_ = "link-public-ip",
             .base_url_ = components.publicIpEndpoint,
             .max_response_bytes_ = 64U * 1024U,
             .user_agent_ = "curl/8.0",
         });
     }
-    app.on_start(std::move(applicationStart))
-        .on_stop([applicationLifecycle, observability] {
+    app.add_start_hook(std::move(applicationStart))
+        .add_stop_hook([applicationLifecycle, observability] {
             // Keep runtime diagnostics alive until every component has stopped.
             (void)observability;
             applicationLifecycle->stop();
         })
         .on_error(&handleError)
-        .listen(ruvia::listen_config{
+        .append_listener(ruvia::listen_config{
             .address_ = components.host,
             .http_ = components.port,
         })
-        .workers(ruvia::application_worker_config{
+        .set_workers(ruvia::application_worker_config{
             .worker_count_ = budget.service,
             .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
         })
-        .server(ruvia::server_config{
+        .set_server_config(ruvia::server_config{
             .max_stream_body_bytes_ = 129U * 1024U * 1024U,
             // Ruvia applies this limit to both incoming and outgoing frames.
             .max_websocket_message_bytes_ = 16U * 1024U * 1024U,
@@ -949,7 +950,7 @@ int main(int argc, char* argv[]) {
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
             const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
-            app.http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
+            app.register_http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,

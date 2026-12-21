@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include <ruvia/model_value.h>
+#include <ruvia/model_scalars.h>
 
 namespace service::edge::terminal_state {
 

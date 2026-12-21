@@ -19,7 +19,7 @@
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
@@ -1201,7 +1201,7 @@ class ProjectionService final {
         if (report.switch_ports_size() > 8) {
             return std::nullopt;
         }
-        ruvia::array<ruvia::string> ports;
+        ruvia::model_array<ruvia::model_string> ports;
         std::array<std::string_view, 8> seen;
         std::size_t count = 0;
         for (const auto& port : report.switch_ports()) {
@@ -1341,7 +1341,7 @@ class ProjectionService final {
             // Firmware without the level field reports 0: derived support means level 1.
             const std::int64_t derivedLevel = report.supports_derived_points() ? (std::max)(report.derived_function_level(), std::uint32_t{ service::utils::Expression::kBasicFunctionLevel }) : 0;
             ExternalIoCapability io;
-            ruvia::array<ExternalIoChannelCapability> channels;
+            ruvia::model_array<ExternalIoChannelCapability> channels;
             std::set<std::string> channelNames;
             if (report.external_io_channels_size() > 15) {
                 throw std::runtime_error("too many external IO channels");
@@ -1878,7 +1878,7 @@ class ProjectionService final {
                     throw std::runtime_error("invalid external IO configuration");
                 }
                 const auto& ioConfig = parsedIoConfig.value();
-                const auto policy = ioConfig.get<ruvia::string>("storagePolicy").take_value();
+                const auto policy = ioConfig.get<ruvia::model_string>("storagePolicy").take_value();
                 if (!policy || (policy->view() != "report" && policy->view() != "change")) {
                     throw std::runtime_error("invalid external IO storage policy");
                 }
@@ -1890,10 +1890,10 @@ class ProjectionService final {
                     throw std::runtime_error("external IO points are unavailable");
                 }
                 (void)configuredPoints->for_each_element([&](const ruvia::json_value& configuredPoint) {
-                    const auto id = configuredPoint.get<ruvia::string>("id").take_value();
-                    const auto kind = configuredPoint.get<ruvia::string>("kind").take_value();
+                    const auto id = configuredPoint.get<ruvia::model_string>("id").take_value();
+                    const auto kind = configuredPoint.get<ruvia::model_string>("kind").take_value();
                     if (id && kind && kind->view() == "AI") {
-                        const auto unit = configuredPoint.get<ruvia::string>("unit").take_value();
+                        const auto unit = configuredPoint.get<ruvia::model_string>("unit").take_value();
                         units.emplace(std::string(id->view()), unit && !unit->view().empty() ? std::string(unit->view()) : "uA");
                     }
                     return true;
@@ -1992,7 +1992,7 @@ class ProjectionService final {
             co_return;
         }
         service::message::edge::IoSnapshot snapshot;
-        ruvia::array<service::message::edge::IoChannelState> channels;
+        ruvia::model_array<service::message::edge::IoChannelState> channels;
         std::set<std::string> names;
         for (const auto& channel : status.channels()) {
             const auto kind = channel.kind() == pb::EXTERNAL_IO_DI ? "DI" : channel.kind() == pb::EXTERNAL_IO_DO ? "DO"
@@ -2130,7 +2130,7 @@ class ProjectionService final {
             const auto& submitted = parsedSubmitted.value();
             std::set<std::string, std::less<>> allowed;
             (void)submitted.for_each_element([&](const ruvia::json_value& element) {
-                if (const auto id = element.get<ruvia::string>("elementId").take_value()) {
+                if (const auto id = element.get<ruvia::model_string>("elementId").take_value()) {
                     allowed.emplace(id->view());
                 }
                 return true;

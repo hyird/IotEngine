@@ -19,7 +19,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -371,7 +371,7 @@ class DeviceService {
         DevicePageDataDto result{};
         const auto ids = onlyIds ? service::common::changeUuids(*onlyIds) : std::vector<ruvia::uuid>{};
         if (onlyIds && ids.empty()) {
-            result.template set<"list">(ruvia::boxed_array<DeviceItemDto>{}).template set<"total">(0);
+            result.template set<"list">(ruvia::model_boxed_array<DeviceItemDto>{}).template set<"total">(0);
             co_return result;
         }
         const auto actor = co_await DeviceAccessService::instance().actor(c, c.userId);
@@ -383,7 +383,7 @@ class DeviceService {
             queryBuilder.and_where(entities::DeviceEntity::column<"id">("d").in(ids));
         }
         const auto rows = co_await queryBuilder.template get_many<entities::DeviceDetails>();
-        ruvia::boxed_array<DeviceItemDto> items{};
+        ruvia::model_boxed_array<DeviceItemDto> items{};
         std::map<std::string, DeviceItemDto*, std::less<>> itemsById;
         for (const auto& row : rows) {
             auto& item = items.emplace_back();
@@ -403,7 +403,7 @@ class DeviceService {
         DeviceRealtimePageDto result{};
         const auto ids = onlyIds ? service::common::changeUuids(*onlyIds) : std::vector<ruvia::uuid>{};
         if (onlyIds && ids.empty()) {
-            result.template set<"list">(ruvia::boxed_array<DeviceRealtimeDto>{}).template set<"total">(0);
+            result.template set<"list">(ruvia::model_boxed_array<DeviceRealtimeDto>{}).template set<"total">(0);
             co_return result;
         }
         const auto actor = co_await DeviceAccessService::instance().actor(c, c.userId);
@@ -423,7 +423,7 @@ class DeviceService {
             queryBuilder.and_where(status == ruvia::db_expr::value("enabled"));
         }
         const auto rows = co_await queryBuilder.template get_many<entities::DeviceRealtime>();
-        ruvia::boxed_array<DeviceRealtimeDto> items{};
+        ruvia::model_boxed_array<DeviceRealtimeDto> items{};
         std::map<std::string, DeviceRealtimeDto*, std::less<>> itemsById;
         for (const auto& row : rows) {
             const auto capabilities = DeviceAccessService::capabilities(
@@ -437,7 +437,7 @@ class DeviceService {
                 .template set<"connected">(false)
                 .template set<"connectionState">("disconnected")
                 .template set<"runtimeState">("offline")
-                .template set<"elements">(ruvia::boxed_array<DeviceElementDto>{})
+                .template set<"elements">(ruvia::model_boxed_array<DeviceElementDto>{})
                 .template set<"canEdit">(capabilities.canEdit)
                 .template set<"canDelete">(capabilities.canDelete)
                 .template set<"canShare">(capabilities.canShare)
@@ -517,7 +517,7 @@ class DeviceService {
         return loadDetail(c, id);
     }
 
-    ruvia::task<ruvia::boxed_array<ModbusPoint>> modbusPoints(service::middleware::RequestContext& c, std::string_view id);
+    ruvia::task<ruvia::model_boxed_array<ModbusPoint>> modbusPoints(service::middleware::RequestContext& c, std::string_view id);
 
     template <typename Context>
     ruvia::task<std::string> history(Context& c, std::string_view id, const DeviceHistoryQuery& body) {
@@ -549,14 +549,14 @@ class DeviceService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceOptionDto>> options(Context& c) {
+    ruvia::task<ruvia::model_boxed_array<DeviceOptionDto>> options(Context& c) {
         const auto actor = co_await DeviceAccessService::instance().actor(c, c.userId);
         auto queryBuilder = db(c).template repository<service::device::entities::DeviceEntity>().query_builder("scoped_device");
         DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
 
         queryBuilder.select({ { "id", sql::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">())) }, { "name", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">()), "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">())) }, { "access_rank", ruvia::db_expr::column(kAccessRankColumn) } }).from_cte("scoped_device").where((ruvia::db_expr::column(kAccessRankColumn) > sql::integer(0)) && (ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"status">()) == ruvia::db_expr::value("enabled"))).order_by(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()));
         const auto rows = co_await queryBuilder.template get_many<entities::DeviceOption>();
-        ruvia::boxed_array<DeviceOptionDto> result{};
+        ruvia::model_boxed_array<DeviceOptionDto> result{};
         for (const auto& row : rows) {
             const auto capabilities = DeviceAccessService::capabilities(
                 actor,
@@ -671,7 +671,7 @@ class DeviceService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceDebugAcquisitionDto>> debugPackets(Context& c, std::string_view id) {
+    ruvia::task<ruvia::model_boxed_array<DeviceDebugAcquisitionDto>> debugPackets(Context& c, std::string_view id) {
         (void)co_await DeviceAccessService::instance().require(c, id, DeviceAccessLevel::owner, c.userId);
         co_await touchDebug(redis(c), id);
         co_return co_await service::link::LinkService::readDebugPackets<DeviceDebugAcquisitionDto, DeviceDebugPacketDto>(
@@ -989,7 +989,7 @@ class DeviceService {
     // ===== 设备分组（合并入同一 DeviceService 类）=====
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceGroupItemDto>> listGroups(Context& c) {
+    ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> listGroups(Context& c) {
         const auto actor = co_await DeviceAccessService::instance().actor(c, c.userId);
         auto queryBuilder = db(c).template repository<service::device::entities::DeviceGroupEntity>().query_builder("g");
         DeviceAccessService::addVisibleGroupsCtes(queryBuilder, actor);
@@ -1002,7 +1002,7 @@ class DeviceService {
 
         queryBuilder.select({ { "id", sql::text(service::device::entities::DeviceGroupEntity::column<"id">("g").to_expr()) }, service::device::entities::DeviceGroupEntity::column<"name">("g").select(), { "parent_id", ruvia::db_expr::coalesce({ sql::text(service::device::entities::DeviceGroupEntity::column<"parent_id">("g").to_expr()), ruvia::db_expr::value("") }) }, service::device::entities::DeviceGroupEntity::column<"status">("g").select(), service::device::entities::DeviceGroupEntity::column<"sort_order">("g").select(), service::device::entities::DeviceGroupEntity::column<"remark">("g").coalesce(""), { "device_count", ruvia::db_expr::subquery(count) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { service::device::entities::DeviceGroupEntity::column<"created_at">("g").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { service::device::entities::DeviceGroupEntity::column<"updated_at">("g").to_expr() }) }, { "created_by", sql::text(service::device::entities::DeviceGroupEntity::column<"created_by">("g").to_expr()) } }).where(service::device::entities::DeviceGroupEntity::column<"deleted_at">("g").is_null() && service::device::entities::DeviceGroupEntity::column<"id">("g").in(visible)).order_by(service::device::entities::DeviceGroupEntity::column<"sort_order">("g").asc()).add_order_by(service::device::entities::DeviceGroupEntity::column<"id">("g").asc());
         const auto rows = co_await queryBuilder.template get_many<entities::DeviceGroupDetails>();
-        ruvia::boxed_array<DeviceGroupItemDto> result{};
+        ruvia::model_boxed_array<DeviceGroupItemDto> result{};
         for (const auto& row : rows) {
             result.emplace_back().template set<"id">(row.template get<"id">()).template set<"name">(row.template get<"name">()).template set<"parentId">(row.template get<"parent_id">()).template set<"status">(row.template get<"status">()).template set<"sortOrder">(row.template get<"sort_order">()).template set<"remark">(row.template get<"remark">()).template set<"deviceCount">(row.template get<"device_count">()).template set<"createdAt">(row.template get<"created_at">()).template set<"updatedAt">(row.template get<"updated_at">()).template set<"canShare">(actor.canGroupShare && (actor.superadmin || row.template get<"created_by">() == actor.userId));
         }
@@ -1364,7 +1364,7 @@ class DeviceService {
         item.template set<"elementCount">(row.get<"element_count">());
         if (row.get<"protocol_type">() == "MQTT") {
             const auto points = mqttCardPointIds(row.get<"config">(), unreported, capabilities.canCommand);
-            ruvia::array<ruvia::string> ids{};
+            ruvia::model_array<ruvia::model_string> ids{};
             for (const auto& id : points) {
                 ids.emplace_back(id);
             }
@@ -1374,7 +1374,7 @@ class DeviceService {
         item.template set<"connected">(false);
         item.template set<"connectionState">("disconnected");
         item.template set<"runtimeState">("offline");
-        item.template set<"elements">(ruvia::boxed_array<DeviceElementDto>{});
+        item.template set<"elements">(ruvia::model_boxed_array<DeviceElementDto>{});
         item.template set<"canEdit">(capabilities.canEdit);
         item.template set<"canDelete">(capabilities.canDelete);
         item.template set<"canShare">(capabilities.canShare);
@@ -1645,7 +1645,7 @@ class DeviceService {
             }
             return left.id < right.id;
         });
-        ruvia::boxed_array<DeviceElementDto> dtos{};
+        ruvia::model_boxed_array<DeviceElementDto> dtos{};
         std::int64_t reportTime = 0;
         for (const auto& element : elements) {
             auto& dto = dtos.emplace_back();
@@ -1676,9 +1676,9 @@ class DeviceService {
         }
     }
 
-    static std::string str(const ruvia::string& value) { return std::string(value.view()); }
+    static std::string str(const ruvia::model_string& value) { return std::string(value.view()); }
 
-    static std::string str(const std::optional<ruvia::string>& value) {
+    static std::string str(const std::optional<ruvia::model_string>& value) {
         return value ? std::string(value->view()) : std::string{};
     }
 
@@ -1806,7 +1806,7 @@ class DeviceService {
             service::common::fail(18002, "采集协议或外部 IO 配置不存在或未启用", 400);
         }
         if (primaryModelId == ioModelId) {
-            const auto protocols = capability.template get<ruvia::array<ruvia::string>>("protocols").take_value();
+            const auto protocols = capability.template get<ruvia::model_array<ruvia::model_string>>("protocols").take_value();
             if (!protocols || std::ranges::none_of(*protocols, [](const auto& protocol) {
                     return protocol.view() == "ExternalIO";
                 })) {
@@ -1856,7 +1856,7 @@ class DeviceService {
             service::common::fail(18003, "请选择设备类型", 400);
         }
 
-        const ruvia::string* code = [&]() -> const ruvia::string* {
+        const ruvia::model_string* code = [&]() -> const ruvia::model_string* {
             if constexpr (std::is_same_v<Body, CreateDeviceBody>) {
                 return &body.template get<"deviceCode">();
             } else {
@@ -2174,7 +2174,7 @@ class DeviceShareService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceShareItemDto>> list(Context& c, std::string_view deviceId) {
+    ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> list(Context& c, std::string_view deviceId) {
         (void)co_await DeviceAccessService::instance().require(c, deviceId, DeviceAccessLevel::owner, c.userId);
         ruvia::db_query currentDevice;
         currentDevice.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"group_id">()))
@@ -2243,7 +2243,7 @@ class DeviceShareService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceShareTargetDto>> targets(Context& c, std::string_view deviceId) {
+    ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> targets(Context& c, std::string_view deviceId) {
         (void)co_await DeviceAccessService::instance().require(c, deviceId, DeviceAccessLevel::owner, c.userId);
         ruvia::db_query owner;
         owner.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"created_by">()))
@@ -2306,7 +2306,7 @@ class DeviceShareService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceShareItemDto>> listGroup(Context& c, std::string_view groupId) {
+    ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> listGroup(Context& c, std::string_view groupId) {
         (void)co_await DeviceAccessService::instance().requireGroupOwner(c, groupId, c.userId);
         using Grant = service::auth::entities::ResourceGrantEntity;
         using Group = service::device::entities::DeviceGroupEntity;
@@ -2332,7 +2332,7 @@ class DeviceShareService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<DeviceShareTargetDto>> groupTargets(Context& c, std::string_view groupId) {
+    ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> groupTargets(Context& c, std::string_view groupId) {
         (void)co_await DeviceAccessService::instance().requireGroupOwner(c, groupId, c.userId);
         ruvia::db_query owner;
         owner.select(ruvia::db_expr::column(service::device::entities::DeviceGroupEntity::column_name<"created_by">()))
@@ -2398,8 +2398,8 @@ class DeviceShareService {
         return ruvia::db_expr::case_when({ { actions.json_has_any_key({ "control", "write" }), sql::text("operate") } }, sql::text("view"));
     }
 
-    static ruvia::boxed_array<DeviceShareItemDto> shareItems(const ruvia::entity_rows<entities::DeviceShare>& rows) {
-        ruvia::boxed_array<DeviceShareItemDto> result{};
+    static ruvia::model_boxed_array<DeviceShareItemDto> shareItems(const ruvia::entity_rows<entities::DeviceShare>& rows) {
+        ruvia::model_boxed_array<DeviceShareItemDto> result{};
         for (const auto& row : rows) {
             result.emplace_back().set<"id">(row.get<"id">()).set<"subjectType">(row.get<"subject_type">()).set<"subjectId">(row.get<"subject_id">()).set<"subjectName">(row.get<"subject_name">()).set<"accessLevel">(row.get<"access_level">()).set<"sourceType">(row.get<"source_type">()).set<"sourceGroupId">(row.get<"source_group_id">()).set<"sourceGroupName">(row.get<"source_group_name">()).set<"inherited">(row.get<"inherited">()).set<"createdAt">(row.get<"created_at">()).set<"updatedAt">(row.get<"updated_at">());
         }
@@ -2407,7 +2407,7 @@ class DeviceShareService {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::boxed_array<DeviceShareTargetDto>> loadShareTargets(Context& c, const ruvia::db_query& owner) {
+    static ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> loadShareTargets(Context& c, const ruvia::db_query& owner) {
         ruvia::db_query users;
         users.select({ sql::text("user"), sql::text(service::user::entities::UserEntity::column<"id">("target").to_expr()), ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(service::user::entities::UserEntity::column<"nickname">("target").to_expr(), ruvia::db_expr::value("")), service::user::entities::UserEntity::column<"username">("target").to_expr() }) })
             .from(service::user::entities::UserEntity::table_name(), "target")
@@ -2426,7 +2426,7 @@ class DeviceShareService {
             .add_order_by(ruvia::db_expr::table_column("share_target", kSubjectNameColumn))
             .add_order_by(ruvia::db_expr::table_column("share_target", kSubjectIdColumn));
         const auto rows = co_await queryBuilder.template get_many<entities::DeviceShareTarget>();
-        ruvia::boxed_array<DeviceShareTargetDto> result{};
+        ruvia::model_boxed_array<DeviceShareTargetDto> result{};
         for (const auto& row : rows) {
             result.emplace_back().template set<"subjectType">(row.template get<"subject_type">()).template set<"subjectId">(row.template get<"subject_id">()).template set<"subjectName">(row.template get<"subject_name">());
         }

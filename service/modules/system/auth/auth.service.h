@@ -15,7 +15,7 @@
 
 #include <ruvia/app.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
@@ -382,7 +382,7 @@ class ResourceAcl final {
         return std::find(kSupportedActions.begin(), kSupportedActions.end(), value) != kSupportedActions.end();
     }
 
-    static std::string normalizeActionsJson(const ruvia::array<ruvia::string>& actions) {
+    static std::string normalizeActionsJson(const ruvia::model_array<ruvia::model_string>& actions) {
         if (actions.empty()) {
             service::common::fail(service::common::kValidationErrorCode, "授权动作不能为空", 400);
         }
@@ -571,7 +571,7 @@ class ResourceAcl final {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::array<ResourceGrantItemDto>> listGrants(
+    static ruvia::task<ruvia::model_array<ResourceGrantItemDto>> listGrants(
         Context& c,
         std::string_view actorUserId,
         std::string_view resourceType,
@@ -602,7 +602,7 @@ class ResourceAcl final {
             .order_by(Grant::column<"subject_type">("g").asc())
             .add_order_by(Grant::column<"id">("g").asc());
         const auto rows = co_await query.template get_many<Grant>();
-        ruvia::array<ResourceGrantItemDto> items;
+        ruvia::model_array<ResourceGrantItemDto> items;
         for (const auto& row : rows) {
             ResourceGrantItemDto dto;
             dto.template set<"id">(row.template get<"id">())
@@ -613,11 +613,11 @@ class ResourceAcl final {
                 .template set<"createdBy">(row.template get<"created_by">())
                 .template set<"createdAt">(row.template get<"created_at">())
                 .template set<"updatedAt">(row.template get<"updated_at">());
-            auto parsedActions = ruvia::parse_json<ruvia::array<ruvia::string>>(row.template get<"actions">());
+            auto parsedActions = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(row.template get<"actions">());
             if (parsedActions.has_value()) {
                 dto.template set<"actions">(std::move(parsedActions).value());
             } else {
-                dto.template set<"actions">(ruvia::array<ruvia::string>{});
+                dto.template set<"actions">(ruvia::model_array<ruvia::model_string>{});
             }
             items.emplace_back(std::move(dto));
         }

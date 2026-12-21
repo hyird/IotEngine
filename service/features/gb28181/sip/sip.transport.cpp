@@ -391,9 +391,9 @@ std::string ptzCommand(const std::string& action, uint8_t speed) {
     return ruvia::encode_upper_hex(std::as_bytes(std::span(bytes)));
 }
 
-void runOnLoopAndWait(const ruvia::event_loop& loop, std::function<void()> work) {
+void runOnLoopAndWait(const ruvia::event_loop_ref& loop, std::function<void()> work) {
     // Supervisor-only lifecycle barrier used before HTTP serving starts and
-    // after it stops. Request/Worker paths use Runtime::invoke + one_shot.
+    // after it stops. Request/Worker paths stay asynchronous on their Worker.
     if (!loop.valid()) {
         throw std::runtime_error("GB28181 SIP IO loop is not configured");
     }
@@ -433,7 +433,7 @@ void enablePortReuse(Socket& socket, std::error_code& error) {
 
 } // namespace
 
-SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop ioLoop, ViewerCountObserver viewerCountObserver, media::ZlmSdk::OwnerIndex owner)
+SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver, media::ZlmSdk::OwnerIndex owner)
     : uuidState_(uuidState),
       sipConfig_(std::move(sipConfig)),
       mediaConfig_(std::move(mediaConfig)),

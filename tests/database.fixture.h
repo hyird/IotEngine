@@ -13,7 +13,8 @@
 
 #include <ruvia/db_executor.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
+#include <ruvia/worker_pool.h>
 
 namespace test {
 
@@ -135,7 +136,7 @@ struct CompiledDatabaseStatement {
 };
 
 template <typename QueryFactory>
-ruvia::task<CompiledDatabaseStatement> compileOnLoop(ruvia::event_loop loop, std::uint16_t port, QueryFactory makeQuery, ruvia::db_parameter_mode parameterMode) {
+ruvia::task<CompiledDatabaseStatement> compileOnLoop(ruvia::event_loop_ref loop, std::uint16_t port, QueryFactory makeQuery, ruvia::db_parameter_mode parameterMode) {
     ruvia::db_config configuration;
     configuration.driver_ = ruvia::db_driver::postgresql;
     configuration.port_ = port;
@@ -166,7 +167,7 @@ ruvia::task<CompiledDatabaseStatement> compileOnLoop(ruvia::event_loop loop, std
 template <typename QueryFactory>
 CompiledDatabaseStatement compileDatabaseStatement(QueryFactory makeQuery, ruvia::db_parameter_mode parameterMode = ruvia::db_parameter_mode::bound) {
     PostgreSqlReplyServer peer;
-    ruvia::event_loop_pool loops({ .loop_count_ = 1 });
+    ruvia::worker_pool loops({ .loop_count_ = 1 });
     loops.start();
     try {
         auto result = loops.loop(0).submit(compileOnLoop(loops.loop(0), peer.port(), std::move(makeQuery), parameterMode)).take_value().take_value();

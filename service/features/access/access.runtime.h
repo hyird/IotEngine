@@ -21,10 +21,9 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
@@ -114,7 +113,7 @@ class DeliveryRuntime final {
             co_await utils::redis::ensureGroup(redis, streamName, kGroup);
             streams.push_back(streamName);
         }
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](ruvia::channel_receiver<std::uint8_t>& notifications) -> ruvia::task<void> {
+        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             DeliveryClient http(context.worker());
             co_await session::ensure(context);
             auto catalog = std::make_shared<const Catalog>(co_await delivery::loadCatalog(context));
@@ -357,7 +356,7 @@ class DeliveryRuntime final {
             }
 
             std::vector<DeliveryAttempt> attempts(selected.size());
-            ruvia::task_scope scope(context.worker());
+            ruvia::task_group scope(context.worker());
             const ruvia::stop_group batchStop{ stop, scope.token() };
             std::exception_ptr failure;
             try {
@@ -449,7 +448,7 @@ class DeliveryRuntime final {
         }
         for (std::size_t offset = 0; offset < targets.size() && !stop.stop_requested(); offset += kTargetConcurrency) {
             const auto end = std::min(targets.size(), offset + kTargetConcurrency);
-            ruvia::task_scope scope(context.worker());
+            ruvia::task_group scope(context.worker());
             const ruvia::stop_group batchStop{ stop, scope.token() };
             std::exception_ptr failure;
             try {
@@ -560,7 +559,7 @@ class DeliveryRuntime final {
         if (claim.records.empty()) {
             co_return claim.nextDueMs;
         }
-        ruvia::task_scope scope(context.worker());
+        ruvia::task_group scope(context.worker());
         const ruvia::stop_group retryStop{ stop, scope.token() };
         std::exception_ptr failure;
         try {
@@ -632,7 +631,7 @@ class DeliveryRuntime final {
         }
         (void)object.for_each_field(
             [&](std::string_view name, const ruvia::json_value&) {
-                const auto value = object.get<ruvia::string>(name).take_value();
+                const auto value = object.get<ruvia::model_string>(name).take_value();
                 if (value) {
                     validateWebhookHeader(name, value->view(), true);
                     result.emplace_back(name, value->view());

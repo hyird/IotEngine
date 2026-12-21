@@ -21,39 +21,39 @@ inline constexpr auto kDefaultSyncStatus = RUVIA_DEFAULT("enabled"){};
 inline constexpr auto kDefaultSyncPage = RUVIA_DEFAULT(1){};
 inline constexpr auto kDefaultSyncPageSize = RUVIA_DEFAULT(20){};
 
-inline bool isSyncRuleName(const ruvia::string& value) {
+inline bool isSyncRuleName(const ruvia::model_string& value) {
     const auto name = service::utils::trim(value.view());
     return !name.empty() && name.size() <= 128;
 }
 
-inline bool isSyncPointId(const ruvia::string& value) {
+inline bool isSyncPointId(const ruvia::model_string& value) {
     const auto id = service::utils::trim(value.view());
     return !id.empty() && id.size() <= 64 && id == value.view();
 }
 
 // 创建与更新（PUT 完整替换）使用同一模型；lower_limit/upper_limit 缺省或 null 均表示不限。
 // 跨字段（含上下限有限且 lower<=upper）、点位目录、权限与成环约束由 Service 校验。
-RUVIA_MODEL(SyncRuleInput, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isSyncRuleName, "规则名称长度必须在 1 - 128 之间")), RUVIA_REQUIRED_FIELD_NAME("source_device_id", sourceDeviceId, ruvia::string, RUVIA_UUID("请选择源设备")), RUVIA_REQUIRED_FIELD_NAME("source_point_id", sourcePointId, ruvia::string, RUVIA_CUSTOM(isSyncPointId, "请选择源点位")), RUVIA_REQUIRED_FIELD_NAME("target_device_id", targetDeviceId, ruvia::string, RUVIA_UUID("请选择目标设备")), RUVIA_REQUIRED_FIELD_NAME("target_point_id", targetPointId, ruvia::string, RUVIA_UUID("请选择目标点位")), RUVIA_OPTIONAL_FIELD(expression, ruvia::string, decltype(kDefaultSyncExpression), RUVIA_MAX_BYTES(512, "公式长度不能超过 512")), RUVIA_OPTIONAL_FIELD(deadband, double), RUVIA_OPTIONAL_FIELD_NAME("lower_limit", lowerLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD_NAME("upper_limit", upperLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultSyncStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")));
+RUVIA_MODEL(SyncRuleInput, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isSyncRuleName, "规则名称长度必须在 1 - 128 之间")), RUVIA_REQUIRED_FIELD_NAME("source_device_id", sourceDeviceId, ruvia::model_string, RUVIA_UUID("请选择源设备")), RUVIA_REQUIRED_FIELD_NAME("source_point_id", sourcePointId, ruvia::model_string, RUVIA_CUSTOM(isSyncPointId, "请选择源点位")), RUVIA_REQUIRED_FIELD_NAME("target_device_id", targetDeviceId, ruvia::model_string, RUVIA_UUID("请选择目标设备")), RUVIA_REQUIRED_FIELD_NAME("target_point_id", targetPointId, ruvia::model_string, RUVIA_UUID("请选择目标点位")), RUVIA_OPTIONAL_FIELD(expression, ruvia::model_string, decltype(kDefaultSyncExpression), RUVIA_MAX_BYTES(512, "公式长度不能超过 512")), RUVIA_OPTIONAL_FIELD(deadband, double), RUVIA_OPTIONAL_FIELD_NAME("lower_limit", lowerLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD_NAME("upper_limit", upperLimit, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, decltype(kDefaultSyncStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")));
 
-RUVIA_MODEL(SyncIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_UUID("id 必须是 UUID")));
+RUVIA_MODEL(SyncIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("id 必须是 UUID")));
 
-RUVIA_MODEL(SyncListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultSyncPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultSyncPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::string, RUVIA_MAX_BYTES(128, "关键字过长")));
+RUVIA_MODEL(SyncListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultSyncPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultSyncPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::model_string, RUVIA_MAX_BYTES(128, "关键字过长")));
 
-RUVIA_MODEL(SyncPointQuery, RUVIA_REQUIRED_FIELD_NAME("device_id", deviceId, ruvia::string, RUVIA_UUID("device_id 必须是 UUID")));
+RUVIA_MODEL(SyncPointQuery, RUVIA_REQUIRED_FIELD_NAME("device_id", deviceId, ruvia::model_string, RUVIA_UUID("device_id 必须是 UUID")));
 
-RUVIA_MODEL(SyncPointDto, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("data_type", dataType, ruvia::string), RUVIA_REQUIRED_FIELD(unit, ruvia::string), RUVIA_REQUIRED_FIELD(writable, bool));
+RUVIA_MODEL(SyncPointDto, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("data_type", dataType, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(writable, bool));
 
-RUVIA_MODEL(SyncPointsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, ruvia::boxed_array<SyncPointDto>));
+RUVIA_MODEL(SyncPointsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<SyncPointDto>));
 
 // 列表行：规则定义、两端名称与最近一次同步状态（未同步时状态字段缺省）。
-RUVIA_MODEL(SyncRuleDto, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("source_device_id", sourceDeviceId, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("source_device_name", sourceDeviceName, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("source_point_id", sourcePointId, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("source_point_name", sourcePointName, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("target_device_id", targetDeviceId, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("target_device_name", targetDeviceName, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("target_point_id", targetPointId, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("target_point_name", targetPointName, ruvia::string), RUVIA_REQUIRED_FIELD(expression, ruvia::string), RUVIA_REQUIRED_FIELD(deadband, double), RUVIA_OPTIONAL_FIELD_NAME("lower_limit", lowerLimit, double), RUVIA_OPTIONAL_FIELD_NAME("upper_limit", upperLimit, double), RUVIA_REQUIRED_FIELD(status, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("created_at", createdAt, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("updated_at", updatedAt, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_source_value", lastSourceValue, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_target_value", lastTargetValue, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_observed_at", lastObservedAt, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("last_synced_at", lastSyncedAt, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("sync_status", syncStatus, ruvia::string), RUVIA_REQUIRED_FIELD_NAME("sync_error", syncError, ruvia::string), RUVIA_REQUIRED_FIELD(clamped, bool), RUVIA_OPTIONAL_FIELD_NAME("command_id", commandId, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("command_status", commandStatus, ruvia::string), RUVIA_OPTIONAL_FIELD_NAME("command_reason", commandReason, ruvia::string));
+RUVIA_MODEL(SyncRuleDto, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("source_device_id", sourceDeviceId, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("source_device_name", sourceDeviceName, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("source_point_id", sourcePointId, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("source_point_name", sourcePointName, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("target_device_id", targetDeviceId, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("target_device_name", targetDeviceName, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("target_point_id", targetPointId, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("target_point_name", targetPointName, ruvia::model_string), RUVIA_REQUIRED_FIELD(expression, ruvia::model_string), RUVIA_REQUIRED_FIELD(deadband, double), RUVIA_OPTIONAL_FIELD_NAME("lower_limit", lowerLimit, double), RUVIA_OPTIONAL_FIELD_NAME("upper_limit", upperLimit, double), RUVIA_REQUIRED_FIELD(status, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("created_at", createdAt, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("updated_at", updatedAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("last_source_value", lastSourceValue, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("last_target_value", lastTargetValue, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("last_observed_at", lastObservedAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("last_synced_at", lastSyncedAt, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("sync_status", syncStatus, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("sync_error", syncError, ruvia::model_string), RUVIA_REQUIRED_FIELD(clamped, bool), RUVIA_OPTIONAL_FIELD_NAME("command_id", commandId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("command_status", commandStatus, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("command_reason", commandReason, ruvia::model_string));
 
-RUVIA_MODEL(SyncRulePageDto, RUVIA_REQUIRED_FIELD(list, ruvia::boxed_array<SyncRuleDto>), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_REQUIRED_FIELD(page, std::int64_t), RUVIA_REQUIRED_FIELD(pageSize, std::int64_t), RUVIA_REQUIRED_FIELD(totalPages, std::int64_t));
+RUVIA_MODEL(SyncRulePageDto, RUVIA_REQUIRED_FIELD(list, ruvia::model_boxed_array<SyncRuleDto>), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_REQUIRED_FIELD(page, std::int64_t), RUVIA_REQUIRED_FIELD(pageSize, std::int64_t), RUVIA_REQUIRED_FIELD(totalPages, std::int64_t));
 
-RUVIA_MODEL(SyncRulePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::string), RUVIA_OPTIONAL_FIELD(data, SyncRulePageDto));
+RUVIA_MODEL(SyncRulePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, SyncRulePageDto));
 
 // 设备点位目录中的派生点及其输入点位（同设备）；用于源点位类型标注与成环判定。
-RUVIA_MODEL(SyncDerivedPoints, RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::array<service::common::DerivedPointConfig>));
+RUVIA_MODEL(SyncDerivedPoints, RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::model_array<service::common::DerivedPointConfig>));
 
 // 数据变化传播图：节点为 (设备 ID, 点位 ID)。
 using SyncPointNode = std::pair<std::string, std::string>;

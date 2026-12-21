@@ -20,10 +20,10 @@
 #include <vector>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 
 #include "service/common/message_envelope.h"
 #include "service/common/worker.h"
@@ -56,7 +56,7 @@ inline void logShutdownFailure(std::string_view step) noexcept {
 
 class CollectorWorker final {
   public:
-    CollectorWorker(ruvia::event_loop loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity)
+    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity)
         : identity_(std::move(identity)),
           workerInstanceId_(service::utils::nextUuid(uuidState_)),
           consumer_("collector-" + std::to_string(identity_.index)),
@@ -119,7 +119,7 @@ class CollectorWorker final {
 
     [[nodiscard]] std::size_t index() const noexcept { return identity_.index; }
 
-    [[nodiscard]] ruvia::event_loop eventLoop() const { return loop_; }
+    [[nodiscard]] ruvia::event_loop_ref eventLoop() const { return loop_; }
 
     [[nodiscard]] ruvia::redis_executor redisExecutor() const { return redisBlocking_; }
 
@@ -457,7 +457,7 @@ class CollectorWorker final {
     service::common::UuidV7State uuidState_;
     std::string workerInstanceId_;
     std::string consumer_;
-    ruvia::event_loop loop_;
+    ruvia::event_loop_ref loop_;
     ruvia::worker_ref workerHandle_;
     std::unique_ptr<ruvia::redis_client> redisClient_;
     ruvia::redis_executor redisBlocking_;
@@ -498,7 +498,7 @@ class CollectorWorker final {
     CollectorPacketService packets_;
     DeadlineScheduler scheduler_;
     ProtocolEngine engine_;
-    ruvia::task_scope scope_;
+    ruvia::task_group scope_;
     TcpTransport tcp_;
 };
 

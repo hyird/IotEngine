@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/modules/link/link.service.h"
 
@@ -91,7 +91,7 @@ class Runner {
     }
 
   private:
-    ruvia::event_loop_pool pool_{ { .loop_count_ = 1 } };
+    ruvia::worker_pool pool_{ { .loop_count_ = 1 } };
 };
 
 // ===== 用例 =====
@@ -133,7 +133,7 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     constexpr std::string_view linkId = "00000000-0000-7000-8000-000000000020";
 
     const auto parseTargets = [](std::string_view json) {
-        auto parsed = ruvia::parse_json<ruvia::array<service::link::LinkTargetBody>>(json);
+        auto parsed = ruvia::parse_json<ruvia::model_array<service::link::LinkTargetBody>>(json);
         require(parsed.has_value(), "failed to parse LinkTargetBody array");
         return std::move(parsed).value();
     };

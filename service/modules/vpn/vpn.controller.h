@@ -5,7 +5,7 @@
 
 #include <ruvia/controller.h>
 #include <ruvia/model_binding.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 
 #include "service/common/http.h"
 #include "service/common/message_live.h"
@@ -95,7 +95,7 @@ class VpnController final {
         co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
         co_await service::middleware::requirePermission(request, "iot:edge:query");
         const auto connectionId = co_await VpnService::instance().openDesktopSession(request, peerId);
-        ruvia::task_scope leases(c.worker());
+        ruvia::task_group leases(c.worker());
         // Handle options replace tokens, so renewal keeps the request's cancellation.
         const ruvia::stop_group renewalStop({ c.stop_token(), leases.token() });
         std::exception_ptr failure;
@@ -133,7 +133,7 @@ class VpnController final {
             scope->networkId = co_await VpnService::instance().desktopPeerNetworkId(request, peerId);
             scope->edgeNodeIds.clear();
             const auto parsed = ruvia::json_value::parse(config).value();
-            if (const auto ids = parsed.get<ruvia::array<ruvia::string>>("edgeNodeIds").take_value()) {
+            if (const auto ids = parsed.get<ruvia::model_array<ruvia::model_string>>("edgeNodeIds").take_value()) {
                 for (const auto& id : *ids) {
                     scope->edgeNodeIds.emplace(id.view());
                 }

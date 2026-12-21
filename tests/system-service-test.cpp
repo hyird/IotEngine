@@ -148,8 +148,8 @@ void requireUnwiredAuthenticationFailsClosed() {
     requireResponse(app, probe("/probe/allowed", "valid"), 500, "10004:认证能力未装配", "unwired permission must fail closed");
 }
 
-ruvia::array<ruvia::string> permissionList(std::initializer_list<std::string_view> values) {
-    ruvia::array<ruvia::string> result;
+ruvia::model_array<ruvia::model_string> permissionList(std::initializer_list<std::string_view> values) {
+    ruvia::model_array<ruvia::model_string> result;
     for (const auto value : values) {
         result.emplace_back(value);
     }
@@ -520,7 +520,7 @@ void requireResourceAclContracts() {
     require(!service::auth::ResourceAcl::isSupportedResourceType("tenant"), "unsupported ACL resource type must be rejected");
     require(!service::auth::ResourceAcl::isSupportedResourceType(""), "empty ACL resource type must be rejected");
 
-    ruvia::array<ruvia::string> validActions;
+    ruvia::model_array<ruvia::model_string> validActions;
     validActions.emplace_back("read");
     validActions.emplace_back("write");
     validActions.emplace_back("read");
@@ -528,7 +528,7 @@ void requireResourceAclContracts() {
 
     bool rejectedEmpty = false;
     try {
-        ruvia::array<ruvia::string> emptyActions;
+        ruvia::model_array<ruvia::model_string> emptyActions;
         (void)service::auth::ResourceAcl::normalizeActionsJson(emptyActions);
     } catch (const service::common::HttpError&) {
         rejectedEmpty = true;
@@ -537,7 +537,7 @@ void requireResourceAclContracts() {
 
     bool rejectedInvalidAction = false;
     try {
-        ruvia::array<ruvia::string> badActions;
+        ruvia::model_array<ruvia::model_string> badActions;
         badActions.emplace_back("delete");
         (void)service::auth::ResourceAcl::normalizeActionsJson(badActions);
     } catch (const service::common::HttpError&) {

@@ -387,10 +387,10 @@ class AccessController final {
         const auto session = co_await AccessService::instance().authenticate(c, kScopeCommand);
         const auto parsedBody = co_await c.read_json_if<service::device::DeviceCommandBody>();
         if (!parsedBody) {
-            co_return c.error(parsedBody.error().view());
+            co_return c.error_response(parsedBody.error().view());
         }
         if (!parsedBody.value()) {
-            co_return c.error({
+            co_return c.error_response({
                 .status_ = ruvia::http_status::unsupported_media_type,
                 .code_ = "unsupported_media_type",
                 .message_ = "request body must be application/json",

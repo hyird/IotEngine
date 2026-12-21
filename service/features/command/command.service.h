@@ -18,7 +18,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -626,7 +626,7 @@ class SubmissionService final {
             submission.elements.emplace_back(std::string(pair[0].view()), std::string(pair[1].view()));
         }
         const auto commandIds = co_await submit(context, submission, stop);
-        ruvia::array<ruvia::string> ids;
+        ruvia::model_array<ruvia::model_string> ids;
         for (const auto& id : commandIds) {
             ids.emplace_back(id);
         }
@@ -1089,8 +1089,8 @@ class SubmissionService final {
             if (io && io->template get<bool>("supported").take_value().value_or(false)) {
                 if (const auto channels = io->template get<ruvia::json_value>("channels").take_value()) {
                     (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-                        const auto name = channel.get<ruvia::string>("channel").take_value();
-                        const auto kind = channel.get<ruvia::string>("kind").take_value();
+                        const auto name = channel.get<ruvia::model_string>("channel").take_value();
+                        const auto kind = channel.get<ruvia::model_string>("kind").take_value();
                         allowed = allowed || (name && kind && name->view() == ioPoint->channel && kind->view() == "DO" && channel.get<bool>("available").take_value().value_or(false) && channel.get<bool>("controllable").take_value().value_or(false));
                         return true;
                     });

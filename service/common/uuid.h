@@ -9,7 +9,8 @@
 #include <string_view>
 #include <vector>
 
-#include <ruvia/model_value.h>
+#include <ruvia/model_containers.h>
+#include <ruvia/model_scalars.h>
 
 namespace service::common {
 
@@ -44,7 +45,7 @@ inline std::vector<ruvia::uuid> changeUuids(const std::ranges::sized_range auto&
     return result;
 }
 
-inline bool isOptionalUuidField(const ruvia::string& value) noexcept {
+inline bool isOptionalUuidField(const ruvia::model_string& value) noexcept {
     return value.empty() || ruvia::uuid::try_parse(value.view());
 }
 

@@ -18,7 +18,7 @@
 #include "service/modules/vpn/vpn.types.h"
 
 namespace {
-RUVIA_MODEL(PresenceBody, RUVIA_REQUIRED_FIELD(requiredText, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(enabled, bool, RUVIA_DEFAULT(true)), RUVIA_OPTIONAL_FIELD(nullableDefault, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT(7)));
+RUVIA_MODEL(PresenceBody, RUVIA_REQUIRED_FIELD(requiredText, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(enabled, bool, RUVIA_DEFAULT(true)), RUVIA_OPTIONAL_FIELD(nullableDefault, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT(7)));
 
 class ModelMigrationRoutes final {
   public:

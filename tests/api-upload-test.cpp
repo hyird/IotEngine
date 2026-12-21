@@ -10,8 +10,8 @@
 #include <thread>
 #include <vector>
 
-#include <ruvia/event_loop.h>
 #include <ruvia/stop_token.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/redis_scope.h"
 #include "service/modules/edge_node/edge_node.service.h"
@@ -59,7 +59,7 @@ class Loop final {
     const ruvia::worker_ref& worker() const { return worker_; }
 
   private:
-    ruvia::event_loop_pool pool_;
+    ruvia::worker_pool pool_;
     ruvia::worker_ref worker_;
 };
 

@@ -15,7 +15,7 @@
 #include <type_traits>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/uuid.h"
 #include "service/features/gb28181/media/media.transport.h"
@@ -89,7 +89,7 @@ void verifySdkCallbackOwners(const MediaConfig& config) {
     std::array<std::atomic_int, 2> received{};
     std::atomic_int crossed{ 0 };
     std::array<std::string, 2> expected;
-    ruvia::event_loop_pool pool({ .loop_count_ = 2, .queue_capacity_ = 64 });
+    ruvia::worker_pool pool({ .loop_count_ = 2, .queue_capacity_ = 64 });
     sdkSupervisor().configure(config);
     sdkSupervisor().start();
     pool.start();

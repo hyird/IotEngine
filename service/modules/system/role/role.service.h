@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 
 #include "service/common/database.h"
@@ -58,7 +58,7 @@ class RoleService {
         const auto [rows, count] = co_await query.get_many_and_count();
         const auto total = static_cast<std::int64_t>(count);
 
-        ruvia::boxed_array<RoleItemDto> roles;
+        ruvia::model_boxed_array<RoleItemDto> roles;
         for (const auto& row : rows) {
             auto& role = roles.emplace_back();
             fillBase(role, row);
@@ -74,7 +74,7 @@ class RoleService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<RoleOptionDto>> options(Context& c) {
+    ruvia::task<ruvia::model_boxed_array<RoleOptionDto>> options(Context& c) {
         ruvia::db_find_options options;
 
         options.where_ = entities::RoleEntity::column<"status">() == "enabled" &&
@@ -83,7 +83,7 @@ class RoleService {
         const std::array<ruvia::db_order_term, 1> findOrder1{ { { entities::RoleEntity::column<"id">() } } };
         options.order_ = findOrder1;
         const auto rows = co_await db(c).template repository<entities::RoleEntity>().find(options);
-        ruvia::boxed_array<RoleOptionDto> result;
+        ruvia::model_boxed_array<RoleOptionDto> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.set<"id">(row.template get<"id">())
@@ -139,7 +139,7 @@ class RoleService {
             service::common::fail(13003, "不能修改为内置超级管理员角色编码", 400);
         }
         auto currentPermissions = co_await loadPermissions(c, id);
-        co_await ensurePermissionsGrantable(c, operatorId, std::optional<ruvia::array<ruvia::string>>(std::move(currentPermissions)));
+        co_await ensurePermissionsGrantable(c, operatorId, std::optional<ruvia::model_array<ruvia::model_string>>(std::move(currentPermissions)));
         if (body.get<"permissions">()) {
             co_await ensurePermissionsGrantable(c, operatorId, body.get<"permissions">());
         }
@@ -195,7 +195,7 @@ class RoleService {
             service::common::fail(13003, "内置超级管理员角色不能删除", 400);
         }
         auto currentPermissions = co_await loadPermissions(c, id);
-        co_await ensurePermissionsGrantable(c, operatorId, std::optional<ruvia::array<ruvia::string>>(std::move(currentPermissions)));
+        co_await ensurePermissionsGrantable(c, operatorId, std::optional<ruvia::model_array<ruvia::model_string>>(std::move(currentPermissions)));
         auto assigned = db(c).template repository<service::user::entities::UserRoleEntity>().query_builder("ur");
         assigned.template join<service::user::entities::UserEntity>(ruvia::db_join_type::inner, "u", service::user::entities::UserEntity::column<"id">("u") == service::user::entities::UserRoleEntity::column<"user_id">("ur"))
             .where(service::user::entities::UserRoleEntity::column<"role_id">() == id)
@@ -233,7 +233,7 @@ class RoleService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::array<ruvia::string>> loadPermissions(Context& c, std::string_view id) {
+    ruvia::task<ruvia::model_array<ruvia::model_string>> loadPermissions(Context& c, std::string_view id) {
         constexpr char kPermissionColumn[] = "permission";
         auto query = db(c).template repository<entities::RoleEntity>().query_builder("role");
         const std::array<ruvia::pg_source_column, 1> sourceColumns2{ { { .name_ = kPermissionColumn } } };
@@ -244,7 +244,7 @@ class RoleService {
             .where(entities::RoleEntity::column<"id">() == id)
             .order_by(ruvia::db_expr::table_column("values", kPermissionColumn));
         const auto permissions = co_await query.template get_scalars<std::string>();
-        ruvia::array<ruvia::string> result;
+        ruvia::model_array<ruvia::model_string> result;
         for (const auto& permission : permissions) {
             result.emplace_back(permission);
         }
@@ -255,7 +255,7 @@ class RoleService {
     ruvia::task<void> ensurePermissionsGrantable(
         Context& c,
         std::string_view operatorId,
-        const std::optional<ruvia::array<ruvia::string>>& requested
+        const std::optional<ruvia::model_array<ruvia::model_string>>& requested
     ) {
         if (!requested || requested->empty()) {
             co_return;

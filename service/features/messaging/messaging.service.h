@@ -16,11 +16,11 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/model_value.h>
+#include <ruvia/model_scalars.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/redis_orm.h>
+#include <ruvia/redis_repository.h>
 #include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 

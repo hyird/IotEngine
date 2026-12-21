@@ -46,28 +46,30 @@ struct AccessSession final {
     [[nodiscard]] bool allowsDevice(std::string_view id) const { return deviceIds.contains(id); }
 };
 
-inline bool isAccessName(const ruvia::string& value) {
+inline bool isAccessName(const ruvia::model_string& value) {
     const auto text = service::utils::trim(value.view());
     return !text.empty() && text.size() <= 64;
 }
 
-inline bool isAccessScopes(const ruvia::array<ruvia::string>& values) {
+inline bool isAccessScopes(const ruvia::model_array<ruvia::model_string>& values) {
     return !values.empty() && std::ranges::all_of(values, [](const auto& value) {
         return supportedScope(value.view());
     });
 }
 
-inline bool isAccessDevices(const ruvia::array<ruvia::string>& values) {
-    return !values.empty() && values.size() <= 10000 && std::ranges::all_of(values, [](const ruvia::string& id) { return ruvia::uuid::try_parse(id.view()).has_value(); });
+inline bool isAccessDevices(const ruvia::model_array<ruvia::model_string>& values) {
+    return !values.empty() && values.size() <= 10000 && std::ranges::all_of(values, [](const ruvia::model_string& id) {
+        return ruvia::uuid::try_parse(id.view()).has_value();
+    });
 }
 
-inline bool isWebhookEvents(const ruvia::array<ruvia::string>& values) {
+inline bool isWebhookEvents(const ruvia::model_array<ruvia::model_string>& values) {
     return !values.empty() && std::ranges::all_of(values, [](const auto& value) {
         return service::message::supportedEvent(value.view());
     });
 }
 
-inline bool isWebhookUrl(const ruvia::string& value) {
+inline bool isWebhookUrl(const ruvia::model_string& value) {
     const auto url = service::utils::trim(value.view());
     if (url.empty() || url.size() > 2048 || (!url.starts_with("http://") && !url.starts_with("https://")) || url.find_first_of("\r\n@#") != std::string::npos) {
         return false;
@@ -111,12 +113,12 @@ inline bool isWebhookHeaders(const ruvia::json_object& headers) {
         if (std::ranges::find(reserved, lower) != reserved.end()) {
             return false;
         }
-        const auto value = fieldValue.get<ruvia::string>();
+        const auto value = fieldValue.get<ruvia::model_string>();
         return value && value->view().find_first_of("\r\n") == std::string_view::npos;
     });
 }
 
-inline std::optional<std::string> trimAccessText(const std::optional<ruvia::string>& value) {
+inline std::optional<std::string> trimAccessText(const std::optional<ruvia::model_string>& value) {
     if (!value) {
         return std::nullopt;
     }
@@ -124,7 +126,7 @@ inline std::optional<std::string> trimAccessText(const std::optional<ruvia::stri
     return text.empty() ? std::nullopt : std::optional<std::string>(std::move(text));
 }
 
-inline std::set<std::string, std::less<>> accessStringSet(const ruvia::array<ruvia::string>& values) {
+inline std::set<std::string, std::less<>> accessStringSet(const ruvia::model_array<ruvia::model_string>& values) {
     std::set<std::string, std::less<>> result;
     for (const auto& value : values) {
         result.emplace(value.view());
@@ -132,17 +134,17 @@ inline std::set<std::string, std::less<>> accessStringSet(const ruvia::array<ruv
     return result;
 }
 
-inline std::vector<std::string> accessDeviceIds(const ruvia::array<ruvia::string>& values) {
+inline std::vector<std::string> accessDeviceIds(const ruvia::model_array<ruvia::model_string>& values) {
     const auto unique = accessStringSet(values);
     return { unique.begin(), unique.end() };
 }
 
-RUVIA_MODEL(CreateAccessKeyBody, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isAccessName, "调用配置名称不能为空或过长")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_REQUIRED_FIELD(scopes, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isAccessScopes, "开放权限无效")), RUVIA_REQUIRED_FIELD(deviceIds, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isAccessDevices, "请选择有效设备")), RUVIA_OPTIONAL_FIELD(expiresAt, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(64, "过期时间过长")), RUVIA_OPTIONAL_FIELD(remark, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(200, "备注过长")));
-RUVIA_MODEL(UpdateAccessKeyBody, RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_CUSTOM(isAccessName, "调用配置名称不能为空或过长")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(scopes, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isAccessScopes, "开放权限无效")), RUVIA_OPTIONAL_FIELD(deviceIds, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isAccessDevices, "请选择有效设备")), RUVIA_OPTIONAL_FIELD(expiresAt, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(64, "过期时间过长")), RUVIA_OPTIONAL_FIELD(remark, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(200, "备注过长")));
-RUVIA_MODEL(CreateWebhookBody, RUVIA_REQUIRED_FIELD(accessKeyId, ruvia::string, RUVIA_UUID("请选择调用配置")), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isAccessName, "Webhook 名称无效")), RUVIA_REQUIRED_FIELD(url, ruvia::string, RUVIA_CUSTOM(isWebhookUrl, "Webhook 地址必须是有效的 HTTP(S) URL")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(timeoutSeconds, std::int64_t, decltype(kDefaultTimeoutSeconds), RUVIA_MIN(1, "超时太短"), RUVIA_MAX(30, "超时过长")), RUVIA_OPTIONAL_FIELD(skipTlsVerify, bool, decltype(kDefaultSkipTlsVerify)), RUVIA_OPTIONAL_FIELD(headers, ruvia::json_object), RUVIA_OPTIONAL_FIELD(eventTypes, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isWebhookEvents, "Webhook 事件无效")), RUVIA_OPTIONAL_FIELD(secret, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(255, "密钥过长")));
-RUVIA_MODEL(UpdateWebhookBody, RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string, RUVIA_UUID("请选择调用配置")), RUVIA_OPTIONAL_FIELD(name, ruvia::string, RUVIA_CUSTOM(isAccessName, "Webhook 名称无效")), RUVIA_OPTIONAL_FIELD(url, ruvia::string, RUVIA_CUSTOM(isWebhookUrl, "Webhook 地址必须是有效的 HTTP(S) URL")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(timeoutSeconds, std::int64_t, RUVIA_MIN(1, "超时太短"), RUVIA_MAX(30, "超时过长")), RUVIA_OPTIONAL_FIELD(skipTlsVerify, bool), RUVIA_OPTIONAL_FIELD(headers, ruvia::json_object), RUVIA_OPTIONAL_FIELD(eventTypes, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isWebhookEvents, "Webhook 事件无效")), RUVIA_OPTIONAL_FIELD(secret, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(255, "密钥过长")));
+RUVIA_MODEL(CreateAccessKeyBody, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isAccessName, "调用配置名称不能为空或过长")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_REQUIRED_FIELD(scopes, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isAccessScopes, "开放权限无效")), RUVIA_REQUIRED_FIELD(deviceIds, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isAccessDevices, "请选择有效设备")), RUVIA_OPTIONAL_FIELD(expiresAt, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(64, "过期时间过长")), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(200, "备注过长")));
+RUVIA_MODEL(UpdateAccessKeyBody, RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isAccessName, "调用配置名称不能为空或过长")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(scopes, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isAccessScopes, "开放权限无效")), RUVIA_OPTIONAL_FIELD(deviceIds, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isAccessDevices, "请选择有效设备")), RUVIA_OPTIONAL_FIELD(expiresAt, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(64, "过期时间过长")), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(200, "备注过长")));
+RUVIA_MODEL(CreateWebhookBody, RUVIA_REQUIRED_FIELD(accessKeyId, ruvia::model_string, RUVIA_UUID("请选择调用配置")), RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isAccessName, "Webhook 名称无效")), RUVIA_REQUIRED_FIELD(url, ruvia::model_string, RUVIA_CUSTOM(isWebhookUrl, "Webhook 地址必须是有效的 HTTP(S) URL")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(timeoutSeconds, std::int64_t, decltype(kDefaultTimeoutSeconds), RUVIA_MIN(1, "超时太短"), RUVIA_MAX(30, "超时过长")), RUVIA_OPTIONAL_FIELD(skipTlsVerify, bool, decltype(kDefaultSkipTlsVerify)), RUVIA_OPTIONAL_FIELD(headers, ruvia::json_object), RUVIA_OPTIONAL_FIELD(eventTypes, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isWebhookEvents, "Webhook 事件无效")), RUVIA_OPTIONAL_FIELD(secret, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(255, "密钥过长")));
+RUVIA_MODEL(UpdateWebhookBody, RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string, RUVIA_UUID("请选择调用配置")), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isAccessName, "Webhook 名称无效")), RUVIA_OPTIONAL_FIELD(url, ruvia::model_string, RUVIA_CUSTOM(isWebhookUrl, "Webhook 地址必须是有效的 HTTP(S) URL")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(timeoutSeconds, std::int64_t, RUVIA_MIN(1, "超时太短"), RUVIA_MAX(30, "超时过长")), RUVIA_OPTIONAL_FIELD(skipTlsVerify, bool), RUVIA_OPTIONAL_FIELD(headers, ruvia::json_object), RUVIA_OPTIONAL_FIELD(eventTypes, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isWebhookEvents, "Webhook 事件无效")), RUVIA_OPTIONAL_FIELD(secret, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(255, "密钥过长")));
 
-inline bool isMqttBroker(const ruvia::string& value) {
+inline bool isMqttBroker(const ruvia::model_string& value) {
     try {
         (void)service::utils::mqtt::parseBroker(value.view());
         return value.view().size() <= 2048;
@@ -151,12 +153,12 @@ inline bool isMqttBroker(const ruvia::string& value) {
     }
 }
 
-RUVIA_MODEL(MqttSaveBody, RUVIA_REQUIRED_FIELD(accessKeyId, ruvia::string, RUVIA_UUID("请选择调用配置")), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_CUSTOM(isAccessName, "MQTT 配置名称无效")), RUVIA_REQUIRED_FIELD(brokerUrl, ruvia::string, RUVIA_CUSTOM(isMqttBroker, "Broker 地址无效")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(timeoutSeconds, std::int64_t, decltype(kDefaultTimeoutSeconds), RUVIA_MIN(1, "超时太短"), RUVIA_MAX(30, "超时过长")), RUVIA_REQUIRED_FIELD(eventTypes, ruvia::array<ruvia::string>, RUVIA_CUSTOM(isWebhookEvents, "MQTT 事件无效")), RUVIA_OPTIONAL_FIELD(username, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(65535, "用户名过长")), RUVIA_OPTIONAL_FIELD(password, ruvia::string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(65535, "密码过长")));
-RUVIA_MODEL(MqttItem, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(accessKeyId, ruvia::string), RUVIA_REQUIRED_FIELD(accessKeyName, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(brokerUrl, ruvia::string), RUVIA_REQUIRED_FIELD(status, ruvia::string), RUVIA_REQUIRED_FIELD(timeoutSeconds, std::int64_t), RUVIA_REQUIRED_FIELD(eventTypes, ruvia::array<ruvia::string>), RUVIA_OPTIONAL_FIELD(username, ruvia::string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(hasPassword, bool), RUVIA_OPTIONAL_FIELD(lastTriggeredAt, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(lastSuccessAt, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(lastFailureAt, ruvia::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(lastError, ruvia::string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(createdAt, ruvia::string), RUVIA_REQUIRED_FIELD(updatedAt, ruvia::string));
-RUVIA_MODEL(MqttListResponse, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::string), RUVIA_REQUIRED_FIELD(data, ruvia::boxed_array<MqttItem>));
+RUVIA_MODEL(MqttSaveBody, RUVIA_REQUIRED_FIELD(accessKeyId, ruvia::model_string, RUVIA_UUID("请选择调用配置")), RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isAccessName, "MQTT 配置名称无效")), RUVIA_REQUIRED_FIELD(brokerUrl, ruvia::model_string, RUVIA_CUSTOM(isMqttBroker, "Broker 地址无效")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_OPTIONAL_FIELD(timeoutSeconds, std::int64_t, decltype(kDefaultTimeoutSeconds), RUVIA_MIN(1, "超时太短"), RUVIA_MAX(30, "超时过长")), RUVIA_REQUIRED_FIELD(eventTypes, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isWebhookEvents, "MQTT 事件无效")), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(65535, "用户名过长")), RUVIA_OPTIONAL_FIELD(password, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(65535, "密码过长")));
+RUVIA_MODEL(MqttItem, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(accessKeyId, ruvia::model_string), RUVIA_REQUIRED_FIELD(accessKeyName, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(brokerUrl, ruvia::model_string), RUVIA_REQUIRED_FIELD(status, ruvia::model_string), RUVIA_REQUIRED_FIELD(timeoutSeconds, std::int64_t), RUVIA_REQUIRED_FIELD(eventTypes, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(hasPassword, bool), RUVIA_OPTIONAL_FIELD(lastTriggeredAt, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(lastSuccessAt, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(lastFailureAt, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(lastError, ruvia::model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(createdAt, ruvia::model_string), RUVIA_REQUIRED_FIELD(updatedAt, ruvia::model_string));
+RUVIA_MODEL(MqttListResponse, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, ruvia::model_boxed_array<MqttItem>));
 
-RUVIA_MODEL(AccessIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_UUID("ID 必须是 UUID")));
-RUVIA_MODEL(WebhookQueryParams, RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string, RUVIA_UUID("accessKeyId 必须是 UUID")));
-RUVIA_MODEL(AccessLogParams, RUVIA_OPTIONAL_FIELD(mqttId, ruvia::string, RUVIA_UUID("mqttId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::string, RUVIA_UUID("accessKeyId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(webhookId, ruvia::string, RUVIA_UUID("webhookId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::string, RUVIA_UUID("deviceId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(direction, ruvia::string, RUVIA_MAX_BYTES(128, "direction 长度超出限制")), RUVIA_OPTIONAL_FIELD(action, ruvia::string, RUVIA_MAX_BYTES(128, "action 长度超出限制")), RUVIA_OPTIONAL_FIELD(status, ruvia::string, RUVIA_MAX_BYTES(128, "status 长度超出限制")), RUVIA_OPTIONAL_FIELD(eventType, ruvia::string, RUVIA_MAX_BYTES(128, "eventType 长度超出限制")));
+RUVIA_MODEL(AccessIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("ID 必须是 UUID")));
+RUVIA_MODEL(WebhookQueryParams, RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string, RUVIA_UUID("accessKeyId 必须是 UUID")));
+RUVIA_MODEL(AccessLogParams, RUVIA_OPTIONAL_FIELD(mqttId, ruvia::model_string, RUVIA_UUID("mqttId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string, RUVIA_UUID("accessKeyId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(webhookId, ruvia::model_string, RUVIA_UUID("webhookId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string, RUVIA_UUID("deviceId 必须是 UUID")), RUVIA_OPTIONAL_FIELD(direction, ruvia::model_string, RUVIA_MAX_BYTES(128, "direction 长度超出限制")), RUVIA_OPTIONAL_FIELD(action, ruvia::model_string, RUVIA_MAX_BYTES(128, "action 长度超出限制")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, RUVIA_MAX_BYTES(128, "status 长度超出限制")), RUVIA_OPTIONAL_FIELD(eventType, ruvia::model_string, RUVIA_MAX_BYTES(128, "eventType 长度超出限制")));
 
 } // namespace service::open_access

@@ -89,7 +89,7 @@ try {
     const inferredTypes: Record<string, string> = {
         'std::string': 'text',
         'std::pmr::string': 'text',
-        'ruvia::string': 'text',
+        'ruvia::model_string': 'text',
         bool: 'boolean',
         'std::int16_t': 'small_int',
         'std::int32_t': 'integer',

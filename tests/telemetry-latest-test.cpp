@@ -10,8 +10,10 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/redis_subscription.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -160,10 +162,10 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectMessage(subscription, channel, "device-a");
     const auto wideText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "wide");
     const auto wide = ruvia::json_value::parse(wideText).value();
-    require(wide.get<ruvia::string>("value").take_value()->view() == "18446744073709549568" && wide.get<ruvia::string>("dataType").take_value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
+    require(wide.get<ruvia::model_string>("value").take_value()->view() == "18446744073709549568" && wide.get<ruvia::model_string>("dataType").take_value()->view() == "UINT64", "derived latest value lost integer precision or configured width");
     const auto floatText = co_await field(redis, service::message::telemetry::latestKey("device-a"), "float");
     const auto floatValue = ruvia::json_value::parse(floatText).value();
-    require(floatValue.get<ruvia::string>("value").take_value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
+    require(floatValue.get<ruvia::model_string>("value").take_value()->view() == "0.10000000149011612", "FLOAT32 latest text was rounded a second time");
     co_await expectQuiet(redis, subscription, channel);
 
     // Successive derived outputs can share one observation time; consumers may
@@ -180,14 +182,14 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await latest::update(redis, kChannels, { partial }, "collector-test-instance");
     co_await expectMessage(subscription, channel, "device-a");
     const auto sum = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
-    require(sum.get<ruvia::string>("value").take_value()->view() == "16" && sum.get<ruvia::string>("quality").take_value()->view() == "good", "an earlier publication at the same observation time replaced the latest derived value");
+    require(sum.get<ruvia::model_string>("value").take_value()->view() == "16" && sum.get<ruvia::model_string>("quality").take_value()->view() == "good", "an earlier publication at the same observation time replaced the latest derived value");
     auto replacement = complete;
     replacement.sequence = service::message::streamSequence("1700000000001-0");
     replacement.valuesJson = R"({"values":{"sum":{"value":17,"value_text":"17","derived":true,"quality":"good"}}})";
     co_await latest::update(redis, kChannels, { replacement }, "collector-test-instance");
     co_await expectMessage(subscription, channel, "device-a");
     const auto replaced = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
-    require(replaced.get<ruvia::string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
+    require(replaced.get<ruvia::model_string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
 
     // Due online deadline: claim, mark stale and publish the expired id once.
     (void)co_await command(redis, { "HSET", service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1" });
@@ -210,7 +212,7 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectQuiet(redis, subscription, channel);
 }
 
-ruvia::task<void> run(ruvia::event_loop loop, std::uint16_t port) {
+ruvia::task<void> run(ruvia::event_loop_ref loop, std::uint16_t port) {
     ruvia::redis_config configuration;
     configuration.host_ = "127.0.0.1";
     configuration.port_ = port;
@@ -241,7 +243,7 @@ int main() {
     }
     try {
         test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
-        ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+        ruvia::worker_pool pool({ .loop_count_ = 1 });
         pool.start();
         pool.loop(0).submit(run(pool.loop(0), redis.port())).take_value().take_value();
         pool.request_stop();

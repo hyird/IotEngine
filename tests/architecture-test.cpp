@@ -177,7 +177,7 @@ std::vector<std::filesystem::path> featureFiles() {
 
 bool declaresPrivateExecutor(const std::string& code) {
     static const std::regex declaration(
-        R"(^\s*(?:(?:static|inline)\s+)*(?:std::(?:jthread|thread)|std::optional\s*<\s*std::(?:jthread|thread)\s*>|std::vector\s*<\s*std::(?:jthread|thread)\s*>|asio::io_context|ruvia::event_loop_pool)\s+[A-Za-z_]\w*\s*[;{(=])",
+        R"(^\s*(?:(?:static|inline)\s+)*(?:std::(?:jthread|thread)|std::optional\s*<\s*std::(?:jthread|thread)\s*>|std::vector\s*<\s*std::(?:jthread|thread)\s*>|asio::io_context|ruvia::worker_pool)\s+[A-Za-z_]\w*\s*[;{(=])",
         std::regex_constants::ECMAScript
     );
     static const std::regex invocation(
@@ -205,7 +205,7 @@ void testModuleExecutorDetection() {
              "    std::thread outbound_;",
              "std::jthread worker([] {});",
              "asio::io_context io;",
-             "ruvia::event_loop_pool pool({.loop_count_ = 1});" }) {
+             "ruvia::worker_pool pool({.loop_count_ = 1});" }) {
         require(declaresPrivateExecutor(declaration), "module executor declaration was missed");
     }
     for (const auto* allowed : {

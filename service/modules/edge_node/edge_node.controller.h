@@ -100,7 +100,7 @@ class EdgeManagementController final {
     RUVIA_PUT("/:id/modbus-gateway", configureModbusGateway, service::middleware::PermissionMiddleware<"iot:edge:config">, ruvia::path_model<EdgeIdParams>, ruvia::json_body<ModbusGatewayBody>);
     RUVIA_ROUTES_END
   private:
-    static std::optional<std::string_view> text(const std::optional<ruvia::string>& value) {
+    static std::optional<std::string_view> text(const std::optional<ruvia::model_string>& value) {
         return value ? std::optional<std::string_view>(value->view()) : std::nullopt;
     }
 
@@ -120,7 +120,7 @@ class EdgeManagementController final {
     }
 
     // Inventory rows in snapshot shape; records nodes shown with VPN routes.
-    static std::vector<service::middleware::LiveCollection::Row> nodeRows(const ruvia::boxed_array<EdgeNodeDto>& nodes, service::message::live::ChangeSet::Ids& vpnNodes) {
+    static std::vector<service::middleware::LiveCollection::Row> nodeRows(const ruvia::model_boxed_array<EdgeNodeDto>& nodes, service::message::live::ChangeSet::Ids& vpnNodes) {
         std::vector<service::middleware::LiveCollection::Row> rows;
         for (const auto& node : nodes) {
             std::string id(node.get<"id">()->view());

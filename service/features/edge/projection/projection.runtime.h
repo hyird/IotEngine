@@ -19,7 +19,7 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -124,11 +124,11 @@ class ProjectionRuntime final {
         }
     }
 
-    ruvia::task<void> consume(ruvia::web_worker_context& context, ReadSet& reads, ruvia::channel_receiver<std::uint8_t>& notifications, std::size_t revision);
+    ruvia::task<void> consume(ruvia::web_worker_context& context, ReadSet& reads, service::utils::WorkerWake& notifications, std::size_t revision);
 
     // Reads the next batches; std::nullopt means the read failed and was retried later.
     ruvia::task<std::optional<std::vector<service::utils::redis::StreamBatch>>>
-    read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, ruvia::channel_receiver<std::uint8_t>& notifications);
+    read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, service::utils::WorkerWake& notifications);
 
     // Releases recovered Streams that are fully drained. Returns false after a failure.
     ruvia::task<bool> eraseDrainedStreams(ruvia::web_worker_context& context, ReadSet& reads);
@@ -170,7 +170,7 @@ class ProjectionRuntime final {
     std::optional<ruvia::stop_source> stopSource_;
     ruvia::stop_token stop_;
     std::optional<ruvia::root_task<void>> stopped_;
-    std::unique_ptr<ruvia::task_scope> leaseScope_;
+    std::unique_ptr<ruvia::task_group> leaseScope_;
     std::size_t workerIndex_ = 0;
     std::atomic_bool running_{ false };
     std::atomic_bool leaseLost_{ false };

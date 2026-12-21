@@ -7,7 +7,7 @@
 #include <string_view>
 
 #include <ruvia/decimal_text.h>
-#include <ruvia/model_value.h>
+#include <ruvia/model_scalars.h>
 
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"

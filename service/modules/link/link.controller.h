@@ -44,7 +44,7 @@ class LinkController final {
         co_return c.json(service::common::operation("调试设置已保存"));
     }
 
-    static std::optional<std::string> text(const std::optional<ruvia::string>& value) {
+    static std::optional<std::string> text(const std::optional<ruvia::model_string>& value) {
         return value ? std::optional<std::string>(std::string(value->view())) : std::nullopt;
     }
 
@@ -245,7 +245,7 @@ class LinkController final {
         );
     }
 
-    static std::vector<service::middleware::LiveCollection::Row> rows(const ruvia::boxed_array<LinkItemDto>& links) {
+    static std::vector<service::middleware::LiveCollection::Row> rows(const ruvia::model_boxed_array<LinkItemDto>& links) {
         std::vector<service::middleware::LiveCollection::Row> result;
         result.reserve(links.size());
         for (const auto& item : links) {

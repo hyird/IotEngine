@@ -53,7 +53,7 @@ auto CollectorWorker::shutdown() -> ruvia::task<void> {
     try {
         co_await scope_.join();
     } catch (...) {
-        logShutdownFailure("task_scope");
+        logShutdownFailure("task_group");
     }
     for (const auto& [connectionId, deviceCodes] : routes_) {
         for (const auto& deviceCode : deviceCodes) {

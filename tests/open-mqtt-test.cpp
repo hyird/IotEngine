@@ -2,7 +2,7 @@
 #include <iostream>
 #include <thread>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/features/access/access.transport.h"
 
@@ -86,7 +86,7 @@ void exchange(int scenario) {
             serverError = std::current_exception();
         }
     });
-    ruvia::event_loop_pool loops({ .loop_count_ = 1 });
+    ruvia::worker_pool loops({ .loop_count_ = 1 });
     loops.start();
     const auto loop = loops.loop(0);
     std::promise<service::access::DeliveryResponse> resultPromise;

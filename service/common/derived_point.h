@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
-#include <ruvia/model_json.h>
 #include <optional>
 #include <set>
 #include <span>
@@ -15,6 +14,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <ruvia/model_json.h>
 
 #include "service/utils/expression.h"
 
@@ -44,11 +45,11 @@ struct DerivedPoint {
     bool visible{ true };
 };
 
-RUVIA_MODEL(DerivedPointInputConfig, RUVIA_OPTIONAL_FIELD(alias, ruvia::string), RUVIA_OPTIONAL_FIELD(pointId, ruvia::string));
+RUVIA_MODEL(DerivedPointInputConfig, RUVIA_OPTIONAL_FIELD(alias, ruvia::model_string), RUVIA_OPTIONAL_FIELD(pointId, ruvia::model_string));
 
-RUVIA_MODEL(DerivedPointUnitRuleConfig, RUVIA_OPTIONAL_FIELD(condition, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string));
+RUVIA_MODEL(DerivedPointUnitRuleConfig, RUVIA_OPTIONAL_FIELD(condition, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string));
 
-RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(unit, ruvia::string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::string), RUVIA_OPTIONAL_FIELD(kind, ruvia::string), RUVIA_OPTIONAL_FIELD(expression, ruvia::string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(visible, bool));
+RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::model_array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::model_string), RUVIA_OPTIONAL_FIELD(kind, ruvia::model_string), RUVIA_OPTIONAL_FIELD(expression, ruvia::model_string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::model_string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::model_array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(visible, bool));
 
 using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;
 
@@ -167,11 +168,11 @@ inline std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& co
     if (!raw) {
         return {};
     }
-    const auto decoded = raw->get<ruvia::array<DerivedPointConfig>>();
+    const auto decoded = raw->get<ruvia::model_array<DerivedPointConfig>>();
     if (!decoded) {
         throw DerivedPointError(DerivedPointErrorCode::malformed, {});
     }
-    const auto text = [](const std::optional<ruvia::string>& value, std::string_view fallback = {}) {
+    const auto text = [](const std::optional<ruvia::model_string>& value, std::string_view fallback = {}) {
         return value ? std::string(value->view()) : std::string(fallback);
     };
     std::vector<DerivedPoint> points;
@@ -268,7 +269,7 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
         std::set<std::string, std::less<>> canonicalSourceIds;
         const auto collect = [&](const ruvia::json_value& array) {
             (void)array.for_each_element([&](const ruvia::json_value& value) {
-                if (const auto id = value.get<ruvia::string>("id").take_value()) {
+                if (const auto id = value.get<ruvia::model_string>("id").take_value()) {
                     sourceIds.emplace(id->view());
                 }
                 return true;
@@ -281,7 +282,7 @@ inline std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& con
         }
         if (const auto functions = source.get<ruvia::json_value>("funcs").take_value()) {
             (void)functions->for_each_element([&](const ruvia::json_value& function) {
-                const auto direction = function.get<ruvia::string>("dir").take_value();
+                const auto direction = function.get<ruvia::model_string>("dir").take_value();
                 if (direction && direction->view() == "UP") {
                     if (auto elements = function.get<ruvia::json_value>("elements").take_value()) {
                         collect(*elements);

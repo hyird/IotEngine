@@ -1,20 +1,21 @@
 #pragma once
 
 #include <array>
-#include "service/common/message_live.h"
 #include <atomic>
-#include <ruvia/channel.h>
 #include <chrono>
 #include <exception>
 #include <optional>
-#include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
 #include <string_view>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/redis_subscription.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/message_live.h"
 #include "service/features/vpn/vpn.service.h"
 #include "service/utils/log.h"
 #include "service/utils/worker_task.h"
@@ -55,7 +56,7 @@ class VpnHubRuntime final {
         ruvia::redis_subscription& subscription,
         std::string authChannel,
         std::atomic<bool>& authPending,
-        ruvia::channel_sender<bool> sender,
+        service::utils::WorkerWake& wake,
         std::exception_ptr& failure
     ) {
         try {
@@ -65,18 +66,18 @@ class VpnHubRuntime final {
                         authPending.store(true, std::memory_order_release);
                     }
                     // Wake coalescing is safe: authPending is tracked atomically and
-                    // schedule deadlines live in Redis, not in this bounded channel.
-                    (void)sender.send(true);
+                    // schedule deadlines live in Redis, not in this wake latch.
+                    wake.notify();
                 }
             }
         } catch (...) {
             failure = std::current_exception();
         }
-        sender.close();
+        wake.close();
     }
 
     ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
-        ruvia::task_scope reads(context.worker());
+        ruvia::task_group reads(context.worker());
         const ruvia::stop_group readStop{ stop, reads.token() };
         auto subscription = ruvia::redis(context).with_options({ .stop_token_ = readStop.token() }).subscription();
         const auto scheduleChannel = service_.scheduleChannel();
@@ -109,10 +110,10 @@ class VpnHubRuntime final {
         if (!scheduleConfirmed || !authConfirmed) {
             co_return;
         }
-        auto [sender, receiver] = ruvia::make_channel<bool>(context.worker(), { .capacity_ = 1 });
+        service::utils::WorkerWake wake(context.worker());
         std::exception_ptr readerFailure;
         std::exception_ptr failure;
-        reads.spawn(readNotifications(subscription, authChannel, authPending, sender, readerFailure));
+        reads.spawn(readNotifications(subscription, authChannel, authPending, wake, readerFailure));
         try {
             while (!stop.stop_requested()) {
                 if (authPending.exchange(false, std::memory_order_acq_rel)) {
@@ -124,17 +125,17 @@ class VpnHubRuntime final {
                     continue;
                 }
                 const auto deadline = co_await service_.nextDeadline(context);
-                const auto wake = deadline ? co_await receiver.receive({ .timeout_ = *deadline, .stop_token_ = stop })
-                                           : co_await receiver.receive({ .stop_token_ = stop });
-                if (wake.status() != ruvia::wait_status::value &&
-                    wake.status() != ruvia::wait_status::timed_out) {
+                const auto wakeStatus = deadline ? co_await wake.wait({ .timeout_ = *deadline, .stop_token_ = stop })
+                                                 : co_await wake.wait({ .stop_token_ = stop });
+                if (wakeStatus != ruvia::wait_status::value &&
+                    wakeStatus != ruvia::wait_status::timed_out) {
                     break;
                 }
             }
         } catch (...) {
             failure = std::current_exception();
         }
-        // Deadline timeouts affect only the local channel. The healthy Pub/Sub
+        // Deadline timeouts affect only the local wake latch. The healthy Pub/Sub
         // connection stays open until cancellation or a real connection failure.
         reads.request_stop();
         subscription.abort();

@@ -1,13 +1,14 @@
-#include <ruvia/controller.h>
-#include "service/common/message_edge.h"
-#include <ruvia/model_binding.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <ruvia/test_app.h>
 #include <type_traits>
 #include <utility>
 
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/test_app.h>
+
+#include "service/common/message_edge.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.types.h"
 #include "service/modules/edge_node/edge_node.types.h"
@@ -17,7 +18,7 @@
 
 namespace {
 static_assert(std::is_same_v<ruvia::task<ruvia::http_response>::value_type, ruvia::http_response>);
-RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, bool), RUVIA_REQUIRED_FIELD(name, ruvia::string));
+RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, bool), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 
 class ValidationRoutes final {
   public:

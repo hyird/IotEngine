@@ -14,7 +14,7 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "service/features/gb28181/gb28181.config.h"
 #include "service/features/gb28181/media/media.types.h"
@@ -160,7 +160,7 @@ class SdkSupervisor final {
     // The handle keeps the adapter object alive; after stop() it reports the
     // SDK as stopped instead of dangling.
     [[nodiscard]] std::shared_ptr<ZlmSdk>
-    registerCollector(OwnerIndex owner, ruvia::event_loop loop, CollectorCallbacks callbacks);
+    registerCollector(OwnerIndex owner, ruvia::event_loop_ref loop, CollectorCallbacks callbacks);
     void unregisterCollector(OwnerIndex owner) noexcept;
 
     [[nodiscard]] MediaServerPorts ports() const noexcept;

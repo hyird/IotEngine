@@ -47,13 +47,14 @@
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/context.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/redis_subscription.h>
+#include <ruvia/task_group.h>
 #include <ruvia/websocket.h>
 #include <ruvia/worker_signal.h>
 #include <ruvia/worker_timer.h>
@@ -648,7 +649,7 @@ class EdgeService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<EdgeNodeDto>> inventory(Context& c) {
+    ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> inventory(Context& c) {
         auto query = nodeSelect(db(c));
         co_await applyEdgeNodeScope(c, query);
         query.order_by(entities::EdgeNodeEntity::column<"sort_order">("node").asc())
@@ -659,11 +660,11 @@ class EdgeService {
 
     // Inventory rows of `ids` that still exist (same row shape as inventory()).
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<EdgeNodeDto>> inventory(Context& c, const service::message::live::ChangeSet::Ids& ids) {
+    ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> inventory(Context& c, const service::message::live::ChangeSet::Ids& ids) {
         auto query = nodeSelect(db(c));
         const auto values = service::common::changeUuids(ids);
         if (values.empty()) {
-            co_return ruvia::boxed_array<EdgeNodeDto>{};
+            co_return ruvia::model_boxed_array<EdgeNodeDto>{};
         }
         query.where(entities::EdgeNodeEntity::column<"id">("node").in(values));
         co_await applyEdgeNodeScope(c, query);
@@ -782,7 +783,7 @@ class EdgeService {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<EdgeGroupDto>> groups(Context& c) {
+    ruvia::task<ruvia::model_boxed_array<EdgeGroupDto>> groups(Context& c) {
         const auto groupId = entities::EdgeNodeGroupEntity::column<"id">("group_item").to_expr();
         const auto parentId = entities::EdgeNodeGroupEntity::column<"parent_id">("group_item").to_expr();
         const auto name = entities::EdgeNodeGroupEntity::column<"name">("group_item").to_expr();
@@ -792,7 +793,7 @@ class EdgeService {
         auto queryBuilder = db(c).template repository<entities::EdgeNodeGroupEntity>().query_builder("group_item");
         queryBuilder.select({ { "id", ruvia::db_expr(groupId).cast(ruvia::db_data_type::text) }, { "name", name }, { "parent_id", ruvia::db_expr::coalesce({ ruvia::db_expr(parentId).cast(ruvia::db_data_type::text), ruvia::db_expr::value("").cast(ruvia::db_data_type::text) }) }, { "status", status }, { "sort_order", sortOrder }, { "remark", ruvia::db_expr::coalesce({ remark, ruvia::db_expr::value("").cast(ruvia::db_data_type::text) }) }, { "node_count", ruvia::db_expr::count(entities::EdgeNodeEntity::column<"id">("node").to_expr()) } }).template join<entities::EdgeNodeEntity>(ruvia::db_join_type::left, "node", (entities::EdgeNodeEntity::column<"group_id">("node").to_expr() == groupId)).where(entities::EdgeNodeGroupEntity::column<"deleted_at">("group_item").is_null()).group_by({ groupId, name, parentId, status, sortOrder, remark }).order_by(sortOrder).add_order_by(groupId);
         const auto rows = co_await queryBuilder.template get_many<entities::EdgeGroupSummary>();
-        ruvia::boxed_array<EdgeGroupDto> result{};
+        ruvia::model_boxed_array<EdgeGroupDto> result{};
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.template set<"id">(row.template get<"id">());
@@ -1114,7 +1115,7 @@ class EdgeService {
                         continue;
                     }
                     std::vector<std::string> members;
-                    if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(row.template get<"bridge_ports">()); parsed.has_value()) {
+                    if (const auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(row.template get<"bridge_ports">()); parsed.has_value()) {
                         for (const auto& entry : parsed.value()) {
                             members.emplace_back(entry.view());
                         }
@@ -1141,7 +1142,7 @@ class EdgeService {
                 const auto& dev = row.template get<"device">();
                 std::vector<std::string> ports;
                 if (isBridge) {
-                    if (const auto parsed = ruvia::parse_json<ruvia::array<ruvia::string>>(row.template get<"bridge_ports">()); parsed.has_value()) {
+                    if (const auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(row.template get<"bridge_ports">()); parsed.has_value()) {
                         for (const auto& entry : parsed.value()) {
                             ports.emplace_back(entry.view());
                         }
@@ -1659,7 +1660,7 @@ class EdgeService {
         co_await requireNodeAccess(c, nodeId, "read");
         co_await requireNodeCapability(c, nodeId, "logs", "节点日志");
         LogsDto output{};
-        ruvia::boxed_array<LogLineDto> lines{};
+        ruvia::model_boxed_array<LogLineDto> lines{};
         auto payload = co_await redis(c).get(service::message::edge::logSnapshotKey(nodeId));
         if (payload) {
             entities::NodeResultRecord snapshot{ std::move(*payload) };
@@ -1733,7 +1734,7 @@ class EdgeService {
             service::common::fail(17026, result.message(), 502);
         }
         LogsDto output{};
-        ruvia::boxed_array<LogLineDto> lines{};
+        ruvia::model_boxed_array<LogLineDto> lines{};
         for (const auto& line : result.lines()) {
             auto& item = lines.emplace_back();
             item.template set<"time">(service::common::utcTimestampFromMilliseconds(line.time_ms()))
@@ -1814,7 +1815,7 @@ class EdgeService {
             service::common::fail(17026, "节点映射表分页回包无效", 502);
         }
         ModbusGatewayPointsDto output{};
-        ruvia::boxed_array<ModbusGatewayPointDto> rows{};
+        ruvia::model_boxed_array<ModbusGatewayPointDto> rows{};
         for (const auto& point : result.points()) {
             if (point.device_id().size() != 16) {
                 service::common::fail(17026, "节点映射表设备身份无效", 502);
@@ -2044,10 +2045,10 @@ class EdgeService {
     static ruvia::task<void> releaseResource(debug::EventContext& c, const std::string& key, debug::ConnectionResource& resource);
 
     template <typename Context, typename Query>
-    static ruvia::task<ruvia::boxed_array<EdgeNodeDto>> nodeRows(Context& c, const Query& query) {
+    static ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> nodeRows(Context& c, const Query& query) {
         // 节点清单包含横向固件状态、VPN 聚合和可空流量字段，直接借用结果行，避免为每个节点再复制整份宽投影。
         const auto rows = co_await query.get_raw_many();
-        ruvia::boxed_array<EdgeNodeDto> nodes{};
+        ruvia::model_boxed_array<EdgeNodeDto> nodes{};
         if (rows.empty()) {
             co_return nodes;
         }
@@ -2145,8 +2146,8 @@ class EdgeService {
             .add_order_by(ruvia::db_expr::table_column("task", "updated_at"), ruvia::order_direction::desc)
             .add_order_by(ruvia::db_expr::table_column("task", "id"), ruvia::order_direction::desc);
         const auto tasks = co_await recent.template get_many<entities::IoTaskDetails>();
-        ruvia::array<IoChannelDto> rows{};
-        const ruvia::array<ExternalIoChannelDto> emptyChannels{};
+        ruvia::model_array<IoChannelDto> rows{};
+        const ruvia::model_array<ExternalIoChannelDto> emptyChannels{};
         const auto advertisedChannels = capability.template get<"externalIo">() ? &capability.template get<"externalIo">()->template get<"channels">() : nullptr;
         for (const auto& channel : advertisedChannels && *advertisedChannels ? **advertisedChannels : emptyChannels) {
             const auto name = channel.template get<"channel">()->view();
@@ -2163,7 +2164,7 @@ class EdgeService {
                     }
                 }
             }
-            ruvia::array<IoBindingDto> assigned{};
+            ruvia::model_array<IoBindingDto> assigned{};
             if (const auto found = bindings.find(name); found != bindings.end()) {
                 for (auto& binding : found->second) {
                     assigned.push_back(std::move(binding));
@@ -2408,7 +2409,7 @@ class EdgeService {
         capability.template set<"vpn">(std::move(vpn));
         capability.template set<"externalIo">(std::move(ruvia::parse_json<ExternalIoCapabilityDto>(row[70].template as<std::string_view>().value_or("{}"))).value());
         capability.template set<"nodeIoControl">(row[71].template as<bool>().value_or(false));
-        capability.template set<"protocols">(std::move(ruvia::parse_json<ruvia::array<ruvia::string>>(row[72].template as<std::string_view>().value_or("[]"))).value());
+        capability.template set<"protocols">(std::move(ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(row[72].template as<std::string_view>().value_or("[]"))).value());
         capability.template set<"modbusGatewayConfig">(row[73].template as<bool>().value_or(false));
         capability.template set<"derivedOutputTypes">(row[74].template as<bool>().value_or(false));
 
@@ -2457,7 +2458,7 @@ class EdgeService {
         node.template set<"capability">(std::move(capability));
         node.template set<"mobile">(std::move(mobile));
         node.template set<"firmware">(std::move(firmware));
-        ruvia::boxed_array<ruvia::string> virtualCidrs{};
+        ruvia::model_boxed_array<ruvia::model_string> virtualCidrs{};
         for (const auto& cidr : split(row[48].template as<std::string_view>().value_or(std::string_view{}))) {
             if (!cidr.empty()) {
                 virtualCidrs.emplace_back(cidr);
@@ -2478,7 +2479,7 @@ class EdgeService {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::boxed_array<InterfaceDto>> interfaces(Context& c, std::string_view id) {
+    static ruvia::task<ruvia::model_boxed_array<InterfaceDto>> interfaces(Context& c, std::string_view id) {
         const auto name = entities::EdgeNodeInterfaceEntity::column<"name">("iface").to_expr();
         const auto displayName = entities::EdgeNodeInterfaceEntity::column<"display_name">("iface").to_expr();
         const auto mac = textDefault(entities::EdgeNodeInterfaceEntity::column<"mac">("iface").to_expr());
@@ -2496,10 +2497,10 @@ class EdgeService {
         const std::array<ruvia::pg_source_column, 1> sourceColumns4{ { { .name_ = kBridgePortColumn } } };
         ruvia::pg_query_builder(queryBuilder.select({ { "name", name }, { "display_name", displayName }, { "mac", mac }, { "is_up", up }, { "is_bridge", bridge }, { "ipv4", ipv4 }, { "prefix_length", prefixLength }, { "gateway", gateway }, { "bridge_ports", bridgePorts } })).join_function(ruvia::pg_join_type::left, ruvia::db_expr::call("jsonb_array_elements_text", { bridgePortsJson }), "bridge_value", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true, .columns_ = sourceColumns4 }).builder().where(entities::EdgeNodeInterfaceEntity::column<"node_id">("iface").to_expr() == ruvia::db_expr::value(id).cast(Type::uuid)).group_by({ name, displayName, mac, up, bridge, ipv4, prefixLength, gateway }).order_by(name);
         const auto rows = co_await queryBuilder.get_many();
-        ruvia::boxed_array<InterfaceDto> result{};
+        ruvia::model_boxed_array<InterfaceDto> result{};
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
-            ruvia::boxed_array<ruvia::string> ports{};
+            ruvia::model_boxed_array<ruvia::model_string> ports{};
             for (const auto& port : split(row.template get<"bridge_ports">())) {
                 if (!port.empty()) {
                     ports.emplace_back(port);
@@ -2519,7 +2520,7 @@ class EdgeService {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::boxed_array<NetworkDto>> networks(Context& c, std::string_view id, bool supportsDhcpServer) {
+    static ruvia::task<ruvia::model_boxed_array<NetworkDto>> networks(Context& c, std::string_view id, bool supportsDhcpServer) {
         const auto name = entities::EdgeNodeNetworkEntity::column<"name">("network").to_expr();
         const auto mode = entities::EdgeNodeNetworkEntity::column<"address_mode">("network").to_expr();
         const auto device = entities::EdgeNodeNetworkEntity::column<"device">("network").to_expr();
@@ -2543,10 +2544,10 @@ class EdgeService {
             .group_by({ name, mode, device, up, bridge, ipv4, prefixLength, gateway, dhcpServer })
             .order_by(name);
         const auto rows = co_await queryBuilder.get_many();
-        ruvia::boxed_array<NetworkDto> result{};
+        ruvia::model_boxed_array<NetworkDto> result{};
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
-            ruvia::boxed_array<ruvia::string> ports{};
+            ruvia::model_boxed_array<ruvia::model_string> ports{};
             for (const auto& port : split(row.template get<"bridge_ports">())) {
                 if (!port.empty()) {
                     ports.emplace_back(port);
@@ -2569,11 +2570,11 @@ class EdgeService {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::boxed_array<SerialDto>> serialPorts(Context& c, std::string_view id) {
+    static ruvia::task<ruvia::model_boxed_array<SerialDto>> serialPorts(Context& c, std::string_view id) {
         auto queryBuilder = db(c).template repository<entities::EdgeNodeSerialEntity>().query_builder();
         queryBuilder.select({ entities::EdgeNodeSerialEntity::column<"path">().select(), entities::EdgeNodeSerialEntity::column<"display_name">().select(), entities::EdgeNodeSerialEntity::column<"available">().select(), entities::EdgeNodeSerialEntity::column<"rs485">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"node_id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).order_by(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"path">()));
         const auto rows = co_await queryBuilder.get_many();
-        ruvia::boxed_array<SerialDto> result{};
+        ruvia::model_boxed_array<SerialDto> result{};
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.template set<"path">(row.template get<"path">())
@@ -2585,9 +2586,9 @@ class EdgeService {
     }
 
     template <typename Context>
-    static ruvia::task<ruvia::boxed_array<TaskDto>> tasks(Context& c, std::string_view id) {
+    static ruvia::task<ruvia::model_boxed_array<TaskDto>> tasks(Context& c, std::string_view id) {
         const auto rows = co_await taskSelect(db(c), id).template get_many<entities::EdgeTaskSummary>();
-        ruvia::boxed_array<TaskDto> result{};
+        ruvia::model_boxed_array<TaskDto> result{};
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.template set<"id">(row.template get<"id">())
@@ -2857,7 +2858,7 @@ class DebugConnection final {
     ruvia::upgraded_context& context_;
     ruvia::websocket& socket_;
     ruvia::worker_signal writeFinished_;
-    ruvia::task_scope tasks_;
+    ruvia::task_group tasks_;
     // Connection and task cancellation for handles derived from context_.
     const ruvia::stop_group stop_;
     const debug::EventRegistry<debug::EventContext>& registry_;

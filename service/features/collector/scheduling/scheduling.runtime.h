@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/move_only_function.h>
 #include <ruvia/timeout_duration.h>
 #include <ruvia/worker_timer.h>
@@ -28,7 +28,7 @@ class DeadlineScheduler final {
     using Token = std::uint64_t;
     using Callback = ruvia::move_only_function<void()>;
 
-    explicit DeadlineScheduler(ruvia::event_loop loop) : loop_(std::move(loop)) {}
+    explicit DeadlineScheduler(ruvia::event_loop_ref loop) : loop_(std::move(loop)) {}
 
     DeadlineScheduler(const DeadlineScheduler&) = delete;
     DeadlineScheduler& operator=(const DeadlineScheduler&) = delete;
@@ -162,7 +162,7 @@ class DeadlineScheduler final {
 
     static constexpr std::size_t kCallbackBudget = 256;
 
-    ruvia::event_loop loop_;
+    ruvia::event_loop_ref loop_;
     // Heap order is (deadline, insertion token). Cancellation releases captures immediately;
     // stale heap keys contain no user objects and are cheap to discard or compact.
     std::vector<std::pair<Deadline, Token>> tasks_;

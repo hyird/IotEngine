@@ -255,7 +255,7 @@ std::set<std::string, std::less<>> AccessService::parseStringArray(std::string_v
     if (!value.has_value() || !value.value().is_array()) {
         return result;
     }
-    const auto parsed = value.value().get<ruvia::array<ruvia::string>>();
+    const auto parsed = value.value().get<ruvia::model_array<ruvia::model_string>>();
     if (!parsed) {
         return result;
     }

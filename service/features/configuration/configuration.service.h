@@ -18,7 +18,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -332,11 +332,11 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
             throw std::runtime_error("external IO model has no points");
         }
         (void)ioPoints->for_each_element([&](const ruvia::json_value& point) {
-            const auto id = point.get<ruvia::string>("id").take_value();
+            const auto id = point.get<ruvia::model_string>("id").take_value();
             for (auto& bound : model.externalIo) {
                 if (id && bound.id == id->view()) {
-                    const auto name = point.get<ruvia::string>("name").take_value();
-                    const auto unit = point.get<ruvia::string>("unit").take_value();
+                    const auto name = point.get<ruvia::model_string>("name").take_value();
+                    const auto unit = point.get<ruvia::model_string>("unit").take_value();
                     bound.name = name ? std::string(name->view()) : bound.id;
                     bound.unit = bound.kind == "AI"
                         ? unit && !unit->view().empty() ? std::string(unit->view()) : "uA"
@@ -417,7 +417,7 @@ ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinit
     if (!parsed.has_value() || !parsed.value().is_object()) {
         return std::string(rawMqttJson);
     }
-    const auto password = parsed.value().get<ruvia::string>("password").take_value();
+    const auto password = parsed.value().get<ruvia::model_string>("password").take_value();
     if (!password || password->view().empty()) {
         return std::string(rawMqttJson);
     }

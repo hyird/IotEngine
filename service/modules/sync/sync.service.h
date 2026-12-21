@@ -15,7 +15,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -81,7 +81,7 @@ class SyncRuleService final {
         }
         const auto names = co_await pointNames(c, points);
 
-        ruvia::boxed_array<SyncRuleDto> list;
+        ruvia::model_boxed_array<SyncRuleDto> list;
         std::int64_t total = rows.empty() ? 0 : rows.front().template get<"total">();
         for (std::size_t index = 0; index < rows.size(); ++index) {
             const auto& row = rows[index];
@@ -146,7 +146,7 @@ class SyncRuleService final {
 
     // 设备点位目录：原生与派生点位；目标点位只能选择可写的原生点位。
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<SyncPointDto>> points(Context& c, std::string_view deviceId) {
+    ruvia::task<ruvia::model_boxed_array<SyncPointDto>> points(Context& c, std::string_view deviceId) {
         (void)co_await accessService_.require(c, deviceId, service::device::DeviceAccessLevel::view, c.userId);
         const auto catalog = co_await pointCatalog(c, deviceId);
         const auto derived = co_await derivedPoints(db(c), std::set<std::string, std::less<>>{ std::string(deviceId) });
@@ -164,7 +164,7 @@ class SyncRuleService final {
         std::ranges::sort(ordered, [](const CatalogPoint* left, const CatalogPoint* right) {
             return std::tie(left->sort, left->id) < std::tie(right->sort, right->id);
         });
-        ruvia::boxed_array<SyncPointDto> result;
+        ruvia::model_boxed_array<SyncPointDto> result;
         for (const auto* point : ordered) {
             const bool isDerived = derivedIds.contains(point->id);
             result.emplace_back()
@@ -447,7 +447,7 @@ class SyncRuleService final {
                 continue;
             }
             const auto text = [&parsed](std::string_view name) {
-                const auto value = parsed.template get<ruvia::string>(name).take_value();
+                const auto value = parsed.template get<ruvia::model_string>(name).take_value();
                 return value ? std::string(value->view()) : std::string{};
             };
             CatalogPoint point;
@@ -540,7 +540,7 @@ class SyncRuleService final {
             std::string name = points[index].second;
             if (replies[index]) {
                 const auto parsed = ruvia::json_value::parse(*replies[index]).value();
-                if (const auto value = parsed.template get<ruvia::string>("name").take_value(); value && !value->view().empty()) {
+                if (const auto value = parsed.template get<ruvia::model_string>("name").take_value(); value && !value->view().empty()) {
                     name = std::string(value->view());
                 }
             }

@@ -14,7 +14,7 @@
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/redis_orm.h>
+#include <ruvia/redis_repository.h>
 
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"

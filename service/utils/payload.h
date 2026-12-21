@@ -221,7 +221,7 @@ class PayloadRecord {
             std::optional<PayloadScalar> result;
             visitJsonField(*json_, selector, [&](const ruvia::json_value& value) {
                 if (value.is_string()) {
-                    result.emplace((*value.get<ruvia::string>()).take_string());
+                    result.emplace((*value.get<ruvia::model_string>()).take_string());
                 } else if (value.is_boolean()) {
                     result.emplace(*value.get<bool>());
                 } else if (value.is_number()) {

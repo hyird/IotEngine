@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/advisory_lock.h"
 #include "service/common/message_edge.h"
@@ -37,7 +37,7 @@ void require(bool condition, std::string_view message) {
 
 template <typename Result>
 Result runTask(ruvia::task<Result> task) {
-    ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+    ruvia::worker_pool pool({ .loop_count_ = 1 });
     pool.start();
     auto completion = pool.loop(0).submit(std::move(task)).take_value();
     if constexpr (std::is_void_v<Result>) {

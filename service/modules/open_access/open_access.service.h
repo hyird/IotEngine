@@ -16,7 +16,7 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
-#include <ruvia/db_pg.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -360,7 +360,7 @@ class AccessService final {
     }
 
     template <typename Context>
-    ruvia::task<ruvia::boxed_array<MqttItem>> listMqtt(Context& c, const WebhookQueryParams& filters) {
+    ruvia::task<ruvia::model_boxed_array<MqttItem>> listMqtt(Context& c, const WebhookQueryParams& filters) {
         const auto actor = co_await service::device::DeviceAccessService::instance().actor(c, c.userId);
         auto qBuilder = db(c).template repository<service::open_access::entities::OpenMqttEntity>().query_builder("m");
         qBuilder.select({ { "id", sql::text(service::open_access::entities::OpenMqttEntity::column<"id">("m").to_expr()) }, { "access_key_id", sql::text(service::open_access::entities::OpenMqttEntity::column<"access_key_id">("m").to_expr()) }, service::open_access::entities::OpenAccessKeyEntity::column<"name">("k").as("access_key_name"), service::open_access::entities::OpenMqttEntity::column<"name">("m").select(), service::open_access::entities::OpenMqttEntity::column<"broker_url">("m").select(), service::open_access::entities::OpenMqttEntity::column<"status">("m").select(), service::open_access::entities::OpenMqttEntity::column<"timeout_seconds">("m").select(), { "event_types", sql::text(service::open_access::entities::OpenMqttEntity::column<"event_types">("m").to_expr()) }, service::open_access::entities::OpenMqttEntity::column<"username">("m").select(), { "has_password", service::open_access::entities::OpenMqttEntity::column<"password">("m").is_not_null() }, { "last_triggered_at", ruvia::db_expr::call("iot_utc_timestamp", { service::open_access::entities::OpenMqttEntity::column<"last_triggered_at">("m").to_expr() }) }, { "last_success_at", ruvia::db_expr::call("iot_utc_timestamp", { service::open_access::entities::OpenMqttEntity::column<"last_success_at">("m").to_expr() }) }, { "last_failure_at", ruvia::db_expr::call("iot_utc_timestamp", { service::open_access::entities::OpenMqttEntity::column<"last_failure_at">("m").to_expr() }) }, service::open_access::entities::OpenMqttEntity::column<"last_error">("m").select(), { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { service::open_access::entities::OpenMqttEntity::column<"created_at">("m").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { service::open_access::entities::OpenMqttEntity::column<"updated_at">("m").to_expr() }) } }).template join<service::open_access::entities::OpenAccessKeyEntity>(ruvia::db_join_type::inner, "k", service::open_access::entities::OpenAccessKeyEntity::column<"id">("k") == service::open_access::entities::OpenMqttEntity::column<"access_key_id">("m")).where(service::open_access::entities::OpenMqttEntity::column<"deleted_at">("m").is_null()).and_where(service::open_access::entities::OpenAccessKeyEntity::column<"deleted_at">("k").is_null()).order_by(service::open_access::entities::OpenMqttEntity::column<"created_at">("m").desc());
@@ -375,13 +375,13 @@ class AccessService final {
             qBuilder.and_where(service::open_access::entities::OpenMqttEntity::column<"access_key_id">("m").to_expr() == sql::uuid(key->view()));
         }
         const auto rows = co_await qBuilder.template get_many<entities::MqttListRow>();
-        ruvia::boxed_array<MqttItem> result;
+        ruvia::model_boxed_array<MqttItem> result;
         for (const auto& row : rows) {
             auto& item = result.emplace_back();
             item.set<"id">(row.template get<"id">()).template set<"accessKeyId">(row.template get<"access_key_id">()).template set<"accessKeyName">(row.template get<"access_key_name">()).template set<"name">(row.template get<"name">()).template set<"brokerUrl">(row.template get<"broker_url">()).template set<"status">(row.template get<"status">()).template set<"timeoutSeconds">(row.template get<"timeout_seconds">()).template set<"hasPassword">(row.template get<"has_password">()).template set<"createdAt">(row.template get<"created_at">()).template set<"updatedAt">(row.template get<"updated_at">());
-            ruvia::array<ruvia::string> events;
+            ruvia::model_array<ruvia::model_string> events;
             for (const auto& event : parseStringArray(row.template get<"event_types">())) {
-                events.push_back(ruvia::string(event));
+                events.push_back(ruvia::model_string(event));
             }
             item.set<"eventTypes">(std::move(events));
             const auto nullable = [&]<ruvia::fixed_string Name, ruvia::fixed_string Column>() {
@@ -632,7 +632,7 @@ class AccessService final {
                 data != latestFields.end()) {
                 {
                     const auto json = ruvia::json_value::parse(data->second).value();
-                    const auto dataType = json.template get<ruvia::string>("dataType").take_value();
+                    const auto dataType = json.template get<ruvia::model_string>("dataType").take_value();
                     if (const auto current = json.template get<ruvia::json_value>("value").take_value()) {
                         value = service::message::telemetry::canonicalPointJson(
                             current->view(),

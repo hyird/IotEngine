@@ -14,12 +14,12 @@
 #include <unordered_set>
 #include <vector>
 
-#include <ruvia/event_loop.h>
-#include <ruvia/one_shot.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/redis_subscription.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -47,7 +47,7 @@ class CollectorRuntime final {
   public:
     using OwnerIndex = std::size_t;
 
-    CollectorRuntime(ruvia::event_loop loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity);
+    CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity);
     CollectorRuntime(const CollectorRuntime&) = delete;
     CollectorRuntime& operator=(const CollectorRuntime&) = delete;
     ~CollectorRuntime();
@@ -76,12 +76,12 @@ class CollectorRuntime final {
     common::UuidV7State uuidState_;
     const common::WorkerIdentity identity_;
     Config config_;
-    ruvia::event_loop loop_;
+    ruvia::event_loop_ref loop_;
     ruvia::worker_ref worker_;
     ruvia::redis_executor redis_;
     OwnerIndex index_{ 0 };
-    ruvia::task_scope scope_;
-    ruvia::task_scope projectionScope_;
+    ruvia::task_group scope_;
+    ruvia::task_group projectionScope_;
     device::DeviceRegistry devices_;
     media::StreamRegistry streams_;
     std::shared_ptr<media::ZlmSdk> sdk_;

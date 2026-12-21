@@ -16,8 +16,8 @@
 
 namespace service::edge::projection {
 
-RUVIA_MODEL(ExternalIoChannelCapability, RUVIA_REQUIRED_FIELD(channel, ruvia::string), RUVIA_REQUIRED_FIELD(kind, ruvia::string), RUVIA_REQUIRED_FIELD(available, bool), RUVIA_REQUIRED_FIELD(controllable, bool));
-RUVIA_MODEL(ExternalIoCapability, RUVIA_REQUIRED_FIELD(supported, bool), RUVIA_REQUIRED_FIELD(channels, ruvia::array<ExternalIoChannelCapability>));
+RUVIA_MODEL(ExternalIoChannelCapability, RUVIA_REQUIRED_FIELD(channel, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(available, bool), RUVIA_REQUIRED_FIELD(controllable, bool));
+RUVIA_MODEL(ExternalIoCapability, RUVIA_REQUIRED_FIELD(supported, bool), RUVIA_REQUIRED_FIELD(channels, ruvia::model_array<ExternalIoChannelCapability>));
 
 // Raw-acquisition parsing items of one node, loaded on first use and dropped
 // when the node's metadata changes.

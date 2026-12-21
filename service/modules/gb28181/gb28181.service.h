@@ -58,7 +58,7 @@ class Gb28181Service final {
         auto response = detail::parseResponse<service::message::gb28181::DeviceListResponse>(raw);
         auto result = *std::move(response).template take<"data">();
         if (!result.template get<"items">()) {
-            result.template set<"items">(ruvia::boxed_array<GbDeviceDto>{});
+            result.template set<"items">(ruvia::model_boxed_array<GbDeviceDto>{});
         }
         if (!actor.superadmin) {
             const std::array<ruvia::borrowed_text, 1> allowedColumns{ { "resource_id" } };
@@ -75,7 +75,7 @@ class Gb28181Service final {
                     allowed.emplace(std::move(value));
                 }
             }
-            ruvia::boxed_array<GbDeviceDto> filtered{};
+            ruvia::model_boxed_array<GbDeviceDto> filtered{};
             for (auto& item : *result.template get<"items">()) {
                 const auto itemId = item.template get<"id">() ? item.template get<"id">()->view() : std::string_view{};
                 if (!itemId.empty() && allowed.contains(std::string(itemId))) {

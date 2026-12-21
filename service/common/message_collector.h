@@ -249,9 +249,9 @@ inline std::string snapshotId(std::size_t workerIndex, std::string_view instance
 namespace service::message::command {
 
 // command.submit: 设备写指令提交（管理接口经 RPC 调用）；elements 为 [要素 ID, 写入值] 对，回执为按序的命令 ID。
-RUVIA_MODEL(SubmitRequest, RUVIA_REQUIRED_FIELD(actor, ruvia::string), RUVIA_REQUIRED_FIELD(idempotencyKey, ruvia::string), RUVIA_REQUIRED_FIELD(deviceId, ruvia::string), RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::string), RUVIA_REQUIRED_FIELD(elements, ruvia::array<ruvia::array<ruvia::string>>));
+RUVIA_MODEL(SubmitRequest, RUVIA_REQUIRED_FIELD(actor, ruvia::model_string), RUVIA_REQUIRED_FIELD(idempotencyKey, ruvia::model_string), RUVIA_REQUIRED_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::model_string), RUVIA_REQUIRED_FIELD(elements, ruvia::model_array<ruvia::model_array<ruvia::model_string>>));
 
-RUVIA_MODEL(SubmitResult, RUVIA_REQUIRED_FIELD(commandIds, ruvia::array<ruvia::string>));
+RUVIA_MODEL(SubmitResult, RUVIA_REQUIRED_FIELD(commandIds, ruvia::model_array<ruvia::model_string>));
 
 inline constexpr std::string_view kRpcComponent{ "command" };
 inline constexpr std::string_view kSubmitOperation{ "submit" };

@@ -14,7 +14,7 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -50,7 +50,7 @@ class GatewayRuntime final {
         ruvia::upgraded_context* context{};
         ruvia::websocket* socket{};
         GatewayProtocol::Session* session{};
-        ruvia::task_scope* scope{};
+        ruvia::task_group* scope{};
         bool active{ true };
         bool flushPending{};
         bool flushing{};

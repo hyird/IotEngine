@@ -13,7 +13,8 @@
 #include <vector>
 
 #include <ruvia/redis_executor.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/redis_subscription.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
@@ -196,7 +197,7 @@ class LiveChangeRuntime final {
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         auto cursor = co_await service::utils::redis::lastEntryId(redis, service::message::live::kChanges);
         std::optional<service::utils::WorkerReady*> initialReady{ &ready };
-        ruvia::task_scope scope(context.worker());
+        ruvia::task_group scope(context.worker());
         const ruvia::stop_group childStop({ stop, scope.token() });
         scope.spawn(pumpPubSub(context, initialReady, childStop.token()));
         scope.spawn(relayRuntimeChanges(context, std::move(cursor), childStop.token()));

@@ -14,7 +14,8 @@
 #include <vector>
 
 #include <ruvia/decimal_text.h>
-#include <ruvia/model_value.h>
+#include <ruvia/model_containers.h>
+#include <ruvia/model_scalars.h>
 
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
@@ -410,7 +411,7 @@ inline media::StreamStatus streamFromProjection(const service::message::StreamMe
 
 namespace service::gb28181::control_protocol {
 
-inline std::string requiredText(const std::optional<ruvia::string>& value, std::string_view message) {
+inline std::string requiredText(const std::optional<ruvia::model_string>& value, std::string_view message) {
     if (!value || value->empty()) {
         service::common::fail(23001, std::string(message), 400);
     }
@@ -508,7 +509,7 @@ inline service::message::gb28181::Channel channelJson(const device::Channel& cha
 
 inline service::message::gb28181::Device deviceJson(const device::Device& device) {
     const auto [remoteIp, remotePort] = control_protocol::splitRemoteAddress(device.remoteAddress);
-    ruvia::boxed_array<service::message::gb28181::Channel> channels;
+    ruvia::model_boxed_array<service::message::gb28181::Channel> channels;
     for (const auto& channel : device.channels) {
         channels.emplace_back(channelJson(channel));
     }

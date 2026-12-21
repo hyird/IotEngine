@@ -11,8 +11,9 @@
 #include <thread>
 #include <utility>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/worker_pool.h>
 
 namespace test {
 
@@ -89,7 +90,7 @@ class RedisReplyServer final {
 };
 
 inline ruvia::task<ruvia::redis_value> readRedisReply(
-    ruvia::event_loop loop,
+    ruvia::event_loop_ref loop,
     std::uint16_t port
 ) {
     ruvia::redis_config config;
@@ -109,7 +110,7 @@ inline ruvia::task<ruvia::redis_value> readRedisReply(
 // Decode on the test thread before submitting a task; workers cannot block on root tasks.
 inline ruvia::redis_value redisReply(std::string encoded) {
     RedisReplyServer server(std::move(encoded));
-    ruvia::event_loop_pool pool({ .loop_count_ = 1 });
+    ruvia::worker_pool pool({ .loop_count_ = 1 });
     pool.start();
     auto result = pool.loop(0).submit(readRedisReply(pool.loop(0), server.port())).take_value().take_value();
     pool.request_stop();

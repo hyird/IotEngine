@@ -13,8 +13,9 @@
 
 #include <ruvia/app.h>
 #include <ruvia/controller.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/http_client.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/modules/gb28181/gb28181.service.h"
 
@@ -206,11 +207,11 @@ class TestMediaProxyController final {
     }
 };
 
-ruvia::task<void> verifyProxy(ruvia::event_loop loop, std::uint16_t port, Origin& origin) {
+ruvia::task<void> verifyProxy(ruvia::event_loop_ref loop, std::uint16_t port, Origin& origin) {
     const auto baseUrl = "http://127.0.0.1:" + std::to_string(port);
     ruvia::http_client client(loop, { .base_url_ = baseUrl, .request_timeout_ = 5s, .max_response_bytes_ = 4U * 1024U * 1024U });
     {
-        const auto http = client.ref();
+        const auto http = client.executor();
         {
             auto responseResult = co_await http.get("/media/rtp/playlist.m3u8?token=test&key%26id=%2b%2f%25%20%3d&token=%7e").send();
             require(responseResult.has_value(), "HLS proxy request failed");
@@ -289,7 +290,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.blocking_pool(nullptr).listen({ .address_ = "127.0.0.1", .http_ = port }).workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).on_start([&] {
+        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .http_ = port }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).register_http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).add_start_hook([&] {
             ready.set_value();
         });
         serving = std::thread([&] {
@@ -305,7 +306,7 @@ int main() {
         });
         require(started.wait_for(10s) == std::future_status::ready, "media proxy app startup timed out");
         started.get();
-        ruvia::event_loop_pool clientPool({ .loop_count_ = 1 });
+        ruvia::worker_pool clientPool({ .loop_count_ = 1 });
         clientPool.start();
         clientPool.loop(0).submit(verifyProxy(clientPool.loop(0), port, origin)).take_value().take_value();
         clientPool.request_stop();
