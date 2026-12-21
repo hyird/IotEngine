@@ -143,6 +143,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
         co_await refreshProjection(c);
 
         co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(name) +
@@ -180,6 +181,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
         co_await refreshProjection(c);
     }
 
@@ -200,6 +202,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "rotated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
         co_await refreshProjection(c);
         co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(existing.name) +
             ",\"accessKey\":" + service::utils::jsonQuoted(rawKey) + ",\"accessKeyPrefix\":" + service::utils::jsonQuoted(prefix) +
@@ -223,6 +226,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
         co_await refreshProjection(c);
     }
 
@@ -299,6 +303,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "created", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
         co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"accessKeyId\":" + service::utils::jsonQuoted(accessKeyId) +
             ",\"name\":" + service::utils::jsonQuoted(name) + ",\"url\":" + service::utils::jsonQuoted(url) +
             ",\"status\":" + service::utils::jsonQuoted(status) + ",\"timeoutSeconds\":" + std::to_string(timeout) +
@@ -344,6 +349,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "updated", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
     }
 
     template <typename Context>
@@ -357,6 +363,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
     }
 
     template <typename Context>
@@ -482,6 +489,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", id ? "updated" : "created", targetId, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
     }
 
     template <typename Context>
@@ -502,6 +510,7 @@ class AccessService final {
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", "deleted", id, service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
         });
         co_await service::system::OutboxService::notifyCommitted(c);
+        co_await bumpCatalogRevision(c);
     }
 
     template <typename Context>
@@ -657,6 +666,15 @@ class AccessService final {
 
   private:
     static ruvia::db_expr emptyJsonArray();
+
+    template <typename Context>
+    static ruvia::task<void> bumpCatalogRevision(Context& c) {
+        try {
+            (void)co_await redis(c).command("INCR", service::message::access::session::kCatalogRevisionKey);
+        } catch (const std::exception& error) {
+            LOG_WARN << "open access catalog revision update failed: " << error.what();
+        }
+    }
 
     template <typename Context>
     static ruvia::task<void> refreshProjection(Context& c) {

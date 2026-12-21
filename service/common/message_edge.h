@@ -7,6 +7,7 @@
 
 #include <ruvia/model_json.h>
 
+#include "service/common/advisory_lock.h"
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
 
@@ -165,7 +166,7 @@ inline constexpr std::string_view kStreamPrefix{ "iot:v3:edge:projector:" };
 inline constexpr std::string_view kLeasePrefix{ "iot:v3:edge:projector:lease:" };
 inline constexpr std::string_view kStreamRegistry{ "iot:v3:edge:projector:streams" };
 inline constexpr std::string_view kRecoveryDeadlines{ "iot:v3:edge:projector:deadlines" };
-inline constexpr std::int64_t kStartupLock = 5282804697543808075LL;
+inline constexpr std::int64_t kStartupLock = service::message::lock::kEdgeProjectorStartup;
 
 inline std::string startupKey(std::string_view instance) {
     return "iot:v3:edge:projector:startup:" + std::string(instance);

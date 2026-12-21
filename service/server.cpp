@@ -242,10 +242,9 @@ ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::str
     }
 }
 
-void bootstrapInitialAdmin(const ruvia::db_config& db, const ruvia::env& env) {
-    const auto configured = env.get("IOT_INITIAL_ADMIN_PASSWORD");
+void bootstrapInitialAdmin(const ruvia::db_config& db, const std::optional<std::string>& configured) {
     const bool generated = !configured.has_value();
-    const std::string password = configured ? std::string(*configured) : generateInitialAdminPassword();
+    const std::string password = configured ? *configured : generateInitialAdminPassword();
     ruvia::worker_pool loops({ .loop_count_ = 1 });
     ruvia::db_client client(loops.loop(0), db);
     auto task = bootstrapInitialAdminOnLoop(client, password, generated);
@@ -940,7 +939,7 @@ int main(int argc, char* argv[]) {
         if (commandLine.migrateOnly) {
             return 0;
         }
-        bootstrapInitialAdmin(process.database, app.env());
+        bootstrapInitialAdmin(process.database, process.initialAdminPassword);
         service::packet_log::initialize(service::packet_log::fromEnv(app.env(), runtime));
 
         configureWeb(app, runtime);

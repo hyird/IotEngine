@@ -17,12 +17,14 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/advisory_lock.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/worker.h"
 #include "service/features/alert/alert.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
+#include "service/utils/startup.h"
 #include "service/utils/worker_task.h"
 
 namespace service::alert {
@@ -141,14 +143,21 @@ class AlertRuntime final {
         for (const auto& stream : streams) {
             co_await service::utils::redis::ensureGroup(redis, stream, kMetadataGroup);
         }
-        co_await metadata::refresh(context);
-        co_await AlertEvaluationService::drainOutbox(context);
+        co_await service::utils::initializeOnce(
+            context,
+            service::message::lock::kAlertStartup,
+            service::message::alert::startupKey(identity.instanceId),
+            [](ruvia::web_worker_context& workerContext) -> ruvia::task<void> {
+                co_await metadata::refresh(workerContext);
+                co_await AlertEvaluationService::drainOutbox(workerContext);
+            }
+        );
         auto deadline = co_await metadata::nextOfflineDeadline(redis);
         bool recovering = true;
         bool scheduleChanged = false;
         co_await service::utils::redis::withConsumerNotifications(
             redis,
-            context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+            identity.channels,
             context.worker(),
             streams,
             kMetadataGroup,
@@ -162,19 +171,20 @@ class AlertRuntime final {
                             deadline = co_await metadata::nextOfflineDeadline(redis);
                             scheduleChanged = false;
                         }
-                        if (deadline && *deadline <= service::message::utcNowMilliseconds()) {
-                            // The shared deadline queue atomically claims each due member.
-                            co_await AlertEvaluationService::evaluateOfflineDue(context);
-                            deadline = co_await metadata::nextOfflineDeadline(redis);
-                            continue;
-                        }
                         std::optional<std::chrono::steady_clock::time_point> wakeAt;
                         if (deadline) {
-                            wakeAt = ruvia::deadline_after(std::chrono::milliseconds(*deadline - service::message::utcNowMilliseconds()));
+                            const auto nowMs = co_await service::utils::redis::clockMilliseconds(redis);
+                            if (*deadline <= nowMs) {
+                                // The shared deadline queue atomically claims each due member.
+                                co_await AlertEvaluationService::evaluateOfflineDue(context);
+                                deadline = co_await metadata::nextOfflineDeadline(redis);
+                                continue;
+                            }
+                            wakeAt = ruvia::deadline_after(std::chrono::milliseconds(*deadline - nowMs));
                         }
                         const auto batches = co_await service::utils::redis::consumeGroup(
                             redis,
-                            context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+                            identity.channels,
                             streams,
                             kMetadataGroup,
                             consumer,
@@ -189,13 +199,13 @@ class AlertRuntime final {
                             }
                             if (batch.stream == streams.front()) {
                                 co_await metadata::refresh(context);
-                                co_await service::utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kMetadataGroup, batch.messages);
+                                co_await service::utils::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kMetadataGroup, batch.messages);
                                 scheduleChanged = true;
                             } else {
                                 for (const auto& message : batch.messages) {
                                     // Preserve the shared wake entry while completing this group's claim.
-                                    co_await service::utils::redis::acknowledge(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kMetadataGroup, message.id);
-                                    if (message.get("task") == "freshness-alerts") {
+                                    co_await service::utils::redis::acknowledge(redis, identity.channels, batch.stream, kMetadataGroup, message.id);
+                                    if (message.get("task") == service::message::workerStreamTaskName(service::message::WorkerStreamTask::FreshnessAlerts)) {
                                         scheduleChanged = true;
                                     }
                                 }

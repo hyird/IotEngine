@@ -45,6 +45,7 @@ namespace service::message::access::session {
 
 inline constexpr std::string_view kActiveVersionKey{ "iot:open-access:session:active" };
 inline constexpr std::string_view kVersionPrefix{ "iot:open-access:session:version:" };
+inline constexpr std::string_view kCatalogRevisionKey{ "iot:open-access:catalog:revision" };
 
 inline std::string encode(std::string_view id, std::string_view name, std::string_view status, std::string_view expiresAtMs, std::string_view scopes, std::string_view deviceIds) {
     std::string result;

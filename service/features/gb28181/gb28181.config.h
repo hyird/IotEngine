@@ -63,7 +63,7 @@ struct Config {
     // member default above.
     static Config fromEnv(const ruvia::env& env) {
         Config config;
-        assign(config.enabled, flag(env, "GB28181_ENABLED"));
+        assign(config.enabled, env.get<bool>("GB28181_ENABLED"));
         assign(config.sip.domain, env.get("GB28181_SIP_DOMAIN"));
         assign(config.sip.id, env.get("GB28181_SIP_ID"));
         assign(config.sip.host, env.get("GB28181_SIP_HOST"));
@@ -75,7 +75,7 @@ struct Config {
         assign(config.sip.inviteTimeoutSeconds, env.get<int>("GB28181_INVITE_TIMEOUT_SECONDS"));
         assign(config.sip.viewerLeaseTimeoutSeconds, env.get<int>("GB28181_VIEWER_LEASE_TIMEOUT_SECONDS"));
         assign(config.sip.nonceTtlSeconds, env.get<int>("GB28181_NONCE_TTL_SECONDS"));
-        assign(config.sip.logging, flag(env, "GB28181_SIP_LOGGING"));
+        assign(config.sip.logging, env.get<bool>("GB28181_SIP_LOGGING"));
         assign(config.media.zlmPublicBaseUrl, env.get("ZLM_PUBLIC_BASE_URL"));
         assign(config.media.rtpPublicIp, env.get("GB28181_RTP_PUBLIC_IP"));
         assign(config.media.playTokenSecret, env.get("GB28181_MEDIA_TOKEN_SECRET"));
@@ -93,10 +93,10 @@ struct Config {
         assign(config.media.srtPort, env.get<std::uint16_t>("ZLM_SRT_PORT"));
         assign(config.media.rtpPortRangeStart, env.get<std::uint16_t>("GB28181_RTP_PORT_START"));
         assign(config.media.rtpPortRangeEnd, env.get<std::uint16_t>("GB28181_RTP_PORT_END"));
-        assign(config.media.tlsEnabled, flag(env, "ZLM_TLS_ENABLED"));
+        assign(config.media.tlsEnabled, env.get<bool>("ZLM_TLS_ENABLED"));
         assign(config.media.tlsPemPath, env.get("ZLM_TLS_PEM_PATH"));
         assign(config.media.tlsPassword, env.get("ZLM_TLS_PASSWORD"));
-        assign(config.media.recordingEnabled, flag(env, "GB28181_RECORDING_ENABLED"));
+        assign(config.media.recordingEnabled, env.get<bool>("GB28181_RECORDING_ENABLED"));
         assign(config.media.recordRoot, env.get("GB28181_RECORD_ROOT"));
         assign(config.media.recordMaxSegmentSeconds, env.get<std::uint32_t>("GB28181_RECORD_MAX_SEGMENT_SECONDS"));
         return config;
@@ -157,19 +157,6 @@ struct Config {
         if (value) {
             target = Value(*value);
         }
-    }
-
-    // 1/true/yes/on enable, any other present value disables.
-    static std::optional<bool> flag(const ruvia::env& env, std::string_view name) {
-        const auto value = env.get(name);
-        if (!value) {
-            return std::nullopt;
-        }
-        std::string normalized(*value);
-        std::ranges::transform(normalized, normalized.begin(), [](unsigned char character) {
-            return static_cast<char>(std::tolower(character));
-        });
-        return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
     }
 };
 

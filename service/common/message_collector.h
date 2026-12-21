@@ -23,6 +23,22 @@ inline std::string runtimeChangesStream() {
 
 } // namespace service::message::configuration
 
+namespace service::message::sync {
+
+inline std::string startupKey(std::string_view instance) {
+    return "iot:v3:startup:sync:" + std::string(instance);
+}
+
+} // namespace service::message::sync
+
+namespace service::message::alert {
+
+inline std::string startupKey(std::string_view instance) {
+    return "iot:v3:startup:alert:" + std::string(instance);
+}
+
+} // namespace service::message::alert
+
 namespace service::message::packet_log {
 
 // Bounded debug packet indexes written by the packet log feature and read by modules.

@@ -15,13 +15,19 @@ struct PlatformHttpError : std::runtime_error {
     PlatformHttpError(std::string message, int status, int apiCode = 0)
         : std::runtime_error(std::move(message)), httpStatus(status), code(apiCode) {}
 
-    bool isTokenExpired() const { return httpStatus == 401 || code == 11004 || code == 11005 || code == 11006; }
+    // Only an expired access token (11005) can be renewed via /v1/auth/refresh.
+    // Missing (11004) and invalid/revoked (11006) sessions are terminal.
+    bool isAccessTokenExpired() const { return code == 11005; }
+
+    bool isAuthFailure() const { return httpStatus == 401 || code == 11004 || code == 11005 || code == 11006; }
 };
 
 class SseParser {
   public:
     bool feed(std::string_view bytes, const std::function<bool(std::string_view, std::string_view)>& callback);
+
     const std::string& lastEventId() const noexcept { return lastEventId_; }
+
     std::optional<std::uint32_t> retryMs() const noexcept { return retryMs_; }
 
   private:

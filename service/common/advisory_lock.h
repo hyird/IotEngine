@@ -8,6 +8,7 @@ namespace service::message::lock {
 // Values are runtime contracts: changing one breaks mutual exclusion during upgrades.
 inline constexpr std::int64_t kConfigurationProjection{ 5282804697543808067 };
 inline constexpr std::int64_t kLatestHydration{ 5282804697543808074 };
+inline constexpr std::int64_t kEdgeProjectorStartup{ 5282804697543808075 };
 inline constexpr std::int64_t kConfigurationStartup{ 5282804697543808076 };
 // Default VPN network row: Hub key initialization and default network provisioning.
 inline constexpr std::int64_t kVpnDefaultNetwork{ 5282804697543808073 };
@@ -34,5 +35,9 @@ inline constexpr std::int64_t kDataSyncProjection{ 734626 };
 inline constexpr std::int64_t kEdgeNodeOrder{ 734627 };
 // 首次启动时串联初始化内置超级管理员账号与默认网络归属。
 inline constexpr std::int64_t kAdminBootstrap{ 5282804697543808079 };
+// 数据同步、告警规则启动投影单次认领与部门树路径更新串行化。
+inline constexpr std::int64_t kSyncStartup{ 5282804697543808080 };
+inline constexpr std::int64_t kAlertStartup{ 5282804697543808081 };
+inline constexpr std::int64_t kDepartmentHierarchy{ 5282804697543808082 };
 
 } // namespace service::message::lock

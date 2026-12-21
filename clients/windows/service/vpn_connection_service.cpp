@@ -60,7 +60,7 @@ bool flag(const Json& state, const char* name) {
 // Only an expired access token is renewable. The platform also returns 401
 // for invalid/revoked sessions (11006) and missing authorization (11004).
 bool canRefresh(const PlatformHttpError& error) {
-    return error.code == 11005 && error.httpStatus == 401;
+    return error.isAccessTokenExpired() && error.httpStatus == 401;
 }
 
 bool isPlatformOrigin(std::string_view url) {
@@ -143,7 +143,9 @@ Json VpnConnectionService::success() const {
 }
 
 void VpnConnectionService::setStatus(ConnectionState state, std::string error, bool synced) {
-    if (state != ConnectionState::Connecting) cancelReadiness();
+    if (state != ConnectionState::Connecting) {
+        cancelReadiness();
+    }
     auto name = stateName(state);
     auto current = status();
     current.username = value(state_.value("session", Json::object()), "username");
@@ -190,7 +192,9 @@ void VpnConnectionService::cancelActiveWatch() noexcept {
 }
 
 void VpnConnectionService::cancelReadiness() {
-    if (!readiness_) return;
+    if (!readiness_) {
+        return;
+    }
     readiness_->request_stop();
     readiness_.reset();
 }
@@ -318,7 +322,8 @@ Json VpnConnectionService::devicesLocked(std::unique_lock<std::mutex>& lock, std
             }
             lock.lock();
             return snapshot;
-        }, stop);
+        },
+                                  stop);
         if (stop.stop_requested()) {
             return failure("操作已取消。");
         }
@@ -903,9 +908,13 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
     }
     const bool endsSession = command == "login" || command == "disconnect" || command == "logout";
     const bool mutates = endsSession || command == "apply" || command == "connect" || command == "sync";
-    if (endsSession) cancelActiveWatch();
+    if (endsSession) {
+        cancelActiveWatch();
+    }
     std::unique_lock lock(gate_);
-    if (endsSession) invalidateWatch();
+    if (endsSession) {
+        invalidateWatch();
+    }
     try {
         if (stop.stop_requested()) {
             throw std::runtime_error("操作已取消。");
@@ -931,7 +940,9 @@ Json VpnConnectionService::executeCommand(const Json& request, std::stop_token s
                 applyLocked({ { "edgeNodeIds", selected } }, stop);
             } else {
                 const bool keepWatch = canKeepWatch();
-                if (!keepWatch) invalidateWatch();
+                if (!keepWatch) {
+                    invalidateWatch();
+                }
                 requirePeer();
                 if (command == "connect" && !keepWatch) {
                     state_["connectRequested"] = true;
@@ -1069,10 +1080,16 @@ void VpnConnectionService::acceptConfig(const Json& config, std::stop_token stop
 
 void VpnConnectionService::checkReadiness(std::stop_token stop) {
     std::unique_lock lock(gate_);
-    while (changes_.wait(lock, stop, [this] { return leaseActive_ && readiness_.has_value(); })) {
-        if (stop.stop_requested()) return;
+    while (changes_.wait(lock, stop, [this] {
+        return leaseActive_ && readiness_.has_value();
+    })) {
+        if (stop.stop_requested()) {
+            return;
+        }
         auto attempt = *readiness_;
-        std::stop_callback cancel(stop, [&attempt] { attempt.request_stop(); });
+        std::stop_callback cancel(stop, [&attempt] {
+            attempt.request_stop();
+        });
         const auto& config = state_.at("lastConfig");
         const auto source = value(config, "assignedIpv4");
         const auto edges = strings(config, "edgeAddresses");
@@ -1085,17 +1102,27 @@ void VpnConnectionService::checkReadiness(std::stop_token stop) {
             error = failure.what();
         }
         lock.lock();
-        if (stop.stop_requested()) return;
-        if (attempt.stop_requested() || !leaseActive_ || !shouldWatch()) continue;
-        if (!ready && error.empty()) error = "未收到全部节点的 VPN 回应，请检查节点网络或 ICMP 设置后手动同步。";
+        if (stop.stop_requested()) {
+            return;
+        }
+        if (attempt.stop_requested() || !leaseActive_ || !shouldWatch()) {
+            continue;
+        }
+        if (!ready && error.empty()) {
+            error = "未收到全部节点的 VPN 回应，请检查节点网络或 ICMP 设置后手动同步。";
+        }
         setStatus(ready ? ConnectionState::Connected : ConnectionState::Error, std::move(error));
     }
 }
 
 void VpnConnectionService::run(std::stop_token stop) {
     restoreSession(stop);
-    std::jthread readiness([this](std::stop_token token) { checkReadiness(token); });
-    std::stop_callback stopReadiness(stop, [&readiness] { readiness.request_stop(); });
+    std::jthread readiness([this](std::stop_token token) {
+        checkReadiness(token);
+    });
+    std::stop_callback stopReadiness(stop, [&readiness] {
+        readiness.request_stop();
+    });
     unsigned failures = 0;
     std::optional<std::uint64_t> retryGeneration;
     while (!stop.stop_requested()) {

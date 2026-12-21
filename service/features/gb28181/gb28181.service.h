@@ -1227,21 +1227,25 @@ class GbControlService final {
             }
             service::message::gb28181::Action action;
             action.template set<"sent">(activeExists);
-            if (activeExists && streamId.starts_with("gb_")) {
-                using Device = service::gb28181::persistence::Gb28181DeviceEntity;
-                auto deviceQuery = ruvia::db(context).template repository<Device>().query_builder();
-                deviceQuery.select({ Device::column<"id">().select() });
-                std::string matchedDevice;
-                const auto streamSuffix = std::string_view(streamId).substr(3);
-                for (auto& candidate : co_await deviceQuery.template get_scalars<std::string>()) {
-                    if (!candidate.empty() && streamSuffix.size() > candidate.size() + 1 &&
-                        streamSuffix.starts_with(candidate) && streamSuffix[candidate.size()] == '_' &&
-                        candidate.size() > matchedDevice.size()) {
-                        matchedDevice = std::move(candidate);
+            if (activeExists) {
+                if (const auto cachedDevice = co_await ruvia::redis(context).get(control_protocol::stream::streamDevice(streamId));
+                    cachedDevice && !cachedDevice->empty()) {
+                    action.template set<"deviceId">(*cachedDevice);
+                } else if (streamId.starts_with("gb_")) {
+                    using Device = service::gb28181::persistence::Gb28181DeviceEntity;
+                    const auto streamSuffix = std::string_view(streamId).substr(3);
+                    const auto idExpr = Device::column<"id">().to_expr();
+                    auto deviceQuery = ruvia::db(context).template repository<Device>().query_builder();
+                    deviceQuery.select({ Device::column<"id">().select() })
+                        .where(idExpr != ruvia::db_expr::value(""))
+                        .and_where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::value(streamSuffix), idExpr.concat(ruvia::db_expr::value("_")) }).is_true())
+                        .and_where(ruvia::db_expr::call("char_length", { idExpr }) + ruvia::db_expr::value(1) < ruvia::db_expr::value(static_cast<std::int64_t>(streamSuffix.size())))
+                        .order_by(ruvia::db_expr::call("char_length", { idExpr }), ruvia::order_direction::desc)
+                        .limit(1);
+                    if (const auto matched = co_await deviceQuery.template get_scalar<std::string>();
+                        matched && !matched->empty()) {
+                        action.template set<"deviceId">(*matched);
                     }
-                }
-                if (!matchedDevice.empty()) {
-                    action.template set<"deviceId">(matchedDevice);
                 }
             }
             co_return control_protocol::successJson<service::message::gb28181::ActionResponse>(std::move(action));

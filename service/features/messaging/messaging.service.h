@@ -107,6 +107,9 @@ ruvia::task<void> publishConfigEnvelope(
             }
         }
     );
+    if (webhookChange) {
+        (void)co_await redis.command("INCR", service::message::access::session::kCatalogRevisionKey);
+    }
 }
 
 } // namespace service::messaging::outbox

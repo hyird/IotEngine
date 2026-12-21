@@ -126,11 +126,13 @@ class GatewayService {
         }
         cancelStartupRetry();
         std::lock_guard lock(serviceGate_);
+
         struct StatusNotification {
             GatewayService& service;
 
             ~StatusNotification() { service.notifyStatusChanged(); }
         } notify{ *this };
+
         if (command == "save") {
             requireStopped();
             auto settings = request.at("settings");
@@ -261,7 +263,7 @@ class GatewayService {
     };
 
     static bool isSessionInvalid(const iotvpn::PlatformHttpError& error) {
-        return error.httpStatus == 401 || error.httpStatus == 403 || error.isTokenExpired() ||
+        return error.httpStatus == 401 || error.httpStatus == 403 || error.isAuthFailure() ||
             error.code == 11002 || error.code == 11007 || error.code == 11008;
     }
 
@@ -340,7 +342,7 @@ class GatewayService {
             try {
                 return query();
             } catch (const iotvpn::PlatformHttpError& error) {
-                if (!error.isTokenExpired()) {
+                if (!error.isAccessTokenExpired()) {
                     throw;
                 }
             }

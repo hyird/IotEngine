@@ -910,7 +910,7 @@ try {
     );
     assert.equal(requests.length, 9);
     sessionRevoked = true;
-    recovered.enqueue(streamPayload('error', { code: 11006, message: 'session revoked' }));
+    recovered.enqueue(streamPayload('error', { code: 11005, message: 'token expired' }));
     await until(() => refreshDenied);
     assert.deepEqual(await exchange(read), [0x83, 10], 'revoked session cannot read');
     assert.deepEqual(await exchange(write), [0x86, 10], 'revoked session cannot write');

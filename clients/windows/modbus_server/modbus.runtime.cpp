@@ -42,7 +42,7 @@ std::string commandKey() {
 }
 
 bool isSessionInvalid(const PlatformHttpError& error) {
-    return error.httpStatus == 401 || error.httpStatus == 403 || error.isTokenExpired() ||
+    return error.httpStatus == 401 || error.httpStatus == 403 || error.isAuthFailure() ||
         error.code == 11002 || error.code == 11007 || error.code == 11008;
 }
 
@@ -173,8 +173,7 @@ Json ModbusRuntime::status() const {
         states[id] = { { "name", name != deviceNames_.end() ? name->second : "" },
                        { "online", device.online ? Json(*device.online) : Json(nullptr) } };
     }
-    return { { "running", true }, { "ready", ready_ }, { "sessionExpired", sessionExpired_ }, { "platform", platformStatus_ },
-             { "transportError", transportMessage }, { "writeError", writeError_ }, { "deviceStates", std::move(states) } };
+    return { { "running", true }, { "ready", ready_ }, { "sessionExpired", sessionExpired_ }, { "platform", platformStatus_ }, { "transportError", transportMessage }, { "writeError", writeError_ }, { "deviceStates", std::move(states) } };
 }
 
 Tokens ModbusRuntime::currentTokens() const {
@@ -192,7 +191,7 @@ void logoutSession(const PlatformAddress& address, const Tokens& tokens, std::st
             sendLogout(tokens.access);
             return;
         } catch (const PlatformHttpError& error) {
-            if (!error.isTokenExpired() || tokens.refresh.empty()) {
+            if (!error.isAccessTokenExpired() || tokens.refresh.empty()) {
                 return;
             }
         } catch (...) {
@@ -384,19 +383,18 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
                 std::jthread names([this, &accessToken](std::stop_token catalogStop) {
                     loadDeviceNames(accessToken, catalogStop);
                 });
-                iotvpn::stream(address.host, address.port, address.tls, path, accessToken,
-                    [this, &delay, &consecutiveRefreshRetries](std::string_view event, std::string_view body) {
-                        if (event == "error") {
-                            iotvpn::platformEnvelope(body, 200, true);
-                        }
-                        if (event == "realtime") {
-                            updateRealtime(body);
-                            delay = 1s;
-                            consecutiveRefreshRetries = 0;
-                        }
-                        return true;
-                    },
-                    stop);
+                iotvpn::stream(address.host, address.port, address.tls, path, accessToken, [this, &delay, &consecutiveRefreshRetries](std::string_view event, std::string_view body) {
+                    if (event == "error") {
+                        iotvpn::platformEnvelope(body, 200, true);
+                    }
+                    if (event == "realtime") {
+                        updateRealtime(body);
+                        delay = 1s;
+                        consecutiveRefreshRetries = 0;
+                    }
+                    return true;
+                },
+                               stop);
             }
             if (!stop.stop_requested()) {
                 disconnect("平台事件流已断开，正在重连");
@@ -405,7 +403,7 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
             if (stop.stop_requested()) {
                 return;
             }
-            if (error.isTokenExpired()) {
+            if (error.isAccessTokenExpired()) {
                 try {
                     (void)refreshAccessToken(accessToken);
                     if (++consecutiveRefreshRetries == 1) {
@@ -427,6 +425,9 @@ void ModbusRuntime::subscribe(std::stop_token stop) {
                     }
                     disconnect("续期平台会话异常，正在重试");
                 }
+            } else if (isSessionInvalid(error)) {
+                markSessionExpired();
+                return;
             } else {
                 consecutiveRefreshRetries = 0;
                 disconnect("平台拒绝实时数据或暂时不可用（" + std::to_string(error.code) + "）");
@@ -649,7 +650,7 @@ ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const Modb
                     setStatusMessage(writeError_, "平台拒绝写入：设备离线或命令通道不可用（24003）");
                     return ModbusError::gatewayTimeout;
                 }
-                if (refreshed || !error.isTokenExpired()) {
+                if (refreshed || !error.isAccessTokenExpired()) {
                     throw;
                 }
             }
@@ -676,8 +677,7 @@ ModbusRuntime::Result ModbusRuntime::write(const SlaveMapping& slave, const Modb
     } catch (const PlatformHttpError& error) {
         const bool timedOut = deadline.stop_requested() || error.httpStatus == 504;
         std::lock_guard lock(mutex_);
-        setStatusMessage(writeError_, (timedOut ? "等待命令入队确认超时" : "平台未确认命令入队") +
-            std::string("（HTTP ") + std::to_string(error.httpStatus) + "，业务码 " + std::to_string(error.code) + "）");
+        setStatusMessage(writeError_, (timedOut ? "等待命令入队确认超时" : "平台未确认命令入队") + std::string("（HTTP ") + std::to_string(error.httpStatus) + "，业务码 " + std::to_string(error.code) + "）");
         return timedOut ? ModbusError::gatewayTimeout : ModbusError::deviceFailure;
     } catch (const std::exception&) {
         // A missing response is ambiguous; the POST may already have committed.

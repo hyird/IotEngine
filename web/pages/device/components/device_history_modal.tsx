@@ -480,7 +480,8 @@ export const DeviceHistoryModal = ({
                         </div>
                         <Flex justify="flex-end" className="mt-3 shrink-0">
                             <Pagination
-                                {...pagination}
+                                current={pagination.page}
+                                pageSize={pagination.pageSize}
                                 total={data?.total ?? 0}
                                 simple={compactPagination}
                                 showSizeChanger={!compactPagination}

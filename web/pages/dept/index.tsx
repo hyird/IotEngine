@@ -210,7 +210,8 @@ export function SystemDeptPage() {
             footer={
                 <div className="flex justify-end">
                     <Pagination
-                        {...pagination}
+                        current={pagination.page}
+                        pageSize={pagination.pageSize}
                         total={data?.total || 0}
                         showSizeChanger
                         showTotal={(total) => `共 ${total} 条`}

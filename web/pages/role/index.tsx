@@ -73,10 +73,8 @@ const permissionOptions = [
     ['iot:vpn:query', '查询边缘节点 VPN'],
     ['iot:vpn:add', '新增 VPN 网络与路由'],
     ['iot:vpn:edit', '编辑与下发 VPN 配置'],
-    ['iot:vpn:delete', '删除 VPN 网络与路由'],
     ['iot:vpn:enroll', '创建 VPN Enrollment'],
     ['iot:vpn:revoke', '撤销 VPN Peer'],
-    ['iot:vpn:diagnose', '诊断 VPN Hub'],
 ].map(([value, label]) => ({ value, label }));
 type RoleFormValues = Role.CreateDto & {
     id?: string;
@@ -216,7 +214,8 @@ export function SystemRolePage() {
             footer={
                 <div className="flex justify-end">
                     <Pagination
-                        {...pagination}
+                        current={pagination.page}
+                        pageSize={pagination.pageSize}
                         total={data?.total || 0}
                         showSizeChanger
                         showTotal={(total) => `共 ${total} 条`}

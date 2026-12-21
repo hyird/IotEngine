@@ -1034,7 +1034,7 @@ class EdgeService {
             service::common::fail(17003, "节点名称不能为空", 400);
         }
         const std::string name(nameValue.view());
-        const bool renamed = co_await db(c).in_transaction([&c, id, &name](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+        const bool renamed = co_await db(c).in_transaction([id, &name](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
             auto currentBuilder = transaction.template repository<entities::EdgeNodeEntity>().query_builder();
             currentBuilder.select({ entities::EdgeNodeEntity::column<"name">().select() }).where(entities::EdgeNodeEntity::column<"id">() == id).lock(ruvia::db_lock_options{});
             const auto current = co_await currentBuilder.get_first();
@@ -1049,8 +1049,6 @@ class EdgeService {
             if ((co_await updateBuilder.execute()).affected_rows() == 0) {
                 service::common::fail(17001, "边缘节点不存在", 404);
             }
-            // 链路列表展示边缘连接所属节点名称；节点模块不读取链路表，名称实际变化时通知链路查询。
-            co_await service::system::OutboxService::enqueueQueryChange(transaction, "link", "", service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>()));
             co_return true;
         });
         if (renamed) {
@@ -1344,19 +1342,44 @@ class EdgeService {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kFirmwareStorageClass, service::message::lock::kFirmwareStorageObject);
     }
 
-    template <typename Transaction>
-    static ruvia::task<std::string> findReusableFirmware(Transaction& transaction, std::string_view hash, std::int64_t bytes) {
-        auto queryBuilder = transaction.template repository<entities::EdgeFirmwareEntity>().query_builder();
-        queryBuilder.select({ { "id", ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"id">()).cast(Type::text) }, entities::EdgeFirmwareEntity::column<"storage_path">().select() }).where(ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"sha256">()) == hash).and_where(ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"size_bytes">()) == bytes).order_by(ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"created_at">()), ruvia::order_direction::desc);
-        for (auto& row : co_await queryBuilder.get_many()) {
-            const std::filesystem::path path(row.template get<"storage_path">());
-            std::error_code error;
-            if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) && !error &&
-                std::filesystem::file_size(path, error) == static_cast<std::uint64_t>(bytes) && !error) {
-                co_return std::move(row).template take<"id">();
-            }
+    template <typename Context>
+    static ruvia::task<std::string> findReusableFirmwareOnDisk(Context& c, std::string_view hash, std::int64_t bytes) {
+        auto queryBuilder = db(c).template repository<entities::EdgeFirmwareEntity>().query_builder();
+        queryBuilder.select({ { "id", ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"id">()).cast(Type::text) }, entities::EdgeFirmwareEntity::column<"storage_path">().select() })
+            .where(ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"sha256">()) == hash)
+            .and_where(ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"size_bytes">()) == bytes)
+            .order_by(ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"created_at">()), ruvia::order_direction::desc);
+        auto candidates = co_await queryBuilder.get_many();
+        if (candidates.empty()) {
+            co_return std::string{};
         }
-        co_return std::string{};
+        std::vector<std::pair<std::string, std::string>> files;
+        files.reserve(candidates.size());
+        for (auto& row : candidates) {
+            files.emplace_back(std::move(row).template take<"id">(), std::move(row).template take<"storage_path">());
+        }
+        co_return (co_await ruvia::run_blocking_joined(
+                       c.worker(),
+                       [files = std::move(files), expected = static_cast<std::uint64_t>(bytes)]() -> std::string {
+                           for (const auto& [id, storagePath] : files) {
+                               const std::filesystem::path path(storagePath);
+                               std::error_code error;
+                               if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) && !error &&
+                                   std::filesystem::file_size(path, error) == expected && !error) {
+                                   return id;
+                               }
+                           }
+                           return {};
+                       },
+                       { .stop_token_ = c.stop_token() }
+                   ))
+            .take_value();
+    }
+
+    static ruvia::task<bool> firmwareRecordExists(ruvia::db_transaction& transaction, std::string_view id) {
+        ruvia::db_find_options options;
+        options.where_ = ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid);
+        co_return co_await transaction.template repository<entities::EdgeFirmwareEntity>().exists(options);
     }
 
     template <typename Context>
@@ -1366,14 +1389,17 @@ class EdgeService {
         if (!ruvia::is_lower_hex(hash, 64)) {
             service::common::fail(17017, "固件摘要无效", 400);
         }
-        const auto request = co_await db(c).in_transaction([this, &c, nodeId, hash, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<module_pb::FirmwareUpdateRequest>> {
+        const auto candidateId = co_await findReusableFirmwareOnDisk(c, hash, body.get<"sizeBytes">());
+        if (candidateId.empty()) {
+            co_return false;
+        }
+        const auto request = co_await db(c).in_transaction([this, &c, nodeId, &candidateId, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<module_pb::FirmwareUpdateRequest>> {
             co_await lockFirmwareStorage(transaction);
-            const auto id = co_await findReusableFirmware(transaction, hash, body.get<"sizeBytes">());
-            if (id.empty()) {
+            if (!co_await firmwareRecordExists(transaction, candidateId)) {
                 co_await transaction.rollback();
                 co_return std::nullopt;
             }
-            co_return co_await createFirmwareTask(c, transaction, nodeId, id, body.get<"keepSettings">());
+            co_return co_await createFirmwareTask(c, transaction, nodeId, candidateId, body.get<"keepSettings">());
         });
         if (!request) {
             co_return false;
@@ -1547,44 +1573,55 @@ class EdgeService {
         if (!sizeMatches) {
             service::common::fail(17017, "固件大小校验失败", 400);
         }
+        const auto reusableId = co_await findReusableFirmwareOnDisk(c, hash, bytes);
+        const auto newStorageId = source.stem().string();
+        const auto destination = directory / (newStorageId + ".bin");
         bool stored = false;
         std::exception_ptr failure;
         try {
-            const auto request = co_await db(c).in_transaction([this, &c, nodeId, &body, &directory, &source, hash, bytes, &stored](ruvia::db_transaction& transaction) -> ruvia::task<module_pb::FirmwareUpdateRequest> {
-                co_await lockFirmwareStorage(transaction);
-                auto storageId = co_await findReusableFirmware(transaction, hash, bytes);
-                if (storageId.empty()) {
-                    storageId = source.stem().string();
-                    const auto destination = directory / (storageId + ".bin");
-                    const bool renamed = (co_await ruvia::run_blocking_joined(
-                                              c.worker(),
-                                              [source, destination]() {
-                                                  std::error_code error;
-                                                  std::filesystem::rename(source, destination, error);
-                                                  return !error;
-                                              },
-                                              { .stop_token_ = c.stop_token() }
-                                          ))
-                                             .take_value();
-                    if (!renamed) {
-                        service::common::fail(17014, "无法保存固件文件", 500);
+            std::optional<module_pb::FirmwareUpdateRequest> request;
+            if (!reusableId.empty()) {
+                request = co_await db(c).in_transaction([this, &c, nodeId, &reusableId, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<module_pb::FirmwareUpdateRequest>> {
+                    co_await lockFirmwareStorage(transaction);
+                    if (!co_await firmwareRecordExists(transaction, reusableId)) {
+                        co_await transaction.rollback();
+                        co_return std::nullopt;
                     }
-                    stored = true;
-                    // 提交结果不确定时保留文件，由后台在确认无引用且超过保留期后回收。
+                    co_return co_await createFirmwareTask(c, transaction, nodeId, reusableId, body.get<"keepSettings">());
+                });
+            }
+            if (!request) {
+                const bool renamed = (co_await ruvia::run_blocking_joined(
+                                          c.worker(),
+                                          [source, destination]() {
+                                              std::error_code error;
+                                              std::filesystem::rename(source, destination, error);
+                                              return !error;
+                                          },
+                                          { .stop_token_ = c.stop_token() }
+                                      ))
+                                         .take_value();
+                if (!renamed) {
+                    service::common::fail(17014, "无法保存固件文件", 500);
+                }
+                stored = true;
+                // 提交结果不确定时保留文件，由后台在确认无引用且超过保留期后回收。
+                request = co_await db(c).in_transaction([this, &c, nodeId, &body, &newStorageId, &destination, hash, bytes](ruvia::db_transaction& transaction) -> ruvia::task<module_pb::FirmwareUpdateRequest> {
+                    co_await lockFirmwareStorage(transaction);
                     const auto fileName = std::filesystem::path(std::string(body.get<"fileName">().view())).filename().string();
                     const auto storagePath = destination.string();
                     const std::array<std::string_view, 8> queryColumns{ entities::EdgeFirmwareEntity::column_name<"id">(), entities::EdgeFirmwareEntity::column_name<"version">(), entities::EdgeFirmwareEntity::column_name<"file_name">(), entities::EdgeFirmwareEntity::column_name<"storage_path">(), entities::EdgeFirmwareEntity::column_name<"sha256">(), entities::EdgeFirmwareEntity::column_name<"size_bytes">(), entities::EdgeFirmwareEntity::column_name<"download_token">(), entities::EdgeFirmwareEntity::column_name<"created_by">() };
                     auto queryBuilder = transaction.template repository<entities::EdgeFirmwareEntity>().insert_builder();
                     ruvia::db_values_builder queryValues(queryColumns);
-                    queryValues.row({ ruvia::db_expr::value(storageId).cast(Type::uuid), ruvia::db_expr::value(""), ruvia::db_expr::value(fileName), ruvia::db_expr::value(storagePath), ruvia::db_expr::value(hash), ruvia::db_expr::value(bytes).cast(Type::big_int), ruvia::db_expr::value(""), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
+                    queryValues.row({ ruvia::db_expr::value(newStorageId).cast(Type::uuid), ruvia::db_expr::value(""), ruvia::db_expr::value(fileName), ruvia::db_expr::value(storagePath), ruvia::db_expr::value(hash), ruvia::db_expr::value(bytes).cast(Type::big_int), ruvia::db_expr::value(""), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
                     queryBuilder.insert_from(queryColumns, queryValues.query());
                     (void)co_await queryBuilder.execute();
-                }
-                co_return co_await createFirmwareTask(c, transaction, nodeId, storageId, body.get<"keepSettings">());
-            });
+                    co_return co_await createFirmwareTask(c, transaction, nodeId, newStorageId, body.get<"keepSettings">());
+                });
+            }
             co_await service::system::OutboxService::notifyCommitted(c);
             stored = true;
-            co_await queueControl(c, nodeId, "queue-firmware", request);
+            co_await queueControl(c, nodeId, "queue-firmware", *request);
         } catch (...) {
             failure = std::current_exception();
         }

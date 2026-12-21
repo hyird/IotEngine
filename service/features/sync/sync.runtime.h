@@ -13,11 +13,13 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/common/advisory_lock.h"
 #include "service/common/message_collector.h"
 #include "service/common/worker.h"
 #include "service/features/sync/sync.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
+#include "service/utils/startup.h"
 #include "service/utils/worker_task.h"
 
 namespace service::sync {
@@ -67,15 +69,14 @@ class SyncRuntime final {
         const std::vector<std::string> streams{ std::string(service::message::telemetry::kSyncStream) };
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
-        const auto claimed = co_await redis.set(
-            "iot:sync:startup:" + identity.instanceId,
-            "1",
-            { .condition_ = ruvia::redis_set_condition::if_absent,
-              .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(1)) }
+        co_await service::utils::initializeOnce(
+            context,
+            service::message::lock::kSyncStartup,
+            service::message::sync::startupKey(identity.instanceId),
+            [](ruvia::web_worker_context& workerContext) {
+                return projection::refresh(workerContext);
+            }
         );
-        if (claimed.applied()) {
-            co_await projection::refresh(context);
-        }
         bool recovering = true;
         co_await service::utils::redis::withConsumerNotifications(
             redis,

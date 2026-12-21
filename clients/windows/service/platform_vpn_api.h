@@ -9,7 +9,7 @@
 namespace iotvpn::service {
 inline bool vpnAuthorizationRequired(const PlatformHttpError& error) {
     return error.httpStatus == 401 || error.httpStatus == 403 ||
-        error.isTokenExpired() || error.code == 11002 || error.code == 11007 || error.code == 11008;
+        error.isAuthFailure() || error.code == 11002 || error.code == 11007 || error.code == 11008;
 }
 
 inline bool vpnPeerUnavailable(const PlatformHttpError& error) {

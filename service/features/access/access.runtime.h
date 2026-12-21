@@ -113,9 +113,10 @@ class DeliveryRuntime final {
             co_await utils::redis::ensureGroup(redis, streamName, kGroup);
             streams.push_back(streamName);
         }
-        co_await utils::redis::withConsumerNotifications(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, context.worker(), streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        co_await utils::redis::withConsumerNotifications(redis, identity.channels, context.worker(), streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             DeliveryClient http(context.worker());
             co_await session::ensure(context);
+            auto loadedCatalogRevision = (co_await redis.get(service::message::access::session::kCatalogRevisionKey)).value_or(std::string{});
             auto catalog = std::make_shared<const Catalog>(co_await delivery::loadCatalog(context));
             ready.set_value();
             bool recovering = true;
@@ -184,10 +185,19 @@ class DeliveryRuntime final {
                         }
                         catalogMessages.insert(catalogMessages.end(), batch.messages.begin(), batch.messages.end());
                     }
-                    if (!catalogMessages.empty() || hasEvents) {
+                    bool catalogStale = !catalogMessages.empty();
+                    std::string latestRevision = loadedCatalogRevision;
+                    if (!catalogStale && hasEvents) {
+                        latestRevision = (co_await redis.get(service::message::access::session::kCatalogRevisionKey)).value_or(std::string{});
+                        catalogStale = latestRevision != loadedCatalogRevision;
+                    } else if (catalogStale) {
+                        latestRevision = (co_await redis.get(service::message::access::session::kCatalogRevisionKey)).value_or(std::string{});
+                    }
+                    if (catalogStale) {
                         catalog = std::make_shared<const Catalog>(
                             co_await delivery::reloadCatalog(context, catalogReceiptConsumer, catalogMessages)
                         );
+                        loadedCatalogRevision = std::move(latestRevision);
                     }
                     for (const auto& batch : batches) {
                         const auto kind = streamKinds.at(batch.stream);
@@ -247,11 +257,17 @@ class DeliveryRuntime final {
                             failed = true;
                         }
                     }
+                    bool retryScheduled = false;
                     for (const auto& batch : batches) {
                         if (streamKinds.at(batch.stream) != StreamKind::Event) {
                             continue;
                         }
-                        co_await deliverEvents(context, batch.stream, batch.messages, catalog, http, stop);
+                        if (co_await deliverEvents(context, batch.stream, batch.messages, catalog, http, stop)) {
+                            retryScheduled = true;
+                        }
+                    }
+                    if (retryScheduled) {
+                        nextRetryMs = 0;
                     }
                 } catch (const std::exception& error) {
                     if (stop.stop_requested()) {
@@ -260,9 +276,8 @@ class DeliveryRuntime final {
                     LOG_WARN << "open webhook dispatch failed: " << error.what();
                     recovering = true;
                     failed = true;
+                    nextRetryMs = 0;
                 }
-                // Failed deliveries scheduled retries; read their nearest due time again.
-                nextRetryMs = 0;
                 if (failed) {
                     (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(5), stop);
                 }
@@ -272,6 +287,7 @@ class DeliveryRuntime final {
 
     struct DeliveryAttempt final {
         bool succeeded{ false };
+        bool retryScheduled{ false };
         std::string error;
     };
 
@@ -291,7 +307,7 @@ class DeliveryRuntime final {
         ruvia::stop_token stop
     ) {
         try {
-            co_await deliver(context, message, *catalog, realtimeMap, http, stop);
+            attempt.retryScheduled = co_await deliver(context, message, *catalog, realtimeMap, http, stop);
             if (stop.stop_requested()) {
                 throw std::runtime_error("webhook delivery cancelled");
             }
@@ -303,7 +319,7 @@ class DeliveryRuntime final {
         }
     }
 
-    ruvia::task<void> deliverEvents(
+    ruvia::task<bool> deliverEvents(
         ruvia::web_worker_context& context,
         std::string_view sourceStream,
         const std::vector<message::StreamMessage>& messages,
@@ -312,7 +328,7 @@ class DeliveryRuntime final {
         ruvia::stop_token stop
     ) {
         if (messages.empty()) {
-            co_return;
+            co_return false;
         }
         std::vector<std::string> realtimeDeviceIds;
         std::unordered_set<std::string_view> seenDevices;
@@ -339,6 +355,7 @@ class DeliveryRuntime final {
         std::vector<message::StreamMessage> completed;
         completed.reserve(messages.size());
         std::string firstError;
+        bool retryScheduled = false;
         while (!stop.stop_requested()) {
             std::vector<DeviceEventQueue*> selected;
             selected.reserve(kEventConcurrency);
@@ -381,6 +398,9 @@ class DeliveryRuntime final {
             for (std::size_t index = 0; index < selected.size(); ++index) {
                 auto& queue = *selected[index];
                 const auto messageIndex = queue.indexes[queue.next];
+                if (attempts[index].retryScheduled) {
+                    retryScheduled = true;
+                }
                 if (attempts[index].succeeded) {
                     completed.push_back(messages[messageIndex]);
                     ++queue.next;
@@ -404,9 +424,10 @@ class DeliveryRuntime final {
         if (!firstError.empty()) {
             throw std::runtime_error(firstError);
         }
+        co_return retryScheduled;
     }
 
-    ruvia::task<void> deliver(
+    ruvia::task<bool> deliver(
         ruvia::web_worker_context& context,
         const message::StreamMessage& message,
         const Catalog& catalog,
@@ -417,15 +438,15 @@ class DeliveryRuntime final {
         const auto eventType = message.get("event_type");
         const auto deviceId = message.get("device_id");
         if (!service::message::supportedEvent(eventType) || !ruvia::uuid::try_parse(deviceId)) {
-            co_return;
+            co_return false;
         }
         const auto device = catalog.find(deviceId);
         if (device == catalog.end()) {
-            co_return;
+            co_return false;
         }
         const auto targetEntry = device->second.targets.find(eventType);
         if (targetEntry == device->second.targets.end()) {
-            co_return;
+            co_return false;
         }
         const auto now = service::message::utcNowMilliseconds();
         std::vector<const Target*> targets;
@@ -436,7 +457,7 @@ class DeliveryRuntime final {
             }
         }
         if (targets.empty()) {
-            co_return;
+            co_return false;
         }
         const auto delivery = co_await delivery::DeliveryService::buildDelivery(context, message, device->second, &realtimeMap);
         const auto completed = co_await delivery::DeliveryService::completedTargets(ruvia::redis(context), delivery);
@@ -444,8 +465,9 @@ class DeliveryRuntime final {
             return completed.contains(target->id);
         });
         if (targets.empty()) {
-            co_return;
+            co_return false;
         }
+        bool retryScheduled = false;
         for (std::size_t offset = 0; offset < targets.size() && !stop.stop_requested(); offset += kTargetConcurrency) {
             const auto end = std::min(targets.size(), offset + kTargetConcurrency);
             ruvia::task_group scope(context.worker());
@@ -453,7 +475,11 @@ class DeliveryRuntime final {
             std::exception_ptr failure;
             try {
                 for (auto index = offset; index < end; ++index) {
-                    scope.spawn(deliverTarget(context, http, *targets[index], delivery, batchStop.token()));
+                    scope.spawn([this, &context, &http, target = targets[index], &delivery, &retryScheduled, token = batchStop.token()]() -> ruvia::task<void> {
+                        if (co_await deliverTarget(context, http, *target, delivery, token)) {
+                            retryScheduled = true;
+                        }
+                    }());
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -470,6 +496,7 @@ class DeliveryRuntime final {
                 std::rethrow_exception(failure);
             }
         }
+        co_return retryScheduled;
     }
 
     static void requireRunning(const ruvia::stop_token& stop) {
@@ -540,10 +567,12 @@ class DeliveryRuntime final {
     }
 
     // A failed target moves to the retry queue, so the event stream keeps flowing.
-    ruvia::task<void> deliverTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
+    ruvia::task<bool> deliverTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop) {
         if (!co_await attemptTarget(context, http, target, delivery, stop)) {
             co_await delivery::DeliveryService::scheduleRetry(context, target, delivery);
+            co_return true;
         }
+        co_return false;
     }
 
     // Runs claimed due retries concurrently. Returns when to claim next: now
