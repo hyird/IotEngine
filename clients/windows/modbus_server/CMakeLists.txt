@@ -5,11 +5,27 @@ if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "The Windows Modbus server requires MSVC on Windows.")
 endif()
 
+set(IOT_ENGINE_PLATFORM_URL "https://i.a-z.xin" CACHE STRING "Default platform origin URL")
+set(IOT_ENGINE_PLATFORM_HOST "i.a-z.xin" CACHE STRING "Default platform host")
+set(IOT_ENGINE_PLATFORM_PORT "443" CACHE STRING "Default platform port")
+option(IOT_ENGINE_PLATFORM_TLS "Use TLS when connecting to the platform" ON)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_compile_options(/utf-8 /W4 /permissive- /EHsc)
 add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+if(IOT_ENGINE_PLATFORM_TLS)
+  set(_iot_engine_tls_def 1)
+else()
+  set(_iot_engine_tls_def 0)
+endif()
+add_compile_definitions(
+  "IOT_ENGINE_PLATFORM_URL=\"${IOT_ENGINE_PLATFORM_URL}\""
+  "IOT_ENGINE_PLATFORM_HOST=L\"${IOT_ENGINE_PLATFORM_HOST}\""
+  "IOT_ENGINE_PLATFORM_PORT=${IOT_ENGINE_PLATFORM_PORT}"
+  "IOT_ENGINE_PLATFORM_TLS=${_iot_engine_tls_def}"
+)
 enable_testing()
 
 add_library(modbus_protocol STATIC modbus.protocol.cpp modbus.mapping.cpp)

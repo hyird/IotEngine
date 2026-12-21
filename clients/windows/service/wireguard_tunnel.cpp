@@ -16,7 +16,6 @@
 #include <charconv>
 #include <chrono>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <thread>

@@ -1,12 +1,6 @@
 #include "data_protection.h"
 #include "win32.h"
-#include <sddl.h>
-#include <shlobj.h>
 #include <wincrypt.h>
-#include <algorithm>
-#include <chrono>
-#include <limits>
-#include <thread>
 
 namespace iotvpn {
 std::vector<std::uint8_t> protectData(std::span<const std::uint8_t> data, std::string_view entropy, std::wstring_view description) {

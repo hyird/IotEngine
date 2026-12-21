@@ -1,13 +1,9 @@
 #include "files.h"
 #include "product.h"
 #include "win32.h"
-#include <sddl.h>
 #include <shlobj.h>
-#include <wincrypt.h>
-#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <limits>
 #include <thread>
 
 namespace iotvpn {

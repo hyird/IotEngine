@@ -1,12 +1,5 @@
 #include "json.h"
-#include "win32.h"
-#include <sddl.h>
-#include <shlobj.h>
-#include <wincrypt.h>
-#include <algorithm>
-#include <chrono>
-#include <limits>
-#include <thread>
+#include <stdexcept>
 
 namespace iotvpn {
 Json parseJson(std::string_view text, std::size_t maxBytes) {
