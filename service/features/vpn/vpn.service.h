@@ -34,7 +34,6 @@
 #include "service/common/http.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
 #include "service/common/secret_key.h"
@@ -1115,90 +1114,109 @@ class VpnHubService final {
     }
 
     template <typename Context>
-    ruvia::task<std::string> executeOperation(Context& context, std::string_view operation, std::string_view payload, ruvia::stop_token stop = {}) {
-        namespace contract = service::message::vpn;
+    ruvia::task<void> queueEdgeConfig(Context& context, std::string_view peerId, std::string_view actorId, ruvia::stop_token stop = {}) {
         if (stop.stop_requested()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
         }
-
-        if (operation == contract::kQueueEdgeConfigOperation) {
-            const auto request = service::message::rpc::decodeLinePair(payload);
-            if (!request || !ruvia::uuid::try_parse(request->first) || !ruvia::uuid::try_parse(request->second)) {
-                service::common::fail(10002, "VPN Edge 配置请求无效", 400);
-            }
-            co_await VpnEdgeService::queueEdgeConfig(context, request->first, request->second);
-            co_return "{}";
+        if (!ruvia::uuid::try_parse(peerId) || !ruvia::uuid::try_parse(actorId)) {
+            service::common::fail(10002, "VPN Edge 配置请求无效", 400);
         }
+        co_await VpnEdgeService::queueEdgeConfig(context, peerId, actorId);
+    }
 
-        if (operation == contract::kSyncEdgeRoutesOperation) {
-            const auto parsedRequest = ruvia::parse_json<contract::EdgeRouteSync>(payload);
-            if (!parsedRequest.has_value()) {
-                throw std::invalid_argument("invalid edge route synchronization request");
-            }
-            const auto& request = parsedRequest.value();
-            if (!ruvia::uuid::try_parse(request.get<"peerId">().view()) ||
-                !ruvia::uuid::try_parse(request.get<"networkId">().view()) ||
-                !ruvia::uuid::try_parse(request.get<"edgeNodeId">().view()) ||
-                !ruvia::uuid::try_parse(request.get<"actorId">().view())) {
-                service::common::fail(10002, "VPN 路由同步请求无效", 400);
-            }
-            co_await VpnEdgeService::syncEdgeRoutes(context, request.get<"peerId">().view(), request.get<"networkId">().view(), request.get<"edgeNodeId">().view(), request.get<"actorId">().view());
-            co_return "{}";
+    template <typename Context>
+    ruvia::task<void> syncEdgeRoutes(Context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
         }
-
-        if (operation == contract::kReconcileOperation) {
-            const auto result = co_await reconcile(context, stop);
-            if (result.supported && !result.configured && result.code != "hub_config_missing") {
-                service::common::fail(21005, "VPN Hub reconciliation failed: " + result.message, 503);
-            }
-            co_return runtimeStatusJson(result);
+        if (!ruvia::uuid::try_parse(request.get<"peerId">().view()) ||
+            !ruvia::uuid::try_parse(request.get<"networkId">().view()) ||
+            !ruvia::uuid::try_parse(request.get<"edgeNodeId">().view()) ||
+            !ruvia::uuid::try_parse(request.get<"actorId">().view())) {
+            service::common::fail(10002, "VPN 路由同步请求无效", 400);
         }
+        co_await VpnEdgeService::syncEdgeRoutes(context, request.get<"peerId">().view(), request.get<"networkId">().view(), request.get<"edgeNodeId">().view(), request.get<"actorId">().view());
+    }
 
-        if (operation == contract::kRemovePeerOperation) {
-            co_await removePeer(context, payload);
-            co_return "{}";
+    template <typename Context>
+    ruvia::task<service::message::vpn::RuntimeStatus> reconcileStatus(Context& context, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
         }
-
-        if (operation == contract::kEdgeCapabilityOperation) {
-            const auto parsedRequest = ruvia::parse_json<contract::EdgeCapability>(payload);
-            if (!parsedRequest.has_value()) {
-                throw std::invalid_argument("invalid edge capability request");
-            }
-            const auto& request = parsedRequest.value();
-            if (!ruvia::uuid::try_parse(request.get<"nodeId">().view()) ||
-                !service::common::wireguard::validManagedKey(request.get<"publicKey">().view())) {
-                service::common::fail(10002, "VPN Edge 能力通知无效", 400);
-            }
-            const std::string nodeId(request.get<"nodeId">().view());
-            try {
-                co_await activateEdge(context, nodeId, request.get<"publicKey">().view(), request.get<"sessionEpoch">().view());
-            } catch (const std::exception& error) {
-                LOG_ERROR << "VPN edge capability for node " << nodeId << " failed: " << error.what();
-                throw;
-            }
-            co_return "{}";
+        const auto result = co_await reconcile(context, stop);
+        if (result.supported && !result.configured && result.code != "hub_config_missing") {
+            service::common::fail(21005, "VPN Hub reconciliation failed: " + result.message, 503);
         }
+        service::message::vpn::RuntimeStatus status;
+        status.set<"platformSupported">(result.supported);
+        status.set<"configured">(result.configured);
+        status.set<"code">(result.code);
+        status.set<"message">(result.message);
+        status.set<"runtimePeerCount">(static_cast<std::int64_t>(result.peerCount));
+        co_return status;
+    }
 
-        if (operation == contract::kEdgeConfigResultOperation) {
-            const auto parsedRequest = ruvia::parse_json<contract::EdgeConfigResult>(payload);
-            if (!parsedRequest.has_value()) {
-                throw std::invalid_argument("invalid edge configuration result");
-            }
-            const auto& request = parsedRequest.value();
-            if (!ruvia::uuid::try_parse(request.get<"peerId">().view())) {
-                service::common::fail(10002, "VPN Edge 配置结果无效", 400);
-            }
-            try {
-                co_await VpnEdgeService::applyConfigResult(context, request);
-            } catch (const std::exception& error) {
-                LOG_ERROR << "VPN edge config result for peer " << request.get<"peerId">().view()
-                          << " failed: " << error.what();
-                throw;
-            }
-            co_return "{}";
+    template <typename Context>
+    ruvia::task<void> removePeer(Context& context, std::string_view publicKey, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
         }
+        // Format-only validation: a key already on the interface must stay removable.
+        if (!service::common::wireguard::validKey(publicKey)) {
+            service::common::fail(10002, "WireGuard Peer 公钥无效", 400);
+        }
+        co_await db(context, "coordination").with_options({ .stop_token_ = stop }).in_transaction([this, &context, publicKey, stop](ruvia::db_transaction& ownership) -> ruvia::task<void> {
+            co_await ruvia::pg_transaction(ownership).advisory_lock(service::message::lock::kVpnReconciliation);
+            const auto config = co_await VpnHubKeyService::loadOrInitialize(context, fallback_);
+            if (config) {
+                const auto result = (co_await ruvia::run_blocking_joined(
+                                         context.worker(),
+                                         [hubConfig = *config, key = std::string(publicKey)]() {
+                                             return wireguard::controller().removePeer(hubConfig, key);
+                                         },
+                                         { .stop_token_ = stop }
+                                     ))
+                                        .take_value();
+                if (result.supported && !result.configured) {
+                    service::common::fail(21005, "VPN Hub peer removal failed: " + result.message, 503);
+                }
+            }
+        });
+    }
 
-        service::common::fail(10002, "Unknown VPN background operation", 400);
+    template <typename Context>
+    ruvia::task<void> notifyEdgeCapability(Context& context, const service::message::vpn::EdgeCapability& request, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
+        }
+        if (!ruvia::uuid::try_parse(request.get<"nodeId">().view()) ||
+            !service::common::wireguard::validManagedKey(request.get<"publicKey">().view())) {
+            service::common::fail(10002, "VPN Edge 能力通知无效", 400);
+        }
+        const std::string nodeId(request.get<"nodeId">().view());
+        try {
+            co_await activateEdge(context, nodeId, request.get<"publicKey">().view(), request.get<"sessionEpoch">().view());
+        } catch (const std::exception& error) {
+            LOG_ERROR << "VPN edge capability for node " << nodeId << " failed: " << error.what();
+            throw;
+        }
+    }
+
+    template <typename Context>
+    ruvia::task<void> notifyEdgeConfigResult(Context& context, const service::message::vpn::EdgeConfigResult& request, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
+        }
+        if (!ruvia::uuid::try_parse(request.get<"peerId">().view())) {
+            service::common::fail(10002, "VPN Edge 配置结果无效", 400);
+        }
+        try {
+            co_await VpnEdgeService::applyConfigResult(context, request);
+        } catch (const std::exception& error) {
+            LOG_ERROR << "VPN edge config result for peer " << request.get<"peerId">().view()
+                      << " failed: " << error.what();
+            throw;
+        }
     }
 
   private:
@@ -1297,30 +1315,6 @@ class VpnHubService final {
         });
         co_await VpnEdgeService::synchronizeEdgeDemand(context, demand);
         co_return status;
-    }
-
-    template <typename Context>
-    ruvia::task<void> removePeer(Context& context, std::string_view publicKey) {
-        // Format-only validation: a key already on the interface must stay removable.
-        if (!service::common::wireguard::validKey(publicKey)) {
-            service::common::fail(10002, "WireGuard Peer 公钥无效", 400);
-        }
-        co_await db(context, "coordination").in_transaction([this, &context, publicKey](ruvia::db_transaction& ownership) -> ruvia::task<void> {
-            co_await ruvia::pg_transaction(ownership).advisory_lock(service::message::lock::kVpnReconciliation);
-            const auto config = co_await VpnHubKeyService::loadOrInitialize(context, fallback_);
-            if (config) {
-                const auto result = (co_await ruvia::run_blocking_joined(
-                                         context.worker(),
-                                         [hubConfig = *config, key = std::string(publicKey)]() {
-                                             return wireguard::controller().removePeer(hubConfig, key);
-                                         }
-                                     ))
-                                        .take_value();
-                if (result.supported && !result.configured) {
-                    service::common::fail(21005, "VPN Hub peer removal failed: " + result.message, 503);
-                }
-            }
-        });
     }
 
     static void appendList(std::string_view text, std::vector<std::string>& output) {
@@ -1464,16 +1458,6 @@ class VpnHubService final {
             co_await VpnRuntimeService::updatePeerHandshakes(context, *outcome.handshakes);
         }
         co_return outcome.status;
-    }
-
-    static std::string runtimeStatusJson(const wireguard::RuntimeStatus& result) {
-        service::message::vpn::RuntimeStatus status;
-        status.set<"platformSupported">(result.supported)
-            .set<"configured">(result.configured)
-            .set<"code">(result.code)
-            .set<"message">(result.message)
-            .set<"runtimePeerCount">(static_cast<std::int64_t>(result.peerCount));
-        return service::message::rpc::encode(status);
     }
 
     const wireguard::HubConfig fallback_;

@@ -34,7 +34,6 @@
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
-#include "service/common/message_rpc.h"
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
@@ -1472,7 +1471,7 @@ class ProjectionService final {
             if (notifyVpn) {
                 service::message::vpn::EdgeCapability capability;
                 capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
-                co_await enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability));
+                co_await enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, ruvia::to_json(capability));
             }
             co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn ? Result::Changed : Result::Unchanged;
         });
@@ -1554,7 +1553,7 @@ class ProjectionService final {
                     .set<"enabled">(row.at("enabled").as<bool>().value_or(true))
                     .set<"applied">(applied)
                     .set<"errorMessage">(std::string_view(result.error_message()));
-                co_await enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeConfigResultOperation, service::message::rpc::encode(event));
+                co_await enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeConfigResultOperation, ruvia::to_json(event));
             }
         });
         co_await service::live::notifyOutboxIfWorker(context);
@@ -2299,7 +2298,7 @@ class ProjectionService final {
         const auto id = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
         const std::array<std::string_view, 7> columns{ Event::column<"id">().name(), Event::column<"event_type">().name(), Event::column<"aggregate_type">().name(), Event::column<"aggregate_id">().name(), Event::column<"action">().name(), Event::column<"schema_version">().name(), Event::column<"payload">().name() };
         ruvia::db_values_builder values(columns);
-        values.row({ service::common::database::uuid(id), text(operation), text(service::message::vpn::kRpcComponent), text(nodeId), text("notify"), ruvia::db_expr::value(1), ruvia::pg_expr::jsonb_build_object({ text("data"), ruvia::db_expr::value(payload).cast(ruvia::db_data_type::jsonb) }) });
+        values.row({ service::common::database::uuid(id), text(operation), text(service::message::vpn::kOutboxAggregate), text(nodeId), text("notify"), ruvia::db_expr::value(1), ruvia::pg_expr::jsonb_build_object({ text("data"), ruvia::db_expr::value(payload).cast(ruvia::db_data_type::jsonb) }) });
         auto insert = transaction.repository<Event>().insert_builder();
         insert.insert_from(columns, values.query());
         (void)co_await insert.execute();

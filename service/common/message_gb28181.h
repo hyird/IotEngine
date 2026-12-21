@@ -11,8 +11,6 @@
 
 namespace service::message::gb28181 {
 
-inline constexpr std::string_view kRpcComponent{ "gb28181" };
-
 // Fixed Hash written by every Collector at startup. Service Workers read the
 // enabled flag and media health from it; the gb28181 module reads media_started
 // before proxying /media requests to the process-local ZLMediaKit listener.

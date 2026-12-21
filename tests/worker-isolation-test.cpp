@@ -7,7 +7,6 @@
 
 #include "service/common/live_hub.h"
 #include "service/common/message_edge.h"
-#include "service/common/message_rpc.h"
 #include "service/common/redis_scope.h"
 
 namespace {
@@ -18,24 +17,22 @@ void require(bool condition, const char* reason) {
     }
 }
 
-// Requests stay on the accepting worker. Replies/frames have independent
-// operation/session channels rather than a worker-wide notification stream.
+// Sessions and wake channels isolate logical databases and distinct resources.
 void verifyDirectedAddresses() {
-    using service::message::rpc::Contract;
     const service::message::RedisChannelScope scope(3);
     const service::message::RedisChannelScope otherScope(4);
     require(
-        Contract::requests("instance", 0) != Contract::requests("instance", 1) &&
-            Contract::requests("instance", 0) != Contract::requests("other", 0) &&
-            Contract::replyChannel(scope, "request-a") != Contract::replyChannel(scope, "request-b") &&
-            Contract::replyChannel(scope, "request-a") != Contract::replyChannel(otherScope, "request-a") &&
-            service::message::terminal::terminalEventTopic(scope, "node", "session-a") !=
+        service::message::terminal::terminalEventTopic(scope, "node", "session-a") !=
                 service::message::terminal::terminalEventTopic(scope, "node", "session-b") &&
             service::message::terminal::terminalEventTopic(scope, "node", "session-a") !=
                 service::message::terminal::terminalEventTopic(otherScope, "node", "session-a") &&
             service::message::terminal::terminalEventTopic(scope, "node", "session-a") !=
-                service::message::terminal::terminalAckTopic(scope, "node", "session-a"),
-        "directed requests or operation channels overlap"
+                service::message::terminal::terminalAckTopic(scope, "node", "session-a") &&
+            service::message::serial_debug::eventTopic(scope, "node", "session-a") !=
+                service::message::serial_debug::eventTopic(otherScope, "node", "session-a") &&
+            service::message::wake::channel(scope, service::message::wake::kFreshness) !=
+                service::message::wake::channel(otherScope, service::message::wake::kFreshness),
+        "directed operation or wake channels overlap"
     );
 }
 

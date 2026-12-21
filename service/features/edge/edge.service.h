@@ -1498,7 +1498,8 @@ class EdgeControlService final {
     }
 
     template <typename Context>
-    static ruvia::task<std::string> executeOperation(Context& context, std::string_view operation, std::string_view nodeId, std::string_view requestPayload, ruvia::stop_token stop = {}) {
+    static ruvia::task<void> executeOperation(Context& context, service::message::edge::NodeOperation operation, std::string_view nodeId, std::string_view requestPayload, ruvia::stop_token stop = {}) {
+        using service::message::edge::NodeOperation;
         if (stop.stop_requested()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "Edge operation cancelled", 503);
         }
@@ -1511,61 +1512,72 @@ class EdgeControlService final {
 
         pb::Envelope envelope = service::edge::protocol::outbound(service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), context.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
         bool parsed = false;
-        if (operation == "queue-network") {
-            pb::NetworkConfigRequest request;
-            parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
-            if (parsed) {
-                *envelope.mutable_network_config_request() = std::move(request);
+        switch (operation) {
+            case NodeOperation::QueueNetwork: {
+                pb::NetworkConfigRequest request;
+                parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+                if (parsed) {
+                    *envelope.mutable_network_config_request() = std::move(request);
+                }
+                break;
             }
-        } else if (operation == service::message::edge::kQueueIoOperation) {
-            pb::CommandRequest command;
-            parsed = command.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
-            if (!parsed || command.command_id().size() != 16 || !command.device_id().empty() || !command.external_io() || command.node_io_channel().empty() || command.values_size() != 1 || !command.values(0).has_expected()) {
-                service::common::fail(10002, "Invalid node IO request", 400);
+            case NodeOperation::QueueIo: {
+                pb::CommandRequest command;
+                parsed = command.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+                if (!parsed || command.command_id().size() != 16 || !command.device_id().empty() || !command.external_io() || command.node_io_channel().empty() || command.values_size() != 1 || !command.values(0).has_expected()) {
+                    service::common::fail(10002, "Invalid node IO request", 400);
+                }
+                using Task = persistence::EdgeTaskEntity;
+                const auto task = co_await ruvia::db(context).template repository<Task>().find_first({ .where_ = Task::column<"id">() == service::common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending") });
+                if (!task) {
+                    service::common::fail(17006, "Node IO task is unavailable", 409);
+                }
+                const auto parsedStored = ruvia::parse_json<service::message::edge::IoTaskRequest>(task->template get<"request">());
+                if (!parsedStored.has_value()) {
+                    throw std::runtime_error("invalid stored IO task request");
+                }
+                const auto& stored = parsedStored.value();
+                const auto lease = co_await ruvia::redis(context).get(service::message::edge::sessionKey(nodeId));
+                const auto session = lease ? session_state::parse(*lease) : std::nullopt;
+                if (!session || *lease != stored.template get<"session">().view() || stored.template get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored.template get<"startBeforeMs">() || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored.template get<"value">() ? "1" : "0")) {
+                    service::common::fail(17006, "Node IO task or session changed", 409);
+                }
+                envelope.set_session_epoch(session->epoch);
+                *envelope.mutable_command_request() = std::move(command);
+                break;
             }
-            using Task = persistence::EdgeTaskEntity;
-            const auto task = co_await ruvia::db(context).template repository<Task>().find_first({ .where_ = Task::column<"id">() == service::common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending") });
-            if (!task) {
-                service::common::fail(17006, "Node IO task is unavailable", 409);
+            case NodeOperation::QueueFirmware: {
+                pb::FirmwareUpdateRequest request;
+                parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+                if (parsed) {
+                    *envelope.mutable_firmware_update_request() = std::move(request);
+                }
+                break;
             }
-            const auto parsedStored = ruvia::parse_json<service::message::edge::IoTaskRequest>(task->template get<"request">());
-            if (!parsedStored.has_value()) {
-                throw std::runtime_error("invalid stored IO task request");
+            case NodeOperation::RequestLogs: {
+                pb::LogRequest request;
+                parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+                if (parsed) {
+                    *envelope.mutable_log_request() = std::move(request);
+                }
+                break;
             }
-            const auto& stored = parsedStored.value();
-            const auto lease = co_await ruvia::redis(context).get(service::message::edge::sessionKey(nodeId));
-            const auto session = lease ? session_state::parse(*lease) : std::nullopt;
-            if (!session || *lease != stored.template get<"session">().view() || stored.template get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored.template get<"startBeforeMs">() || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored.template get<"value">() ? "1" : "0")) {
-                service::common::fail(17006, "Node IO task or session changed", 409);
+            case NodeOperation::ModbusGateway: {
+                pb::ModbusGatewayRequest request;
+                parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+                if (parsed) {
+                    *envelope.mutable_modbus_gateway_request() = std::move(request);
+                }
+                break;
             }
-            envelope.set_session_epoch(session->epoch);
-            *envelope.mutable_command_request() = std::move(command);
-        } else if (operation == "queue-firmware") {
-            pb::FirmwareUpdateRequest request;
-            parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
-            if (parsed) {
-                *envelope.mutable_firmware_update_request() = std::move(request);
+            case NodeOperation::SetLogLevel: {
+                pb::LogLevelRequest request;
+                parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
+                if (parsed) {
+                    *envelope.mutable_log_level_request() = std::move(request);
+                }
+                break;
             }
-        } else if (operation == "request-logs") {
-            pb::LogRequest request;
-            parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
-            if (parsed) {
-                *envelope.mutable_log_request() = std::move(request);
-            }
-        } else if (operation == service::message::edge::kModbusGatewayOperation) {
-            pb::ModbusGatewayRequest request;
-            parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
-            if (parsed) {
-                *envelope.mutable_modbus_gateway_request() = std::move(request);
-            }
-        } else if (operation == "set-log-level") {
-            pb::LogLevelRequest request;
-            parsed = request.ParseFromArray(requestPayload.data(), static_cast<int>(requestPayload.size()));
-            if (parsed) {
-                *envelope.mutable_log_level_request() = std::move(request);
-            }
-        } else {
-            service::common::fail(10002, "Unknown edge operation", 400);
         }
         if (!parsed) {
             service::common::fail(10002, "Invalid edge control request", 400);
@@ -1575,7 +1587,6 @@ class EdgeControlService final {
             service::common::fail(10002, "Invalid edge control request", 400);
         }
         co_await dispatch::enqueue(ruvia::redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, service::message::edge::egressKey(nodeId), wire);
-        co_return "{}";
     }
 };
 

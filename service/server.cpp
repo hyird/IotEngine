@@ -18,7 +18,6 @@
 #include <ruvia/db_migration.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/event_loop_ref.h>
-#include <ruvia/http_client_ip.h>
 #include <ruvia/http_error.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
@@ -113,53 +112,6 @@ struct DatabaseMigrationReport final {
     bool storagePolicyChanged{};
 };
 
-ruvia::task<DatabaseMigrationReport> migrateDatabaseOnLoop(
-    ruvia::db_client& client,
-    const ruvia::db_migrator& migrator,
-    const service::config::DeviceDataStoragePolicy& storagePolicy
-) {
-    std::optional<DatabaseMigrationReport> report;
-    std::exception_ptr failure;
-    try {
-        co_await client.connect();
-        const auto database = client.executor();
-        auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
-        const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
-        report.emplace(DatabaseMigrationReport{ std::move(schema), storagePolicyChanged });
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    co_await client.shutdown();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    co_return std::move(*report);
-}
-
-ruvia::db_config migrateDatabase(ruvia::db_config db, const ruvia::env& env) {
-    const auto storagePolicy = service::config::deviceDataStoragePolicy(env);
-    // One loop whose blocking pool resolves a DNS database host.
-    ruvia::worker_pool loops({ .loop_count_ = 1 });
-    ruvia::db_client client(loops.loop(0), db);
-    const ruvia::db_migrator migrator(loops.loop(0), db, { .table_ = service::config::kSchemaMigrationTable });
-    auto migration = migrateDatabaseOnLoop(client, migrator, storagePolicy);
-    loops.start();
-    auto root = loops.loop(0).submit(std::move(migration)).take_value();
-    root.wait();
-    loops.join();
-    const auto report = std::move(root).take_value();
-    std::cout << "database migrations: applied=" << report.schema.applied().size()
-              << ", skipped=" << report.schema.skipped().size() << '\n';
-    std::cout << "device_data storage policy: chunk="
-              << storagePolicy.chunkIntervalHours << "h, compression="
-              << (storagePolicy.compressionEnabled
-                      ? std::to_string(storagePolicy.compressionAfterHours) + "h"
-                      : "disabled")
-              << ", mutable-window=" << storagePolicy.mutableWindowHours << "h, "
-              << (report.storagePolicyChanged ? "applied" : "unchanged") << '\n';
-    return db;
-}
-
 std::string generateInitialAdminPassword() {
     static constexpr std::string_view kAlphabet =
         "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -175,64 +127,86 @@ std::string generateInitialAdminPassword() {
     return password;
 }
 
-ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::string password, bool generated) {
+ruvia::task<void> bootstrapInitialAdminInClient(
+    ruvia::db_client& client,
+    const std::string& password,
+    bool generated
+) {
+    const bool created = co_await client.executor().in_transaction([&password](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAdminBootstrap);
+
+        using User = service::user::entities::UserEntity;
+        using UserRole = service::user::entities::UserRoleEntity;
+        using Type = ruvia::db_data_type;
+        auto users = transaction.repository<User>();
+        if (co_await users.exists({ .where_ = User::column<"deleted_at">().to_expr().is_null() })) {
+            co_return false;
+        }
+        service::common::UuidV7State uuidState;
+        const auto userId = service::utils::nextUuid(uuidState);
+        const auto passwordHash = service::utils::hashPassword(password);
+
+        const std::array<std::string_view, 5> userCols{
+            User::column_name<"id">(),
+            User::column_name<"username">(),
+            User::column_name<"password_hash">(),
+            User::column_name<"nickname">(),
+            User::column_name<"status">(),
+        };
+        ruvia::db_values_builder userVals(userCols);
+        userVals.row({
+            ruvia::db_expr::value(userId).cast(Type::uuid),
+            ruvia::db_expr::value("admin"),
+            ruvia::db_expr::value(passwordHash),
+            ruvia::db_expr::value("系统管理员"),
+            ruvia::db_expr::value("enabled").cast({ .custom_name_ = "status_enum" }),
+        });
+        auto userInsert = users.insert_builder();
+        userInsert.insert_from(userCols, userVals.query());
+        (void)co_await userInsert.execute();
+
+        const auto userRoleId = service::utils::nextUuid(uuidState);
+        const std::array<std::string_view, 3> roleCols{
+            UserRole::column_name<"id">(),
+            UserRole::column_name<"user_id">(),
+            UserRole::column_name<"role_id">(),
+        };
+        ruvia::db_values_builder roleVals(roleCols);
+        roleVals.row({
+            ruvia::db_expr::value(userRoleId).cast(Type::uuid),
+            ruvia::db_expr::value(userId).cast(Type::uuid),
+            ruvia::db_expr::value("00000000-0000-7000-8000-000000000001").cast(Type::uuid),
+        });
+        auto roleInsert = transaction.template repository<UserRole>().insert_builder();
+        roleInsert.insert_from(roleCols, roleVals.query());
+        (void)co_await roleInsert.execute();
+
+        co_return true;
+    });
+    if (created && generated) {
+        LOG_WARN << "Initial superadmin account 'admin' bootstrapped with one-time password: " << password;
+    }
+}
+
+ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
+    ruvia::db_client& client,
+    const ruvia::db_migrator& migrator,
+    const service::config::DeviceDataStoragePolicy& storagePolicy,
+    bool runAdminBootstrap,
+    std::string initialAdminPassword,
+    bool generatedAdminPassword
+) {
+    std::optional<DatabaseMigrationReport> report;
     std::exception_ptr failure;
     try {
         co_await client.connect();
-        const bool created = co_await client.executor().in_transaction([&password](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAdminBootstrap);
-
-            using User = service::user::entities::UserEntity;
-            using UserRole = service::user::entities::UserRoleEntity;
-            using Type = ruvia::db_data_type;
-            auto users = transaction.repository<User>();
-            if (co_await users.exists({ .where_ = User::column<"deleted_at">().to_expr().is_null() })) {
-                co_return false;
-            }
-            service::common::UuidV7State uuidState;
-            const auto userId = service::utils::nextUuid(uuidState);
-            const auto passwordHash = service::utils::hashPassword(password);
-
-            const std::array<std::string_view, 5> userCols{
-                User::column_name<"id">(),
-                User::column_name<"username">(),
-                User::column_name<"password_hash">(),
-                User::column_name<"nickname">(),
-                User::column_name<"status">(),
-            };
-            ruvia::db_values_builder userVals(userCols);
-            userVals.row({
-                ruvia::db_expr::value(userId).cast(Type::uuid),
-                ruvia::db_expr::value("admin"),
-                ruvia::db_expr::value(passwordHash),
-                ruvia::db_expr::value("系统管理员"),
-                ruvia::db_expr::value("enabled").cast({ .custom_name_ = "status_enum" }),
-            });
-            auto userInsert = users.insert_builder();
-            userInsert.insert_from(userCols, userVals.query());
-            (void)co_await userInsert.execute();
-
-            const auto userRoleId = service::utils::nextUuid(uuidState);
-            const std::array<std::string_view, 3> roleCols{
-                UserRole::column_name<"id">(),
-                UserRole::column_name<"user_id">(),
-                UserRole::column_name<"role_id">(),
-            };
-            ruvia::db_values_builder roleVals(roleCols);
-            roleVals.row({
-                ruvia::db_expr::value(userRoleId).cast(Type::uuid),
-                ruvia::db_expr::value(userId).cast(Type::uuid),
-                ruvia::db_expr::value("00000000-0000-7000-8000-000000000001").cast(Type::uuid),
-            });
-            auto roleInsert = transaction.template repository<UserRole>().insert_builder();
-            roleInsert.insert_from(roleCols, roleVals.query());
-            (void)co_await roleInsert.execute();
-
-            co_return true;
-        });
-        if (created && generated) {
-            LOG_WARN << "Initial superadmin account 'admin' bootstrapped with one-time password: " << password;
+        const auto database = client.executor();
+        auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
+        const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
+        if (runAdminBootstrap) {
+            co_await bootstrapInitialAdminInClient(client, initialAdminPassword, generatedAdminPassword);
         }
+        report.emplace(DatabaseMigrationReport{ std::move(schema), storagePolicyChanged });
     } catch (...) {
         failure = std::current_exception();
     }
@@ -240,19 +214,48 @@ ruvia::task<void> bootstrapInitialAdminOnLoop(ruvia::db_client& client, std::str
     if (failure) {
         std::rethrow_exception(failure);
     }
+    co_return std::move(*report);
 }
 
-void bootstrapInitialAdmin(const ruvia::db_config& db, const std::optional<std::string>& configured) {
-    const bool generated = !configured.has_value();
-    const std::string password = configured ? *configured : generateInitialAdminPassword();
+ruvia::db_config prepareDatabase(
+    ruvia::db_config db,
+    const ruvia::env& env,
+    bool runAdminBootstrap,
+    const std::optional<std::string>& configuredAdminPassword
+) {
+    const auto storagePolicy = service::config::deviceDataStoragePolicy(env);
+    const bool generatedAdminPassword = runAdminBootstrap && !configuredAdminPassword.has_value();
+    const std::string initialAdminPassword = runAdminBootstrap
+        ? (configuredAdminPassword ? *configuredAdminPassword : generateInitialAdminPassword())
+        : std::string{};
+    // One loop whose blocking pool resolves a DNS database host and runs
+    // schema migrations, storage policy reconciliation, and admin bootstrap.
     ruvia::worker_pool loops({ .loop_count_ = 1 });
     ruvia::db_client client(loops.loop(0), db);
-    auto task = bootstrapInitialAdminOnLoop(client, password, generated);
+    const ruvia::db_migrator migrator(loops.loop(0), db, { .table_ = service::config::kSchemaMigrationTable });
+    auto preparation = prepareDatabaseOnLoop(
+        client,
+        migrator,
+        storagePolicy,
+        runAdminBootstrap,
+        initialAdminPassword,
+        generatedAdminPassword
+    );
     loops.start();
-    auto root = loops.loop(0).submit(std::move(task)).take_value();
+    auto root = loops.loop(0).submit(std::move(preparation)).take_value();
     root.wait();
     loops.join();
-    (void)std::move(root).take_value();
+    const auto report = std::move(root).take_value();
+    std::cout << "database migrations: applied=" << report.schema.applied().size()
+              << ", skipped=" << report.schema.skipped().size() << '\n';
+    std::cout << "device_data storage policy: chunk="
+              << storagePolicy.chunkIntervalHours << "h, compression="
+              << (storagePolicy.compressionEnabled
+                      ? std::to_string(storagePolicy.compressionAfterHours) + "h"
+                      : "disabled")
+              << ", mutable-window=" << storagePolicy.mutableWindowHours << "h, "
+              << (report.storagePolicyChanged ? "applied" : "unchanged") << '\n';
+    return db;
 }
 
 struct ServiceWorkerComponents {
@@ -275,7 +278,8 @@ struct ServiceWorkerComponents {
     std::shared_ptr<service::configuration::Reconciler> configReconciler;
     std::shared_ptr<service::edge::projection::ProjectionRuntime> edgeProjection;
     std::shared_ptr<service::edge::gateway::FirmwareCleanupRuntime> firmwareCleanup;
-    // Serves the "vpn" RPC component; its background scheduling runs only when VPN_HUB_ENABLED.
+    // Reconciles desktop VPN sessions, peer reclamation, and (when VPN_HUB_ENABLED)
+    // host WireGuard/firewall state.
     std::shared_ptr<service::vpn::VpnHubService> vpnHubService;
     std::shared_ptr<service::vpn::VpnHubRuntime> vpnHubRuntime;
     std::shared_ptr<service::gb28181::GbProjectionRuntime> gbProjection;
@@ -650,6 +654,15 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
     }
 }
 
+template <typename Context>
+service::vpn::VpnHubService& requireVpnHub(Context& context) {
+    const auto& hub = context.template worker_state<std::shared_ptr<service::vpn::VpnHubService>>();
+    if (!hub) {
+        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN hub service is not initialized", 503);
+    }
+    return *hub;
+}
+
 auto makeApplicationStart(ruvia::application& app, ApplicationComponents& components, std::size_t collectors) {
     return [&app, &components, collectors] {
         const auto workers = app.worker_refs();
@@ -680,94 +693,7 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                             context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
                                             context.worker_state<std::shared_ptr<service::common::LiveHub>>() = owner->liveHub;
                                             context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
-                                            context.worker_state<std::optional<service::common::TelemetryPort>>().emplace(
-                                                service::common::TelemetryPort{
-                                                    .initializeDevice = [](ruvia::context& c, std::string_view id, std::string_view code) {
-                                                        return service::telemetry::TelemetryService::initializeDevice(c, id, code);
-                                                    },
-                                                    .projectDevice = [](ruvia::context& c, std::string_view id) {
-                                                        return service::telemetry::TelemetryService::projectDevice(c, id);
-                                                    },
-                                                    .projectProtocol = [](ruvia::context& c, std::string_view id) {
-                                                        return service::telemetry::TelemetryService::projectProtocol(c, id);
-                                                    },
-                                                    .eraseDevice = [](ruvia::context& c, std::string_view id) {
-                                                        return service::telemetry::TelemetryService::eraseDevice(c, id);
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::AlertControlPort>>().emplace(
-                                                service::common::AlertControlPort{
-                                                    .refresh = [](ruvia::context& c) {
-                                                        return service::alert::metadata::refresh(c);
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::SyncControlPort>>().emplace(
-                                                service::common::SyncControlPort{
-                                                    .refresh = [](ruvia::context& c) {
-                                                        return service::sync::projection::refresh(c);
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::AccessControlPort>>().emplace(
-                                                service::common::AccessControlPort{
-                                                    .refresh = [](ruvia::context& c) {
-                                                        return service::access::session::refresh(c);
-                                                    },
-                                                    .audit = [](ruvia::context& c, const service::message::access::AuditRequest& req) {
-                                                        return service::access::AccessOperationService::audit(c, req);
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::CommandDispatchPort>>().emplace(
-                                                service::common::CommandDispatchPort{
-                                                    .submit = [](ruvia::context& c, const service::message::command::SubmitRequest& req) {
-                                                        return service::command::SubmissionService::submitRequest(c, req, c.stop_token());
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::EdgeControlPort>>().emplace(
-                                                service::common::EdgeControlPort{
-                                                    .queueSnapshot = [](ruvia::context& c, std::string_view nodeId, std::string_view actorId) -> ruvia::task<std::int64_t> {
-                                                        const auto rev = co_await service::edge::ConfigService::queueSnapshot(c, nodeId, actorId);
-                                                        co_return static_cast<std::int64_t>(rev);
-                                                    },
-                                                    .queueSnapshotFromWorker = [](ruvia::web_worker_context& c, std::string_view nodeId, std::string_view actorId) -> ruvia::task<std::int64_t> {
-                                                        const auto rev = co_await service::edge::ConfigService::queueSnapshot(c, nodeId, actorId);
-                                                        co_return static_cast<std::int64_t>(rev);
-                                                    },
-                                                    .executeNodeOperation = [](ruvia::context& c, std::string_view op, std::string_view nodeId, std::string_view payload) {
-                                                        return service::edge::EdgeControlService::executeOperation(c, op, nodeId, payload, c.stop_token());
-                                                    },
-                                                    .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::serial_debug::Request& req) {
-                                                        return service::edge::serial_debug::Service::executeBrowserOperation(c, op, req, c.stop_token());
-                                                    },
-                                                    .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::terminal::Request& req) {
-                                                        return service::edge::terminal_state::TerminalService::executeBrowserOperation(c, op, req, c.stop_token());
-                                                    },
-                                                    .scheduleFirmwareCleanup = [](ruvia::context& c) {
-                                                        return service::edge::gateway::GatewayService::requestFirmwareCleanup(c);
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::VpnControlPort>>().emplace(
-                                                service::common::VpnControlPort{
-                                                    .executeOperation = [vpnHub = owner->vpnHubService](ruvia::context& c, std::string_view op, std::string_view payload) {
-                                                        return vpnHub->executeOperation(c, op, payload, c.stop_token());
-                                                    },
-                                                    .notifyFromWorker = [vpnHub = owner->vpnHubService](ruvia::web_worker_context& c, std::string_view op, std::string_view payload) {
-                                                        return vpnHub->executeOperation(c, op, payload, c.stop_token());
-                                                    },
-                                                }
-                                            );
-                                            context.worker_state<std::optional<service::common::Gb28181ControlPort>>().emplace(
-                                                service::common::Gb28181ControlPort{
-                                                    .executeOperation = [](ruvia::context& c, std::string_view op, std::string_view payload) {
-                                                        return service::gb28181::GbControlService::executeOperation(c, op, payload, c.stop_token());
-                                                    },
-                                                }
-                                            );
+                                            context.worker_state<std::shared_ptr<service::vpn::VpnHubService>>() = owner->vpnHubService;
                                             (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
                                             co_await service::configuration::ConfigurationService::initialize(context);
                                             co_await service::telemetry::latest::hydrate(context);
@@ -833,15 +759,56 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                              }
                          } });
         for (std::size_t index = 0; index < workers.size(); ++index) {
-            const auto owner = components.workers[index];
-            registerServiceWorkerLifecycle(*owner, workers[index]);
-            supervisor.add({ .name = "service-worker-" + std::to_string(index), .dependencies = { "collector" }, .start = [owner] {
-                                owner->componentLifecycle->start();
-                            },
-                             .stop = [owner] {
-                                 owner->componentLifecycle->stop();
-                             } });
+            registerServiceWorkerLifecycle(*components.workers[index], workers[index]);
         }
+        const auto workerOwners = components.workers;
+        supervisor.add({ .name = "service-workers", .dependencies = { "collector" }, .start = [workerOwners] {
+                            if (workerOwners.size() == 1) {
+                                workerOwners.front()->componentLifecycle->start();
+                                return;
+                            }
+                            std::vector<std::future<void>> pending;
+                            pending.reserve(workerOwners.size());
+                            for (const auto& owner : workerOwners) {
+                                pending.push_back(std::async(std::launch::async, [owner] {
+                                    owner->componentLifecycle->start();
+                                }));
+                            }
+                            std::exception_ptr failure;
+                            std::vector<std::shared_ptr<ServiceWorkerComponents>> started;
+                            for (std::size_t index = 0; index < pending.size(); ++index) {
+                                try {
+                                    pending[index].get();
+                                    started.push_back(workerOwners[index]);
+                                } catch (...) {
+                                    if (!failure) {
+                                        failure = std::current_exception();
+                                    }
+                                }
+                            }
+                            if (failure) {
+                                for (auto it = started.rbegin(); it != started.rend(); ++it) {
+                                    (*it)->componentLifecycle->stop();
+                                }
+                                std::rethrow_exception(failure);
+                            }
+                        },
+                         .stop = [workerOwners] {
+                             if (workerOwners.size() == 1) {
+                                 workerOwners.front()->componentLifecycle->stop();
+                                 return;
+                             }
+                             std::vector<std::future<void>> stopping;
+                             stopping.reserve(workerOwners.size());
+                             for (const auto& owner : workerOwners) {
+                                 stopping.push_back(std::async(std::launch::async, [owner] {
+                                     owner->componentLifecycle->stop();
+                                 }));
+                             }
+                             for (auto& task : stopping) {
+                                 task.wait();
+                             }
+                         } });
         supervisor.start();
     };
 }
@@ -880,14 +847,97 @@ void configureServer(
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LiveHub>>()
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
-        .use_worker_state<std::optional<service::common::TelemetryPort>>()
-        .use_worker_state<std::optional<service::common::AlertControlPort>>()
-        .use_worker_state<std::optional<service::common::SyncControlPort>>()
-        .use_worker_state<std::optional<service::common::AccessControlPort>>()
-        .use_worker_state<std::optional<service::common::CommandDispatchPort>>()
-        .use_worker_state<std::optional<service::common::EdgeControlPort>>()
-        .use_worker_state<std::optional<service::common::VpnControlPort>>()
-        .use_worker_state<std::optional<service::common::Gb28181ControlPort>>()
+        .use_worker_state<std::shared_ptr<service::vpn::VpnHubService>>()
+        .use_worker_state<service::common::TelemetryPort>([] {
+            return service::common::TelemetryPort{
+                .initializeDevice = &service::telemetry::TelemetryService::initializeDevice<ruvia::context>,
+                .projectDevice = &service::telemetry::TelemetryService::projectDevice<ruvia::context>,
+                .projectProtocol = &service::telemetry::TelemetryService::projectProtocol<ruvia::context>,
+                .eraseDevice = &service::telemetry::TelemetryService::eraseDevice<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::AlertControlPort>([] {
+            return service::common::AlertControlPort{
+                .refresh = &service::alert::metadata::refresh<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::SyncControlPort>([] {
+            return service::common::SyncControlPort{
+                .refresh = &service::sync::projection::refresh<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::AccessControlPort>([] {
+            return service::common::AccessControlPort{
+                .refresh = [](ruvia::context& c) {
+                    return service::access::session::refresh(c);
+                },
+                .audit = &service::access::AccessOperationService::audit<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::CommandDispatchPort>([] {
+            return service::common::CommandDispatchPort{
+                .submit = [](ruvia::context& c, const service::message::command::SubmitRequest& req) {
+                    return service::command::SubmissionService::submitRequest(c, req, c.stop_token());
+                },
+            };
+        })
+        .use_worker_state<service::common::EdgeControlPort>([] {
+            return service::common::EdgeControlPort{
+                .queueSnapshot = &service::edge::ConfigService::queueSnapshot<ruvia::context>,
+                .queueSnapshotFromWorker = &service::edge::ConfigService::queueSnapshot<ruvia::web_worker_context>,
+                .executeNodeOperation = [](ruvia::context& c, service::message::edge::NodeOperation op, std::string_view nodeId, std::string_view payload) {
+                    return service::edge::EdgeControlService::executeOperation(c, op, nodeId, payload, c.stop_token());
+                },
+                .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::serial_debug::Request& req) {
+                    return service::edge::serial_debug::Service::executeBrowserOperation(c, op, req, c.stop_token());
+                },
+                .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::terminal::Request& req) {
+                    return service::edge::terminal_state::TerminalService::executeBrowserOperation(c, op, req, c.stop_token());
+                },
+                .scheduleFirmwareCleanup = &service::edge::gateway::GatewayService::requestFirmwareCleanup<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::VpnControlPort>([] {
+            return service::common::VpnControlPort{
+                .queueEdgeConfig = [](ruvia::context& c, std::string_view peerId, std::string_view actorId) {
+                    return requireVpnHub(c).queueEdgeConfig(c, peerId, actorId, c.stop_token());
+                },
+                .syncEdgeRoutes = [](ruvia::context& c, const service::message::vpn::EdgeRouteSync& req) {
+                    return requireVpnHub(c).syncEdgeRoutes(c, req, c.stop_token());
+                },
+                .reconcile = [](ruvia::context& c) {
+                    return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+                },
+                .reconcileFromWorker = [](ruvia::web_worker_context& c) {
+                    return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+                },
+                .removePeer = [](ruvia::context& c, std::string_view publicKey) {
+                    return requireVpnHub(c).removePeer(c, publicKey, c.stop_token());
+                },
+                .notifyEdgeCapability = [](ruvia::web_worker_context& c, const service::message::vpn::EdgeCapability& req) {
+                    return requireVpnHub(c).notifyEdgeCapability(c, req, c.stop_token());
+                },
+                .notifyEdgeConfigResult = [](ruvia::web_worker_context& c, const service::message::vpn::EdgeConfigResult& req) {
+                    return requireVpnHub(c).notifyEdgeConfigResult(c, req, c.stop_token());
+                },
+            };
+        })
+        .use_worker_state<service::common::Gb28181ControlPort>([] {
+            return service::common::Gb28181ControlPort{
+                .health = [](ruvia::context& c) {
+                    return service::gb28181::GbControlService::health(c, c.stop_token());
+                },
+                .devices = [](ruvia::context& c) {
+                    return service::gb28181::GbControlService::devices(c, c.stop_token());
+                },
+                .streamResolve = [](ruvia::context& c, std::string_view streamId) {
+                    return service::gb28181::GbControlService::streamResolve(c, streamId, c.stop_token());
+                },
+                .executeControl = [](ruvia::context& c, std::string_view op, const service::message::gb28181::ControlRequest& req) {
+                    return service::gb28181::GbControlService::executeControl(c, op, req, c.stop_token());
+                },
+            };
+        })
         .use_worker_state<ruvia::stop_token>()
         .use_worker_state<service::common::UuidV7State>()
         .use_worker_state<service::common::MasterSecretKey>(
@@ -918,15 +968,15 @@ void configureServer(
                 &service::command::CommandService::fillOperations<service::middleware::RequestContext>,
             };
         })
-        .use_worker_state<service::common::ClientIpResolver>([trustedProxies = components.trustedProxies, token = components.internalMetricsToken] {
-            ruvia::http_client_ip_options options;
-            options.enabled_ = !trustedProxies.empty();
-            options.trusted_proxies_ = trustedProxies;
-            return service::common::ClientIpResolver(std::move(options), token);
+        .use_worker_state<service::common::InternalMetricsConfig>([token = components.internalMetricsToken] {
+            return service::common::InternalMetricsConfig{ .token = token };
         })
         .use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
         .install(ruvia::use_db(std::move(components.database)))
         .install(ruvia::use_redis(std::move(components.serviceRedis)));
+    if (!components.trustedProxies.empty()) {
+        app.set_trusted_proxies(ruvia::trusted_proxy_config{ .cidrs_ = components.trustedProxies });
+    }
     if (!components.publicIpEndpoint.empty()) {
         app.register_http_client({
             .alias_ = "link-public-ip",
@@ -958,9 +1008,17 @@ void configureServer(
         .run();
 }
 
+struct ProcessShutdownGuard final {
+    ~ProcessShutdownGuard() noexcept {
+        service::gb28181::media::sdkSupervisor().stop();
+        service::packet_log::shutdown();
+    }
+};
+
 } // namespace
 
 int main(int argc, char* argv[]) {
+    ProcessShutdownGuard shutdownGuard;
     try {
         const auto commandLine = parseCommandLine(argc, argv);
         auto& app = ruvia::app();
@@ -975,11 +1033,15 @@ int main(int argc, char* argv[]) {
             gb28181.validate();
         }
 
-        process.database = migrateDatabase(std::move(process.database), app.env());
+        process.database = prepareDatabase(
+            std::move(process.database),
+            app.env(),
+            !commandLine.migrateOnly,
+            process.initialAdminPassword
+        );
         if (commandLine.migrateOnly) {
             return 0;
         }
-        bootstrapInitialAdmin(process.database, process.initialAdminPassword);
         service::packet_log::initialize(service::packet_log::fromEnv(app.env(), runtime));
 
         configureWeb(app, runtime);
@@ -1009,12 +1071,8 @@ int main(int argc, char* argv[]) {
             policy
         );
         configureServer(app, components, budget);
-        service::gb28181::media::sdkSupervisor().stop();
-        service::packet_log::shutdown();
         return 0;
     } catch (...) {
-        service::gb28181::media::sdkSupervisor().stop();
-        service::packet_log::shutdown();
         std::cerr << "server failed: " << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;
     }

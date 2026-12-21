@@ -26,7 +26,6 @@
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 #include "service/modules/command/command.entity.h"
 #include "service/modules/command/command.error.h"
 #include "service/modules/command/command.types.h"

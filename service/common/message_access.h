@@ -196,10 +196,6 @@ auto encodeEventPublication(const RedisChannelScope& scope, std::string_view eve
 
 namespace service::message::access {
 
-inline constexpr std::string_view kRpcComponent{ "access" };
-inline constexpr std::string_view kRefreshOperation{ "refresh" };
-inline constexpr std::string_view kAuditOperation{ "audit" };
-
 // access.audit: open-access request audit forwarded by the module to the feature.
 RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::model_string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(method, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::model_string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));
 

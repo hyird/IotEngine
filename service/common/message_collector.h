@@ -154,18 +154,9 @@ inline std::string derivedReceiptKey(std::string_view messageId) {
     return std::string(kDerivedReceiptPrefix) + std::string(messageId);
 }
 
-inline constexpr std::string_view kRpcComponent{ "telemetry" };
-inline constexpr std::string_view kInitializeOperation{ "initialize" };
-inline constexpr std::string_view kProjectDeviceOperation{ "project-device" };
-inline constexpr std::string_view kEraseDeviceOperation{ "erase-device" };
-inline constexpr std::string_view kProjectProtocolOperation{ "project-protocol" };
-
 } // namespace service::message::telemetry
 
 namespace service::message::alert {
-
-inline constexpr std::string_view kRpcComponent{ "alert" };
-inline constexpr std::string_view kRefreshOperation{ "refresh" };
 
 // 设备配置变更通知：configuration 消费运行配置变更后发布，alert 消费后刷新告警元数据。
 inline constexpr std::string_view kMetadataChangesStream{ "iot:alert:metadata-changes" };
@@ -182,14 +173,6 @@ inline std::string offlineDurationKey(std::string_view deviceId) {
 }
 
 } // namespace service::message::alert
-
-namespace service::message::sync {
-
-// 数据同步规则保存/删除后由管理接口请求刷新规则源设备投影（无负载）。
-inline constexpr std::string_view kRpcComponent{ "sync" };
-inline constexpr std::string_view kRefreshOperation{ "refresh" };
-
-} // namespace service::message::sync
 
 namespace service::message::realtime {
 
@@ -268,9 +251,6 @@ namespace service::message::command {
 RUVIA_MODEL(SubmitRequest, RUVIA_REQUIRED_FIELD(actor, ruvia::model_string), RUVIA_REQUIRED_FIELD(idempotencyKey, ruvia::model_string), RUVIA_REQUIRED_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::model_string), RUVIA_REQUIRED_FIELD(elements, ruvia::model_array<ruvia::model_array<ruvia::model_string>>));
 
 RUVIA_MODEL(SubmitResult, RUVIA_REQUIRED_FIELD(commandIds, ruvia::model_array<ruvia::model_string>));
-
-inline constexpr std::string_view kRpcComponent{ "command" };
-inline constexpr std::string_view kSubmitOperation{ "submit" };
 
 // Collector 命令结果与 Service 命令投影共享的状态语义。
 inline constexpr std::array<std::string_view, 2> kResultAcceptingStatuses{ "DISPATCHING", "AWAITING_RESULT" };

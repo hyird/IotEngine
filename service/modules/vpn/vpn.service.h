@@ -29,7 +29,6 @@
 #include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_edge.h"
-#include "service/common/message_rpc.h"
 #include "service/common/message_vpn.h"
 #include "service/common/uuid.h"
 #include "service/common/wireguard.h"
@@ -457,7 +456,7 @@ class VpnService final {
         const auto& key = peer->template get<"public_key">();
         // Format-only check: any key that may be on the Hub interface must be removable.
         if (service::common::wireguard::validKey(key)) {
-            (void)co_await control(c, service::message::vpn::kRemovePeerOperation, key);
+            co_await removeHubPeer(c, key);
         }
         if (!peer->template is_null<"edge_node_id">()) {
             co_await queueEdgeConfig(c, id);
@@ -814,7 +813,7 @@ class VpnService final {
         (void)co_await redis(c).del(service::message::vpn::desktopSessionKey(id));
         if (publicKey) {
             if (service::common::wireguard::validKey(*publicKey)) {
-                (void)co_await control(c, service::message::vpn::kRemovePeerOperation, *publicKey);
+                co_await removeHubPeer(c, *publicKey);
             }
             co_await audit(c, c.userId, "vpn.desktop.revoke", "vpn_peer", id, "success", "{}");
             (void)co_await reconcileHub(c);
@@ -1217,14 +1216,16 @@ return 1
 
     template <typename Context>
     static ruvia::task<void> queueEdgeConfig(Context& c, std::string_view peerId) {
-        return controlVoid(c, service::message::vpn::kQueueEdgeConfigOperation, service::message::rpc::encodeLinePair(peerId, c.userId));
+        co_await service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered")
+            .queueEdgeConfig(service::common::connectionContext(c), peerId, c.userId);
     }
 
     template <typename Context>
     static ruvia::task<void> syncEdgeRoutes(Context& c, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId) {
         service::message::vpn::EdgeRouteSync request;
         request.set<"peerId">(peerId).set<"networkId">(networkId).set<"edgeNodeId">(edgeNodeId).set<"actorId">(std::string_view(c.userId));
-        co_await controlVoid(c, service::message::vpn::kSyncEdgeRoutesOperation, service::message::rpc::encode(request));
+        co_await service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered")
+            .syncEdgeRoutes(service::common::connectionContext(c), request);
     }
 
     template <typename Context>
@@ -1250,23 +1251,19 @@ return 1
     }
 
     template <typename Context>
-    static ruvia::task<std::string> control(Context& c, std::string_view operation, std::string payload) {
-        const auto& port = service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered");
-        if constexpr (std::is_same_v<std::remove_cvref_t<Context>, ruvia::web_worker_context>) {
-            co_return co_await port.notifyFromWorker(c, operation, std::move(payload));
-        } else {
-            co_return co_await port.executeOperation(service::common::connectionContext(c), operation, std::move(payload));
-        }
-    }
-
-    template <typename Context>
-    static ruvia::task<void> controlVoid(Context& c, std::string_view operation, std::string payload) {
-        (void)co_await control(c, operation, std::move(payload));
+    static ruvia::task<void> removeHubPeer(Context& c, std::string_view publicKey) {
+        co_await service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered")
+            .removePeer(service::common::connectionContext(c), publicKey);
     }
 
     template <typename Context>
     static ruvia::task<void> reconcileHub(Context& c) {
-        return controlVoid(c, service::message::vpn::kReconcileOperation, std::string{});
+        const auto& port = service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered");
+        if constexpr (std::is_same_v<std::remove_cvref_t<Context>, ruvia::web_worker_context>) {
+            (void)co_await port.reconcileFromWorker(c);
+        } else {
+            (void)co_await port.reconcile(service::common::connectionContext(c));
+        }
     }
 };
 

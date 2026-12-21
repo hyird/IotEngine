@@ -1098,44 +1098,95 @@ class GbControlService final {
     }
 
     template <typename Context>
-    static ruvia::task<std::string> executeOperation(
+    static ruvia::task<service::message::gb28181::Health> health(Context& context, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(23005, "GB28181 operation cancelled", 503);
+        }
+        const auto state = co_await GbProjectionService::loadState(ruvia::redis(context));
+        co_return healthJson(context, state);
+    }
+
+    template <typename Context>
+    static ruvia::task<service::message::gb28181::DeviceList> devices(Context& context, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(23005, "GB28181 operation cancelled", 503);
+        }
+        const auto enabled = co_await GbProjectionService::configuredEnabled(ruvia::redis(context));
+        GbControlService::requireEnabled(enabled);
+        const auto snapshot = co_await GbProjectionService::loadSnapshot(context);
+        ruvia::model_boxed_array<service::message::gb28181::Device> items;
+        for (const auto& device : snapshot.devices) {
+            items.emplace_back(control_protocol::deviceJson(device));
+        }
+        service::message::gb28181::DeviceList result;
+        result.set<"items">(std::move(items));
+        co_return result;
+    }
+
+    template <typename Context>
+    static ruvia::task<service::message::gb28181::Action> streamResolve(Context& context, std::string_view streamId, ruvia::stop_token stop = {}) {
+        if (stop.stop_requested()) {
+            service::common::fail(23005, "GB28181 operation cancelled", 503);
+        }
+        const auto enabled = co_await GbProjectionService::configuredEnabled(ruvia::redis(context));
+        GbControlService::requireEnabled(enabled);
+        if (streamId.empty()) {
+            service::common::fail(23001, "流编号不能为空", 400);
+        }
+        using Stream = service::gb28181::persistence::Gb28181StreamEntity;
+        auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
+        streamQuery.where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true());
+        bool activeExists = co_await streamQuery.get_exists();
+        if (!activeExists) {
+            const std::string streamKey(streamId);
+            for (const std::string_view candidate : { std::string_view{ "rtsp" }, std::string_view{ "rtmp" }, std::string_view{ "hls" }, std::string_view{ "ts" }, std::string_view{ "fmp4" } }) {
+                if (co_await ruvia::redis(context).get(control_protocol::stream::owner(media::StreamStatus::identity("rtp", streamKey, std::string(candidate))))) {
+                    activeExists = true;
+                    break;
+                }
+            }
+            if (!activeExists && co_await ruvia::redis(context).get(control_protocol::stream::owner(streamId))) {
+                activeExists = true;
+            }
+        }
+        service::message::gb28181::Action action;
+        action.template set<"sent">(activeExists);
+        if (activeExists) {
+            if (const auto cachedDevice = co_await ruvia::redis(context).get(control_protocol::stream::streamDevice(streamId));
+                cachedDevice && !cachedDevice->empty()) {
+                action.template set<"deviceId">(*cachedDevice);
+            } else if (streamId.starts_with("gb_")) {
+                using Device = service::gb28181::persistence::Gb28181DeviceEntity;
+                const auto streamSuffix = std::string_view(streamId).substr(3);
+                const auto idExpr = Device::column<"id">().to_expr();
+                auto deviceQuery = ruvia::db(context).template repository<Device>().query_builder();
+                deviceQuery.select({ Device::column<"id">().select() })
+                    .where(idExpr != ruvia::db_expr::value(""))
+                    .and_where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::value(streamSuffix), idExpr.concat(ruvia::db_expr::value("_")) }).is_true())
+                    .and_where(ruvia::db_expr::call("char_length", { idExpr }) + ruvia::db_expr::value(1) < ruvia::db_expr::value(static_cast<std::int64_t>(streamSuffix.size())))
+                    .order_by(ruvia::db_expr::call("char_length", { idExpr }), ruvia::order_direction::desc)
+                    .limit(1);
+                if (const auto matched = co_await deviceQuery.template get_scalar<std::string>();
+                    matched && !matched->empty()) {
+                    action.template set<"deviceId">(*matched);
+                }
+            }
+        }
+        co_return action;
+    }
+
+    template <typename Context>
+    static ruvia::task<std::string> executeControl(
         Context& context,
         std::string_view operation,
-        std::string_view payload,
+        const service::message::gb28181::ControlRequest& input,
         ruvia::stop_token stop = {}
     ) {
         if (stop.stop_requested()) {
             service::common::fail(23005, "GB28181 operation cancelled", 503);
         }
 
-        auto request = ruvia::parse_json<service::message::gb28181::ControlRequest>(
-            payload.empty() ? std::string_view{ "{}" } : payload
-        );
-        if (!request.has_value()) {
-            service::common::fail(23001, "GB28181 RPC 请求体无效", 400);
-        }
-        const auto& input = request.value();
-
-        if (operation == control_protocol::kHealthOperation) {
-            const auto state = co_await GbProjectionService::loadState(ruvia::redis(context));
-            co_return control_protocol::successJson<service::message::gb28181::HealthResponse>(
-                healthJson(context, state)
-            );
-        }
-
         const auto enabled = co_await GbProjectionService::configuredEnabled(ruvia::redis(context));
-
-        if (operation == control_protocol::kDevicesOperation) {
-            GbControlService::requireEnabled(enabled);
-            const auto snapshot = co_await GbProjectionService::loadSnapshot(context);
-            ruvia::model_boxed_array<service::message::gb28181::Device> items;
-            for (const auto& device : snapshot.devices) {
-                items.emplace_back(control_protocol::deviceJson(device));
-            }
-            service::message::gb28181::DeviceList result;
-            result.set<"items">(std::move(items));
-            co_return control_protocol::successJson<service::message::gb28181::DeviceListResponse>(std::move(result));
-        }
 
         if (operation == control_protocol::kCatalogOperation ||
             operation == control_protocol::kRenameDeviceOperation ||
@@ -1170,6 +1221,7 @@ class GbControlService final {
                 (void)control_protocol::requiredFinite(input.get<"tilt">(), "tilt", -30.0, 90.0);
                 (void)control_protocol::requiredFinite(input.get<"zoom">(), "zoom", 1.0, 1000.0);
             }
+            const auto payload = ruvia::to_json(input);
             co_return co_await dispatchByOwnerKey(
                 context,
                 operation,
@@ -1183,6 +1235,7 @@ class GbControlService final {
             operation == control_protocol::kPreviewHeartbeatOperation) {
             GbControlService::requireEnabled(enabled);
             const auto sessionId = control_protocol::requiredText(input.get<"sessionId">(), "会话编号不能为空");
+            const auto payload = ruvia::to_json(input);
             co_return co_await dispatchByOwnerKey(
                 context,
                 operation,
@@ -1190,50 +1243,6 @@ class GbControlService final {
                 control_protocol::stream::sessionOwner(sessionId),
                 stop
             );
-        }
-
-        if (operation == control_protocol::kStreamResolveOperation) {
-            GbControlService::requireEnabled(enabled);
-            const auto streamId = control_protocol::requiredText(input.get<"streamId">(), "流编号不能为空");
-            using Stream = service::gb28181::persistence::Gb28181StreamEntity;
-            auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
-            streamQuery.where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true());
-            bool activeExists = co_await streamQuery.get_exists();
-            if (!activeExists) {
-                for (const std::string_view candidate : { std::string_view{ "rtsp" }, std::string_view{ "rtmp" }, std::string_view{ "hls" }, std::string_view{ "ts" }, std::string_view{ "fmp4" } }) {
-                    if (co_await ruvia::redis(context).get(control_protocol::stream::owner(media::StreamStatus::identity("rtp", streamId, std::string(candidate))))) {
-                        activeExists = true;
-                        break;
-                    }
-                }
-                if (!activeExists && co_await ruvia::redis(context).get(control_protocol::stream::owner(streamId))) {
-                    activeExists = true;
-                }
-            }
-            service::message::gb28181::Action action;
-            action.template set<"sent">(activeExists);
-            if (activeExists) {
-                if (const auto cachedDevice = co_await ruvia::redis(context).get(control_protocol::stream::streamDevice(streamId));
-                    cachedDevice && !cachedDevice->empty()) {
-                    action.template set<"deviceId">(*cachedDevice);
-                } else if (streamId.starts_with("gb_")) {
-                    using Device = service::gb28181::persistence::Gb28181DeviceEntity;
-                    const auto streamSuffix = std::string_view(streamId).substr(3);
-                    const auto idExpr = Device::column<"id">().to_expr();
-                    auto deviceQuery = ruvia::db(context).template repository<Device>().query_builder();
-                    deviceQuery.select({ Device::column<"id">().select() })
-                        .where(idExpr != ruvia::db_expr::value(""))
-                        .and_where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::value(streamSuffix), idExpr.concat(ruvia::db_expr::value("_")) }).is_true())
-                        .and_where(ruvia::db_expr::call("char_length", { idExpr }) + ruvia::db_expr::value(1) < ruvia::db_expr::value(static_cast<std::int64_t>(streamSuffix.size())))
-                        .order_by(ruvia::db_expr::call("char_length", { idExpr }), ruvia::order_direction::desc)
-                        .limit(1);
-                    if (const auto matched = co_await deviceQuery.template get_scalar<std::string>();
-                        matched && !matched->empty()) {
-                        action.template set<"deviceId">(*matched);
-                    }
-                }
-            }
-            co_return control_protocol::successJson<service::message::gb28181::ActionResponse>(std::move(action));
         }
 
         if (operation == control_protocol::kRecordingOperation ||
@@ -1250,6 +1259,7 @@ class GbControlService final {
             const auto ownerKey = active
                 ? control_protocol::stream::owner(media::StreamStatus::identity(active->template get<"app">(), streamId, active->template get<"schema">()))
                 : control_protocol::stream::owner(streamId);
+            const auto payload = ruvia::to_json(input);
             co_return co_await dispatchByOwnerKey(
                 context,
                 operation,

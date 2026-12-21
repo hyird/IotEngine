@@ -312,14 +312,12 @@ void requireTextAndProcessValidation() {
 
 void requireInternalEndpointGuard() {
     ruvia::test_app app;
-    app.controllers<service::system::OperationsController>();
-    app.use_worker_state<service::common::ClientIpResolver>([] {
-        ruvia::http_client_ip_options options;
-        options.enabled_ = true;
-        options.trusted_proxies_ = { "127.0.0.1" };
-        return service::common::ClientIpResolver(std::move(options), "metrics-token-123456");
-    });
-    app.on_error(&renderError);
+    app.controllers<service::system::OperationsController>()
+        .set_trusted_proxies(ruvia::trusted_proxy_config{ .cidrs_ = { "127.0.0.1" } })
+        .use_worker_state<service::common::InternalMetricsConfig>([] {
+            return service::common::InternalMetricsConfig{ .token = "metrics-token-123456" };
+        })
+        .on_error(&renderError);
 
     requireResponse(app, ruvia::test_request::get("/internal/health/live").remote("127.0.0.1"), 200, "{\"status\":\"alive\"}", "direct loopback live check failed");
 

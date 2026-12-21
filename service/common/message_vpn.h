@@ -64,21 +64,9 @@ namespace service::message::vpn {
 // vpn.reconcile reply.
 RUVIA_MODEL(RuntimeStatus, RUVIA_REQUIRED_FIELD(platformSupported, bool), RUVIA_REQUIRED_FIELD(configured, bool), RUVIA_REQUIRED_FIELD(code, ruvia::model_string), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(runtimePeerCount, std::int64_t));
 
-inline constexpr std::string_view kRpcComponent{ "vpn" };
+inline constexpr std::string_view kOutboxAggregate{ "vpn" };
 inline constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
 inline constexpr std::string_view kDefaultNetworkName{ "iot-server" };
-
-// VPN module -> VPN feature operations.
-// queue-edge-config: payload rpc::encodeLinePair(peerId, actorId).
-inline constexpr std::string_view kQueueEdgeConfigOperation{ "queue-edge-config" };
-// reconcile: empty payload; replies RuntimeStatus.
-inline constexpr std::string_view kReconcileOperation{ "reconcile" };
-// wireguard-remove-peer: payload is the WireGuard public key text.
-inline constexpr std::string_view kRemovePeerOperation{ "wireguard-remove-peer" };
-// sync-edge-routes: payload EdgeRouteSync. The feature takes
-// lock::kVpnAddressAllocation in its own transaction, so the caller must not
-// hold that lock (or any transaction) while it waits for the reply.
-inline constexpr std::string_view kSyncEdgeRoutesOperation{ "sync-edge-routes" };
 
 // Reconcile vpn_route with the Edge bridge inventory of one edge peer.
 // actorId becomes vpn_route.created_by of newly mapped routes.

@@ -29,8 +29,16 @@ namespace service::message {
 
 namespace edge {
 inline constexpr char kIoStatePrefix[] = "iot:edge:io:";
-inline constexpr std::string_view kQueueIoOperation = "queue-io";
 inline constexpr std::string_view kIoTaskType = "io";
+
+enum class NodeOperation : std::uint8_t {
+    QueueNetwork,
+    QueueIo,
+    QueueFirmware,
+    RequestLogs,
+    ModbusGateway,
+    SetLogLevel,
+};
 
 inline std::string ioStateKey(std::string_view nodeId) {
     return std::string(kIoStatePrefix) + std::string(nodeId);
@@ -91,8 +99,6 @@ inline std::string logResultKey(const RedisChannelScope& scope, std::string_view
 inline std::string logSnapshotKey(std::string_view nodeId) {
     return "iot:edge:logs:snapshot:" + std::string(nodeId);
 }
-
-inline constexpr std::string_view kModbusGatewayOperation{ "modbus-gateway" };
 
 inline std::string modbusGatewayResultKey(const RedisChannelScope& scope, std::string_view nodeId, std::string_view requestId) {
     return scope.name({ "edge:modbus-gateway:", nodeId, ":", requestId });
@@ -187,32 +193,7 @@ inline std::string ownerToken(std::size_t workerIndex, std::string_view instance
 
 } // namespace service::message::edge::projector_stream
 
-namespace service::message::edge::firmware {
-
-// Firmware storage cleanup is scheduled per Service Worker from its earliest
-// deadline (edge_firmware/edge_task plus its own firmware directory). This RPC
-// asks the receiving Worker to recompute that deadline after a change that can
-// make it earlier. It is appended to the caller's own Worker request stream
-// (service::message::rpc::Contract::requests), the payload is empty and the
-// reply body is empty.
-inline constexpr std::string_view kRpcComponent{ "edge-firmware" };
-// Senders: modules/edge_node after a firmware upload or EdgeNode deletion
-// finishes (service::utils::callRpc). The Edge projector runs on the same Worker as
-// the driver and wakes it in memory (gateway::FirmwareCleanupSignal) instead.
-inline constexpr std::string_view kScheduleCleanupOperation{ "schedule-cleanup" };
-
-} // namespace service::message::edge::firmware
-
-namespace service::message::edge {
-
-inline constexpr std::string_view kRpcComponent{ "edge" };
-inline constexpr std::string_view kQueueSnapshotOperation{ "queue-snapshot" };
-
-} // namespace service::message::edge
-
 namespace service::message::serial_debug {
-
-inline constexpr std::string_view kRpcComponent{ "edge-serial" };
 
 // edge-serial: browser serial debug operations relayed by the edge node module.
 RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(userId, ruvia::model_string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::model_string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(path, ruvia::model_string), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(command, ruvia::json_value));
@@ -232,8 +213,6 @@ RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::model_boxed_array<E
 } // namespace service::message::serial_debug
 
 namespace service::message::terminal {
-
-inline constexpr std::string_view kRpcComponent{ "edge-terminal" };
 
 // edge-terminal: browser terminal operations relayed by the edge node module.
 RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::model_string), RUVIA_REQUIRED_FIELD(userId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(columns, std::int64_t), RUVIA_OPTIONAL_FIELD(rows, std::int64_t), RUVIA_OPTIONAL_FIELD(content, ruvia::model_string), RUVIA_OPTIONAL_FIELD(sequence, std::int64_t), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(ready, bool), RUVIA_OPTIONAL_FIELD(closed, bool));

@@ -10,7 +10,6 @@
 
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
-#include "service/common/message_rpc.h"
 
 namespace service::edge::serial_debug {
 namespace wire = ::iot::edge::v1;
@@ -110,6 +109,6 @@ inline std::string eventJson(const wire::SerialDebugEvent& event) {
         .set<"droppedBytes">(static_cast<std::int64_t>(event.dropped_bytes()))
         .set<"message">(event.message())
         .set<"settings">(std::move(settings));
-    return service::message::rpc::encode(result);
+    return ruvia::to_json(result);
 }
 } // namespace service::edge::serial_debug

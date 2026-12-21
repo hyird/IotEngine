@@ -25,19 +25,20 @@ class OperationsController final {
 
   private:
     static void requireInternalAccess(const ruvia::context& context) {
-        const auto& resolver = context.worker_state<service::common::ClientIpResolver>();
+        const auto& metricsConfig = context.worker_state<service::common::InternalMetricsConfig>();
         const auto authorization = context.request().header("Authorization");
         if (authorization && !authorization->empty()) {
             const auto token = ruvia::extract_bearer_token(*authorization);
-            if (!token || resolver.internalMetricsToken.empty() ||
-                !ruvia::constant_time_bytes_equal(*token, resolver.internalMetricsToken)) {
+            if (!token || metricsConfig.token.empty() ||
+                !ruvia::constant_time_bytes_equal(*token, metricsConfig.token)) {
                 service::common::fail(service::common::kTokenInvalidErrorCode, "内部访问令牌无效", 401);
             }
             return;
         }
-        const auto peer = context.connection().client().address().normalized_ipv4();
-        const auto resolved = service::common::resolveClientIp(context);
-        if (peer.is_loopback() && !resolved.from_forwarded_header_ && resolved.address().is_loopback()) {
+        const auto connection = context.connection();
+        const auto peer = connection.remote().address().normalized_ipv4();
+        const auto client = connection.client().address().normalized_ipv4();
+        if (peer.is_loopback() && !connection.via_trusted_proxy() && client.is_loopback()) {
             return;
         }
         service::common::fail(service::common::kPermissionDeniedErrorCode, "禁止外部访问内部端点", 403);

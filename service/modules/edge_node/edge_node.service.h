@@ -67,7 +67,6 @@
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
-#include "service/common/message_rpc.h"
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
@@ -383,7 +382,7 @@ class EdgeService {
         value->set_element_id(std::string(channel));
         value->mutable_expected()->set_kind(module_pb::VALUE_STRING);
         value->mutable_expected()->set_string_value(body.template get<"value">() ? "1" : "0");
-        co_await queueControl(c, nodeId, service::message::edge::kQueueIoOperation, command);
+        co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueIo, command);
         answer.template set<"status">("pending");
         co_return answer;
     }
@@ -555,16 +554,11 @@ class EdgeService {
             service::common::fail(17001, "边缘节点不存在", 404);
         }
         const auto& port = service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered");
-        std::int64_t revision = -1;
         if constexpr (std::is_same_v<std::remove_cvref_t<Context>, ruvia::web_worker_context>) {
-            revision = co_await port.queueSnapshotFromWorker(context, nodeId, userId);
+            co_return co_await port.queueSnapshotFromWorker(context, nodeId, userId);
         } else {
-            revision = co_await port.queueSnapshot(service::common::connectionContext(context), nodeId, userId);
+            co_return co_await port.queueSnapshot(service::common::connectionContext(context), nodeId, userId);
         }
-        if (revision < 0) {
-            service::common::fail(17005, "边缘配置生成失败", 502);
-        }
-        co_return static_cast<std::uint64_t>(revision);
     }
 
     template <typename Context>
@@ -1397,7 +1391,7 @@ class EdgeService {
             co_return false;
         }
         co_await service::system::OutboxService::notifyCommitted(c);
-        co_await queueControl(c, nodeId, "queue-firmware", *request);
+        co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
         co_return true;
     }
 
@@ -1613,7 +1607,7 @@ class EdgeService {
             }
             co_await service::system::OutboxService::notifyCommitted(c);
             stored = true;
-            co_await queueControl(c, nodeId, "queue-firmware", *request);
+            co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -1751,7 +1745,7 @@ class EdgeService {
             }
             request.set_source(sourceValue);
         }
-        const auto payload = co_await requestNodeResult(c, nodeId, "request-logs", request, service::message::edge::logResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
+        const auto payload = co_await requestNodeResult(c, nodeId, service::message::edge::NodeOperation::RequestLogs, request, service::message::edge::logResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
         if (!payload) {
             service::common::fail(17027, "节点日志请求超时", 504);
         }
@@ -1906,7 +1900,7 @@ class EdgeService {
         }
         request.set_request_id(binary(bytes, sizeof(bytes)));
         request.set_level(level);
-        const auto payload = co_await requestNodeResult(c, nodeId, "set-log-level", request, service::message::edge::logLevelResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
+        const auto payload = co_await requestNodeResult(c, nodeId, service::message::edge::NodeOperation::SetLogLevel, request, service::message::edge::logLevelResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
         if (!payload) {
             service::common::fail(17027, "节点日志等级请求超时", 504);
         }
@@ -1965,7 +1959,7 @@ class EdgeService {
             service::common::fail(17025, "网关请求 ID 无效", 500);
         }
         request.set_request_id(binary(bytes, sizeof(bytes)));
-        const auto payload = co_await requestNodeResult(c, nodeId, service::message::edge::kModbusGatewayOperation, request, service::message::edge::modbusGatewayResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
+        const auto payload = co_await requestNodeResult(c, nodeId, service::message::edge::NodeOperation::ModbusGateway, request, service::message::edge::modbusGatewayResultKey(c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
         if (!payload) {
             service::common::fail(17027, "网关配置请求超时，请重新读取节点配置确认结果", 504);
         }
@@ -1990,7 +1984,7 @@ class EdgeService {
     // Lost notifications are recovered from the persisted result, never by
     // issuing the control request twice.
     template <typename Context, typename Request>
-    static ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(Context& c, std::string_view nodeId, std::string_view operation, const Request& request, const std::string& key) {
+    static ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(Context& c, std::string_view nodeId, service::message::edge::NodeOperation operation, const Request& request, const std::string& key) {
         const auto hub = c.template worker_state<std::shared_ptr<service::common::LiveHub>>();
         if (!hub) {
             throw std::runtime_error("edge node result watcher requires LiveHub");
@@ -2135,12 +2129,12 @@ class EdgeService {
     }
 
     template <typename Context, typename Request>
-    static ruvia::task<void> queueControl(Context& context, std::string_view nodeId, std::string_view operation, const Request& request) {
+    static ruvia::task<void> queueControl(Context& context, std::string_view nodeId, service::message::edge::NodeOperation operation, const Request& request) {
         std::string requestPayload;
         if (!request.SerializeToString(&requestPayload)) {
             service::common::fail(17010, "边缘命令编码失败", 500);
         }
-        (void)co_await service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered")
+        co_await service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered")
             .executeNodeOperation(service::common::connectionContext(context), operation, nodeId, requestPayload);
     }
 
@@ -2855,7 +2849,7 @@ class EdgeService {
         queryBuilder.insert_from(queryColumns, queryValues.query());
         (void)co_await queryBuilder.execute();
         co_await service::system::OutboxService::notifyCommitted(c);
-        co_await queueControl(c, nodeId, "queue-network", request);
+        co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueNetwork, request);
     }
 };
 

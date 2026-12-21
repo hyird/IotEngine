@@ -21,7 +21,6 @@
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
-#include "service/common/message_rpc.h"
 #include "service/modules/gb28181/gb28181.entity.h"
 #include "service/modules/gb28181/gb28181.error.h"
 #include "service/modules/gb28181/gb28181.types.h"
@@ -46,17 +45,15 @@ class Gb28181Service final {
   public:
     template <typename Context>
     [[nodiscard]] ruvia::task<GbHealthDto> health(Context& c) const {
-        const auto raw = co_await call(c, "health", "{}");
-        auto response = detail::parseResponse<service::message::gb28181::HealthResponse>(raw);
-        co_return *std::move(response).template take<"data">();
+        co_return co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
+            .health(service::common::connectionContext(c));
     }
 
     template <typename Context>
     [[nodiscard]] ruvia::task<GbDeviceListDto> devices(Context& c) const {
         const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-        const auto raw = co_await call(c, "devices", "{}");
-        auto response = detail::parseResponse<service::message::gb28181::DeviceListResponse>(raw);
-        auto result = *std::move(response).template take<"data">();
+        auto result = co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
+                          .devices(service::common::connectionContext(c));
         if (!result.template get<"items">()) {
             result.template set<"items">(ruvia::model_boxed_array<GbDeviceDto>{});
         }
@@ -92,7 +89,7 @@ class Gb28181Service final {
         co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "read");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
-        co_await callVoid(c, "catalog", service::message::rpc::encode(payload));
+        co_await callVoid(c, "catalog", payload);
     }
 
     template <typename Context>
@@ -101,7 +98,7 @@ class Gb28181Service final {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"name">(name);
-        co_await callVoid(c, "rename_device", service::message::rpc::encode(payload));
+        co_await callVoid(c, "rename_device", payload);
     }
 
     template <typename Context>
@@ -111,7 +108,7 @@ class Gb28181Service final {
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
         payload.template set<"name">(name);
-        co_await callVoid(c, "rename_channel", service::message::rpc::encode(payload));
+        co_await callVoid(c, "rename_channel", payload);
     }
 
     template <typename Context>
@@ -122,7 +119,7 @@ class Gb28181Service final {
         payload.template set<"channelId">(channelId);
         payload.template set<"action">(action);
         payload.template set<"speed">(speed);
-        co_await callVoid(c, "ptz", service::message::rpc::encode(payload));
+        co_await callVoid(c, "ptz", payload);
     }
 
     template <typename Context>
@@ -134,7 +131,7 @@ class Gb28181Service final {
         payload.template set<"pan">(pan);
         payload.template set<"tilt">(tilt);
         payload.template set<"zoom">(zoom);
-        co_await callVoid(c, "ptz.position", service::message::rpc::encode(payload));
+        co_await callVoid(c, "ptz.position", payload);
     }
 
     template <typename Context>
@@ -143,7 +140,7 @@ class Gb28181Service final {
         service::message::gb28181::ControlRequest payload;
         payload.template set<"deviceId">(deviceId);
         payload.template set<"channelId">(channelId);
-        const auto raw = co_await call(c, "preview.start", service::message::rpc::encode(payload));
+        const auto raw = co_await call(c, "preview.start", payload);
         auto response = detail::parseResponse<service::message::gb28181::PreviewStartResponse>(raw);
         co_return *std::move(response).template take<"data">();
     }
@@ -153,7 +150,7 @@ class Gb28181Service final {
         co_await requireSessionAccess(c, sessionId);
         service::message::gb28181::ControlRequest payload;
         payload.template set<"sessionId">(sessionId);
-        const auto raw = co_await call(c, "preview.stop", service::message::rpc::encode(payload));
+        const auto raw = co_await call(c, "preview.stop", payload);
         auto response = detail::parseResponse<service::message::gb28181::PreviewStopResponse>(raw);
         co_return *std::move(response).template take<"data">();
     }
@@ -163,7 +160,7 @@ class Gb28181Service final {
         co_await requireSessionAccess(c, sessionId);
         service::message::gb28181::ControlRequest payload;
         payload.template set<"sessionId">(sessionId);
-        co_await callVoid(c, "preview.heartbeat", service::message::rpc::encode(payload));
+        co_await callVoid(c, "preview.heartbeat", payload);
     }
 
     template <typename Context>
@@ -171,7 +168,7 @@ class Gb28181Service final {
         co_await requireStreamAccess(c, streamId, "read");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
-        const auto raw = co_await call(c, "recording", service::message::rpc::encode(payload));
+        const auto raw = co_await call(c, "recording", payload);
         auto response = detail::parseResponse<service::message::gb28181::ActionResponse>(raw);
         const auto& value = response.template get<"data">()->template get<"recording">();
         co_return value&& static_cast<bool>(*value);
@@ -182,7 +179,7 @@ class Gb28181Service final {
         co_await requireStreamAccess(c, streamId, "control");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
-        co_await callVoid(c, "recording.start", service::message::rpc::encode(payload));
+        co_await callVoid(c, "recording.start", payload);
     }
 
     template <typename Context>
@@ -190,7 +187,7 @@ class Gb28181Service final {
         co_await requireStreamAccess(c, streamId, "control");
         service::message::gb28181::ControlRequest payload;
         payload.template set<"streamId">(streamId);
-        co_await callVoid(c, "recording.stop", service::message::rpc::encode(payload));
+        co_await callVoid(c, "recording.stop", payload);
     }
 
   private:
@@ -223,29 +220,26 @@ class Gb28181Service final {
             co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", *deviceId, action);
             co_return;
         }
-        service::message::gb28181::ControlRequest payload;
-        payload.template set<"streamId">(streamId);
-        const auto raw = co_await call(c, "stream.resolve", service::message::rpc::encode(payload));
-        const auto response = detail::parseResponse<service::message::gb28181::ActionResponse>(raw);
-        const auto& data = response.template get<"data">();
-        if (const auto& resolvedDevice = data->template get<"deviceId">(); resolvedDevice && !resolvedDevice->empty()) {
+        const auto data = co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
+                              .streamResolve(service::common::connectionContext(c), streamId);
+        if (const auto& resolvedDevice = data.template get<"deviceId">(); resolvedDevice && !resolvedDevice->empty()) {
             co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", resolvedDevice->view(), action);
             co_return;
         }
-        if (data->template get<"sent">() && static_cast<bool>(*data->template get<"sent">())) {
+        if (data.template get<"sent">() && static_cast<bool>(*data.template get<"sent">())) {
             service::common::fail(service::common::kPermissionDeniedErrorCode, "无权限", 403);
         }
     }
 
     template <typename Context>
-    static ruvia::task<std::string> call(Context& c, std::string_view operation, std::string payload) {
+    static ruvia::task<std::string> call(Context& c, std::string_view operation, const service::message::gb28181::ControlRequest& payload) {
         co_return co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
-            .executeOperation(service::common::connectionContext(c), operation, std::move(payload));
+            .executeControl(service::common::connectionContext(c), operation, payload);
     }
 
     template <typename Context>
-    static ruvia::task<void> callVoid(Context& c, std::string_view operation, std::string payload) {
-        (void)co_await call(c, operation, std::move(payload));
+    static ruvia::task<void> callVoid(Context& c, std::string_view operation, const service::message::gb28181::ControlRequest& payload) {
+        (void)co_await call(c, operation, payload);
     }
 };
 

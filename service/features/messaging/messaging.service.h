@@ -248,9 +248,22 @@ class OutboxService {
         const auto& eventId = row.get<"id">();
         const auto& eventType = row.get<"event_type">();
         const auto& aggregate = row.get<"aggregate_type">();
-        if (aggregate == message::vpn::kRpcComponent && (eventType == message::vpn::kEdgeCapabilityOperation || eventType == message::vpn::kEdgeConfigResultOperation)) {
+        if (aggregate == message::vpn::kOutboxAggregate && eventType == message::vpn::kEdgeCapabilityOperation) {
+            const auto parsed = ruvia::parse_json<message::vpn::EdgeCapability>(row.get<"data">());
+            if (!parsed.has_value()) {
+                throw std::invalid_argument("invalid edge capability request");
+            }
             const auto& vpn = service::common::requirePort<service::common::VpnControlPort>(context, "VPN control port is not registered");
-            (void)co_await vpn.notifyFromWorker(context, eventType, row.get<"data">());
+            co_await vpn.notifyEdgeCapability(context, parsed.value());
+            co_return;
+        }
+        if (aggregate == message::vpn::kOutboxAggregate && eventType == message::vpn::kEdgeConfigResultOperation) {
+            const auto parsed = ruvia::parse_json<message::vpn::EdgeConfigResult>(row.get<"data">());
+            if (!parsed.has_value()) {
+                throw std::invalid_argument("invalid edge configuration result");
+            }
+            const auto& vpn = service::common::requirePort<service::common::VpnControlPort>(context, "VPN control port is not registered");
+            co_await vpn.notifyEdgeConfigResult(context, parsed.value());
             co_return;
         }
         const auto& aggregateId = row.get<"aggregate_id">();

@@ -15,12 +15,12 @@
 
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_containers.h>
+#include <ruvia/model_json.h>
 #include <ruvia/model_scalars.h>
 
 #include "service/common/http.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
-#include "service/common/message_rpc.h"
 #include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
 #include "service/features/gb28181/device/device.types.h"
@@ -534,13 +534,13 @@ template <typename Response, typename Data>
 std::string successJson(Data data) {
     Response response;
     response.template set<"code">(0).template set<"message">("ok").template set<"data">(std::move(data));
-    return service::message::rpc::encode(response);
+    return ruvia::to_json(response);
 }
 
 inline std::string operationJson(std::int64_t code, std::string_view message) {
     service::message::gb28181::OperationResponse response;
     response.set<"code">(code).set<"message">(message);
-    return service::message::rpc::encode(response);
+    return ruvia::to_json(response);
 }
 
 inline std::string jsonAction(bool sent, std::string_view deviceId = {}, std::string_view channelId = {}) {
