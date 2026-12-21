@@ -6,11 +6,11 @@ import { createServer } from 'node:net';
 // machines against a disposable redis-server. Scripts are taken by constant
 // name; assertions are on the resulting Redis state only.
 const terminalService = readFileSync(
-    new URL('../service/features/edge/terminal/terminal.service.h', import.meta.url),
+    new URL('../service/features/edge/terminal/terminal.entity.h', import.meta.url),
     'utf8'
 );
 const serialService = readFileSync(
-    new URL('../service/features/edge/serial_debug/serial_debug.service.h', import.meta.url),
+    new URL('../service/features/edge/serial_debug/serial_debug.entity.h', import.meta.url),
     'utf8'
 );
 function lua(file: string, name: string) {

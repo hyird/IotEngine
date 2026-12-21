@@ -17,6 +17,25 @@
 
 namespace service::messaging::stream {
 
+// 开放接入事件发布契约（Webhook/开放 MQTT 消费 event() 流）：同一 eventType + eventId 只写入一次，
+// 幂等键保留 kEventPublicationTtlSeconds；写入后发布流输入通知唤醒消费者。
+// KEYS：1=事件流，2=幂等键，3=事件输入频道；
+// ARGV：1=事件流长度上限，2=幂等键 TTL 秒，3.. 为事件字段名/值。已发布时返回 false。
+inline constexpr std::string_view kPublishEventScript = R"lua(
+if redis.call('EXISTS', KEYS[2]) ~= 0 then return false end
+local arguments = {'MAXLEN', '~', ARGV[1], '*'}
+for index = 3, #ARGV do arguments[#arguments + 1] = ARGV[index] end
+local id = redis.call('XADD', KEYS[1], unpack(arguments))
+redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
+redis.call('PUBLISH', KEYS[3], id)
+return id
+)lua";
+
+inline const ruvia::redis_script& publishEventScript() {
+    static const ruvia::redis_script script(kPublishEventScript);
+    return script;
+}
+
 inline const ruvia::redis_script kAddStreamScript{ service::utils::redis::kAddStreamScript };
 
 // Ruvia 在返回任务或加入管道前同步编码所有视图。

@@ -22,18 +22,17 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/device.entity.h"
 #include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
+#include "service/common/ops.entity.h"
 #include "service/common/timestamp.h"
 #include "service/common/uuid.h"
-#include "service/modules/command/command.entity.h"
-#include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.error.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/device.types.h"
-#include "service/modules/protocol/protocol.entity.h"
 #include "service/modules/sync/sync.entity.h"
 #include "service/modules/sync/sync.error.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -48,7 +47,7 @@ namespace {
 using Type = ruvia::db_data_type;
 using Rule = entities::DataSyncRuleEntity;
 using State = entities::DataSyncStateEntity;
-using Device = service::device::entities::DeviceEntity;
+using Device = service::common::entities::DeviceEntity;
 
 struct NormalizedRule {
     std::string name;
@@ -142,8 +141,8 @@ ruvia::task<std::map<std::string, CatalogPoint, std::less<>>> pointCatalog(servi
 
 template <typename Database>
 ruvia::task<std::map<std::string, DerivedInputs, std::less<>>> derivedPoints(Database&& database, const std::set<std::string, std::less<>>& deviceIds) {
-    using Model = service::protocol::entities::ProtocolConfigEntity;
-    using IoSource = service::device::entities::ExternalIoSourceEntity;
+    using Model = service::common::entities::ProtocolConfigEntity;
+    using IoSource = service::common::entities::ExternalIoSourceEntity;
     const auto derivedArray = [](const ruvia::db_expr& config) {
         const auto points = ruvia::pg_expr::json_get(config, "derivedPoints");
         return ruvia::db_expr::case_when({ { ruvia::db_expr::call("jsonb_typeof", { points }) == "array", points } }, ruvia::db_expr::value("[]").cast(Type::jsonb));
@@ -353,7 +352,7 @@ void visibleRules(auto& builder, const service::device::DeviceActor& actor, cons
 }
 
 auto rulePageQuery(service::middleware::RequestContext& c, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters, std::int64_t page, std::int64_t pageSize) {
-    using Operation = service::command::entities::CommandOperationEntity;
+    using Operation = service::common::entities::CommandOperationEntity;
     auto builder = db(c).repository<Rule>().query_builder("r");
     const auto timestamp = [](const ruvia::db_expr& value) {
         return ruvia::db_expr::call("iot_utc_timestamp", { value });

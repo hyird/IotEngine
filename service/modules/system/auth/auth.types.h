@@ -6,7 +6,7 @@
 
 #include <ruvia/model_schema.h>
 
-#include "service/modules/system/role/role.types.h"
+#include "service/modules/system/identity/identity.types.h"
 
 namespace service::auth {
 
@@ -22,7 +22,7 @@ RUVIA_MODEL(LoginBody, RUVIA_REQUIRED_FIELD(username, ruvia::model_string, RUVIA
 
 RUVIA_MODEL(RefreshBody, RUVIA_REQUIRED_FIELD_NAME("refresh_token", refreshToken, ruvia::model_string, RUVIA_MIN_BYTES(1, "刷新令牌不能为空")));
 
-RUVIA_MODEL(AuthUserInfoDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(roles, ruvia::model_array<service::role::RoleOptionDto>), RUVIA_OPTIONAL_FIELD(permissions, ruvia::model_array<ruvia::model_string>));
+RUVIA_MODEL(AuthUserInfoDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(roles, ruvia::model_array<service::identity::RoleOptionDto>), RUVIA_OPTIONAL_FIELD(permissions, ruvia::model_array<ruvia::model_string>));
 
 RUVIA_MODEL(LoginResultDto, RUVIA_OPTIONAL_FIELD(token, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("refresh_token", refreshToken, ruvia::model_string), RUVIA_OPTIONAL_FIELD(user, AuthUserInfoDto));
 

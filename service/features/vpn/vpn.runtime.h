@@ -14,8 +14,9 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
 #include "service/common/message_live.h"
+#include "service/common/worker.h"
 #include "service/features/vpn/vpn.service.h"
 #include "service/utils/log.h"
 #include "service/utils/worker_task.h"
@@ -53,9 +54,9 @@ class VpnHubRuntime final {
 
   private:
     ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
         if (!hub) {
-            throw std::runtime_error("VPN deadline scheduler requires LiveHub");
+            throw std::runtime_error("VPN deadline scheduler requires the Worker live port");
         }
         const auto scheduleChannel = service_.scheduleChannel();
         const auto authChannel = service::message::live::channel(
@@ -64,8 +65,7 @@ class VpnHubRuntime final {
         );
         service::utils::WorkerWake wake(context.worker());
         bool authPending = false;
-        service::common::LiveHub::ChannelWatcher watcher(
-            hub,
+        const auto watcher = hub->watch(
             std::vector<std::string>{ scheduleChannel, authChannel },
             [&authChannel, &authPending, &wake](std::string_view channel, std::string_view) {
                 if (channel == authChannel) {
@@ -80,7 +80,7 @@ class VpnHubRuntime final {
                 wake.notify();
             }
         );
-        while (!watcher.confirmed() && !stop.stop_requested()) {
+        while (!watcher->confirmed() && !stop.stop_requested()) {
             const auto status = co_await wake.wait({ .stop_token_ = stop });
             if (status != ruvia::wait_status::value) {
                 co_return;

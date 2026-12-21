@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { databaseUrl, redisUrl, apiBase } from './architecture-fixture';
-import { openSnapshotSubscription } from './sse-fixture';
+import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
+import { openSnapshotSubscription } from './sse-fixture';
 
 // 只使用隔离数据库、Redis 和 API；覆盖真实 WebSocket、投影、历史写入。
 const db = new Bun.SQL(databaseUrl);
@@ -55,7 +55,7 @@ const node = uuid(),
     platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const token = await issueAccessToken(db, admin, { username: 'debug-test' });
-// Device switches always queue a configuration; link switches only when the value changes.
+// Renewing a debug lease without changing the switch must not create a revision.
 async function debugSwitch(scope: string, id: string, enabled: boolean, queues = true) {
     const [before] =
         await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`;
@@ -132,10 +132,9 @@ let socket: WebSocket | undefined;
 const devices: string[] = [];
 const uploadKey = `test:telemetry-upload:${uuid()}`;
 try {
-    const source = await Bun.file('service/features/edge/projection/projection.entity.h').text();
-    const script = source
-        .slice(source.indexOf('kStoreTelemetryPartScript ='))
-        .match(/R"lua\(([\s\S]*?)\)lua"/)![1];
+    const source = await Bun.file('service/features/edge/acquisition/acquisition.entity.h').text();
+    const script = source.match(/kStoreTelemetryPartScript = R"lua\(([\s\S]*?)\)lua"/)?.[1];
+    assert(script, 'missing telemetry upload script');
     const store = (index: number, content: string, signature = 'metadata') =>
         redis.send('EVAL', [script, '1', uploadKey, signature, String(index), '2', content]);
     assert.equal(await store(1, 'second'), 0);
@@ -233,6 +232,34 @@ try {
             await db`SELECT jsonb_array_length(capability->'protocols') AS count FROM edge_node WHERE id=${node}`;
         return row.supported === 'true' && Number(capability.count) === 6;
     }, 'edge device configuration capability was not projected');
+    // Tasks issued before the upgrade can still receive 0.3.70 replies.
+    const modem = uuid();
+    const platformTask = uuid();
+    await db`INSERT INTO edge_task(id,node_id,task_type,status,created_by) VALUES
+        (${modem},${node},'modem','running',${admin}),
+        (${platformTask},${node},'platform_upsert','running',${admin})`;
+    assert(socket);
+    socket.send(envelope(65, Buffer.concat([field(1, bytes(modem)), field(3, 'wrong task type')])));
+    for (const state of [3, 4]) {
+        socket.send(
+            envelope(
+                67,
+                Buffer.concat([field(1, bytes(modem)), field(3, state), field(5, 'test.apn')])
+            )
+        );
+    }
+    socket.send(envelope(65, Buffer.concat([field(1, bytes(platformTask)), field(3, 'rejected')])));
+    await until(async () => {
+        const [row] =
+            await db`SELECT status, result, completed_at FROM edge_task WHERE id=${platformTask}`;
+        return row.status === 'failed' && row.result.message === 'rejected' && !!row.completed_at;
+    }, 'legacy platform failure was not projected');
+    const [completed] =
+        await db`SELECT status,result,completed_at FROM edge_task WHERE id=${modem}`;
+    assert.equal(completed.status, 'succeeded');
+    assert.equal(completed.result.apn, 'test.apn');
+    assert(completed.completed_at);
+    console.log('PASS legacy modem and platform task completion, type fencing and late replies');
     for (const [protocol, protocolNumber] of [
         ['SL651', 1],
         ['Modbus', 2],
@@ -261,6 +288,7 @@ try {
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
             VALUES(${device},${device},${link},${model},'{"device_code":"1"}'::jsonb,${admin})`;
         let linkDebug = false;
+        let deviceDebug = false;
         for (const [linkOn, deviceOn] of [
             [false, false],
             [true, false],
@@ -270,7 +298,8 @@ try {
         ]) {
             await debugSwitch('link', link, linkOn, linkOn !== linkDebug);
             linkDebug = linkOn;
-            await debugSwitch('device', device, deviceOn);
+            await debugSwitch('device', device, deviceOn, deviceOn !== deviceDebug);
+            deviceDebug = deviceOn;
             const view = await queryDetails(`/v1/devices/${device}`);
             assert.equal(view.debug_enabled, deviceOn);
             assert.equal(view.link_debug_enabled, linkOn);
@@ -592,6 +621,7 @@ try {
 } finally {
     socket?.close();
     await redis.send('DEL', [uploadKey, `iot:edge:auth:${imei}`, `iot:edge:metadata:${node}`]);
+    await db`DELETE FROM edge_task WHERE node_id=${node} AND task_type IN ('modem','platform_upsert')`;
     for (const device of devices) await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     await db.close();
     redis.close();

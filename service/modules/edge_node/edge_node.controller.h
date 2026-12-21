@@ -367,19 +367,7 @@ class EdgeManagementController final {
         if ((ioEnabled || logsEnabled || vpnEnabled) && (!nodeId || nodeId->view().empty())) {
             service::common::fail(17003, "实时范围缺少节点 ID", 400);
         }
-        const auto& channelScope = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
-        const auto scopeJson = ruvia::to_json(body);
-        const bool published = co_await service::middleware::publishLiveScope(
-            ruvia::redis(c),
-            channelScope,
-            params.get<"sessionId">().view(),
-            userId,
-            "edge",
-            std::string_view(scopeJson.data(), scopeJson.size())
-        );
-        if (!published) {
-            service::common::fail(service::common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
-        }
+        co_await service::middleware::updateLiveScope(c, { params.get<"sessionId">().view(), userId, "edge" }, body);
         co_return c.json(service::common::operation("ok"));
     }
 

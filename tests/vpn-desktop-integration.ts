@@ -303,7 +303,7 @@ async function connectEdge() {
 }
 async function deadlineClaims() {
     const source = await Bun.file(
-        new URL('../service/features/vpn/vpn.service.h', import.meta.url)
+        new URL('../service/features/vpn/vpn.entity.h', import.meta.url)
     ).text();
     const script = (name: string) => {
         const match = source.match(

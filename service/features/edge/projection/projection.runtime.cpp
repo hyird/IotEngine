@@ -2,7 +2,65 @@
 
 #include <ruvia/timeout_duration.h>
 
+#include "service/features/edge/acquisition/acquisition.service.h"
+
 namespace service::edge::projection {
+
+ProjectionRuntime::ProjectionRuntime(observability::RuntimeDiagnostics& diagnostics) : diagnostics_(diagnostics) {}
+
+ProjectionRuntime::~ProjectionRuntime() {
+    stop();
+}
+
+bool ProjectionRuntime::failed() const noexcept {
+    return failed_.load();
+}
+
+void ProjectionRuntime::ReadSet::add(ProjectorStreamOwner owner) {
+    streams.push_back(owner.stream);
+    dead.emplace(owner.stream, std::move(owner));
+    ++revision;
+}
+
+std::map<std::string, ProjectorStreamOwner, std::less<>>::iterator
+ProjectionRuntime::ReadSet::drop(std::map<std::string, ProjectorStreamOwner, std::less<>>::iterator entry) {
+    streams.erase(std::remove(streams.begin(), streams.end(), entry->first), streams.end());
+    ++revision;
+    return dead.erase(entry);
+}
+
+bool ProjectionRuntime::active(ruvia::web_worker_context&) const {
+    return running_.load() && !stop_.stop_requested() && !leaseLost_.load();
+}
+
+ruvia::task<void> ProjectionRuntime::pause(ruvia::web_worker_context& context) {
+    (void)co_await ruvia::sleep_for(context.worker(), kRetryDelay, stop_);
+}
+
+ruvia::task<void> ProjectionRuntime::adoptDeadStreams(const ruvia::redis_executor& redis, ReadSet& reads) {
+    auto discovered =
+        co_await ProjectorStreams::discoverDeadStreams(redis, reads.current.stream, workerIndex_, instance_);
+    for (auto& dead : discovered) {
+        if (reads.dead.contains(dead.stream)) {
+            continue;
+        }
+        if (!co_await service::utils::redis::ensureGroupIfPresent(redis, dead.stream, kIngressGroup)) {
+            (void)co_await ProjectorStreams::eraseDeadStream(redis, dead);
+            continue;
+        }
+        if (!co_await ProjectorStreams::renewLease(redis, dead.lease, dead.token)) {
+            continue;
+        }
+        recoveryLeases_[dead.lease] = dead.token;
+        co_await ProjectorStreams::registerStream(redis, dead.stream);
+        reads.add(std::move(dead));
+        reads.recovering = true;
+    }
+}
+
+std::vector<std::pair<std::string, std::string>> ProjectionRuntime::recoveryLeaseSnapshot() const {
+    return { recoveryLeases_.begin(), recoveryLeases_.end() };
+}
 
 auto ProjectionRuntime::start(ruvia::web_worker_ref worker) -> void {
     if (running_.exchange(true)) {
@@ -46,15 +104,9 @@ auto ProjectionRuntime::run(ruvia::web_worker_context& context, service::utils::
         co_await acquire(context, reads);
         while (active(context)) {
             const auto revision = reads.revision;
-            const auto notificationStreams = reads.streams;
-            const auto hub = context.worker_state<std::shared_ptr<service::common::LiveHub>>();
-            co_await service::utils::redis::withConsumerNotifications(
-                ruvia::redis(context),
-                identity.channels,
-                context.worker(),
-                hub,
-                notificationStreams,
-                kIngressGroup,
+            co_await ProjectorStreams::withNotifications(
+                context,
+                reads.streams,
                 stop_,
                 [this, &context, &reads, &ready, revision](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
                     ready.set_value();
@@ -98,7 +150,7 @@ auto ProjectionRuntime::acquire(ruvia::web_worker_context& context, ReadSet& rea
     reads.streams.push_back(reads.current.stream);
     co_await adoptDeadStreams(redis, reads);
     co_await service::utils::redis::ensureGroup(redis, reads.current.stream, kIngressGroup);
-    co_await ProjectionService::initialize(context, state_);
+    co_await ProjectionService::initialize(context);
     reads.nextDiscovery = std::chrono::steady_clock::now();
 }
 
@@ -271,7 +323,7 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
     if (leaseLost_.load()) {
         co_return false;
     }
-    for (auto& expiry : co_await ProjectionService::publishTelemetry(context, projected)) {
+    for (auto& expiry : co_await TelemetryProjection::publishTelemetry(context, projected)) {
         scheduleDerivedExpiry(context, std::move(expiry.parsed), std::move(expiry.config), expiry.deadline);
     }
     if (leaseLost_.load()) {
@@ -428,7 +480,7 @@ auto ProjectionRuntime::expireDerived(ruvia::web_worker_context& context, servic
     }
     derivedExpiry_.erase(current);
     try {
-        const auto next = co_await ProjectionService::expireDerived(context, parsed, config);
+        const auto next = co_await TelemetryProjection::expireDerived(context, parsed, config);
         if (!expiryStop.token().stop_requested() && running_.load() && !leaseLost_.load() &&
             !derivedExpiry_.contains(parsed.deviceId)) {
             scheduleDerivedExpiry(context, std::move(parsed), std::move(config), next);

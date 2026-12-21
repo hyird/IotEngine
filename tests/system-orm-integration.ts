@@ -143,6 +143,13 @@ try {
         (await query('/v1/users', { keyword: tag.toUpperCase(), status: 'enabled' })).total,
         1
     );
+    await Promise.all(
+        roles.map((role) => write('PUT', '/v1/users/' + user.id, { role_ids: [role] }))
+    );
+    const assigned = (await listed('/v1/users', user.id)).roles;
+    assert.equal(assigned.length, 1, 'concurrent replacement merged the two role sets');
+    assert(roles.includes(assigned[0].id));
+    await write('PUT', '/v1/users/' + user.id, { role_ids: roles });
     assert.equal((await query('/v1/users/options', { keyword: tag })).length, 1);
     await write('POST', '/v1/auth/login', { username: tag, password: 'wrong-password' }, 11001);
     const login = await write('POST', '/v1/auth/login', {

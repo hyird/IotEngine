@@ -58,7 +58,7 @@ async function waitForExpired(key: string) {
 }
 
 try {
-    const projectionPath = 'service/features/edge/projection/projection.service.h';
+    const projectionPath = 'service/features/edge/projection/projection.entity.h';
     const publishPath = 'service/features/edge/edge.service.h';
     const claimRecovery = await sourceScript(projectionPath, 'kClaimLeaseScript');
     const renewLease = await sourceScript(projectionPath, 'kRenewLeaseScript');

@@ -6,9 +6,9 @@
 #include <string_view>
 
 #include "service/common/message_envelope.h"
-#include "service/features/telemetry/derived/derived.service.h"
+#include "service/features/derived/derived.service.h"
 
-using namespace service::telemetry::derived;
+using namespace service::derived;
 
 void require(bool value, const char* reason) {
     if (!value) {
@@ -87,7 +87,7 @@ int main() {
         State checkpointState;
         const std::vector<service::message::ParsedDeviceMessage> firstPage{ historical.front() };
         const auto firstHistory = DerivedService::replayHistory(*prepared, firstPage, &checkpointState);
-        auto persistedState = StateRecord::decode(StateRecord::encode(checkpointState));
+        auto persistedState = StateCodec::decode(StateCodec::encode(checkpointState));
         const std::vector<service::message::ParsedDeviceMessage> nextPage(historical.begin() + 1, historical.end());
         const auto incrementalHistory = DerivedService::replayHistory(*prepared, nextPage, &persistedState, &firstPage.back());
         require(firstHistory.size() + incrementalHistory.size() == repeatedHistory.size() && incrementalHistory.back().valuesJson == repeatedHistory.back().valuesJson && incrementalHistory.back().messageId == repeatedHistory.back().messageId, "durable incremental calculation must match an ordered journal replay after restart");
@@ -173,7 +173,7 @@ int main() {
         require(values.at("derived").value == 25, "window expires without new sample");
         values = average.advance(window, { { "pressure", { 2, "MPa", 12000, "good" } } }, 12000);
         require(values.at("derived").value == 2, "different source units must not mix in window");
-        const auto restored = StateRecord::decode(StateRecord::encode(window));
+        const auto restored = StateCodec::decode(StateCodec::encode(window));
         require(restored.windows.at("derived").samples == window.windows.at("derived").samples && restored.latest.at("derived").unit == "kPa", "state persistence retains window and unit");
         require(average.nextDeadline(window, 12000) == 22000, "next expiry must be event based");
         for (const auto kind : { "minimum", "maximum" }) {
@@ -185,7 +185,6 @@ int main() {
             require(values.at("derived").value == (point.kind == "minimum" ? 10 : 40), "window extrema");
         }
         {
-            using service::common::convertDerivedOutput;
             service::common::DerivedPoint typed;
             typed.valueType = "number";
             typed.kind = "expression";
@@ -233,7 +232,7 @@ int main() {
             const auto outputs = Calculation({ typed, downstream }).advance(exact, { { "raw", { 1, "", 1, "good" } } }, 1);
             const auto json = Calculation::pointJson(typed, outputs.at("typed"));
             require(json.find("\"value\":18446744073709549568") != std::string::npos, "UINT64 JSON must be exact integer text");
-            const auto restoredExact = StateRecord::decode(StateRecord::encode(exact));
+            const auto restoredExact = StateCodec::decode(StateCodec::encode(exact));
             require(std::get<std::uint64_t>(*restoredExact.latest.at("typed").scalar) == 18446744073709549568ULL, "Redis state must preserve uint64 beyond INT64_MAX");
             typed.dataType = "INT16";
             typed.expression = "x / 2";

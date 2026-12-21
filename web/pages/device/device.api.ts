@@ -48,7 +48,10 @@ export const getDeviceRealtimeSnapshot = () =>
 export const getDeviceOptions = (signal?: AbortSignal) =>
     request.get<Device.Option[]>('/v1/devices/options', { signal });
 export const getDeviceDetail = (id: string, signal?: AbortSignal) =>
-    request.get<Device.Overview>(`/v1/devices/${deviceIdSchema.parse(id)}`, { signal });
+    request.get<Device.Overview>(`/v1/devices/${deviceIdSchema.parse(id)}`, {
+        signal,
+        _silent: true,
+    });
 export const getDeviceHistory = (
     id: string,
     query: Device.HistoryRecordQuery,

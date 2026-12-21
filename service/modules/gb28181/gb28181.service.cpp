@@ -1,15 +1,12 @@
 #include "service/modules/gb28181/gb28181.service.h"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include <ruvia/db_repository.h>
 #include <ruvia/http_client.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -22,7 +19,6 @@
 #include "service/common/message_gb28181.h"
 #include "service/modules/gb28181/gb28181.entity.h"
 #include "service/modules/gb28181/gb28181.error.h"
-#include "service/modules/system/auth/auth.entity.h"
 #include "service/modules/system/auth/auth.service.h"
 
 namespace service::gb28181 {
@@ -130,20 +126,7 @@ ruvia::task<GbDeviceListDto> Gb28181Service::devices(service::middleware::Reques
         result.set<"items">(ruvia::model_boxed_array<GbDeviceDto>{});
     }
     if (!actor.superadmin) {
-        const std::array<ruvia::borrowed_text, 1> allowedColumns{ { "resource_id" } };
-        auto allowedBuilder = db(c).repository<service::auth::entities::ResourceGrantEntity>().query_builder("allowed");
-        allowedBuilder.select({ { "id", ruvia::db_expr::table_column("allowed", "resource_id") } })
-            .with("allowed", service::auth::ResourceAcl::accessibleIdsQuery(actor, "gb_device", "read"), { .columns_ = allowedColumns })
-            .from_cte("allowed")
-            .where(ruvia::db_expr::table_column("allowed", "resource_id").is_not_null());
-        auto allowedRows = co_await allowedBuilder.get_scalars<std::string>();
-        std::unordered_set<std::string> allowed;
-        allowed.reserve(allowedRows.size());
-        for (auto& value : allowedRows) {
-            if (!value.empty()) {
-                allowed.emplace(std::move(value));
-            }
-        }
+        const auto allowed = co_await service::auth::ResourceAcl::accessibleIds(db(c), actor, "gb_device", "read");
         ruvia::model_boxed_array<GbDeviceDto> filtered{};
         for (auto& item : *result.get<"items">()) {
             const auto itemId = item.get<"id">() ? item.get<"id">()->view() : std::string_view{};

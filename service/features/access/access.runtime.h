@@ -113,8 +113,8 @@ class DeliveryRuntime final {
             co_await utils::redis::ensureGroup(redis, streamName, kGroup);
             streams.push_back(streamName);
         }
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await utils::redis::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             DeliveryClient http(context.worker());
             co_await session::ensure(context);
             auto loadedCatalogRevision = (co_await redis.get(service::message::access::session::kCatalogRevisionKey)).value_or(std::string{});

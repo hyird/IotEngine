@@ -6,6 +6,57 @@
 #include <ruvia/model_scalars.h>
 
 namespace service::edge::serial_debug {
+
+// Directed Pub/Sub wakes browser waiters; the ordered event backlog remains
+// persisted independently of subscriber availability.
+
+// KEYS: node session, owner, closed marker. ARGV: node session.
+inline constexpr std::string_view kRegisterSessionScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('EXISTS',KEYS[3]) == 1 then return 0 end
+if not redis.call('SET',KEYS[2],ARGV[1],'EX',60,'NX') then return 0 end
+return 1
+)lua";
+
+// KEYS: node session, owner, node input queue, closed marker.
+// ARGV: node session, envelope, action.
+inline constexpr std::string_view kEnqueueScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('GET',KEYS[2]) ~= ARGV[1] then return 0 end
+if ARGV[3] ~= 'close' and redis.call('EXISTS',KEYS[4]) == 1 then return 0 end
+if redis.call('LLEN',KEYS[3]) >= 64 then return 0 end
+redis.call('EXPIRE',KEYS[2],60)
+redis.call('RPUSH',KEYS[3],ARGV[2])
+redis.call('EXPIRE',KEYS[3],15)
+return 1
+)lua";
+
+// KEYS: browser binding, request sequence, owner.
+// ARGV: binding, request sequence, node session.
+inline constexpr std::string_view kAcceptCommandScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('GET',KEYS[3]) ~= ARGV[3] then return 0 end
+local previous=tonumber(redis.call('GET',KEYS[2]) or '0')
+if tonumber(ARGV[2]) <= previous then return 0 end
+redis.call('SET',KEYS[2],ARGV[2],'EX',60)
+redis.call('EXPIRE',KEYS[1],60)
+return 1
+)lua";
+
+// KEYS: owner, output, node session.
+// ARGV: node session, event JSON, event topic.
+inline constexpr std::string_view kSaveSerialEventScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('GET',KEYS[3]) ~= ARGV[1] then return 0 end
+redis.call('RPUSH',KEYS[2],ARGV[2])
+redis.call('LTRIM',KEYS[2],-256,-1)
+redis.call('EXPIRE',KEYS[2],60)
+redis.call('PUBLISH', ARGV[3], '')
+return 1
+)lua";
+
+// KEYS: owner, output. ARGV: node session.
+inline constexpr std::string_view kReleaseScript = R"lua(
+if redis.call('GET',KEYS[1]) == ARGV[1] then redis.call('DEL',KEYS[1],KEYS[2]) end
+return 1
+)lua";
+
 // 目标是浏览器 Redis String 绑定记录的一部分，保留节点完整连接身份与串口路径。
 struct SerialTargetRecord final {
     std::string nodeId;

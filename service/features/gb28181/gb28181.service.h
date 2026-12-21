@@ -31,7 +31,7 @@
 
 #include "service/common/advisory_lock.h"
 #include "service/common/http.h"
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_gb28181.h"
 #include "service/common/redis_scope.h"
@@ -1323,14 +1323,13 @@ class GbControlService final {
         ruvia::stop_token stop
     ) {
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-        std::shared_ptr<service::common::LiveHub> hub;
-        if constexpr (requires { context.template worker_state<std::shared_ptr<service::common::LiveHub>>(); }) {
-            hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        std::shared_ptr<service::common::LivePort> hub;
+        if constexpr (requires { context.template worker_state<std::shared_ptr<service::common::LivePort>>(); }) {
+            hub = context.template worker_state<std::shared_ptr<service::common::LivePort>>();
         }
         if (hub) {
             service::utils::WorkerWake wake(context.worker());
-            service::common::LiveHub::ChannelWatcher watcher(
-                hub,
+            const auto watcher = hub->watch(
                 std::vector<std::string>{ std::string(topic) },
                 [&wake](std::string_view, std::string_view) {
                     wake.notify();
@@ -1339,7 +1338,7 @@ class GbControlService final {
                     wake.notify();
                 }
             );
-            while (!watcher.confirmed() && !stop.stop_requested()) {
+            while (!watcher->confirmed() && !stop.stop_requested()) {
                 const auto status = co_await wake.wait({ .stop_token_ = stop });
                 if (status != ruvia::wait_status::value) {
                     co_return std::nullopt;

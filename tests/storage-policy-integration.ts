@@ -76,7 +76,7 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
     assert.deepEqual(
         history.map((row) => row.migration_id),
-        ['0001_initial', '0002_outbox_delivery'],
+        ['0001_initial', '0002_outbox_delivery', '0003_schema_cleanup', '0004_durable_actions'],
         'migration history must hold only schema migrations'
     );
     for (const table of ['device_data', 'device_data_acquisition']) {

@@ -1,8 +1,8 @@
-import { sharedChannel } from './redis_channel.fixture';
-import { databaseUrl, redisUrl, apiBase } from './architecture-fixture';
 // Only the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
+import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { until } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -23,6 +23,12 @@ async function restoreSessionStream() {
 async function published(id: string) {
     const rows = await db`SELECT published_at IS NOT NULL AS done FROM outbox_event WHERE id=${id}`;
     return rows[0]?.done === true;
+}
+async function listenerPids() {
+    const rows = await db`SELECT pid FROM pg_stat_activity
+        WHERE datname=current_database() AND usename=current_user
+          AND application_name='iot-outbox-listener' AND state='idle'`;
+    return rows.map((row) => Number(row.pid));
 }
 async function notifyOutbox() {
     await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
@@ -94,9 +100,33 @@ try {
         if (error !== rollback) throw error;
     }
     assert.equal((await db`SELECT id FROM outbox_event WHERE id=${rolledBack}`).length, 0);
-    const immediate = await insert();
-    await until(() => published(immediate), 'committed event was not dispatched');
-    console.log('PASS commit wakes dispatch; rollback does not publish');
+    // Commit directly on a drained queue: the producer dies before Redis PUBLISH.
+    const immediate = crypto.randomUUID();
+    ids.push(immediate);
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+        VALUES(${immediate},'query.changed','auth',${immediate},'test',1)`;
+    await until(() => published(immediate), 'commit without Redis PUBLISH did not wake dispatch');
+    console.log('PASS commit wakes dispatch without Redis PUBLISH; rollback does not publish');
+
+    // Cut just the coordinator's LISTEN session, not its database/Redis pools.
+    const listeners = await listenerPids();
+    assert.equal(listeners.length, 1, 'expected one listener across all workers');
+    const missed = crypto.randomUUID();
+    ids.push(missed);
+    await db.begin(async (tx) => {
+        const [result] = await tx`SELECT pg_terminate_backend(pid, 3000) AS stopped
+            FROM pg_stat_activity WHERE pid=${listeners[0]} AND datname=current_database()
+              AND usename=current_user AND application_name='iot-outbox-listener'`;
+        assert.equal(result?.stopped, true);
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+            VALUES(${missed},'query.changed','auth',${missed},'test',1)`;
+    });
+    await until(async () => {
+        const reconnected = await listenerPids();
+        return reconnected.length === 1 && reconnected[0] !== listeners[0];
+    }, 'coordinator did not re-establish its only LISTEN session');
+    await until(() => published(missed), 'LISTEN reconnect did not catch up missed commits');
+    console.log('PASS listener reconnect catches up commits without Redis PUBLISH');
 
     const topic = `coalesce-${crypto.randomUUID()}`;
     const oldClaim = crypto.randomUUID();
@@ -180,22 +210,34 @@ try {
     await until(() => published(locked), 'row skipped while locked was stranded after unlock');
     console.log('PASS concurrent row lock release does not strand pending work');
 
-    await redis.send('SET', ['iot:coordinator:outbox:lease', 'test-failover-holder', 'PX', '2500']);
-    await until(
-        async () => !(await coordinatorActive()),
-        'outbox coordinator did not yield preempted lease',
-        10000
-    );
+    const lease = 'iot:coordinator:outbox:lease';
+    const temporaryHolder = crypto.randomUUID();
     const recovering = crypto.randomUUID();
     ids.push(recovering);
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-        VALUES(${recovering},'query.changed','auth',${recovering},'test',1)`;
+    await redis.send('SET', [lease, temporaryHolder, 'PX', '15000']);
+    try {
+        await until(
+            async () => !(await coordinatorActive()) && (await listenerPids()).length === 0,
+            'former holder did not yield the lease and close LISTEN',
+            10000
+        );
+        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+            VALUES(${recovering},'query.changed','auth',${recovering},'test',1)`;
+    } finally {
+        await redis.send('EVAL', [
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end; return 0",
+            '1',
+            lease,
+            temporaryHolder,
+        ]);
+    }
     await until(
         () => published(recovering),
         'reacquired coordinator did not catch up durable work',
         15000
     );
     await until(() => coordinatorActive(), 'coordinator lease did not recover', 10000);
+    assert.equal((await listenerPids()).length, 1, 'lease handover leaked a LISTEN session');
     console.log('PASS coordinator failover/reacquire catches up committed events');
 
     // This fixture owns Redis. Temporarily make the destination reject XADD to

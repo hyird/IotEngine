@@ -11,7 +11,6 @@
 #include "service/features/access/access.runtime.h"
 #include "service/features/access/access.service.h"
 #include "service/features/access/access.transport.h"
-#include "service/features/messaging/messaging.service.h"
 #include "service/modules/open_access/open_access.service.h"
 #include "service/modules/open_access/open_access.types.h"
 #include "service/modules/system/auth/auth.service.h"

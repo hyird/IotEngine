@@ -14,6 +14,58 @@
 
 namespace service::edge::session_state {
 
+// Session leases always expire now+930s: every deadline written by claim or
+// refresh is later than every deadline already in kDeadlines, so a sleeper
+// woken at nextDeadline() never misses an earlier one written meanwhile.
+// KEYS: session key, kDeadlines, edge topic channel. ARGV: session value, node id.
+inline constexpr std::string_view kClaimScript = R"lua(
+local now=redis.call('TIME')
+redis.call('SET',KEYS[1],ARGV[1],'EX',930)
+redis.call('ZADD',KEYS[2],now[1]*1000+math.floor(now[2]/1000)+930000,KEYS[1])
+redis.call('PUBLISH',KEYS[3],ARGV[2])
+return 1
+)lua";
+inline constexpr std::string_view kRefreshScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+local now=redis.call('TIME')
+redis.call('EXPIRE',KEYS[1],930)
+redis.call('ZADD',KEYS[2],now[1]*1000+math.floor(now[2]/1000)+930000,KEYS[1])
+return 1
+)lua";
+inline constexpr std::string_view kReleaseScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL',KEYS[1])
+redis.call('ZREM',KEYS[2],KEYS[1])
+redis.call('PUBLISH',KEYS[3],ARGV[2])
+return 1
+)lua";
+// Expiration is a state transition too, even when the owning API process died.
+// Every instance may run this; the atomic ZREM claims each due session, so one
+// edge change listing all expired node ids is published once.
+// KEYS: kDeadlines, edge topic channel. ARGV: session key prefix.
+inline constexpr std::string_view kExpireScript = R"lua(
+local time=redis.call('TIME')
+local now=time[1]*1000+math.floor(time[2]/1000)
+local due=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',now,'LIMIT',0,256)
+local expired={}
+for _,key in ipairs(due) do
+ local ttl=redis.call('PTTL',key)
+ if ttl == -2 then
+  if redis.call('ZREM',KEYS[1],key) == 1 then
+   expired[#expired+1]=string.sub(key,#ARGV[1]+1)
+  end
+ elseif ttl >= 0 then
+  redis.call('ZADD',KEYS[1],now+ttl+1,key)
+ else
+  redis.call('ZREM',KEYS[1],key)
+ end
+end
+if #expired > 0 then
+ redis.call('PUBLISH',KEYS[2],table.concat(expired,','))
+end
+return #expired
+)lua";
+
 // Redis String service::message::edge::sessionKey 存储 epoch 与连接所属 Worker；
 // 有序集合维护过期索引。固定 Hash ORM 无法映射该字符串格式及跨键原子更新，service 使用以下映射。
 inline constexpr std::string_view kDeadlines = "iot:edge:session-deadlines";

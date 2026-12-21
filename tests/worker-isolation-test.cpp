@@ -1,13 +1,12 @@
 #include <iostream>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "service/common/live_hub.h"
 #include "service/common/message_edge.h"
 #include "service/common/redis_scope.h"
+#include "service/features/live/hub/hub.service.h"
 
 namespace {
 
@@ -40,9 +39,10 @@ void verifyDirectedAddresses() {
 // confirmation loss across rapid unregister/re-register, in-flight UNSUBSCRIBE,
 // in-flight SUBSCRIBE cancellation, and reconnect recovery.
 void verifyLiveHubDynamicStateMachine() {
-    auto hub = std::make_shared<service::common::LiveHub>();
+    auto hub = std::make_shared<service::live::LiveHub>();
+    service::common::LivePort& port = *hub;
     const std::vector<std::string> statics{ "static:auth" };
-    hub->configureChannels({}, {}, statics);
+    hub->configureChannels({}, statics);
     int controlNotifies = 0;
     hub->setControlNotify([&] {
         ++controlNotifies;
@@ -58,14 +58,11 @@ void verifyLiveHubDynamicStateMachine() {
     // BEFORE takePendingControl emits UNSUBSCRIBE: confirmation must NOT be lost!
     {
         int readyCount = 0;
-        std::optional<service::common::LiveHub::ChannelWatcher> w1;
-        w1.emplace(hub, std::vector<std::string>{ "dyn:a" }, [](std::string_view, std::string_view) {
-        },
-                   [&](bool ready) {
-                       if (ready) {
-                           ++readyCount;
-                       }
-                   });
+        auto w1 = port.watch({ "dyn:a" }, {}, [&readyCount](bool ready) {
+            if (ready) {
+                ++readyCount;
+            }
+        });
         require(!w1->confirmed(), "unsubscribed dynamic channel reported confirmed");
         hub->takePendingControl(toSub, toUnsub);
         require(toSub == std::vector<std::string>{ "dyn:a" } && toUnsub.empty(), "expected SUBSCRIBE dyn:a");
@@ -74,9 +71,8 @@ void verifyLiveHubDynamicStateMachine() {
 
         // Unregister w1, then immediately register w2 before pumpControlWrites runs.
         w1.reset();
-        service::common::LiveHub::ChannelWatcher w2(hub, { "dyn:a" }, [](std::string_view, std::string_view) {
-        });
-        require(w2.confirmed(), "immediate re-register lost confirmation state before UNSUBSCRIBE was sent");
+        const auto w2 = port.watch({ "dyn:a" }, {});
+        require(w2->confirmed(), "immediate re-register lost confirmation state before UNSUBSCRIBE was sent");
         hub->takePendingControl(toSub, toUnsub);
         require(toSub.empty() && toUnsub.empty(), "immediate re-register emitted redundant wire ops");
     }
@@ -86,14 +82,12 @@ void verifyLiveHubDynamicStateMachine() {
     require(toSub.empty() && toUnsub == std::vector<std::string>{ "dyn:a" }, "expected UNSUBSCRIBE dyn:a");
     {
         int w3Ready = 0;
-        service::common::LiveHub::ChannelWatcher w3(hub, { "dyn:a" }, [](std::string_view, std::string_view) {
-        },
-                                                    [&](bool ready) {
-                                                        if (ready) {
-                                                            ++w3Ready;
-                                                        }
-                                                    });
-        require(!w3.confirmed(), "channel must not be confirmed while UNSUBSCRIBE is in flight");
+        const auto w3 = port.watch({ "dyn:a" }, {}, [&w3Ready](bool ready) {
+            if (ready) {
+                ++w3Ready;
+            }
+        });
+        require(!w3->confirmed(), "channel must not be confirmed while UNSUBSCRIBE is in flight");
         hub->takePendingControl(toSub, toUnsub);
         require(toSub.empty() && toUnsub.empty(), "must not overlap SUBSCRIBE while UNSUBSCRIBE is in flight");
         // Now Redis delivers unsubscribed for the old UNSUBSCRIBE -> transitions to Idle and schedules SUBSCRIBE.
@@ -103,7 +97,7 @@ void verifyLiveHubDynamicStateMachine() {
         hub->takePendingControl(toSub, toUnsub);
         require(toSub == std::vector<std::string>{ "dyn:a" } && toUnsub.empty(), "expected re-SUBSCRIBE after unsubscribed");
         hub->onChannelConfirmed("dyn:a");
-        require(w3.confirmed() && w3Ready == 1, "w3 did not confirm after re-SUBSCRIBE");
+        require(w3->confirmed() && w3Ready == 1, "w3 did not confirm after re-SUBSCRIBE");
     }
     // Drain cleanup UNSUBSCRIBE for w3.
     hub->takePendingControl(toSub, toUnsub);
@@ -112,8 +106,7 @@ void verifyLiveHubDynamicStateMachine() {
 
     // 3. Watcher departs while SUBSCRIBE is still in flight -> must UNSUBSCRIBE once subscribed arrives.
     {
-        service::common::LiveHub::ChannelWatcher temp(hub, { "dyn:b" }, [](std::string_view, std::string_view) {
-        });
+        const auto temp = port.watch({ "dyn:b" }, {});
         hub->takePendingControl(toSub, toUnsub);
         require(toSub == std::vector<std::string>{ "dyn:b" }, "expected SUBSCRIBE dyn:b");
     }
@@ -130,18 +123,16 @@ void verifyLiveHubDynamicStateMachine() {
     {
         int stateEvents = 0;
         bool lastState = false;
-        service::common::LiveHub::ChannelWatcher w4(hub, { "static:auth", "dyn:c" }, [](std::string_view, std::string_view) {
-        },
-                                                    [&](bool ready) {
-                                                        ++stateEvents;
-                                                        lastState = ready;
-                                                    });
+        const auto w4 = port.watch({ "static:auth", "dyn:c" }, {}, [&stateEvents, &lastState](bool ready) {
+            ++stateEvents;
+            lastState = ready;
+        });
         hub->takePendingControl(toSub, toUnsub);
         hub->onChannelConfirmed("dyn:c");
-        require(w4.confirmed() && stateEvents == 1 && lastState, "w4 initial confirm failed");
+        require(w4->confirmed() && stateEvents == 1 && lastState, "w4 initial confirm failed");
 
         hub->onSubscriptionLost();
-        require(!w4.confirmed() && stateEvents == 2 && !lastState, "w4 did not observe loss");
+        require(!w4->confirmed() && stateEvents == 2 && !lastState, "w4 did not observe loss");
         const auto active = hub->beginConnection();
         require(active == std::vector<std::string>{ "dyn:c" }, "beginConnection did not collect dyn:c");
         hub->takePendingControl(toSub, toUnsub);
@@ -149,8 +140,31 @@ void verifyLiveHubDynamicStateMachine() {
         hub->onChannelConfirmed("static:auth");
         hub->onChannelConfirmed("dyn:c");
         hub->onSubscriptionReady(true);
-        require(w4.confirmed() && stateEvents == 3 && lastState, "w4 did not recover after reconnect");
+        require(w4->confirmed() && stateEvents == 3 && lastState, "w4 did not recover after reconnect");
     }
+}
+
+// A wake can synchronously finish another request and install its successor.
+// Neither the retired request nor the newcomer should receive the current event.
+void verifyLiveUnbindDuringDispatch() {
+    auto hub = std::make_shared<service::live::LiveHub>();
+    service::common::LivePort& port = *hub;
+    std::shared_ptr<service::common::LivePort::Watcher> next;
+    std::vector<std::string> deliveries;
+    const auto first = port.watch({ "shared", "shared" }, [&next, &deliveries, &port](std::string_view, std::string_view payload) {
+        deliveries.emplace_back(payload);
+        if (payload == "first") {
+            next = port.watch({ "shared" }, [&deliveries](std::string_view, std::string_view message) {
+                deliveries.emplace_back("new:" + std::string(message));
+            });
+        }
+    });
+    next = port.watch({ "shared" }, [&deliveries](std::string_view, std::string_view) {
+        deliveries.emplace_back("retired");
+    });
+    hub->dispatch("shared", "first");
+    hub->dispatch("shared", "second");
+    require(deliveries == std::vector<std::string>{ "first", "second", "new:second" }, "dispatch crossed a live registration lifetime");
 }
 } // namespace
 
@@ -158,6 +172,7 @@ int main() {
     try {
         verifyDirectedAddresses();
         verifyLiveHubDynamicStateMachine();
+        verifyLiveUnbindDuringDispatch();
         std::cout << "worker isolation tests passed\n";
         return 0;
     } catch (const std::exception& error) {

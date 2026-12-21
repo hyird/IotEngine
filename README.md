@@ -37,7 +37,7 @@ mise install
 mise exec -- bun install --frozen-lockfile
 ```
 
-启动前在 `.env` 中修改实际的数据库连接、Redis 连接、不少于 32 个字符的随机 `JWT_SECRET`、`JWT_REFRESH_SECRET` 与 `IOT_SECRET_KEY`（用于开放接入及第三方凭据静态 AEAD 加密），并按需设置首次初始化管理员密码 `IOT_INITIAL_ADMIN_PASSWORD`（至少 12 个字符）。
+启动前在 `.env` 中修改实际的数据库连接、Redis 连接、不少于 32 个字符的随机 `JWT_SECRET`、`JWT_REFRESH_SECRET` 与 `IOT_SECRET_KEY`（用于开放接入及第三方凭据静态 AEAD 加密），并在首次创建管理员前设置密码 `IOT_INITIAL_ADMIN_PASSWORD`（至少 12 个字符）。已有用户的数据库不需要此项；空库缺少此项时拒绝启动，不在日志中生成或输出密码。
 
 ### 2. 构建与启动服务端
 

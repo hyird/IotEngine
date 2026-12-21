@@ -66,7 +66,8 @@ interface Entry<Target> {
     key: string;
     target: Target;
     observers: Map<SnapshotObserver<unknown>, ObserverEntry<Target>>;
-    channelScopes: Map<string, string>;
+    /** A null scope discards frames still arriving after a dynamic channel was released. */
+    channelScopes: Map<string, string | null>;
     syncQueued: boolean;
     run?: Run<Target>;
     failure?: Error;
@@ -122,7 +123,7 @@ export class LiveSubscriptions<Target> {
             this.close(entry);
             entry.values.clear();
             entry.errors.clear();
-            entry.channelScopes.clear();
+            if (changedAccount) entry.channelScopes.clear();
         }
         if (changedAccount) this.options.transport.accountChanged?.();
         for (const entry of entries) {
@@ -269,7 +270,7 @@ export class LiveSubscriptions<Target> {
                 if (active) continue;
                 entry.values.delete(channel);
                 entry.errors.delete(channel);
-                entry.channelScopes.delete(channel);
+                entry.channelScopes.set(channel, null);
             }
             if (!entry.run) {
                 this.start(entry);
@@ -301,19 +302,22 @@ export class LiveSubscriptions<Target> {
             return;
         const run: Run<Target> = { live: true, close: () => {} };
         entry.run = run;
-        const current = () => run.live && entry.run === run;
+        const current = (channel?: string) =>
+            run.live &&
+            entry.run === run &&
+            (channel === undefined || entry.channelScopes.get(channel) !== null);
         const opened = this.options.transport.open(
             entry.target,
             { token, shared: this.sharedChannel },
             {
                 next: (channel, value) => {
-                    if (current()) this.deliver(entry, channel, value);
+                    if (current(channel)) this.deliver(entry, channel, value);
                 },
                 delta: (channel, delta) => {
-                    if (current()) this.applyDelta(entry, channel, delta);
+                    if (current(channel)) this.applyDelta(entry, channel, delta);
                 },
                 reject: (channel, error) => {
-                    if (current()) this.reject(entry, channel, error);
+                    if (current(channel)) this.reject(entry, channel, error);
                 },
                 interrupted: (error) => {
                     if (current()) this.setConnectionError(entry, error);

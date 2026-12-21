@@ -1,67 +1,88 @@
 #pragma once
 
-#include <string>
 #include <string_view>
 
-#include <ruvia/db_entity.h>
+namespace service::edge::projection {
 
-#include "service/common/edge.entity.h"
-
-namespace service::edge::persistence {
-
-using service::common::entities::EdgeNodeInterfaceEntity;
-using service::common::entities::EdgeNodeNetworkEntity;
-using service::common::entities::EdgeNodeSerialEntity;
-using service::common::entities::EdgeTaskEntity;
-
-RUVIA_DB_PROJECTION(EdgeAuthorization, RUVIA_DB_COLUMN(imei, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(enrollment_status, std::string));
-
-RUVIA_DB_PROJECTION(CapabilityDelta, RUVIA_DB_COLUMN(replay, bool), RUVIA_DB_COLUMN(changed, bool), RUVIA_DB_COLUMN(vpn_changed, bool));
-
-RUVIA_DB_PROJECTION(CommandReadback, RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(elements, std::string), RUVIA_DB_COLUMN(model_id, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(storage_policy, std::string), RUVIA_DB_COLUMN(storage_interval, std::string));
-
-// 分块字段是动态序号，值为原始 Protobuf。Ruvia Redis ORM 无法映射
-// 动态字段及原子完整性检查，使用本映射和下面的 Lua 维护。
-struct TelemetryUploadRecord final {
-    std::string nodeId;
-    std::string deviceId;
-    std::string reportId;
-
-    [[nodiscard]] std::string key() const {
-        return "iot:edge:telemetry-upload:" + nodeId + ':' + deviceId + ':' + reportId;
-    }
-};
-
-// KEYS[1] upload record; ARGV: metadata signature, part index, part count, part wire.
-// Returns 0 while parts are missing (or after completion), else every part in order.
-inline constexpr std::string_view kStoreTelemetryPartScript = R"lua(
-if redis.call('HGET', KEYS[1], 'done') then return 0 end
-local signature = redis.call('HGET', KEYS[1], 'signature')
-if signature and signature ~= ARGV[1] then return redis.error_reply('telemetry part metadata conflict') end
-local field = 'part:' .. ARGV[2]
-local previous = redis.call('HGET', KEYS[1], field)
-if previous and previous ~= ARGV[4] then return redis.error_reply('telemetry part content conflict') end
-local bytes = tonumber(redis.call('HGET', KEYS[1], 'bytes') or '0')
-if not previous then
-    if bytes + #ARGV[4] > 4194304 then return redis.error_reply('telemetry upload size limit') end
-    redis.call('HSET', KEYS[1], 'signature', ARGV[1], 'bytes', bytes + #ARGV[4], field, ARGV[4])
-end
-local parts = {}
-for i = 0, tonumber(ARGV[3]) - 1 do
-    local part = redis.call('HGET', KEYS[1], 'part:' .. i)
-    if not part then return 0 end
-    parts[#parts + 1] = part
-end
-return parts
-)lua";
-
-// 未完成分块保持持久化，不靠 TTL 丢弃已确认的数据。业务消息已进入
-// 持久队列后才回收分块，保留七天去重回执；重放仍受历史记录幂等约束。
-inline constexpr std::string_view kFinishTelemetryUploadScript = R"lua(
-redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'done', '1')
-redis.call('EXPIRE', KEYS[1], 604800)
+// SET NX: establishes a Worker lease or a recovery lease of an expired owner.
+inline constexpr std::string_view kClaimLeaseScript = R"lua(
+if not redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'NX') then return 0 end
+local now = redis.call('TIME')
+redis.call('ZADD', KEYS[2], now[1] * 1000 + math.floor(now[2] / 1000) + tonumber(ARGV[2]), ARGV[3])
 return 1
 )lua";
 
-} // namespace service::edge::persistence
+// Token-checked renewal; never recreates an expired lease.
+inline constexpr std::string_view kRenewLeaseScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+local now = redis.call('TIME')
+redis.call('ZADD', KEYS[2], now[1] * 1000 + math.floor(now[2] / 1000) + tonumber(ARGV[2]), ARGV[3])
+return 1
+)lua";
+
+inline constexpr std::string_view kReleaseLeaseScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+)lua";
+
+// Deletes a recovered Stream only after it is empty and has no pending entries.
+inline constexpr std::string_view kEraseDeadStreamScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('EXISTS', KEYS[2]) ~= 0 then
+  if redis.call('XLEN', KEYS[2]) ~= 0 then return 0 end
+  local groups = redis.call('XINFO', 'GROUPS', KEYS[2])
+  for _, group in ipairs(groups) do
+    for index = 1, #group, 2 do
+      if group[index] == 'pending' and tonumber(group[index + 1]) > 0 then
+        return 0
+      end
+    end
+  end
+  redis.call('DEL', KEYS[2])
+end
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[3], KEYS[2])
+redis.call('ZREM', KEYS[4], KEYS[2])
+return 1
+)lua";
+
+// Acknowledges projected entries only while the consuming lease is still owned.
+inline constexpr std::string_view kAcknowledgeFencedScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+local group = ARGV[2]
+local removed = 0
+for index = 3, #ARGV do
+  redis.call('XACK', KEYS[2], group, ARGV[index])
+  redis.call('XDEL', KEYS[2], ARGV[index])
+  removed = removed + redis.call('ZREM', KEYS[3], ARGV[index])
+end
+if removed > 0 then redis.call('PUBLISH', KEYS[4], 'changed') end
+return 1
+)lua";
+
+// Bootstraps existing registered Streams once on startup, preserving live leases.
+inline constexpr std::string_view kSeedRecoveryDeadlineScript = R"lua(
+if redis.call('EXISTS', KEYS[2]) == 0 then
+  redis.call('SREM', KEYS[1], KEYS[2])
+  redis.call('ZREM', KEYS[4], KEYS[2])
+  return 0
+end
+local now = redis.call('TIME')
+local ttl = math.max(0, redis.call('PTTL', KEYS[3]))
+return redis.call('ZADD', KEYS[4], 'NX', now[1] * 1000 + math.floor(now[2] / 1000) + ttl, KEYS[2])
+)lua";
+
+inline constexpr std::string_view kDueRecoveryStreamsScript = R"lua(
+local now = redis.call('TIME')
+return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now[1] * 1000 + math.floor(now[2] / 1000), 'LIMIT', 0, 128)
+)lua";
+
+inline constexpr std::string_view kNextRecoveryDeadlineScript = R"lua(
+local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+if #first == 0 then return 0 end
+local now = redis.call('TIME')
+return math.max(1, tonumber(first[2]) - now[1] * 1000 - math.floor(now[2] / 1000))
+)lua";
+
+} // namespace service::edge::projection

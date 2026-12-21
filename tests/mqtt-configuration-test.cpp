@@ -103,6 +103,19 @@ void testRejectedConfiguration() {
         rejected = true;
     }
     require(rejected, "wildcard sample topic accepted as a concrete publication topic");
+
+    auto tree = configuration(R"("identitySource":"payload","deviceCodeField":"serial",)", "");
+    tree.replace(tree.find("\"topic\":\"devices\""), 17, "\"topic\":\"devices/#\"");
+    const auto parent = preview(tree, "devices", R"({"serial":"D001","temperature":1})");
+    require(parent.get<"records">().front().get<"deviceCode">().view() == "D001", "trailing # must also match the parent topic");
+    tree.replace(tree.find("devices/#"), 9, "#");
+    rejected = false;
+    try {
+        (void)preview(tree, "$SYS/metrics", R"({"serial":"D001","temperature":1})");
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    require(rejected, "a root wildcard must not match system topics");
 }
 
 void testTemplates() {
@@ -274,7 +287,8 @@ void testMultipleReports() {
     const auto config = configuration("\"timeSource\":\"payload\",\"timeField\":\"ignored-root-clock\",\"reports\":[" + first + ',' + second + "],", "");
     const auto value = preview(config, "devices/D001/alternate", R"({"value":42})", "D001");
     require(value.get<"records">().size() == 1 && value.get<"records">()[0].get<"points">()[0].get<"value">().view() == "42", "preview did not select second report");
-    for (const auto& bad : { configuration("\"reports\":[],", ""), configuration("\"reports\":[" + first + ',' + first + "],", ""), configuration("\"reports\":[" + first + ',' + report("00000000-0000-4000-8000-000000000003", "重叠", "devices/+/temperature", "/value") + "],", "") }) {
+    const auto invalidSelector = report("00000000-0000-4000-8000-000000000003", "无效路径", "devices/{param:serial}/other", "/~2");
+    for (const auto& bad : { configuration("\"reports\":[],", ""), configuration("\"reports\":[" + first + ',' + first + "],", ""), configuration("\"reports\":[" + first + ',' + invalidSelector + "],", ""), configuration("\"reports\":[" + first + ',' + report("00000000-0000-4000-8000-000000000003", "重叠", "devices/+/temperature", "/value") + "],", "") }) {
         bool rejected = false;
         try {
             (void)preview(bad, "devices/D001/temperature", "{}", "D001");

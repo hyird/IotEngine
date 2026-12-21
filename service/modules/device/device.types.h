@@ -14,6 +14,7 @@
 #include "service/common/http.h"
 #include "service/common/mqtt_report.h"
 #include "service/common/uuid.h"
+#include "service/modules/debug/debug.types.h"
 #include "service/modules/link/link.types.h"
 #include "service/modules/protocol/protocol.types.h"
 
@@ -24,9 +25,6 @@ inline constexpr std::int64_t kHistoryRangeRecordLimit{ 50000 };
 
 RUVIA_MODEL(DeviceCardPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(field, ruvia::model_string), RUVIA_OPTIONAL_FIELD(visible, bool), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string));
 RUVIA_MODEL(DeviceMqttCardConfiguration, RUVIA_REQUIRED_FIELD(points, ruvia::model_array<DeviceCardPoint>), RUVIA_OPTIONAL_FIELD(reports, ruvia::model_array<service::common::MqttReport>), RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::model_array<DeviceCardPoint>), RUVIA_OPTIONAL_FIELD(pointVisibility, ruvia::json_object), RUVIA_OPTIONAL_FIELD(commandTopic, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTemplate, ruvia::model_string));
-
-RUVIA_MODEL(DeviceDebugPacketDto, RUVIA_REQUIRED_FIELD_NAME("acquisition_id", acquisitionId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(direction, ruvia::model_string), RUVIA_OPTIONAL_FIELD(source, ruvia::model_string), RUVIA_OPTIONAL_FIELD(address, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_id", edgeNodeId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_name", edgeNodeName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("payload_hex", payloadHex, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("time_ms", timeMs, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("transport_status", transportStatus, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("response_status", responseStatus, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("parse_status", parseStatus, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("revision", revision, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("reply_to_packet_id", replyToPacketId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(reason, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("parsed_json", parsedJson, ruvia::model_string));
-RUVIA_MODEL(DeviceDebugAcquisitionDto, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("started_at_ms", startedAtMs, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("finished_at_ms", finishedAtMs, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("last_packet_at_ms", lastPacketAtMs, ruvia::model_string), RUVIA_OPTIONAL_FIELD(state, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(packets, ruvia::model_boxed_array<DeviceDebugPacketDto>));
 
 RUVIA_MODEL(DeviceEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::model_string, RUVIA_UUID("调试设备 ID 必须是 UUID")), RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::model_string, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
 RUVIA_MODEL(DeviceSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string, RUVIA_UUID("sessionId 必须是 UUID")));
@@ -204,7 +202,7 @@ RUVIA_MODEL(DeviceGroupItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), R
 // page 与 pageSize 同时传入为分页查询，同时省略为按时间范围取全部记录；只传其一由 Service 拒绝。
 RUVIA_MODEL(DeviceHistoryQuery, RUVIA_REQUIRED_FIELD(startTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "startTime 不能为空")), RUVIA_REQUIRED_FIELD(endTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "endTime 不能为空")), RUVIA_OPTIONAL_FIELD(page, std::int64_t, RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")));
 
-RUVIA_MODEL(DeviceDebugPacketsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceDebugAcquisitionDto>));
+RUVIA_MODEL(DeviceDebugPacketsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>));
 RUVIA_MODEL(DeviceSharesResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceShareItemDto>));
 RUVIA_MODEL(DeviceShareTargetsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceShareTargetDto>));
 RUVIA_MODEL(DevicePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DevicePageDataDto));

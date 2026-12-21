@@ -39,18 +39,18 @@ namespace service::edge::projection {
 // Worker-local and never shared.
 class ProjectionRuntime final {
   public:
-    explicit ProjectionRuntime(observability::RuntimeDiagnostics& diagnostics) : diagnostics_(diagnostics) {}
+    explicit ProjectionRuntime(observability::RuntimeDiagnostics& diagnostics);
 
     ProjectionRuntime(const ProjectionRuntime&) = delete;
     ProjectionRuntime& operator=(const ProjectionRuntime&) = delete;
 
-    ~ProjectionRuntime() { stop(); }
+    ~ProjectionRuntime();
 
     void start(ruvia::web_worker_ref worker);
 
     void stop() noexcept;
 
-    [[nodiscard]] bool failed() const noexcept { return failed_.load(); }
+    [[nodiscard]] bool failed() const noexcept;
 
   private:
     static constexpr std::size_t kBatchSize = 512;
@@ -66,18 +66,10 @@ class ProjectionRuntime final {
         std::size_t revision = 0;
         std::chrono::steady_clock::time_point nextDiscovery{};
 
-        void add(ProjectorStreamOwner owner) {
-            streams.push_back(owner.stream);
-            dead.emplace(owner.stream, std::move(owner));
-            ++revision;
-        }
+        void add(ProjectorStreamOwner owner);
 
         std::map<std::string, ProjectorStreamOwner, std::less<>>::iterator
-        drop(std::map<std::string, ProjectorStreamOwner, std::less<>>::iterator entry) {
-            streams.erase(std::remove(streams.begin(), streams.end(), entry->first), streams.end());
-            ++revision;
-            return dead.erase(entry);
-        }
+        drop(std::map<std::string, ProjectorStreamOwner, std::less<>>::iterator entry);
     };
 
     struct DerivedExpiry final {
@@ -86,13 +78,9 @@ class ProjectionRuntime final {
         std::shared_ptr<ruvia::stop_source> stop;
     };
 
-    bool active(ruvia::web_worker_context& context) const {
-        return running_.load() && !stop_.stop_requested() && !leaseLost_.load();
-    }
+    bool active(ruvia::web_worker_context& context) const;
 
-    ruvia::task<void> pause(ruvia::web_worker_context& context) {
-        (void)co_await ruvia::sleep_for(context.worker(), kRetryDelay, stop_);
-    }
+    ruvia::task<void> pause(ruvia::web_worker_context& context);
 
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready);
 
@@ -102,27 +90,7 @@ class ProjectionRuntime final {
 
     // A dead owner is recovered only after its lease expired; the recovery lease
     // is held before its consumer group is created or its first entry is read.
-    template <typename Redis>
-    ruvia::task<void> adoptDeadStreams(const Redis& redis, ReadSet& reads) {
-        const auto discovered =
-            co_await ProjectorStreams::discoverDeadStreams(redis, reads.current.stream, workerIndex_, instance_);
-        for (const auto& dead : discovered) {
-            if (reads.dead.contains(dead.stream)) {
-                continue;
-            }
-            if (!co_await service::utils::redis::ensureGroupIfPresent(redis, dead.stream, kIngressGroup)) {
-                (void)co_await ProjectorStreams::eraseDeadStream(redis, dead);
-                continue;
-            }
-            if (!co_await ProjectorStreams::renewLease(redis, dead.lease, dead.token)) {
-                continue;
-            }
-            recoveryLeases_[dead.lease] = dead.token;
-            co_await ProjectorStreams::registerStream(redis, dead.stream);
-            reads.add(dead);
-            reads.recovering = true;
-        }
-    }
+    ruvia::task<void> adoptDeadStreams(const ruvia::redis_executor& redis, ReadSet& reads);
 
     ruvia::task<void> consume(ruvia::web_worker_context& context, ReadSet& reads, service::utils::WorkerWake& notifications, std::size_t revision);
 
@@ -148,9 +116,7 @@ class ProjectionRuntime final {
 
     void markLeaseLost(ruvia::web_worker_context& context) noexcept;
 
-    std::vector<std::pair<std::string, std::string>> recoveryLeaseSnapshot() const {
-        return { recoveryLeases_.begin(), recoveryLeases_.end() };
-    }
+    std::vector<std::pair<std::string, std::string>> recoveryLeaseSnapshot() const;
 
     ruvia::task<void> maintainLeases(ruvia::web_worker_context& context, ProjectorStreamOwner current, ruvia::stop_token scopeStop);
 

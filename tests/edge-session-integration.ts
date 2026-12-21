@@ -1,9 +1,10 @@
 // Uses only the disposable architecture Redis fixture.
 import assert from 'node:assert/strict';
 import { redisUrl } from './architecture-fixture';
+
 const redis = new Bun.RedisClient(redisUrl);
 const subscriber = new Bun.RedisClient(redisUrl);
-const source = await Bun.file('service/features/edge/session/session.service.h').text();
+const source = await Bun.file('service/features/edge/session/session.entity.h').text();
 const script = (name: string) => {
     const position = source.indexOf(`${name} =`);
     assert(position >= 0);

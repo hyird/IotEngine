@@ -45,17 +45,27 @@
 #include "service/features/alert/alert.service.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/collector.service.h"
+#include "service/features/collector/command/command.service.h"
+#include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/engine/engine.runtime.h"
+#include "service/features/collector/fins/fins.protocol.h"
+#include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/collector/modbus/modbus.protocol.h"
+#include "service/features/collector/ownership/ownership.service.h"
+#include "service/features/collector/packet/packet.service.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
+#include "service/features/collector/snapshot/snapshot.protocol.h"
+#include "service/features/collector/state/state.entity.h"
+#include "service/features/collector/state/state.service.h"
 #include "service/features/collector/tcp/tcp.transport.h"
 #include "service/features/command/command.service.h"
 #include "service/features/configuration/configuration.service.h"
+#include "service/features/edge/acquisition/acquisition.protocol.h"
+#include "service/features/edge/acquisition/acquisition.service.h"
 #include "service/features/edge/edge.service.h"
-#include "service/features/edge/projection/projection.service.h"
 #include "service/features/edge/session/session.service.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
@@ -88,22 +98,6 @@ Result runTask(ruvia::task<Result> task) {
         return result;
     }
 }
-
-struct RecordingRedis {
-    explicit RecordingRedis(std::int64_t result)
-        : reply(test::redisInteger(result)) {}
-
-    ruvia::task<ruvia::redis_value>
-    eval_script(const ruvia::redis_script&, std::span<const std::string_view> inputKeys, std::span<const std::string_view> inputArguments) const {
-        keys.assign(inputKeys.begin(), inputKeys.end());
-        arguments.assign(inputArguments.begin(), inputArguments.end());
-        co_return reply;
-    }
-
-    mutable std::vector<std::string> keys;
-    mutable std::vector<std::string> arguments;
-    ruvia::redis_value reply;
-};
 
 struct FailingLatestPipeline {
     ruvia::redis_value error = test::redisError("injected latest projection failure");
@@ -1152,7 +1146,7 @@ void testSl651CommunicationModes() {
     auto next = previous;
     next.devices.front().sl651ResponseMode = "M4";
     require(collector::config::signature(previous) != collector::config::signature(next), "SL651 mode change did not invalidate runtime snapshot");
-    const auto restored = collector::config::detail::device({ { "protocol", "SL651" }, { "storage_policy", "report" }, { "sl651_response_mode", "M3" } });
+    const auto restored = collector::config::SnapshotCodec::device({ { "protocol", "SL651" }, { "storage_policy", "report" }, { "sl651_response_mode", "M3" } });
     require(restored.sl651ResponseMode == "M3", "SL651 mode was lost when loading Redis snapshot");
     const auto refreshCrc = [](std::vector<std::uint8_t> frame, std::uint8_t ending) {
         frame[frame.size() - 3] = ending;
@@ -2223,13 +2217,13 @@ void testRuntimeWritableContract() {
         changed.configKey = "element:replacement";
     });
 
-    const auto element = service::collector::config::detail::element(
+    const auto element = service::collector::config::SnapshotCodec::element(
         { { "id", "runtime-config-element" }, { "writable", "1" } }
     );
     require(element.writable, "runtime did not deserialize writable state");
     bool rejectedInvalidDecimals = false;
     try {
-        (void)service::collector::config::detail::element(
+        (void)service::collector::config::SnapshotCodec::element(
             { { "id", "runtime-config-element" }, { "decimals", "1x" } }
         );
     } catch (const std::runtime_error& error) {
@@ -2240,7 +2234,7 @@ void testRuntimeWritableContract() {
     require(rejectedInvalidDecimals, "runtime accepted an element decimals with trailing bytes");
     bool rejectedOutOfRangeSlave = false;
     try {
-        (void)service::collector::config::detail::device(
+        (void)service::collector::config::SnapshotCodec::device(
             { { "id", "runtime-config-device" }, { "slave_id", "300" } }
         );
     } catch (const std::runtime_error& error) {
@@ -2251,7 +2245,7 @@ void testRuntimeWritableContract() {
     require(rejectedOutOfRangeSlave, "runtime wrapped an out-of-range Modbus slave id");
     bool rejectedInvalidWritable = false;
     try {
-        (void)service::collector::config::detail::element(
+        (void)service::collector::config::SnapshotCodec::element(
             { { "id", "runtime-config-element" }, { "writable", "2" } }
         );
     } catch (const std::runtime_error& error) {
@@ -2262,7 +2256,7 @@ void testRuntimeWritableContract() {
     require(rejectedInvalidWritable, "runtime accepted a non-boolean writable flag");
     bool rejectedInvalidHeartbeat = false;
     try {
-        (void)service::collector::config::detail::device(
+        (void)service::collector::config::SnapshotCodec::device(
             { { "id", "runtime-config-device" }, { "heartbeat_hex", "0G" } }
         );
     } catch (const std::runtime_error& error) {
@@ -2598,7 +2592,7 @@ void testEventPublicationNotifiesConsumers() {
         const auto inputChannel = service::message::consumer::inputChannel(kChannels, stream);
         auto input = redis.subscription();
         co_await subscribeConfirmed(input, inputChannel);
-        const auto script = co_await redis.script_load(service::access::persistence::kPublishEventScript);
+        const auto script = co_await redis.script_load(service::messaging::stream::kPublishEventScript);
         constexpr std::string_view data{ R"({"source":"telemetry","raw":"a\u0000b"})" };
         auto pipeline = redis.pipeline();
         service::access::event::queue(pipeline, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data);
@@ -3599,7 +3593,7 @@ void testExternalIoCurrentUnit() {
     auto& sources = calculations[std::string(deviceId)].sources;
     const auto collect = [&]() {
         std::vector<service::message::ParsedDeviceMessage> output;
-        service::edge::projection::ProjectionService::collectTelemetry(catalog, nodeId, 1784856700000, batch, output, items, calculations);
+        service::edge::projection::TelemetryProjection::collectTelemetry(catalog.at(std::string(nodeId)), nodeId, 1784856700000, *record, output, items, calculations);
         require(output.size() == 1, "IO current projection missing");
         return output.front().valuesJson;
     };
@@ -3648,7 +3642,8 @@ void testEdgeParsedMessageContract() {
         .fields = service::message::parsedFields(parsed)
     };
     require(service::message::parsedFrom(rawStream).rawPayloads == parsed.rawPayloads, "edge history raw response array lost bytes or ordering in Redis serialization");
-    using EdgeResponseProjection = service::edge::projection::ProjectionService;
+    using service::edge::projection::TelemetryProjection;
+    using service::edge::projection::TelemetryUploads;
     service::edge::metadata::Catalog catalog;
     catalog[parsed.connectionId][parsed.deviceId] = {
         .linkId = parsed.linkId,
@@ -3668,20 +3663,20 @@ void testEdgeParsedMessageContract() {
     record->add_raw_payloads(std::string("\x03\x00\x00\x04", 4));
     record->add_raw_packet_ids(std::string(16, '\x05'));
     std::vector<service::message::ParsedDeviceMessage> projected;
-    EdgeResponseProjection::collectTelemetry(catalog, parsed.connectionId, parsed.occurredAtMs, batch, projected);
+    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
     require(projected.size() == 1 && projected.front().rawPayloads == std::vector<std::vector<std::uint8_t>>{ { 0x03, 0x00, 0x00, 0x04 } }, "edge wire response did not become a single-item history raw payload array");
     record->set_raw_payloads(0, std::string("\x7e\x7e\x00\xff", 4));
     projected.clear();
-    EdgeResponseProjection::collectTelemetry(catalog, parsed.connectionId, parsed.occurredAtMs, batch, projected);
+    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
     require(projected.front().rawPayloads == std::vector<std::vector<std::uint8_t>>{ { 0x7e, 0x7e, 0x00, 0xff } }, "edge raw array did not preserve the exact response");
     record->clear_raw_packet_ids();
     record->add_raw_payloads(std::string("\x01\x02", 2));
     projected.clear();
-    EdgeResponseProjection::collectTelemetry(catalog, parsed.connectionId, parsed.occurredAtMs, batch, projected);
+    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
     const auto legacyRecord = projected.front();
     require(legacyRecord.rawPacketIds.size() == 2 && legacyRecord.rawPacketIds[0] != legacyRecord.rawPacketIds[1], "legacy telemetry did not retain distinct original frame identities");
     projected.clear();
-    EdgeResponseProjection::collectTelemetry(catalog, parsed.connectionId, parsed.occurredAtMs, batch, projected);
+    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
     require(projected.front().rawPacketIds == legacyRecord.rawPacketIds, "legacy telemetry replay changed original frame identities");
     pb::TelemetryBatch rawBatch;
     auto& rawRecord = *rawBatch.add_records();
@@ -3711,7 +3706,7 @@ void testEdgeParsedMessageContract() {
     area->set_scale(1.0);
     area->set_decimals(-1);
     projected.clear();
-    EdgeResponseProjection::collectTelemetry(catalog, parsed.connectionId, parsed.occurredAtMs, rawBatch, projected, configuration);
+    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, rawRecord, projected, configuration);
     const auto rawProjected = projected.front();
     require(rawProjected.rawPayloads == std::vector<std::vector<std::uint8_t>>{ read, reply } && rawProjected.rawPacketIds.size() == 2 && rawProjected.rawPacketIds[0] == rawProjected.rawPacketIds[1] + ":request" && rawProjected.valuesJson.find("4660") != std::string::npos, "platform projection did not retain paired original requests and responses");
     record->mutable_raw_payloads()->RemoveLast();
@@ -3734,13 +3729,13 @@ void testEdgeParsedMessageContract() {
     parts[2].add_raw_payloads(std::string("\x7e\x7e\x02\xff", 4));
     parts[1].add_raw_packet_ids(std::string(16, '\x06'));
     parts[2].add_raw_packet_ids(std::string(16, '\x07'));
-    const auto assembled = EdgeResponseProjection::assembleTelemetryParts(parts);
+    const auto assembled = TelemetryUploads::assembleTelemetryParts(parts);
     require(assembled.values_size() == 1 && assembled.values(0).element_id() == "temperature" && assembled.raw_payloads_size() == 2 && assembled.raw_payloads(0) == parts[1].raw_payloads(0) && assembled.raw_payloads(1) == parts[2].raw_payloads(0) && assembled.record_id() == parts[0].report_id() && assembled.report_id().empty() && assembled.part_count() == 0, "SL651 upload did not reconstruct one complete history record with ordered raw frames");
     auto incomplete = parts;
     incomplete.pop_back();
     bool rejectedIncomplete = false;
     try {
-        (void)EdgeResponseProjection::assembleTelemetryParts(incomplete);
+        (void)TelemetryUploads::assembleTelemetryParts(incomplete);
     } catch (const std::runtime_error&) {
         rejectedIncomplete = true;
     }
@@ -3749,7 +3744,7 @@ void testEdgeParsedMessageContract() {
     mixed[2].set_device_id(std::string(16, '\x09'));
     bool rejectedMixed = false;
     try {
-        (void)EdgeResponseProjection::assembleTelemetryParts(mixed);
+        (void)TelemetryUploads::assembleTelemetryParts(mixed);
     } catch (const std::runtime_error&) {
         rejectedMixed = true;
     }
@@ -3758,14 +3753,26 @@ void testEdgeParsedMessageContract() {
     mixed[2].set_configuration_sha256(std::string(32, '\x0b'));
     bool rejectedMixedSnapshot = false;
     try {
-        (void)EdgeResponseProjection::assembleTelemetryParts(mixed);
+        (void)TelemetryUploads::assembleTelemetryParts(mixed);
     } catch (const std::runtime_error&) {
         rejectedMixedSnapshot = true;
     }
     require(rejectedMixedSnapshot, "SL651 upload mixed different acquisition snapshots");
-    RecordingRedis uploadRedis(0);
-    require(!runTask(EdgeResponseProjection::storeTelemetryPart(uploadRedis, parsed.connectionId, parts[0])), "SL651 incomplete stored upload emitted telemetry");
-    require(uploadRedis.keys.size() == 1 && uploadRedis.keys[0].find(parsed.deviceId) != std::string::npos && uploadRedis.arguments.size() == 4 && uploadRedis.arguments[1] == "0" && uploadRedis.arguments[2] == "3", "SL651 stored upload lost device isolation or part addressing");
+    runRedisTest([&parts, &parsed, &assembled](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        std::vector<std::string> completed;
+        const auto store = [&redis, &parsed, &completed](const pb::TelemetryRecord& part) {
+            return TelemetryUploads::storeTelemetryPart(redis, parsed.connectionId, part, completed);
+        };
+        auto otherDevice = parts[1];
+        otherDevice.set_device_id(std::string(16, '\x09'));
+        require(!co_await store(parts[2]), "SL651 last part alone emitted telemetry");
+        require(!co_await store(otherDevice), "SL651 partial upload crossed devices");
+        require(!co_await store(parts[0]), "SL651 incomplete stored upload emitted telemetry");
+        const auto report = co_await store(parts[1]);
+        require(report && report->SerializeAsString() == assembled.SerializeAsString(), "SL651 out-of-order stored upload lost frames or device isolation");
+        co_await TelemetryUploads::finishTelemetryUploads(redis, completed);
+        require(!co_await store(parts[1]), "SL651 finalized upload was emitted on replay");
+    });
     require(roundTrip.deviceCode == "PCS7" && roundTrip.source == "edge" && roundTrip.storagePolicy == "change", "edge parsed message did not round-trip required fields");
 
     auto invalidPolicy = streamMessage;

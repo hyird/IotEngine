@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -12,7 +11,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <ruvia/model_json.h>
@@ -51,63 +49,21 @@ RUVIA_MODEL(DerivedPointUnitRuleConfig, RUVIA_OPTIONAL_FIELD(condition, ruvia::m
 
 RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::model_array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::model_string), RUVIA_OPTIONAL_FIELD(kind, ruvia::model_string), RUVIA_OPTIONAL_FIELD(expression, ruvia::model_string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::model_string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::model_array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(visible, bool));
 
-using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;
+inline constexpr std::string_view defaultDerivedDataType(std::string_view valueType) {
+    return valueType == "boolean" ? "BOOL" : "FLOAT64";
+}
 
 inline std::string_view derivedDataType(const DerivedPoint& point) {
-    return point.dataType.empty() ? (point.valueType == "boolean" ? "BOOL" : "FLOAT64") : std::string_view(point.dataType);
+    return point.dataType.empty() ? defaultDerivedDataType(point.valueType) : std::string_view(point.dataType);
 }
 
 inline bool derivedIntegerType(std::string_view type) {
     return type == "INT8" || type == "UINT8" || type == "INT16" || type == "UINT16" || type == "INT32" || type == "UINT32" || type == "INT64" || type == "UINT64";
 }
 
-// double 计算结果先舍入再检查半开边界，避免 INT64/UINT64 最大值转 double 后上溢。
-inline DerivedScalar convertDerivedOutput(const DerivedPoint& point, double value) {
-    if (!std::isfinite(value)) {
-        throw std::domain_error("overflow");
-    }
-    const auto type = derivedDataType(point);
-    if (type == "BOOL") {
-        return value != 0;
-    }
-    if (derivedIntegerType(type)) {
-        value = point.rounding == "truncate" ? std::trunc(value) : std::round(value);
-        const bool unsignedType = type.starts_with("UINT");
-        const int bits = type.ends_with("8") ? 8 : type.ends_with("16") ? 16
-            : type.ends_with("32")                                      ? 32
-                                                                        : 64;
-        const double upper = std::ldexp(1.0, unsignedType ? bits : bits - 1);
-        const double lower = unsignedType ? 0.0 : -upper;
-        if (value < lower || value >= upper) {
-            throw std::domain_error("overflow");
-        }
-        if (unsignedType) {
-            return static_cast<std::uint64_t>(value);
-        }
-        return static_cast<std::int64_t>(value);
-    }
-    if (type == "FLOAT32") {
-        // binary32 的有限最大值与溢出舍入中点。先判界，避免越界浮点转换；
-        // 最大值与中点之间按最近偶数舍入回最大值，不是业务钳位。
-        constexpr double maximum = 0x1.fffffep127;
-        constexpr double overflowMidpoint = 0x1.ffffffp127;
-        const double magnitude = std::fabs(value);
-        if (magnitude >= overflowMidpoint) {
-            throw std::domain_error("overflow");
-        }
-        value = magnitude > maximum ? std::copysign(maximum, value) : static_cast<double>(static_cast<float>(value));
-    } else if (type != "FLOAT64") {
-        throw std::domain_error("overflow");
-    }
-    return value;
-}
-
-inline std::optional<std::string> derivedOutputGap(const DerivedPoint& point, bool supported) {
-    const auto type = derivedDataType(point);
-    if (!supported && (type != (point.valueType == "boolean" ? "BOOL" : "FLOAT64") || !point.rounding.empty())) {
-        return "派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本";
-    }
-    return std::nullopt;
+// 旧协议仅用 boolean_result 表达 BOOL / FLOAT64，不能表示其余类型或整数舍入方式。
+inline bool hasExtendedDerivedOutput(const DerivedPoint& point) {
+    return derivedDataType(point) != defaultDerivedDataType(point.valueType) || !point.rounding.empty();
 }
 
 enum class DerivedPointErrorCode {
@@ -220,17 +176,18 @@ inline unsigned derivedFunctionLevel(const ruvia::json_value& capability) {
     return supported.value_or(false) ? service::utils::Expression::kBasicFunctionLevel : 0U;
 }
 
-// 派生点公式与单位条件超出 EdgeNode 公式函数级别时的原因（指出派生点、所需函数与级别）；
-// 可以计算时为空。level 为 0 时固件不支持任何派生点。
-inline std::optional<std::string> derivedFunctionGap(const DerivedPoint& point, unsigned level) {
-    if (level == 0) {
-        return "固件尚不支持派生点";
-    }
-    unsigned required = service::utils::Expression::kBasicFunctionLevel;
+struct DerivedFunctionRequirements {
+    unsigned level{ service::utils::Expression::kBasicFunctionLevel };
+    std::string names;
+};
+
+// 汇总公式与单位条件的最低函数级别，以及高于指定级别的函数名（按出现顺序去重）。
+inline DerivedFunctionRequirements derivedFunctionRequirements(const DerivedPoint& point, unsigned level) {
+    DerivedFunctionRequirements required;
     std::vector<std::string_view> functions;
     const auto collect = [&](std::string_view text) {
         const service::utils::Expression expression(text);
-        required = (std::max)(required, expression.requiredFunctionLevel());
+        required.level = (std::max)(required.level, expression.requiredFunctionLevel());
         for (const auto name : expression.functionsAbove(level)) {
             if (std::find(functions.begin(), functions.end(), name) == functions.end()) {
                 functions.push_back(name);
@@ -243,15 +200,13 @@ inline std::optional<std::string> derivedFunctionGap(const DerivedPoint& point, 
     for (const auto& rule : point.unitRules) {
         collect(rule.condition);
     }
-    if (required <= level) {
-        return std::nullopt;
-    }
-    std::string names;
     for (const auto name : functions) {
-        names += names.empty() ? "" : "、";
-        names += name;
+        if (!required.names.empty()) {
+            required.names += "、";
+        }
+        required.names += name;
     }
-    return "派生点「" + point.name + "」使用的 " + names + " 需要公式函数级别 " + std::to_string(required) + "，固件仅支持级别 " + std::to_string(level);
+    return required;
 }
 
 // 按依赖拓扑排序；设备级配置可引用其他来源的采集点和派生点。

@@ -64,8 +64,8 @@ class Reconciler final {
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         const std::vector<std::string> streams{ message::configuration::runtimeChangesStream() };
         co_await utils::redis::ensureGroup(redis, streams.front(), kGroup);
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await utils::redis::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             auto cleanupAt = co_await ConfigurationService::retireSnapshots(context);
             ready.set_value();
             const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);

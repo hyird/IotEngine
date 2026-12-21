@@ -27,10 +27,13 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/device.entity.h"
+#include "service/common/edge.entity.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_envelope.h"
+#include "service/common/ops.entity.h"
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
@@ -39,14 +42,11 @@
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command.types.h"
-#include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.service.h"
 #include "service/features/edge/edge.config.h"
-#include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.service.h"
 #include "service/features/live/live.service.h"
-#include "service/features/messaging/messaging.entity.h"
 #include "service/utils/json.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
@@ -152,7 +152,7 @@ ruvia::task<void> appendUpdatedEvents(
         co_return;
     }
     using Operation = persistence::CommandOperationEntity;
-    using Outbox = service::messaging::persistence::OutboxEventEntity;
+    using Outbox = service::common::entities::OutboxEventEntity;
     const auto idCol = ruvia::db_expr::column(Operation::column<"id">().name());
     std::vector<ruvia::db_case_branch> eventBranches;
     std::vector<std::string_view> commandIds;
@@ -643,8 +643,8 @@ class SubmissionService final {
 
     template <typename Context>
     static ruvia::task<PrefetchedTarget> prefetchTarget(Context& context, std::string_view deviceId) {
-        using Device = service::configuration::persistence::DeviceEntity;
-        using Link = service::configuration::persistence::LinkEntity;
+        using Device = service::common::entities::DeviceEntity;
+        using Link = service::common::entities::LinkEntity;
         using Type = ruvia::db_data_type;
         PrefetchedTarget result;
         if (!ruvia::uuid::try_parse(deviceId)) {
@@ -702,7 +702,7 @@ class SubmissionService final {
         using Type = ruvia::db_data_type;
         using Request = persistence::CommandRequestEntity;
         using Operation = persistence::CommandOperationEntity;
-        using Device = service::configuration::persistence::DeviceEntity;
+        using Device = service::common::entities::DeviceEntity;
         if (submission.actor.empty() || !ruvia::uuid::try_parse(submission.idempotencyKey)) {
             common::fail(24001, "idempotency_key 必须是 UUID", 400);
         }
@@ -781,9 +781,9 @@ class SubmissionService final {
         using Type = ruvia::db_data_type;
         using Operation = persistence::CommandOperationEntity;
         using Attempt = persistence::CommandAttemptEntity;
-        using Device = service::configuration::persistence::DeviceEntity;
-        using IoSource = service::configuration::persistence::ExternalIoSourceEntity;
-        using Outbox = service::messaging::persistence::OutboxEventEntity;
+        using Device = service::common::entities::DeviceEntity;
+        using IoSource = service::common::entities::ExternalIoSourceEntity;
+        using Outbox = service::common::entities::OutboxEventEntity;
         if (prepared.dispatches.empty() || prepared.dispatches.size() > 256) {
             common::fail(service::common::kBadGatewayErrorCode, "Invalid prepared command batch", 502);
         }
@@ -933,10 +933,10 @@ class SubmissionService final {
         // 在提交事务内读取：调用方已持有设备共享锁。
 
         using Type = ruvia::db_data_type;
-        using Device = service::configuration::persistence::DeviceEntity;
-        using Link = service::configuration::persistence::LinkEntity;
-        using Model = service::configuration::persistence::DeviceModelEntity;
-        using Node = service::edge::persistence::EdgeNodeEntity;
+        using Device = service::common::entities::DeviceEntity;
+        using Link = service::common::entities::LinkEntity;
+        using Model = service::common::entities::DeviceModelEntity;
+        using Node = service::common::entities::EdgeNodeEntity;
         const auto parameters = Device::column<"protocol_params">("d").to_expr();
         const auto boolean = [](const ruvia::db_expr& value) {
             return ruvia::db_expr::binary(ruvia::db_expr::call("lower", { ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") }) }), ruvia::db_binary_operator::in, ruvia::db_expr::list({ ruvia::db_expr::value("true"), ruvia::db_expr::value("t"), ruvia::db_expr::value("1"), ruvia::db_expr::value("yes"), ruvia::db_expr::value("y"), ruvia::db_expr::value("on") }));
@@ -1036,8 +1036,8 @@ class SubmissionService final {
             service::common::fail(24003, "边缘节点离线，无法下发设备命令", 409);
         }
 
-        using Device = service::configuration::persistence::DeviceEntity;
-        using Link = service::configuration::persistence::LinkEntity;
+        using Device = service::common::entities::DeviceEntity;
+        using Link = service::common::entities::LinkEntity;
         auto query = service::configuration::deviceModelsQuery(transaction);
         query.and_where(Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(deviceId)).cast(ruvia::db_data_type::uuid))
             .and_where(Link::column<"execution">("l") == "edge")
@@ -1071,7 +1071,7 @@ class SubmissionService final {
             if (value != "0" && value != "1") {
                 service::common::fail(24001, "DO 值必须为 0 或 1", 400);
             }
-            using Node = service::edge::persistence::EdgeNodeEntity;
+            using Node = service::common::entities::EdgeNodeEntity;
             auto capabilityBuilder = transaction.template repository<Node>().query_builder();
             capabilityBuilder.select({ Node::column<"capability">().select() })
                 .where((Node::column<"id">() == nodeId));

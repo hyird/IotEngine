@@ -1,0 +1,29 @@
+#pragma once
+
+#include <string_view>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/task.h>
+
+#include "service/common/uuid.h"
+#include "service/modules/system/audit/audit.entity.h"
+#include "service/utils/uuid.h"
+
+namespace service::audit {
+
+template <typename Database>
+ruvia::task<void> recordSuccess(Database&& database, common::UuidV7State& state, std::string_view actor, std::string_view action, std::string_view resource, std::string_view id, std::string_view details = "{}") {
+    entities::SecurityAuditLogEntity event;
+    event.set<"id">(utils::nextUuid(state));
+    event.set<"actor_user_id">(actor);
+    event.set<"action">(action);
+    event.set<"resource_type">(resource);
+    if (!id.empty()) {
+        event.set<"resource_id">(id);
+    }
+    event.set<"outcome">("success");
+    event.set<"details">(details);
+    (void)co_await database.template repository<entities::SecurityAuditLogEntity>().insert(event);
+}
+
+} // namespace service::audit

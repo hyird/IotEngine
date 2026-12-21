@@ -26,6 +26,13 @@ struct NodeResultRecord final {
 };
 
 RUVIA_DB_ENTITY(
+    AcquisitionEpochEntity,
+    "edge_acquisition_epoch",
+    RUVIA_DB_COLUMN(node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(epoch, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } })
+);
+
+RUVIA_DB_ENTITY(
     EdgeDtuEntity,
     "edge_dtu",
     RUVIA_DB_COLUMN(node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),

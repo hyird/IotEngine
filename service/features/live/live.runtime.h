@@ -4,9 +4,9 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,21 +14,33 @@
 #include <vector>
 
 #include <ruvia/redis_executor.h>
-#include <ruvia/redis_subscription.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/live_hub.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_live.h"
 #include "service/common/worker.h"
+#include "service/features/live/hub/hub.service.h"
 #include "service/features/live/live.service.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/worker_task.h"
 
 namespace service::live {
+
+// Shared by Service Workers (with a session pattern) and Collector Workers.
+ruvia::task<void> runPubSubMux(
+    ruvia::redis_executor redis,
+    ruvia::worker_ref worker,
+    std::shared_ptr<LiveHub> hub,
+    std::vector<std::string> staticChannels,
+    std::optional<std::string> sessionPattern,
+    std::function<void()> onInitialReady,
+    ruvia::stop_token stop
+);
 
 // Owns the Worker's single multiplexed Redis Pub/Sub connection (backing SSE,
 // auth revocation, outbox wakeups, stream consumers, VPN scheduling, and
@@ -38,8 +50,11 @@ class LiveChangeRuntime final {
   public:
     LiveChangeRuntime(
         std::size_t collectorWorkerCount,
-        std::shared_ptr<service::common::LiveHub> hub = {}
+        std::shared_ptr<LiveHub> hub
     ) : collectorWorkerCount_(collectorWorkerCount), hub_(std::move(hub)) {
+        if (!hub_) {
+            throw std::invalid_argument("live runtime requires a Worker hub");
+        }
         if (collectorWorkerCount_ == 0) {
             throw std::invalid_argument("live runtime requires collector workers");
         }
@@ -70,13 +85,6 @@ class LiveChangeRuntime final {
 
   private:
     ruvia::task<void> pumpPubSub(ruvia::web_worker_context& context, std::optional<service::utils::WorkerReady*>& initialReady, ruvia::stop_token stop) {
-        if (!hub_) {
-            if (initialReady) {
-                (*initialReady)->set_value();
-                initialReady.reset();
-            }
-            co_return;
-        }
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         const auto& scope = identity.channels;
         auto staticChannels = service::message::live::allTopicChannels(scope);
@@ -86,9 +94,9 @@ class LiveChangeRuntime final {
         const auto sessionPattern = service::message::live::sessionChannelPattern(scope);
         staticChannels.push_back(outboxChannel);
         staticChannels.push_back(revokeChannel);
-        hub_->configureChannels(outboxChannel, revokeChannel, staticChannels);
+        hub_->configureChannels(revokeChannel, staticChannels);
 
-        co_await service::utils::redis::runPubSubMux(
+        return runPubSubMux(
             ruvia::redis(context),
             context.worker(),
             hub_,
@@ -109,21 +117,17 @@ class LiveChangeRuntime final {
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
         service::utils::WorkerWake wake(context.worker());
         const auto channel = service::message::live::channel(identity.channels, service::message::live::topic::kRuntimeConfig);
-        std::unique_ptr<service::common::LiveHub::ChannelWatcher> watcher;
-        if (hub_) {
-            watcher = std::make_unique<service::common::LiveHub::ChannelWatcher>(
-                hub_,
-                std::vector<std::string>{ channel },
-                [&wake](std::string_view, std::string_view) {
+        const auto watcher = hub_->watch(
+            { channel },
+            [&wake](std::string_view, std::string_view) {
+                wake.notify();
+            },
+            [&wake](bool ready) {
+                if (ready) {
                     wake.notify();
-                },
-                [&wake](bool ready) {
-                    if (ready) {
-                        wake.notify();
-                    }
                 }
-            );
-        }
+            }
+        );
         // Drain once on start in case a change landed between lastEntryId and watcher registration.
         wake.notify();
         while (!stop.stop_requested()) {
@@ -184,7 +188,7 @@ class LiveChangeRuntime final {
     std::unique_ptr<ruvia::stop_source> stop_;
     std::optional<ruvia::root_task<void>> stopped_;
     std::size_t collectorWorkerCount_;
-    std::shared_ptr<service::common::LiveHub> hub_;
+    std::shared_ptr<LiveHub> hub_;
 };
 
 } // namespace service::live

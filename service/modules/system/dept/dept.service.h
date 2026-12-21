@@ -5,6 +5,8 @@
 #include <string_view>
 
 #include <ruvia/context.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_query.h>
 #include <ruvia/task.h>
 
 #include "service/modules/system/dept/dept.types.h"
@@ -13,6 +15,14 @@ namespace service::dept {
 
 class DeptService final {
   public:
+    enum class Directory { All,
+                           Existing,
+                           Enabled };
+    static ruvia::db_query directoryQuery(Directory scope);
+    static ruvia::db_query shareDepartmentsQuery();
+    static ruvia::task<bool> exists(ruvia::db_executor database, std::string_view id);
+    static ruvia::task<bool> enabled(ruvia::db_transaction& tx, std::string_view id);
+
     static ruvia::task<DeptPageDataDto> list(
         ruvia::context& c,
         std::int64_t page,

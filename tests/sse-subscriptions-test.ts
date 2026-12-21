@@ -1,23 +1,23 @@
-import {
-    getEdgeInventory,
-    observeEdgeDetail,
-    getLogs,
-    getEdgeVpnState,
-} from '../web/pages/edge_node/edge_node.api';
-import {
-    getDeviceList,
-    getDeviceRealtimeSnapshot,
-    getDeviceGroupsWithCount,
-    getDeviceCommandStatuses,
-    getDebugPackets as getDevicePackets,
-} from '../web/pages/device/device.api';
 import { expect, spyOn, test } from 'bun:test';
 import { createServer, type ServerResponse } from 'node:http';
 import { queryUrl } from '../web/lib/http';
 import { type LiveSession, LiveSubscriptions } from '../web/lib/live_subscriptions';
-import { SseTransport } from '../web/lib/sse_transport';
 import { consumeServerSentEvents } from '../web/lib/sse';
-import { getList as getLinks, getDebugPackets } from '../web/pages/link/link.api';
+import { SseTransport } from '../web/lib/sse_transport';
+import {
+    getDeviceCommandStatuses,
+    getDeviceGroupsWithCount,
+    getDeviceList,
+    getDebugPackets as getDevicePackets,
+    getDeviceRealtimeSnapshot,
+} from '../web/pages/device/device.api';
+import {
+    getEdgeInventory,
+    getEdgeVpnState,
+    getLogs,
+    observeEdgeDetail,
+} from '../web/pages/edge_node/edge_node.api';
+import { getDebugPackets, getList as getLinks } from '../web/pages/link/link.api';
 import { useAuthStore } from '../web/store/auth_store';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -1561,6 +1561,158 @@ test('dynamic X-SSE-Session scope updates send one coalesced PUT with nulls with
     await tick();
     expect(wire.cancelled()).toBe(true);
 });
+
+test('closing debug while its PUT is in flight clears the server scope on the same SSE', async () => {
+    const path = '/v1/links/events';
+    const debugLinkId = '00000000-0000-7000-8000-000000000123';
+    const adding = Promise.withResolvers<ServerResponse>();
+    const requests: string[] = [];
+    const updates: unknown[] = [];
+    let stream!: ServerResponse;
+    const server = createServer((request, response) => {
+        requests.push(`${request.method} ${request.url}`);
+        if (request.method === 'GET') {
+            stream = response;
+            stream.writeHead(200, {
+                'Content-Type': 'text/event-stream',
+                'X-SSE-Session': 'links',
+            });
+            stream.write('event: links\ndata: {"code":0,"data":1}\n\n');
+            return;
+        }
+        let body = '';
+        request.setEncoding('utf8');
+        request.on('data', (chunk) => {
+            body += chunk;
+        });
+        request.on('end', () => {
+            updates.push(JSON.parse(body));
+            if (updates.length === 1) {
+                adding.resolve(response);
+                return;
+            }
+            response.end('{"code":0}');
+            stream.write('event: links\ndata: {"code":0,"data":3}\n\n');
+        });
+    });
+    const listening = Promise.withResolvers<void>();
+    server.once('error', listening.reject);
+    server.listen(0, '127.0.0.1', listening.resolve);
+    await listening.promise;
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('SSE fixture has no address');
+    const origin = `http://127.0.0.1:${address.port}`;
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: ((url, init) => fetch(new URL(String(url), origin), init)) as typeof fetch,
+    });
+    const links = subscriptions.create<number>({ path, scope: { page: 1 } }, 'links');
+    const packets = subscriptions.create({ path, scope: { debugLinkId } }, 'packets');
+    const errors: Error[] = [];
+    const received: unknown[] = [];
+    const observer = {
+        next: (value: unknown) => received.push(value),
+        error: (error: Error) => errors.push(error),
+    };
+    const releaseLinks = links.subscribe({ next: () => {}, error: observer.error });
+    let releaseDebug: (() => void) | undefined;
+    const signal = AbortSignal.timeout(3000);
+    try {
+        expect(await links.first(signal)).toBe(1);
+        releaseDebug = packets.subscribe(observer);
+        signal.addEventListener('abort', () => adding.reject(signal.reason), { once: true });
+        const pending = await adding.promise;
+        releaseDebug();
+        // The server can still send packets before the original PUT acknowledges.
+        stream.write('event: packets\ndata: {"code":0,"data":["late"]}\n\n');
+        stream.write('event: links\ndata: {"code":0,"data":2}\n\n');
+        await links.filter((value) => value === 2).first(signal);
+        expect(updates).toEqual([{ page: 1, debugLinkId }]);
+        pending.end('{"code":0}');
+        await links.filter((value) => value === 3).first(signal);
+        expect(updates).toEqual([
+            { page: 1, debugLinkId },
+            { page: 1, debugLinkId: null },
+        ]);
+        expect(requests).toEqual([`GET ${path}?page=1`, `PUT ${path}/links`, `PUT ${path}/links`]);
+        releaseDebug = packets.subscribe(observer);
+        expect(received).toEqual([]);
+        expect(errors).toEqual([]);
+    } finally {
+        releaseDebug?.();
+        releaseLinks();
+        const closed = Promise.withResolvers<void>();
+        server.closeAllConnections();
+        server.close((error) => (error ? closed.reject(error) : closed.resolve()));
+        await closed.promise;
+    }
+});
+
+for (const status of [200, 401, 404]) {
+    test(`a late ${status} scope response cannot block or change the replacement SSE`, async () => {
+        const path = '/v1/links/events';
+        const debugLinkId = '00000000-0000-7000-8000-000000000123';
+        const wires = [connection(), connection()];
+        const pending = Promise.withResolvers<Response>();
+        const gets: string[] = [];
+        const puts: unknown[] = [];
+        let refreshes = 0;
+        const subscriptions = sseRegistry({
+            session: () => ({ token: 'token', userId: 'user' }),
+            refresh: async () => {
+                refreshes++;
+                return false;
+            },
+            fetch: (async (url, init) => {
+                if (init?.method === 'PUT') {
+                    puts.push([String(url), JSON.parse(String(init.body))]);
+                    // Deliver even after cancellation to exercise a response already in transit.
+                    if (puts.length === 1) return pending.promise;
+                    return Response.json({ code: 0 });
+                }
+                const wire = wires[gets.length];
+                gets.push(String(url));
+                wire.response.headers.set('X-SSE-Session', `session-${gets.length}`);
+                return wire.response;
+            }) as typeof fetch,
+            retryDelay: async () => {},
+        });
+        const errors: Error[] = [];
+        const observer = { next: () => {}, error: (error: Error) => errors.push(error) };
+        const packets = subscriptions.create({ path, scope: { debugLinkId } }, 'packets');
+        const releaseLinks = subscriptions.create({ path }, 'links').subscribe(observer);
+        let releaseDebug: (() => void) | undefined;
+        try {
+            await tick();
+            releaseDebug = packets.subscribe(observer);
+            await tick();
+            expect(puts).toEqual([[`${path}/session-1`, { debugLinkId }]]);
+            wires[0].error();
+            await tick();
+            expect(gets).toEqual([path, `${path}?debugLinkId=${debugLinkId}`]);
+            releaseDebug();
+            await tick();
+            expect(puts[1]).toEqual([`${path}/session-2`, { debugLinkId: null }]);
+            pending.resolve(Response.json({ code: 0 }, { status }));
+            await tick();
+            releaseDebug = packets.subscribe(observer);
+            await tick();
+            expect(puts).toEqual([
+                [`${path}/session-1`, { debugLinkId }],
+                [`${path}/session-2`, { debugLinkId: null }],
+                [`${path}/session-2`, { debugLinkId }],
+            ]);
+            expect(gets).toHaveLength(2);
+            expect(wires[1].cancelled()).toBe(false);
+            expect(refreshes).toBe(0);
+            expect(errors).toEqual([]);
+        } finally {
+            releaseDebug?.();
+            releaseLinks();
+        }
+    });
+}
 
 test('missing X-SSE-Session or 404 PUT falls back to reconnecting with merged GET URL', async () => {
     const wires = [connection(), connection()];

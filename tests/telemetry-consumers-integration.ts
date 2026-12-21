@@ -296,9 +296,7 @@ try {
         );
         for (const stream of streams.slice(1)) assert.equal(await redis.send('XLEN', [stream]), 1);
 
-        const derivedSource = await Bun.file(
-            'service/features/telemetry/derived/derived.service.h'
-        ).text();
+        const derivedSource = await Bun.file('service/features/derived/derived.entity.h').text();
         const derivedLua = derivedSource.match(
             /kStateTransitionScript = R"lua\(([\s\S]*?)\)lua"/
         )![1];

@@ -155,19 +155,7 @@ class LinkController final {
             service::middleware::RequestContext request(c, userId);
             co_await service::middleware::requirePermission(request, "iot:link:edit");
         }
-        const auto& channelScope = c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
-        const auto scopeJson = ruvia::to_json(body);
-        const bool published = co_await service::middleware::publishLiveScope(
-            ruvia::redis(c),
-            channelScope,
-            params.get<"sessionId">().view(),
-            userId,
-            "link",
-            std::string_view(scopeJson.data(), scopeJson.size())
-        );
-        if (!published) {
-            service::common::fail(service::common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
-        }
+        co_await service::middleware::updateLiveScope(c, { params.get<"sessionId">().view(), userId, "link" }, body);
         co_return c.json(service::common::operation("ok"));
     }
 

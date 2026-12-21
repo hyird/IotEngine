@@ -1,8 +1,8 @@
-import { sharedChannel } from './redis_channel.fixture';
-import { databaseUrl, redisUrl, apiBase, publishFixtureEvent } from './architecture-fixture';
 // Run against the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
+import { apiBase, databaseUrl, publishFixtureEvent, redisUrl } from './architecture-fixture';
 import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -332,7 +332,9 @@ try {
         await redis.send('DEL', [capacityQueue]);
     }
     console.log('PASS actual Redis Lua capacity backpressure and atomic Stream input notification');
-    const ownership = await Bun.file('service/features/collector/collector.service.h').text();
+    const ownership = await Bun.file(
+        'service/features/collector/ownership/ownership.entity.h'
+    ).text();
     const claim = ownership.match(/kRetainTargetScript = R"lua\(([\s\S]*?)\)lua"/)![1];
     const lease = `architecture-lease:${id()}`;
     assert.equal(await redis.send('EVAL', [claim, '1', lease, 'instance-a']), 1);

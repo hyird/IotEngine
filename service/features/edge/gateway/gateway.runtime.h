@@ -1,33 +1,22 @@
 #pragma once
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 
-#include <ruvia/redis_executor.h>
+#include <ruvia/context.h>
 #include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 #include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
-#include <ruvia/worker_timer.h>
+#include <ruvia/websocket.h>
 
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
-#include "service/features/edge/gateway/gateway.service.h"
-#include "service/features/edge/gateway/gateway.transport.h"
 #include "service/features/edge/gateway/gateway.types.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 #include "service/utils/worker_task.h"
 
 namespace service::edge::gateway {
@@ -38,12 +27,7 @@ class GatewayRuntime final {
         std::string id;
         std::shared_ptr<ruvia::stop_source> stop;
 
-        void clear() {
-            id.clear();
-            if (stop) {
-                std::exchange(stop, nullptr)->request_stop();
-            }
-        }
+        void clear();
     };
 
     struct LiveSession {
@@ -69,17 +53,11 @@ class GatewayRuntime final {
     static ruvia::task<void> runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket);
 
   private:
-    static ruvia::task<void> sendEnrollment(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session) {
-        auto reply = makeEnvelope(c, session);
-        GatewayProtocol::enrollmentPending(reply);
-        co_await send(socket, reply);
-    }
+    static ruvia::task<void> sendEnrollment(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session);
 
     static pb::Envelope makeEnvelope(ruvia::upgraded_context& c, GatewayProtocol::Session& session);
 
-    static ruvia::task<void> send(ruvia::websocket& socket, const pb::Envelope& envelope) {
-        return socket.binary(GatewayProtocol::serialize(envelope));
-    }
+    static ruvia::task<void> send(ruvia::websocket& socket, const pb::Envelope& envelope);
 
     static ruvia::task<void> sendSessionEnvelope(
         ruvia::upgraded_context& c,
@@ -118,9 +96,7 @@ class GatewayRuntime final {
 
     static ruvia::task<int> drainQueue(LiveSession& live, std::string_view key, int limit);
 
-    static gateway::ConnectionIdentity connectionIdentity(const GatewayProtocol::Session& session) {
-        return { session.nodeId, session.epoch, session.workerIndex };
-    }
+    static gateway::ConnectionIdentity connectionIdentity(const GatewayProtocol::Session& session);
 
     static ruvia::task<void> handle(ruvia::upgraded_context& c, GatewayProtocol::Session& session, const pb::Envelope& input);
 
@@ -137,13 +113,12 @@ class GatewayRuntime final {
 // driver, its wakeup source and the RPC handler all run on the owning Worker.
 class FirmwareCleanupRuntime final {
   public:
-    explicit FirmwareCleanupRuntime(std::filesystem::path directory)
-        : directory_(std::filesystem::absolute(std::move(directory)).lexically_normal()) {}
+    explicit FirmwareCleanupRuntime(std::filesystem::path directory);
 
     FirmwareCleanupRuntime(const FirmwareCleanupRuntime&) = delete;
     FirmwareCleanupRuntime& operator=(const FirmwareCleanupRuntime&) = delete;
 
-    ~FirmwareCleanupRuntime() { stop(); }
+    ~FirmwareCleanupRuntime();
 
     void start(ruvia::web_worker_ref worker);
 

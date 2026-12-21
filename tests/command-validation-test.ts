@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { summarizeDeviceCommandResult } from '../web/pages/device/device.service';
+import {
+    matchesDeviceCommandBatch,
+    summarizeDeviceCommandResult,
+} from '../web/pages/device/device.service';
 import type { Device } from '../web/pages/device/device.types';
 import { validateValue } from '../web/pages/device/index';
 
@@ -12,6 +15,42 @@ const status = (
     protocol: 'Modbus',
     status: 'SUCCEEDED',
     ...values,
+});
+
+describe('device command batch identity', () => {
+    const ids = ['command-1', 'command-2'];
+    const first = status({});
+    const second = status({ command_id: ids[1] });
+    const previous = status({ command_id: 'previous' });
+
+    test('rejects delayed, mixed, duplicate and incomplete receipts even if marked complete', () => {
+        for (const statuses of [
+            [],
+            [first],
+            [previous, status({ command_id: 'previous-2' })],
+            [first, previous],
+            [second, second],
+            [first, second, previous],
+        ]) {
+            expect(matchesDeviceCommandBatch(ids, { complete: true, statuses })).toBeFalse();
+        }
+    });
+
+    test('keeps tracking unordered snapshots through UNKNOWN and later confirmation', () => {
+        const unknown = status({ command_id: ids[1], status: 'UNKNOWN' });
+        expect(
+            matchesDeviceCommandBatch(ids, {
+                complete: false,
+                statuses: [status({ status: 'AWAITING_RESULT' }), second],
+            })
+        ).toBeTrue();
+        expect(
+            matchesDeviceCommandBatch(ids, { complete: true, statuses: [unknown, first] })
+        ).toBeTrue();
+        expect(
+            matchesDeviceCommandBatch(ids, { complete: true, statuses: [first, second] })
+        ).toBeTrue();
+    });
 });
 
 describe('device command result summary', () => {

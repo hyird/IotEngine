@@ -86,8 +86,8 @@ class AlertRuntime final {
         const auto consumer = consumerName(identity);
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
         bool recovering = true;
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await service::utils::redis::withConsumerNotifications(
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(
             redis,
             identity.channels,
             context.worker(),
@@ -157,8 +157,8 @@ class AlertRuntime final {
         std::optional<std::int64_t> deadline;
         bool recovering = true;
         bool scheduleChanged = true;
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await service::utils::redis::withConsumerNotifications(
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(
             redis,
             identity.channels,
             context.worker(),

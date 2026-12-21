@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/env.h>
+
 #include "service/utils/crypto.h"
 
 namespace service::common {

@@ -32,6 +32,7 @@
 #include "service/common/secret_key.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
+#include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.service.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/configuration/configuration.entity.h"

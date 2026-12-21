@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { openSnapshotSubscription } from './sse-fixture';
-import { ADMIN_USER_ID, ensureAuthSession, signAccessToken } from './integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    ensureAuthSession,
+    signAccessToken,
+    until,
+} from './integration-helpers-fixture';
 import { sharedChannel } from './redis_channel.fixture';
+import { openSnapshotSubscription } from './sse-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -188,6 +193,49 @@ try {
         );
         await stream.close();
     }
+    // Drive the durable deadline forward, without the HTTP producer or a Redis wake.
+    // A live lease must keep the *same* event; a later enable must replace it.
+    const expiring = collectorLinks[0];
+    const lease = 'iot:debug:lease:link:' + expiring;
+    await request('PUT', '/v1/links/' + expiring + '/debug', { enabled: true });
+    const [deadline] = await db`UPDATE outbox_event SET available_at=clock_timestamp()
+        WHERE event_type='debug.expire' AND aggregate_id=${expiring} AND published_at IS NULL RETURNING id`;
+    assert(deadline);
+    await until(
+        async () =>
+            (
+                await db`SELECT id FROM outbox_event WHERE id=${deadline.id}
+        AND published_at IS NULL AND claim_id IS NULL AND available_at>clock_timestamp()+interval '2 minutes'`
+            ).length === 1,
+        'active debug lease did not postpone its durable deadline'
+    );
+    await request('PUT', '/v1/links/' + expiring + '/debug', { enabled: true });
+    await redis.send('DEL', [lease]);
+    const due = await db`UPDATE outbox_event SET available_at=clock_timestamp()
+        WHERE event_type='debug.expire' AND aggregate_id=${expiring} AND published_at IS NULL RETURNING id`;
+    assert.equal(due.length, 1);
+    assert.notEqual(due[0].id, deadline.id);
+    await until(
+        async () =>
+            (await db`SELECT id FROM link WHERE id=${expiring} AND NOT debug_enabled`).length === 1,
+        'expired debug lease did not disable capture'
+    );
+    const ownerKey = 'iot:v2:owner:link:' + expiring;
+    // The collector may already own the link. Inject the wrong type into a
+    // private runtime slot, not into the collector's string lease.
+    const testOwner = crypto.randomUUID();
+    const runtimeKey = `iot:runtime:link:${expiring}:worker:${testOwner}:0`;
+    await redis.send('MSET', [ownerKey, testOwner, runtimeKey, 'invalid']);
+    try {
+        const response = await fetch(apiBase + '/v1/links?keyword=' + tag, {
+            headers: { Authorization: 'Bearer ' + token(admin) },
+            signal: AbortSignal.timeout(10000),
+        });
+        assert.equal(response.status, 503, 'Redis read failure reported a stopped link');
+        await response.body?.cancel();
+    } finally {
+        await redis.send('DEL', [ownerKey, runtimeKey]);
+    }
     await db`DELETE FROM link WHERE id IN (${collectorLinks[0]},${collectorLinks[1]})`;
     console.log('PASS edge links precede manual links in HTTP and SSE across pagination');
 
@@ -333,9 +381,7 @@ try {
     for (const stream of streams) await stream.close();
     await redis.send('DEL', [
         `iot:debug:lease:link:${link}`,
-        `iot:debug:watch:link:${link}`,
         `iot:debug:lease:link:${deniedLink}`,
-        `iot:debug:watch:link:${deniedLink}`,
         `iot:edge:config:${node}`,
         `iot:edge:config-revision:${node}`,
         `iot:edge:metadata:${node}`,

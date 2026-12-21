@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <map>
 #include <set>
 
 #include <ruvia/decimal_text.h>
@@ -148,7 +149,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     };
 
     struct Mapping {
-        std::string id, name, field, type, unit;
+        std::string id, name;
         std::vector<std::pair<std::string, std::string>> enums;
     };
 
@@ -176,17 +177,12 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     struct Subscription {
         const DeviceDefinition* device;
         std::vector<Report> reports;
-        std::string commandTopic, deviceCodeField;
+        std::string commandTopic;
         service::utils::JsonValueTemplate::Values parameters;
-        std::uint8_t qos;
         std::vector<Mapping> points;
-        std::string identitySource, format, delimiter, recordDelimiter;
         std::optional<service::utils::JsonValueTemplate> commandTemplate;
         std::map<std::string, CompiledCommand, std::less<>> commands;
-        std::size_t recordLength = 0;
     };
-
-    static Report reportFor(const Config& config, const DeviceDefinition* device, const ruvia::json_value& properties);
 
     struct Inbound {
         std::uint8_t qos;

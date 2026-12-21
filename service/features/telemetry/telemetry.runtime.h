@@ -81,8 +81,8 @@ class PersistenceRuntime final {
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         const std::vector<std::string> streams{ consumerStream(route.consumer) };
         co_await utils::redis::ensureGroup(redis, streams.front(), group);
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await utils::redis::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, group, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, group, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             ready.set_value();
             bool recovering = true;
             while (!stop.stop_requested()) {
@@ -111,12 +111,14 @@ class PersistenceRuntime final {
     ruvia::task<void> maintainFreshness(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
         utils::WorkerWake wake(context.worker());
         utils::WorkerWake confirmWake(context.worker());
         bool changed = true;
-        service::common::LiveHub::ChannelWatcher watcher(
-            hub,
+        if (!hub) {
+            throw std::runtime_error("telemetry freshness requires the Worker live port");
+        }
+        const auto watcher = hub->watch(
             { message::wake::channel(identity.channels, message::wake::kFreshness) },
             [&wake, &changed](std::string_view, std::string_view) {
                 changed = true;
@@ -130,7 +132,7 @@ class PersistenceRuntime final {
                 }
             }
         );
-        while (!watcher.confirmed()) {
+        while (!watcher->confirmed()) {
             if (stop.stop_requested()) {
                 co_return;
             }

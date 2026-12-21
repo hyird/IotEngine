@@ -57,11 +57,6 @@ void testPacketBytesRejectUnknownMode() {
     require(rejected, "edge config accepted an unsupported packet mode");
 }
 
-void testReplaceQueueToleratesCorruptRevisionKey() {
-    constexpr std::string_view script = service::edge::config::detail::kReplaceQueueScript;
-    require(script.find("tonumber(redis.call('GET', KEYS[2]) or '0') or 0") != std::string_view::npos, "edge config replaceQueue can compare nil when Redis revision key is corrupt");
-}
-
 void testNumberRejectsTrailingGarbage() {
     require(service::edge::protocol::number("1.25", -1.0) == 1.25, "edge config decimal parser changed valid decimal");
     require(service::edge::protocol::number("1.25x", -1.0) == -1.0, "edge config decimal parser accepted trailing garbage");
@@ -108,7 +103,6 @@ int main() {
     try {
         testPacketBytesRejectInvalidHex();
         testPacketBytesRejectUnknownMode();
-        testReplaceQueueToleratesCorruptRevisionKey();
         testNumberRejectsTrailingGarbage();
         testRevisionSqlGuardsCorruptNodeJson();
         testConfigurationReplayAfterCapabilityRefresh();

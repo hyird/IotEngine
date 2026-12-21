@@ -501,11 +501,23 @@ export function useDeviceCommand() {
         errorMessage: (error) => error.message,
     });
 }
+/** 同一 commands 频道切换批次时，旧快照仍可能在途。每个预期 ID 必须恰好出现一次。 */
+export function matchesDeviceCommandBatch(
+    commandIds: readonly string[],
+    result: Device.CommandStatusesResult
+) {
+    if (!commandIds.length || result.statuses.length !== commandIds.length) return false;
+    const remaining = new Set(commandIds);
+    return result.statuses.every(({ command_id }) => remaining.delete(command_id));
+}
 export function useDeviceCommandResults(commandIds: string[], enabled: boolean) {
     return useSnapshotQuery({
         queryKey: [...deviceKeys.all, 'command-results', commandIds],
         streamKey: commandIds,
-        queryFn: () => api.getDeviceCommandStatuses(commandIds),
+        queryFn: () => {
+            const stream = api.getDeviceCommandStatuses(commandIds);
+            return stream.filter((result) => matchesDeviceCommandBatch(commandIds, result));
+        },
         enabled: enabled && commandIds.length > 0,
     });
 }

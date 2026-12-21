@@ -5,9 +5,10 @@
 #include <string>
 #include <string_view>
 
-#include "service/modules/device/device.service.h"
+#include <ruvia/db_query.h>
+#include <ruvia/model_json.h>
 
-#include "tests/database.fixture.h"
+#include "service/modules/device/device.service.h"
 
 namespace {
 void require(bool condition, const char* message) {
@@ -75,41 +76,27 @@ void verifyPacketValidation() {
     require(packetRejected(std::string(R"({"mode":"HEX","content":")") + std::string(514, 'F') + "\"}"), "oversized HEX accepted");
 }
 
-void verifyDebugKeys() {
-    using namespace service::device;
-    require(entities::debugLeaseKey("d1") == "iot:debug:lease:device:d1", "device debug lease key changed");
-    require(entities::debugWatchKey("d1") == "iot:debug:watch:device:d1", "device debug watch key changed");
-    const auto keys = DeviceService::debugIdleKeys("d1");
-    require(keys.lease == "iot:debug:lease:device:d1" && keys.watch == "iot:debug:watch:device:d1", "device debug idle keys mismatch");
-}
-
 void verifyHistoryQueryShapes() {
-    const auto paged = test::compileDatabaseStatement([](auto& database) {
-        return service::device::DeviceService::historyQuery(
-            database,
+    using service::device::DeviceHistoryService;
+    const auto historySql = [](std::optional<DeviceHistoryService::Page> page) {
+        const auto query = DeviceHistoryService::query(
             "00000000-0000-7000-8000-000000000001",
             "2026-01-01T00:00:00Z",
             "2026-01-02T00:00:00Z",
-            service::device::DeviceService::HistoryPage{ .page = 2, .pageSize = 25 }
+            page
         );
-    });
+        return query.compile(ruvia::db_driver::postgresql).take_sql();
+    };
+    const auto paged = historySql(DeviceHistoryService::Page{ .page = 2, .pageSize = 25 });
     for (const auto* fragment : { "device_data_acquisition", "device_data", "value_int", "value_double", "value_bool", "raw_payload_hex", "LIMIT ", "OFFSET " }) {
-        require(paged.sql.find(fragment) != std::string::npos, "paginated history SQL missing columnar structure");
+        require(paged.find(fragment) != std::string::npos, "paginated history SQL missing columnar structure");
     }
 
-    const auto unpaged = test::compileDatabaseStatement([](auto& database) {
-        return service::device::DeviceService::historyQuery(
-            database,
-            "00000000-0000-7000-8000-000000000001",
-            "2026-01-01T00:00:00Z",
-            "2026-01-02T00:00:00Z",
-            std::nullopt
-        );
-    });
+    const auto unpaged = historySql(std::nullopt);
     for (const auto* fragment : { "device_data_acquisition", "device_data", "value_int", "value_double", "value_bool", "raw_payload_hex" }) {
-        require(unpaged.sql.find(fragment) != std::string::npos, "range history SQL missing columnar structure");
+        require(unpaged.find(fragment) != std::string::npos, "range history SQL missing columnar structure");
     }
-    require(unpaged.sql.find("LIMIT ") != std::string::npos && unpaged.sql.find("OFFSET ") == std::string::npos, "range history SQL must bound count without offset pagination");
+    require(unpaged.find("LIMIT ") != std::string::npos && unpaged.find("OFFSET ") == std::string::npos, "range history SQL must bound count without offset pagination");
 }
 } // namespace
 
@@ -117,7 +104,6 @@ int main() {
     try {
         verifyDeviceCapabilities();
         verifyPacketValidation();
-        verifyDebugKeys();
         verifyHistoryQueryShapes();
         std::cout << "device access behavior tests passed\n";
         return 0;

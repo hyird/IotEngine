@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -9,9 +10,7 @@
 
 namespace service::auth::entities {
 
-RUVIA_DB_PROJECTION(ActorAccess, RUVIA_DB_COLUMN(department_id, std::string), RUVIA_DB_COLUMN(department_path, std::string), RUVIA_DB_COLUMN(superadmin, bool));
-
-RUVIA_DB_PROJECTION(RefreshSession, RUVIA_DB_COLUMN(user_id, std::string), RUVIA_DB_COLUMN(refresh_token_hash, std::string), RUVIA_DB_COLUMN(revoked, bool), RUVIA_DB_COLUMN(expired, bool));
+RUVIA_DB_PROJECTION(RefreshSession, RUVIA_DB_COLUMN(user_id, std::string), RUVIA_DB_COLUMN(refresh_token_hash, std::string), RUVIA_DB_COLUMN(token_version, std::int64_t), RUVIA_DB_COLUMN(revoked, bool), RUVIA_DB_COLUMN(expired, bool));
 
 RUVIA_DB_ENTITY(
     AuthSessionEntity,
@@ -48,7 +47,11 @@ struct LoginFailureCounter final {
     std::int64_t failures{};
 
     static LoginFailureCounter decode(std::string_view value) {
-        return { ruvia::parse_integer<std::int64_t>(value).value_or(0) };
+        const auto count = ruvia::parse_integer<std::int64_t>(value);
+        if (!count || *count < 0) {
+            throw std::runtime_error("invalid authentication rate counter");
+        }
+        return { *count };
     }
 
     static std::string key(std::string_view scope) {

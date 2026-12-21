@@ -23,10 +23,13 @@
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
-#include "service/features/collector/collector.service.h"
+#include "service/features/collector/ownership/ownership.service.h"
+#include "service/features/collector/state/state.entity.h"
+#include "service/features/collector/state/state.service.h"
 #include "service/features/live/live.service.h"
 #include "service/features/telemetry/latest/latest.service.h"
 #include "service/modules/device/device.entity.h"
+#include "service/utils/redis.h"
 
 #include "tests/redis_server.fixture.h"
 
@@ -349,7 +352,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
     co_await ensureGroup(redis, streams.front(), group);
     require(integer(co_await redis.command("PTTL", streams.front())) == -1, "persistent consumer group unexpectedly acquired stream expiry");
     ruvia::stop_source stop;
-    co_await withConsumerNotifications(redis, kChannels, worker, streams, group, stop.token(), [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+    co_await service::live::withConsumerNotifications(redis, kChannels, worker, {}, streams, group, stop.token(), [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
         const auto first = co_await redis.command("XADD", streams.front(), "*", "value", "pending");
         require(first.is_string(), "cannot seed pending stream entry");
         const auto owned = co_await redis.xread_group(group, "old-owner", reads, { .count_ = 1 });
@@ -440,7 +443,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         auto idlePeer = [&](std::size_t index) -> ruvia::task<void> {
             ruvia::stop_source peerStop;
             const auto name = "idle-peer-" + std::to_string(index);
-            co_await withConsumerNotifications(redis, kChannels, worker, streams, group, peerStop.token(), [&](service::utils::WorkerWake& peerNotifications) -> ruvia::task<void> {
+            co_await service::live::withConsumerNotifications(redis, kChannels, worker, {}, streams, group, peerStop.token(), [&](service::utils::WorkerWake& peerNotifications) -> ruvia::task<void> {
                 bool replay = true;
                 const auto empty = co_await consumeGroup(redis, kChannels, streams, group, name, replay, peerNotifications, peerStop.token(), ruvia::deadline_after(std::chrono::milliseconds(20)));
                 require(empty.empty(), "idle peer consumed an already acknowledged item");
@@ -466,7 +469,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         (void)co_await redis.persist(expiringStreams.front());
         co_await ensureGroup(redis, expiringStreams.front(), group, streamTtl);
         require(integer(co_await redis.command("PTTL", expiringStreams.front())) > 0, "existing consumer group renewal did not restore stream expiry");
-        co_await withConsumerNotifications(redis, kChannels, worker, expiringStreams, group, stop.token(), [&](service::utils::WorkerWake& expiryNotifications) -> ruvia::task<void> {
+        co_await service::live::withConsumerNotifications(redis, kChannels, worker, {}, expiringStreams, group, stop.token(), [&](service::utils::WorkerWake& expiryNotifications) -> ruvia::task<void> {
             (void)co_await redis.del(expiringStreams.front());
             bool repair = true;
             const auto empty = co_await consumeGroup(redis, kChannels, expiringStreams, group, "expiring-owner", repair, expiryNotifications, stop.token(), std::chrono::steady_clock::now(), 32, std::chrono::minutes(1), false, streamTtl);
@@ -486,7 +489,7 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
         const ruvia::redis_stream_read_view backlogReads[]{ { .stream_ = backlogStreams.front(), .id_ = ">" } };
         const auto legacy = co_await redis.xread_group(group, "dead-legacy-owner", backlogReads, { .count_ = 300 });
         require(legacy && legacy->size() == 1 && legacy->front().entries().size() == 300, "legacy owner did not acquire the multi-page pending backlog");
-        co_await withConsumerNotifications(redis, kChannels, worker, backlogStreams, group, stop.token(), [&](service::utils::WorkerWake& backlogNotifications) -> ruvia::task<void> {
+        co_await service::live::withConsumerNotifications(redis, kChannels, worker, {}, backlogStreams, group, stop.token(), [&](service::utils::WorkerWake& backlogNotifications) -> ruvia::task<void> {
             bool bootstrap = true;
             std::size_t recoveredCount = 0;
             while (recoveredCount < 300) {
@@ -630,7 +633,7 @@ ruvia::task<void> verifyDatabaseNotifications(ruvia::event_loop_ref loop, const 
         require(integer(co_await other.command("XLEN", stream)) == 0, "a foreign database acquired another database's durable input");
         co_await service::utils::redis::ensureGroup(redis, stream, group);
         ruvia::stop_source stop;
-        co_await service::utils::redis::withConsumerNotifications(redis, localScope, loop.worker(), streams, group, stop.token(), [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        co_await service::live::withConsumerNotifications(redis, localScope, loop.worker(), {}, streams, group, stop.token(), [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             bool recovering = true;
             const auto batches = co_await service::utils::redis::consumeGroup(redis, localScope, streams, group, "scope-owner", recovering, notifications, stop.token(), std::chrono::steady_clock::now());
             require(batches.size() == 1 && batches.front().messages.size() == 1 && batches.front().messages.front().id == id && batches.front().messages.front().get("value") == "owned-value", "scoped consumer lost its owned durable input");

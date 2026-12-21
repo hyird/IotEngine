@@ -84,6 +84,10 @@ inline std::string configRevisionKey(std::string_view nodeId) {
     return "iot:edge:config-revision:" + std::string(nodeId);
 }
 
+inline std::string configDeliveryKey(std::string_view nodeId) {
+    return "iot:edge:config-delivery:" + std::string(nodeId);
+}
+
 inline std::string commandQueueKey(std::string_view nodeId) {
     return "iot:v2:edge:commands:" + std::string(nodeId);
 }

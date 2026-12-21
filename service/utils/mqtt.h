@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,6 +21,48 @@ struct BrokerAddress final {
 
 inline bool validText(std::string_view text) {
     return text.size() <= 65535 && text.find('\0') == std::string_view::npos && ruvia::is_valid_utf8(text);
+}
+
+// MQTT 3.1.1：按层匹配，保留空层；末尾的 /# 也能匹配父 Topic。
+inline bool topicMatches(std::string_view filter, std::string_view topic) {
+    if (topic.starts_with('$') && !filter.starts_with('$')) {
+        return false;
+    }
+    for (;;) {
+        const auto slash = filter.find('/');
+        const auto pattern = filter.substr(0, slash);
+        if (pattern == "#") {
+            return true;
+        }
+        const auto end = topic.find('/');
+        if (pattern != "+" && pattern != topic.substr(0, end)) {
+            return false;
+        }
+        if (slash == std::string_view::npos) {
+            return end == std::string_view::npos;
+        }
+        filter.remove_prefix(slash + 1);
+        if (end == std::string_view::npos) {
+            return filter.substr(0, filter.find('/')) == "#";
+        }
+        topic.remove_prefix(end + 1);
+    }
+}
+
+// 保守判断两个已按 / 分层的订阅过滤器是否重叠，不依赖具体设备或属性值。
+inline bool filtersOverlap(std::span<const std::string_view> left, std::span<const std::string_view> right) {
+    for (std::size_t index = 0; index < left.size() && index < right.size(); ++index) {
+        if (left[index] == "#" || right[index] == "#") {
+            return true;
+        }
+        if (left[index] != right[index] && left[index] != "+" && right[index] != "+") {
+            return false;
+        }
+    }
+    if (left.size() == right.size()) {
+        return true;
+    }
+    return left.size() < right.size() ? right[left.size()] == "#" : left[right.size()] == "#";
 }
 
 inline BrokerAddress parseBroker(std::string_view url) {

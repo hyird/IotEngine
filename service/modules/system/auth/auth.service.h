@@ -6,16 +6,18 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <ruvia/app.h>
+#include <ruvia/binary_text_encoding.h>
 #include <ruvia/context.h>
+#include <ruvia/crypto.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_query.h>
 #include <ruvia/decimal_text.h>
@@ -27,6 +29,7 @@
 #include "service/middleware/auth.h"
 #include "service/modules/system/auth/auth.error.h"
 #include "service/modules/system/auth/auth.types.h"
+#include "service/utils/json.h"
 #include "service/utils/text.h"
 
 namespace service::auth {
@@ -39,43 +42,50 @@ class AuthSessionCache final {
     static constexpr auto kCacheTtl = std::chrono::seconds(15);
     static constexpr auto kTombstoneTtl = std::chrono::seconds(120);
 
+    struct Verification final {
+        std::uint64_t userEpoch;
+        std::uint64_t invalidation;
+        Clock::time_point started;
+    };
+
+    [[nodiscard]] Verification beginVerification(std::string_view userId) const {
+        return { epochFor(userId), invalidation_, Clock::now() };
+    }
+
     void applyRevocation(std::string_view kind, std::string_view targetId) {
         if (kind == "invalidate") {
+            ++invalidation_;
             sessions_.clear();
-            return;
-        }
-        if (kind == "all") {
-            ++globalEpoch_;
+        } else if (kind == "all") {
+            globalEpoch_ = ++sequence_;
+            userEpochs_.clear();
             sessions_.clear();
-            return;
-        }
-        if (kind == "user") {
-            const auto nextEpoch = ++globalEpoch_;
-            userEpochs_[std::string(targetId)] = nextEpoch;
-            for (auto it = sessions_.begin(); it != sessions_.end();) {
-                if (it->second.userId == targetId) {
-                    recordRevokedSession(it->first);
-                    it = sessions_.erase(it);
-                } else {
-                    ++it;
+        } else if (kind == "user" && !targetId.empty()) {
+            // 迟到或重投的用户事件只能使正缓存失效，不能把新版本的会话写成永久撤销。
+            userEpochs_.insert_or_assign(std::string(targetId), ++sequence_);
+            std::erase_if(sessions_, [targetId](const auto& entry) {
+                return entry.second.userId == targetId;
+            });
+        } else if (kind == "session" && !targetId.empty()) {
+            const std::string id(targetId);
+            sessions_.erase(id);
+            const auto now = Clock::now();
+            if (revokedSessions_.size() >= kMaxEntries) {
+                std::erase_if(revokedSessions_, [now](const auto& entry) {
+                    return entry.second <= now;
+                });
+                if (revokedSessions_.size() >= kMaxEntries) {
+                    ++invalidation_;
+                    revokedSessions_.erase(revokedSessions_.begin());
                 }
             }
-            if (userEpochs_.size() > kMaxEntries) {
-                userEpochs_.clear();
-            }
-            return;
-        }
-        if (kind == "session" && !targetId.empty()) {
-            sessions_.erase(std::string(targetId));
-            recordRevokedSession(targetId);
+            revokedSessions_.insert_or_assign(id, now + kTombstoneTtl);
         }
     }
 
     [[nodiscard]] std::uint64_t epochFor(std::string_view userId) const {
-        if (const auto found = userEpochs_.find(std::string(userId)); found != userEpochs_.end()) {
-            return (std::max)(globalEpoch_, found->second);
-        }
-        return globalEpoch_;
+        const auto found = userEpochs_.find(std::string(userId));
+        return found == userEpochs_.end() ? globalEpoch_ : found->second;
     }
 
     [[nodiscard]] bool isKnownRevoked(std::string_view userId, std::string_view sessionId, std::uint64_t authEpoch) const {
@@ -119,24 +129,17 @@ class AuthSessionCache final {
         return epochFor(userId);
     }
 
-    void storeVerified(std::string_view sessionId, std::string_view userId, std::int64_t tokenVersion) {
+    // 仅接受同一验证窗口内的 DB 结果；包括重连时清缓存及挂起期间到达的撤销。
+    [[nodiscard]] bool storeVerified(const Verification& check, std::string_view sessionId, std::string_view userId, std::int64_t tokenVersion, Clock::duration remaining) {
+        const auto expiresAt = check.started + (std::min)(Clock::duration(kCacheTtl), remaining);
+        if (check.invalidation != invalidation_ || isKnownRevoked(userId, sessionId, check.userEpoch) || Clock::now() >= expiresAt) {
+            return false;
+        }
         if (sessions_.size() >= kMaxEntries) {
             sessions_.clear();
         }
-        sessions_.insert_or_assign(
-            std::string(sessionId),
-            Entry{ std::string(userId), tokenVersion, Clock::now() + kCacheTtl }
-        );
-    }
-
-    void recordRevokedSession(std::string_view sessionId) {
-        if (sessionId.empty()) {
-            return;
-        }
-        if (revokedSessions_.size() >= kMaxEntries) {
-            revokedSessions_.clear();
-        }
-        revokedSessions_.insert_or_assign(std::string(sessionId), Clock::now() + kTombstoneTtl);
+        sessions_.insert_or_assign(std::string(sessionId), Entry{ std::string(userId), tokenVersion, expiresAt });
+        return true;
     }
 
   private:
@@ -146,6 +149,8 @@ class AuthSessionCache final {
         Clock::time_point expiresAt{};
     };
 
+    std::uint64_t sequence_{ 1 };
+    std::uint64_t invalidation_{};
     std::uint64_t globalEpoch_{ 1 };
     std::unordered_map<std::string, std::uint64_t> userEpochs_;
     std::unordered_map<std::string, Entry> sessions_;
@@ -182,6 +187,16 @@ class AuthTokenService final {
         options.issuer_ = "iot-engine";
         options.audience_ = "iot-engine-web";
         options.subject_ = payload.userId;
+        std::string rotationId;
+        if (type == "refresh") {
+            // 同一秒内轮换也必须产生不同的刷新令牌。
+            std::array<std::byte, 16> bytes{};
+            if (!ruvia::fill_random_bytes(bytes)) {
+                throw std::runtime_error("failed to generate refresh token identity");
+            }
+            rotationId = ruvia::encode_lower_hex(bytes);
+            options.id_ = rotationId;
+        }
         options.expires_in_ = duration(c.env().get(durationName).value_or(""), fallback, durationName);
         const auto versionText = std::to_string(payload.tokenVersion);
         const std::array<ruvia::jwt_claim_view, 5> claims{ {
@@ -342,6 +357,25 @@ class ResourceAcl final {
         return loadActor(db(source), userId);
     }
 
+    // 返回按用户/部门继承的 resource_id、actions，供设备或分组继续组合查询。
+    static ruvia::db_query matchingGrants(std::string_view userId, std::string_view departmentPath, std::string_view resourceType);
+    static ruvia::task<std::unordered_set<std::string>> accessibleIds(
+        ruvia::db_executor database,
+        const AclActor& actor,
+        std::string_view resourceType,
+        std::string_view requiredAction
+    );
+
+    struct Share final {
+        std::string subjectType;
+        std::string subjectId;
+        std::string accessLevel;
+    };
+
+    static ruvia::db_query shareTargets(const ruvia::db_query& owner);
+    static ruvia::db_query shares(std::string_view resourceType);
+    static ruvia::task<void> replaceShares(ruvia::db_transaction& tx, service::common::UuidV7State& uuidState, std::string_view resourceType, std::string_view resourceId, std::string_view actorUserId, const std::vector<Share>& shares);
+
     [[nodiscard]] static ruvia::db_query accessibleIdsQuery(
         const AclActor& actor,
         std::string_view resourceType,
@@ -453,22 +487,8 @@ class AuthService final {
     static ruvia::task<AuthUserInfoDto> current(ruvia::context& c, std::string_view userId);
     static ruvia::task<AuthUserInfoDto> current(service::middleware::RequestContext& c, std::string_view userId);
 
-    static ruvia::task<bool> isSuperAdmin(ruvia::db_executor database, std::string_view userId);
-    static ruvia::task<bool> isSuperAdmin(ruvia::db_transaction& transaction, std::string_view userId);
-
-    template <typename Source>
-        requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor> && !std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_transaction>)
-    static ruvia::task<bool> isSuperAdmin(Source& source, std::string_view userId) {
-        return isSuperAdmin(db(source), userId);
-    }
-
-    static ruvia::task<std::set<std::string, std::less<>>> loadUserPermissions(ruvia::db_executor database, std::string_view userId);
-
-    template <typename Source>
-        requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor>)
-    static ruvia::task<std::set<std::string, std::less<>>> loadUserPermissions(Source& source, std::string_view userId) {
-        return loadUserPermissions(db(source), userId);
-    }
+    static ruvia::task<void> revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId);
+    static void invalidateLocal(ruvia::context& c, std::string_view kind, std::string_view targetId);
 };
 
 } // namespace service::auth

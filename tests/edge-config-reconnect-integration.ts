@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
-import { ADMIN_USER_ID, until } from './integration-helpers-fixture';
+import { ADMIN_USER_ID, issueAccessToken, until } from './integration-helpers-fixture';
 import { sharedChannel } from './redis_channel.fixture';
 
 // 只连接本地隔离服务。模拟节点 Hello、能力上报、配置应用和心跳，不发送写入指令。
@@ -172,10 +172,112 @@ async function reconnect(
             `iot:edge:auth:${serial}`,
             `iot:edge:config:${node}`,
             `iot:edge:config-revision:${node}`,
+            `iot:edge:config-delivery:${node}`,
             `iot:edge:metadata:${node}`,
         ]);
         await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;
         await db`DELETE FROM edge_node WHERE id=${node}`;
+    }
+}
+
+async function recoverCommittedSnapshot() {
+    const node = uuid();
+    const other = uuid();
+    const event = uuid();
+    const queue = `iot:edge:config:${node}`;
+    const version = `iot:edge:config-revision:${node}`;
+    const delivered = `iot:edge:config-delivery:${node}`;
+    const published = async () =>
+        !!(await db`SELECT published_at FROM outbox_event WHERE id=${event}`)[0]?.published_at;
+    const retry = async () => {
+        await db`UPDATE outbox_event SET published_at=NULL,available_at=now() WHERE id=${event}`;
+        await until(published, 'recovered edge snapshot not acknowledged');
+    };
+    try {
+        // No HTTP caller remains after commit. A wrong-type destination prevents
+        // the first delivery; neither the event nor its revision may be lost.
+        await redis.send('SET', [queue, 'blocked']);
+        await db.begin(async (tx) => {
+            await tx`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability) VALUES
+                (${node},${platform},${imei()},'approved','{"deviceConfig":true}'::jsonb),
+                (${other},${platform},${imei()},'approved','{"deviceConfig":true}'::jsonb)`;
+            await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
+                VALUES(${event},'edge.snapshot','edge_node',${node},'sync',1,${{ actorId: admin }}::jsonb)`;
+        });
+        await until(
+            async () =>
+                (
+                    await db`SELECT id FROM outbox_event WHERE id=${event} AND attempts>0
+                        AND published_at IS NULL AND last_error IS NOT NULL`
+                ).length === 1,
+            'failed Redis delivery was not retained'
+        );
+        assert.equal(await redis.send('GET', [queue]), 'blocked');
+        const [saved] = await db`SELECT revision::text,created_by FROM edge_config_revision
+            WHERE node_id=${node}`;
+        assert.equal(saved.created_by, admin);
+        await redis.send('DEL', [queue]);
+        await redis.send('SET', [version, 'corrupt']);
+        await until(published, 'failed Redis delivery did not recover');
+        assert.equal(await redis.send('GET', [version]), saved.revision);
+        assert.equal(await redis.send('GET', [delivered]), event);
+        assert.equal(Number(await redis.send('LLEN', [queue])), 2);
+        // Lost database acknowledgement after a partial drain must not prepend
+        // another ConfigBegin or generate a second empty configuration.
+        await redis.send('LPOP', [queue]);
+        await retry();
+        assert.equal(Number(await redis.send('LLEN', [queue])), 1);
+        await redis.send('LPOP', [queue]);
+        await retry();
+        assert.equal(Number(await redis.send('LLEN', [queue])), 0);
+        const revisions = await db`SELECT node_id,revision::text FROM edge_config_revision
+            WHERE node_id IN (${node},${other})`;
+        assert.deepEqual(
+            revisions.map((row) => [row.node_id, row.revision]),
+            [[node, saved.revision]]
+        );
+        assert.equal(Number(await redis.send('EXISTS', [`iot:edge:config:${other}`])), 0);
+
+        // Exercise a real business transaction as well. The synchronous error
+        // must leave the deletion committed and its new revision recoverable.
+        const channel = uuid();
+        await db`INSERT INTO edge_dtu(node_id,channel_id,config,wire_hex)
+            VALUES(${node},${channel},'{}'::jsonb,'0801')`;
+        await redis.send('SET', [queue, 'blocked']);
+        const token = await issueAccessToken(db, admin);
+        const remove = () =>
+            fetch(`${apiBase}/v1/edge-nodes/${node}/dtu/${channel}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` },
+                signal: AbortSignal.timeout(15000),
+            });
+        const failed = await remove();
+        assert.equal(failed.status, 502);
+        assert.equal((await failed.json()).code, 17005);
+        assert.equal((await db`SELECT 1 FROM edge_dtu WHERE node_id=${node}`).length, 0);
+        const [next] = await db`SELECT revision::text FROM edge_config_revision
+            WHERE node_id=${node} AND revision>${saved.revision}::bigint`;
+        const [pending] = await db`SELECT id FROM outbox_event WHERE event_type='edge.snapshot'
+            AND aggregate_id=${node} AND published_at IS NULL`;
+        assert(pending);
+        await redis.send('DEL', [queue]);
+        await until(
+            async () => (await redis.send('GET', [version])) === next.revision,
+            'committed DTU deletion did not recover'
+        );
+        assert.equal(await redis.send('GET', [delivered]), pending.id);
+        assert.equal((await remove()).status, 200);
+        await redis.send('LPOP', [queue]);
+        await retry();
+        assert.equal(await redis.send('GET', [version]), next.revision);
+        assert.equal(Number(await redis.send('LLEN', [queue])), 1);
+        const [count] = await db`SELECT count(*)::int AS n FROM edge_config_revision
+            WHERE node_id=${node}`;
+        assert.equal(count.n, 2, 'a superseded event or no-op delete created a new revision');
+    } finally {
+        await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
+        await db`DELETE FROM edge_node WHERE id IN (${node},${other})`;
+        await redis.send('DEL', [queue, version, delivered, `iot:edge:metadata:${node}`]);
     }
 }
 
@@ -509,6 +611,7 @@ async function repairSnapshots(initial: bigint) {
             `iot:edge:auth:${serial}`,
             `iot:edge:config:${node}`,
             `iot:edge:config-revision:${node}`,
+            `iot:edge:config-delivery:${node}`,
             `iot:edge:metadata:${node}`,
             deviceStatusKey,
         ]);
@@ -804,6 +907,7 @@ try {
     await reconnect(revision, revision, false);
     await reconnect(revision + 1n, revision, false);
     await reconnect(0n, revision, false, false);
+    await recoverCommittedSnapshot();
     await repairSnapshots(revision);
     await replayBacklog();
     console.log(

@@ -7,38 +7,47 @@ export type SseTarget = string | { path: string; scope?: Record<string, unknown>
 
 const SCOPE_RECONNECT = Symbol('sse-scope-reconnect');
 
-function normalizeScope(scope?: Record<string, unknown>): Record<string, unknown> {
-    if (!scope) return {};
+function normalizeScope(scope: Record<string, unknown>): Record<string, unknown> {
     const entries = Object.entries(scope)
         .filter(([, value]) => value !== undefined)
         .sort(([a], [b]) => a.localeCompare(b));
     return Object.fromEntries(entries);
 }
 
-function canonicalScopeKey(scope: Record<string, unknown>): string {
-    return JSON.stringify(normalizeScope(scope));
+interface SseScope {
+    scope: Record<string, unknown>;
+    key: string;
 }
 
-function targetPath(target: SseTarget): string {
-    return typeof target === 'string' ? target : target.path;
-}
+const EMPTY_SCOPE: SseScope = { scope: {}, key: '{}' };
 
-function mergeTargets(targets: readonly SseTarget[]) {
-    const first = targets[0];
-    if (!first) return { path: '', url: '', scoped: false, scope: {} as Record<string, unknown> };
-    if (typeof first === 'string' && targets.every((target) => typeof target === 'string')) {
-        return { path: first, url: first, scoped: false, scope: {} as Record<string, unknown> };
-    }
-    const path = targetPath(first);
-    const merged: Record<string, unknown> = {};
+function mergeScope(targets: readonly SseTarget[]): SseScope {
+    let merged: Record<string, unknown> | undefined;
     for (const target of targets) {
         if (typeof target === 'string' || !target.scope) continue;
         for (const [key, value] of Object.entries(target.scope)) {
-            if (value !== undefined) merged[key] = value;
+            if (value === undefined) continue;
+            merged ??= {};
+            merged[key] = value;
         }
     }
-    const normalized = normalizeScope(merged);
-    return { path, url: queryUrl(path, normalized), scoped: true, scope: normalized };
+    if (!merged) return EMPTY_SCOPE;
+    const scope = normalizeScope(merged);
+    return { scope, key: JSON.stringify(scope) };
+}
+
+interface SseAttempt {
+    controller: AbortController;
+    sessionId?: string;
+    synced: SseScope;
+    updating: boolean;
+}
+
+interface SseSource {
+    path: string;
+    context: LiveContext;
+    desired: SseScope;
+    attempt?: SseAttempt;
 }
 
 /** One fetch-based SSE connection per URL or base path; named events are the channels of that source. */
@@ -53,14 +62,14 @@ export class SseTransport implements LiveTransport<SseTarget> {
     ) {}
 
     key(target: SseTarget) {
-        const path = targetPath(target);
+        const path = typeof target === 'string' ? target : target.path;
         return path.startsWith('/v1/') ? path : undefined;
     }
 
     scopeKey(target: SseTarget) {
         if (typeof target === 'string' || !target.scope) return '';
-        const key = canonicalScopeKey(target.scope);
-        return key === '{}' ? '' : key;
+        const key = JSON.stringify(normalizeScope(target.scope));
+        return key === EMPTY_SCOPE.key ? '' : key;
     }
 
     open(
@@ -70,95 +79,10 @@ export class SseTransport implements LiveTransport<SseTarget> {
         initialTargets?: readonly SseTarget[]
     ): LiveConnection<SseTarget> {
         const controller = new AbortController();
-        let currentTargets = initialTargets?.length ? [...initialTargets] : [target];
-        let activeContext = context;
-        let activeAttempt: AbortController | undefined;
-        let sessionId: string | undefined;
-        let syncedScope: Record<string, unknown> = {};
-        let updating = false;
-        let pendingUpdate = false;
-
-        const requestReconnect = () => {
-            if (activeAttempt && !activeAttempt.signal.aborted) {
-                activeAttempt.abort(SCOPE_RECONNECT);
-            }
-        };
-
-        const flushScope = async () => {
-            if (updating || controller.signal.aborted) {
-                pendingUpdate = true;
-                return;
-            }
-            updating = true;
-            try {
-                while (!controller.signal.aborted) {
-                    pendingUpdate = false;
-                    const merged = mergeTargets(currentTargets);
-                    if (!merged.scoped) return;
-                    if (canonicalScopeKey(merged.scope) === canonicalScopeKey(syncedScope)) {
-                        return;
-                    }
-                    if (!sessionId) {
-                        requestReconnect();
-                        return;
-                    }
-                    const payload: Record<string, unknown> = { ...merged.scope };
-                    for (const key of Object.keys(syncedScope)) {
-                        if (!(key in merged.scope)) payload[key] = null;
-                    }
-                    const targetSessionId = sessionId;
-                    const response = await this.options.fetch(
-                        `${merged.path}/${encodeURIComponent(targetSessionId)}`,
-                        {
-                            method: 'PUT',
-                            headers: {
-                                'Content-Type': 'application/json',
-                                Authorization: `Bearer ${activeContext.token}`,
-                            },
-                            body: JSON.stringify(payload),
-                            signal: controller.signal,
-                        }
-                    );
-                    if (controller.signal.aborted) return;
-                    if (response.status === 401) {
-                        const error = await response.json().catch(() => ({}));
-                        sink.fail(
-                            new HttpRequestError(
-                                error.message ?? '实时订阅认证已失效',
-                                401,
-                                error.code
-                            ),
-                            true
-                        );
-                        return;
-                    }
-                    if (response.status === 404) {
-                        sessionId = undefined;
-                        requestReconnect();
-                        return;
-                    }
-                    if (!response.ok) {
-                        const error = await response.json().catch(() => ({}));
-                        throw new HttpRequestError(
-                            error.message ?? '更新实时订阅范围失败',
-                            response.status,
-                            error.code
-                        );
-                    }
-                    syncedScope = merged.scope;
-                    if (!pendingUpdate) return;
-                }
-            } catch (failure) {
-                if (controller.signal.aborted) return;
-                const error = failure instanceof Error ? failure : new Error(String(failure));
-                if (error instanceof HttpRequestError && error.status < 500) {
-                    sink.fail(error);
-                    return;
-                }
-                requestReconnect();
-            } finally {
-                updating = false;
-            }
+        const source: SseSource = {
+            path: typeof target === 'string' ? target : target.path,
+            context,
+            desired: mergeScope(initialTargets?.length ? initialTargets : [target]),
         };
 
         // A replacement connects only after cancelled readers released their connection.
@@ -167,69 +91,100 @@ export class SseTransport implements LiveTransport<SseTarget> {
             .map(([, finished]) => finished);
         const finished = Promise.all(closing)
             .then(() => {
-                if (!controller.signal.aborted) {
-                    return this.receive(
-                        () => mergeTargets(currentTargets),
-                        () => activeContext,
-                        sink,
-                        controller.signal,
-                        (attempt) => {
-                            activeAttempt = attempt;
-                        },
-                        (nextSessionId, initialScope) => {
-                            sessionId = nextSessionId;
-                            syncedScope = initialScope;
-                            const latest = mergeTargets(currentTargets);
-                            if (
-                                canonicalScopeKey(latest.scope) !== canonicalScopeKey(syncedScope)
-                            ) {
-                                void flushScope();
-                            }
-                        }
-                    );
-                }
+                if (!controller.signal.aborted)
+                    return this.receive(source, sink, controller.signal);
             })
             .finally(() => this.receivers.delete(controller));
         this.receivers.set(controller, finished);
         return {
             close: () => controller.abort(),
             update: (targets, nextContext) => {
-                currentTargets = targets.length ? [...targets] : [target];
-                activeContext = nextContext;
-                const merged = mergeTargets(currentTargets);
-                if (!merged.scoped) return;
-                if (canonicalScopeKey(merged.scope) === canonicalScopeKey(syncedScope)) {
+                source.context = nextContext;
+                source.desired = mergeScope(targets.length ? targets : [target]);
+                const { attempt } = source;
+                if (
+                    !attempt ||
+                    attempt.controller.signal.aborted ||
+                    attempt.updating ||
+                    attempt.synced.key === source.desired.key
+                )
                     return;
-                }
-                if (!sessionId) {
-                    if (activeAttempt && !activeAttempt.signal.aborted) {
-                        requestReconnect();
-                    }
-                    return;
-                }
-                void flushScope();
+                void this.flushScope(source, attempt, sink);
             },
         };
     }
 
-    private async receive(
-        getTarget: () => ReturnType<typeof mergeTargets>,
-        getContext: () => LiveContext,
-        sink: LiveSink,
-        stopSignal: AbortSignal,
-        onAttempt: (attempt: AbortController | undefined) => void,
-        onConnected: (sessionId: string | undefined, scope: Record<string, unknown>) => void
-    ) {
+    private async flushScope(source: SseSource, attempt: SseAttempt, sink: LiveSink) {
+        const { controller, sessionId } = attempt;
+        if (!sessionId) {
+            controller.abort(SCOPE_RECONNECT);
+            return;
+        }
+        attempt.updating = true;
+        try {
+            const url = `${source.path}/${encodeURIComponent(sessionId)}`;
+            do {
+                const desired = source.desired;
+                const payload = { ...desired.scope };
+                for (const key of Object.keys(attempt.synced.scope)) {
+                    if (!Object.hasOwn(desired.scope, key)) payload[key] = null;
+                }
+                const response = await this.options.fetch(url, {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${source.context.token}`,
+                    },
+                    body: JSON.stringify(payload),
+                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+                });
+                if (controller.signal.aborted) return;
+                if (response.status === 404) {
+                    controller.abort(SCOPE_RECONNECT);
+                    return;
+                }
+                if (!response.ok) {
+                    const error = await response.json().catch(() => ({}));
+                    const message =
+                        response.status === 401 ? '实时订阅认证已失效' : '更新实时订阅范围失败';
+                    throw new HttpRequestError(
+                        error.message ?? message,
+                        response.status,
+                        error.code
+                    );
+                }
+                // A release during the PUT may have restored the pre-request scope.
+                // Compare the latest intent against what the server just acknowledged.
+                attempt.synced = desired;
+            } while (attempt.synced.key !== source.desired.key);
+        } catch (failure) {
+            if (controller.signal.aborted) return;
+            if (failure instanceof HttpRequestError && failure.status < 500) {
+                sink.fail(failure, failure.status === 401);
+                return;
+            }
+            controller.abort(SCOPE_RECONNECT);
+        } finally {
+            attempt.updating = false;
+        }
+    }
+
+    private async receive(source: SseSource, sink: LiveSink, stopSignal: AbortSignal) {
         let failures = 0;
         while (!stopSignal.aborted) {
             const connectedAt = Date.now();
             const attemptController = new AbortController();
             const forwardAbort = () => attemptController.abort(stopSignal.reason);
             stopSignal.addEventListener('abort', forwardAbort, { once: true });
-            onAttempt(attemptController);
+            const attempt: SseAttempt = {
+                controller: attemptController,
+                synced: source.desired,
+                updating: false,
+            };
+            source.attempt = attempt;
             try {
-                const { url, scope } = getTarget();
-                const context = getContext();
+                const url = queryUrl(source.path, attempt.synced.scope);
+                const { context } = source;
                 const response = await this.options.fetch(url, {
                     headers: {
                         Accept: 'text/event-stream',
@@ -261,7 +216,7 @@ export class SseTransport implements LiveTransport<SseTarget> {
                     !response.headers.get('content-type')?.includes('text/event-stream')
                 )
                     throw new HttpRequestError('服务器未返回 SSE 数据流', 406);
-                onConnected(response.headers.get('x-sse-session') || undefined, scope);
+                attempt.sessionId = response.headers.get('x-sse-session') || undefined;
                 await consumeServerSentEvents(
                     response.body,
                     (event) => {
@@ -301,6 +256,8 @@ export class SseTransport implements LiveTransport<SseTarget> {
                     failures = 0;
                     continue;
                 }
+                // Retire in-flight PUTs before observers can change scopes during backoff.
+                attemptController.abort();
                 const error = failure instanceof Error ? failure : new Error(String(failure));
                 if (error instanceof HttpRequestError && error.status === 401) {
                     sink.fail(error, true);
@@ -328,7 +285,7 @@ export class SseTransport implements LiveTransport<SseTarget> {
                 }
             } finally {
                 stopSignal.removeEventListener('abort', forwardAbort);
-                onAttempt(undefined);
+                source.attempt = undefined;
             }
         }
     }

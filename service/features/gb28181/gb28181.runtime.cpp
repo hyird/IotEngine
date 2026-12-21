@@ -71,8 +71,8 @@ ruvia::task<void> GbProjectionRuntime::consume(
     };
     co_await service::utils::redis::ensureGroup(redis, stream, group);
     bool checkOwners = true;
-    const auto hub = context.worker_state<std::shared_ptr<service::common::LiveHub>>();
-    co_await service::utils::redis::withConsumerNotifications(
+    const auto hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+    co_await service::live::withConsumerNotifications(
         redis,
         identity_.channels,
         context.worker(),
@@ -213,7 +213,7 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     co_await GbControlService::markProjectionDoneAndAcknowledge(redis, identity_.channels, stream, group, message.id, projectionId, receiptStream, applied);
 }
 
-CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity, std::shared_ptr<service::common::LiveHub> hub)
+CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, ruvia::redis_executor redis, Config config, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub)
     : identity_(std::move(identity)), config_(std::move(config)),
       loop_(std::move(loop)),
       worker_(loop_.worker()),
@@ -516,8 +516,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
     if (hub_) {
         service::utils::WorkerWake wake(worker_);
         service::utils::WorkerWake confirmWake(worker_);
-        service::common::LiveHub::ChannelWatcher watcher(
-            hub_,
+        const auto watcher = hub_->watch(
             std::vector<std::string>{ topic },
             [&wake](std::string_view, std::string_view) {
                 wake.notify();
@@ -530,7 +529,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
         while (!stop.stop_requested()) {
             std::string failure;
             try {
-                while (!watcher.confirmed() && !stop.stop_requested()) {
+                while (!watcher->confirmed() && !stop.stop_requested()) {
                     const auto status = co_await confirmWake.wait({ .stop_token_ = stop });
                     if (status != ruvia::wait_status::value) {
                         co_return false;
@@ -557,7 +556,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
                 }
                 projectionOrder = result.order;
                 currentEntryId = result.current;
-                while (!stop.stop_requested() && watcher.confirmed()) {
+                while (!stop.stop_requested() && watcher->confirmed()) {
                     if (const auto done = co_await GbControlService::projectionReceipt(redis, projectionId)) {
                         co_return *done;
                     }
@@ -566,7 +565,7 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
                         break;
                     }
                 }
-                if (!watcher.confirmed() && !stop.stop_requested()) {
+                if (!watcher->confirmed() && !stop.stop_requested()) {
                     throw std::runtime_error("GB28181 projection receipt subscription disconnected");
                 }
             } catch (const std::exception& error) {
@@ -1093,7 +1092,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
     const auto stop = scope_.token();
     const auto redis = redis_.with_options({ .stop_token_ = stop });
     co_await GbControlService::ensureCollectorStream(redis, streams[0], group);
-    co_await service::utils::redis::withConsumerNotifications(
+    co_await service::live::withConsumerNotifications(
         redis,
         identity_.channels,
         worker_,

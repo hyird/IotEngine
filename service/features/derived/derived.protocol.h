@@ -1,25 +1,77 @@
 #pragma once
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "service/common/derived_point.h"
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
 
-namespace service::telemetry::derived {
+namespace service::derived {
+
+using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;
+
+// double 计算结果先舍入再检查半开边界，避免 INT64/UINT64 最大值转 double 后上溢。
+inline DerivedScalar convertDerivedOutput(const common::DerivedPoint& point, double value) {
+    if (!std::isfinite(value)) {
+        throw std::domain_error("overflow");
+    }
+    const auto type = common::derivedDataType(point);
+    if (type == "BOOL") {
+        return value != 0;
+    }
+    if (common::derivedIntegerType(type)) {
+        value = point.rounding == "truncate" ? std::trunc(value) : std::round(value);
+        const bool unsignedType = type.starts_with("UINT");
+        const int bits = type.ends_with("8") ? 8 : type.ends_with("16") ? 16
+            : type.ends_with("32")                                      ? 32
+                                                                        : 64;
+        const double upper = std::ldexp(1.0, unsignedType ? bits : bits - 1);
+        const double lower = unsignedType ? 0.0 : -upper;
+        if (value < lower || value >= upper) {
+            throw std::domain_error("overflow");
+        }
+        if (unsignedType) {
+            return static_cast<std::uint64_t>(value);
+        }
+        return static_cast<std::int64_t>(value);
+    }
+    if (type == "FLOAT32") {
+        // binary32 的有限最大值与溢出舍入中点。先判界，避免越界浮点转换；
+        // 最大值与中点之间按最近偶数舍入回最大值，不是业务钳位。
+        constexpr double maximum = 0x1.fffffep127;
+        constexpr double overflowMidpoint = 0x1.ffffffp127;
+        const double magnitude = std::fabs(value);
+        if (magnitude >= overflowMidpoint) {
+            throw std::domain_error("overflow");
+        }
+        value = magnitude > maximum ? std::copysign(maximum, value) : static_cast<double>(static_cast<float>(value));
+    } else if (type != "FLOAT64") {
+        throw std::domain_error("overflow");
+    }
+    return value;
+}
 
 struct Sample {
     std::optional<double> value;
     std::string unit;
     std::int64_t at{};
     std::string quality{ "missing" };
-    std::optional<common::DerivedScalar> scalar{};
+    std::optional<DerivedScalar> scalar{};
 };
 
 struct Window {
@@ -156,7 +208,7 @@ class Calculation final {
                         }
                     }
                 }
-                result.scalar = common::convertDerivedOutput(definition, value);
+                result.scalar = convertDerivedOutput(definition, value);
                 result.value = std::visit([](auto number) {
                     return static_cast<double>(number);
                 },
@@ -236,4 +288,12 @@ class Calculation final {
   private:
     std::vector<common::DerivedPoint> definitions_;
 };
-} // namespace service::telemetry::derived
+
+// Redis 中的实时状态和历史重放检查点必须使用相同的编码。
+struct StateCodec final {
+    static std::string encode(const State& state);
+    static Sample sample(const ruvia::json_value& value, std::int64_t timestamp);
+    static State decode(std::string_view wire);
+};
+
+} // namespace service::derived

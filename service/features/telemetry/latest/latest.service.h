@@ -22,6 +22,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/device.entity.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -421,11 +422,11 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     }
     using Type = ruvia::db_data_type;
     const auto selected = [&]() {
-        using Device = service::configuration::persistence::DeviceEntity;
+        using Device = service::common::entities::DeviceEntity;
         if (scope == ProjectionScope::Device) {
             return Device::column<"id">("d").in(ids);
         }
-        using Source = service::configuration::persistence::ExternalIoSourceEntity;
+        using Source = service::common::entities::ExternalIoSourceEntity;
         ruvia::db_query sources;
         sources.select(Source::column<"device_id">("s").to_expr())
             .from(Source::table_name(), "s")
@@ -435,10 +436,10 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     const auto redisExecutor = redis(context);
     const auto nowMs = co_await service::utils::redis::clockMilliseconds(redisExecutor);
     const auto now = std::to_string(nowMs);
-    const auto timeout = ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr(), "online_timeout");
+    const auto timeout = ruvia::pg_expr::json_get_text(service::common::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "online_timeout");
     const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^[0-9]{1,8}$"), ruvia::db_expr::least({ ruvia::db_expr::greatest({ (timeout).cast(Type::big_int), ruvia::db_expr::value(std::int64_t{ 1 }) }), ruvia::db_expr::value(std::int64_t{ 31536000 }) }) } });
-    auto deviceQueryBuilder = db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr()).cast(Type::text) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "online_window_ms", ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(std::int64_t{ 300 }) }) * ruvia::db_expr::value(std::int64_t{ 1000 }) } }).and_where(service::configuration::persistence::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(selected).add_order_by(service::configuration::persistence::DeviceEntity::column<"id">("d").asc());
+    auto deviceQueryBuilder = db(context).template repository<service::common::entities::DeviceEntity>().query_builder("d");
+    deviceQueryBuilder.select({ { "id", (service::common::entities::DeviceEntity::column<"id">("d").to_expr()).cast(Type::text) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::common::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "online_window_ms", ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(std::int64_t{ 300 }) }) * ruvia::db_expr::value(std::int64_t{ 1000 }) } }).and_where(service::common::entities::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(selected).add_order_by(service::common::entities::DeviceEntity::column<"id">("d").asc());
     const auto devices = co_await deviceQueryBuilder.template get_many<persistence::DeviceMetadata>();
     if (devices.empty()) {
         co_return;
@@ -521,15 +522,15 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     };
     const auto configuredProtocol = [&](std::string_view protocol, std::string_view arrayKey, int order) {
         ruvia::pg_query query;
-        query.from(service::configuration::persistence::DeviceEntity::table_name(), "d")
-            .join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceModelEntity::table_name(), "p", service::configuration::persistence::DeviceModelEntity::column<"device_id">("p") == service::configuration::persistence::DeviceEntity::column<"id">("d"))
-            .and_where(service::configuration::persistence::DeviceModelEntity::column<"protocol">("p").to_expr() == ruvia::db_expr::value(protocol))
-            .and_where(service::configuration::persistence::DeviceEntity::column<"deleted_at">("d").is_null())
+        query.from(service::common::entities::DeviceEntity::table_name(), "d")
+            .join(ruvia::db_join_type::inner, service::common::entities::DeviceModelEntity::table_name(), "p", service::common::entities::DeviceModelEntity::column<"device_id">("p") == service::common::entities::DeviceEntity::column<"id">("d"))
+            .and_where(service::common::entities::DeviceModelEntity::column<"protocol">("p").to_expr() == ruvia::db_expr::value(protocol))
+            .and_where(service::common::entities::DeviceEntity::column<"deleted_at">("d").is_null())
             .and_where(selected);
-        const auto entries = ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(service::configuration::persistence::DeviceModelEntity::column<"config">("p").to_expr(), arrayKey), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
-        std::vector<ruvia::db_selection> columns{ service::configuration::persistence::DeviceEntity::column<"id">("d").to_expr(),
-                                                  ruvia::pg_expr::json_get_text(service::configuration::persistence::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"),
-                                                  service::configuration::persistence::DeviceModelEntity::column<"protocol">("p").to_expr(),
+        const auto entries = ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(service::common::entities::DeviceModelEntity::column<"config">("p").to_expr(), arrayKey), (ruvia::db_expr::value("[]")).cast(Type::jsonb) }) });
+        std::vector<ruvia::db_selection> columns{ service::common::entities::DeviceEntity::column<"id">("d").to_expr(),
+                                                  ruvia::pg_expr::json_get_text(service::common::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"),
+                                                  service::common::entities::DeviceModelEntity::column<"protocol">("p").to_expr(),
                                                   ruvia::db_expr::column("element"),
                                                   (ruvia::db_expr::value(order)).cast(Type::integer) };
         if (protocol == "SL651" && arrayKey == "funcs") {
@@ -552,7 +553,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
             columns.push_back((ruvia::db_expr::value(0)).cast(Type::big_int));
         }
         const auto element = ruvia::db_expr::column("element");
-        const auto configuration = service::configuration::persistence::DeviceModelEntity::column<"config">("p").to_expr();
+        const auto configuration = service::common::entities::DeviceModelEntity::column<"config">("p").to_expr();
         const auto visibility = ruvia::pg_expr::binary(ruvia::pg_expr::json_get(configuration, "pointVisibility"), ruvia::pg_binary_operator::json_get, ruvia::pg_expr::json_get_text(element, "id"));
         auto writable = ruvia::db_expr::value(false);
         if (arrayKey != "derivedPoints") {
@@ -591,10 +592,10 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     // belong to the same realtime device projection.
     const auto configuredExternalIo = [&](int sourceKind) {
         const bool derived = sourceKind != 0;
-        using Device = service::configuration::persistence::DeviceEntity;
-        using Source = service::configuration::persistence::ExternalIoSourceEntity;
-        using Binding = service::configuration::persistence::ExternalIoBindingEntity;
-        using Model = service::configuration::persistence::ProtocolConfigEntity;
+        using Device = service::common::entities::DeviceEntity;
+        using Source = service::common::entities::ExternalIoSourceEntity;
+        using Binding = service::common::entities::ExternalIoBindingEntity;
+        using Model = service::common::entities::ProtocolConfigEntity;
         ruvia::pg_query query;
         query.from(Device::table_name(), "d")
             .join(ruvia::db_join_type::inner, Source::table_name(), "s", Source::column<"device_id">("s") == Device::column<"id">("d"))
@@ -765,8 +766,8 @@ inline ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context) {
     std::string cursor = "00000000-0000-0000-0000-000000000000";
     bool projected = false;
     for (;;) {
-        auto pageBuilder = ruvia::db(context).template repository<service::configuration::persistence::DeviceEntity>().query_builder();
-        pageBuilder.select({ { "id", (ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } }).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name()) > (ruvia::db_expr::value(cursor)).cast(ruvia::db_data_type::uuid)).add_order_by(ruvia::db_expr::column(service::configuration::persistence::DeviceEntity::column<"id">().name())).limit(kHydrationBatchSize);
+        auto pageBuilder = ruvia::db(context).template repository<service::common::entities::DeviceEntity>().query_builder();
+        pageBuilder.select({ { "id", (ruvia::db_expr::column(service::common::entities::DeviceEntity::column<"id">().name())).cast(ruvia::db_data_type::text) } }).and_where(ruvia::db_expr::column(service::common::entities::DeviceEntity::column<"deleted_at">().name()).is_null()).and_where(ruvia::db_expr::column(service::common::entities::DeviceEntity::column<"id">().name()) > (ruvia::db_expr::value(cursor)).cast(ruvia::db_data_type::uuid)).add_order_by(ruvia::db_expr::column(service::common::entities::DeviceEntity::column<"id">().name())).limit(kHydrationBatchSize);
         const auto ids = co_await pageBuilder.get_scalars<std::string>();
         if (ids.empty()) {
             break;

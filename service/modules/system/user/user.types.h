@@ -5,7 +5,7 @@
 #include <ruvia/model_schema.h>
 
 #include "service/common/uuid.h"
-#include "service/modules/system/role/role.types.h"
+#include "service/modules/system/identity/identity.types.h"
 
 namespace service::user {
 
@@ -38,14 +38,10 @@ RUVIA_MODEL(UserOptionsQuery, RUVIA_OPTIONAL_FIELD(keyword, ruvia::model_string,
 
 RUVIA_MODEL(UserIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("id 必须是 UUID")));
 
-RUVIA_MODEL(UserOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string, RUVIA_OMIT_EMPTY));
-
-RUVIA_MODEL(UserItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(phone, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(email, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("department_id", departmentId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("department_name", departmentName, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(roles, ruvia::model_boxed_array<service::role::RoleOptionDto>), RUVIA_OPTIONAL_FIELD_NAME("created_at", createdAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("updated_at", updatedAt, ruvia::model_string));
-
-RUVIA_MODEL(UserPageDataDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array<UserItemDto>), RUVIA_OPTIONAL_FIELD(total, std::int64_t), RUVIA_OPTIONAL_FIELD(page, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("totalPages", totalPages, std::int64_t));
+RUVIA_MODEL(UserPageDataDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array<identity::UserItemDto>), RUVIA_OPTIONAL_FIELD(total, std::int64_t), RUVIA_OPTIONAL_FIELD(page, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("totalPages", totalPages, std::int64_t));
 
 RUVIA_MODEL(UserPageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, UserPageDataDto));
 
-RUVIA_MODEL(UserOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<UserOptionDto>));
+RUVIA_MODEL(UserOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<identity::UserOptionDto>));
 
 } // namespace service::user

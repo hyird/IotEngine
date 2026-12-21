@@ -481,6 +481,7 @@ void testMultipleReports() {
     Fixture fixture;
     auto& device = fixture.snapshot->devices.front();
     device.calculationConfig = R"json({"reports":[{"id":"00000000-0000-4000-8000-000000000001","name":"温度","topic":"devices/{param:serial}/temperature","qos":1,"reportTemplate":"{\"value\":\"$point:温度\"}","pointFields":[{"pointId":"temperature","field":"/value"}]},{"id":"00000000-0000-4000-8000-000000000002","name":"状态","topic":"devices/{param:serial}/state","qos":1,"reportTemplate":"{\"enabled\":\"$point:开关\"}","pointFields":[{"pointId":"enabled","field":"/enabled"}]}],"points":[{"id":"temperature","name":"温度","field":"","dataType":"DOUBLE"},{"id":"enabled","name":"开关","field":"","dataType":"BOOL"}]})json";
+    device.calculationConfig.insert(1, R"("topic":"ignored","payloadFormat":"binary","timeSource":"payload","timeField":"ignored-clock","qos":2,)");
     fixture.session = userSession(fixture.snapshot);
     (void)fixture.session->connected();
     const auto subscribe = fixture.receive({ 0x20, 2, 0, 0 });
@@ -491,6 +492,14 @@ void testMultipleReports() {
     require(temperature.size() == 2 && temperature.front().parsed.valuesJson.find("25") != std::string::npos && temperature.front().parsed.valuesJson.find("enabled") == std::string::npos, "first report used another message mapping");
     const auto state = fixture.receive(publication("devices/0/state", R"({"enabled":true,"value":100})", 0));
     require(state.size() == 2 && state.front().parsed.valuesJson.find("true") != std::string::npos && state.front().parsed.valuesJson.find("temperature") == std::string::npos, "second report used another message mapping");
+    device.calculationConfig.replace(device.calculationConfig.find("\"pointId\":\"enabled\""), std::string_view("\"pointId\":\"enabled\"").size(), "\"pointId\":\"unknown\"");
+    bool rejected = false;
+    try {
+        (void)userSession(fixture.snapshot);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "collector accepted a report binding an unknown point");
 }
 
 void testUserDefinedIdentity() {

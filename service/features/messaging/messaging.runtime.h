@@ -10,15 +10,18 @@
 #include <string_view>
 #include <utility>
 
+#include <ruvia/db_config.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
+#include "service/common/message_live.h"
 #include "service/common/worker.h"
-#include "service/features/messaging/messaging.service.h"
+#include "service/features/messaging/outbox/outbox.service.h"
+#include "service/features/messaging/outbox/outbox.transport.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/worker_task.h"
@@ -35,10 +38,10 @@ class OutboxRuntime final : private OutboxService {
         observability::RuntimeDiagnostics& observability,
         std::size_t collectorWorkerCount,
         std::size_t serviceWorkerCount,
-        Policy policy = {},
-        std::shared_ptr<service::common::LiveHub> hub = {}
+        ruvia::db_config database,
+        Policy policy = {}
     ) : OutboxService(observability, collectorWorkerCount, serviceWorkerCount, policy),
-        hub_(std::move(hub)) {}
+        database_(std::move(database)) {}
 
     OutboxRuntime(const OutboxRuntime&) = delete;
     OutboxRuntime& operator=(const OutboxRuntime&) = delete;
@@ -76,18 +79,11 @@ class OutboxRuntime final : private OutboxService {
 
     // Owned by run() on this Worker; join all readers before releasing the latches.
     struct Schedule final {
-        service::common::LiveHub* hub;
         Wake business;
         Wake refresh;
         Wake vpn;
         Wake metrics;
         bool coordinator{};
-
-        ~Schedule() {
-            if (hub) {
-                hub->setOutboxNotify({});
-            }
-        }
 
         void notify() noexcept {
             business.notify();
@@ -201,40 +197,64 @@ class OutboxRuntime final : private OutboxService {
         using service::utils::redis::RedisLeaseSet;
         constexpr std::string_view leaseKey = "iot:coordinator:outbox:lease";
         constexpr auto leaseTtl = std::chrono::seconds(5);
-        const auto redis = ruvia::redis(context);
-        Schedule schedule{ hub_.get(), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()) };
+        // Bound both lease operations plus the renewal delay below the TTL.
+        const auto redis = ruvia::redis(context).with_options({ .timeout_ = std::chrono::seconds(1) });
+        Schedule schedule{ Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()) };
+        const auto& hub = context.worker_state<std::shared_ptr<common::LivePort>>();
+        const auto subscription = hub->watch(
+            { message::live::outboxNotifyChannel(identity.channels) },
+            [&schedule](std::string_view, std::string_view) {
+                if (schedule.coordinator) {
+                    schedule.notify();
+                }
+            },
+            [&schedule](bool ready) {
+                if (ready && schedule.coordinator) {
+                    schedule.notify();
+                }
+            }
+        );
         ruvia::task_group tasks(context.worker());
         const ruvia::stop_group lifetime({ stop, tasks.token() });
         tasks.spawn(deliver(context, schedule, Lane::Business, schedule.business, lifetime.token()));
         tasks.spawn(deliver(context, schedule, Lane::Refresh, schedule.refresh, lifetime.token()));
         tasks.spawn(deliver(context, schedule, Lane::Vpn, schedule.vpn, lifetime.token()));
         tasks.spawn(maintain(context, schedule, lifetime.token()));
-        if (schedule.hub) {
-            // LiveHub invokes this subscription synchronously on this Worker
-            // until Schedule unbinds it; no callbacks remain queued at teardown.
-            schedule.hub->setOutboxNotify([&schedule] {
-                if (schedule.coordinator) {
-                    schedule.notify();
-                }
-            });
-        }
         ready.set_value();
+        constexpr auto renewalDelay = std::chrono::seconds(2);
+        const auto leasing = redis.with_options({ .stop_token_ = lifetime.token() });
         while (!lifetime.token().stop_requested()) {
-            bool held = false;
+            // One group per lease. Only this Worker cancels its socket wait;
+            // always retire the old session before trying to acquire again.
+            ruvia::task_group listener(context.worker());
             try {
-                held = schedule.coordinator && co_await RedisLeaseSet::renewIfOwned(redis, leaseKey, holderId, leaseTtl);
-                if (!held) {
-                    held = co_await RedisLeaseSet::acquire(redis, leaseKey, holderId, leaseTtl);
+                if (co_await RedisLeaseSet::acquire(leasing, leaseKey, holderId, leaseTtl)) {
+                    schedule.coordinator = true;
+                    observability_.setGauge("iot_engine_outbox_coordinator_active", 1);
+                    if (!lifetime.token().stop_requested()) {
+                        listener.spawn(listenForOutboxChanges(context.worker(), database_, listener.token(), [&schedule] {
+                            schedule.notify();
+                        }));
+                    }
+                    while (co_await ruvia::sleep_for(context.worker(), renewalDelay, lifetime.token()) == ruvia::sleep_status::elapsed) {
+                        if (!co_await RedisLeaseSet::renewIfOwned(leasing, leaseKey, holderId, leaseTtl)) {
+                            break;
+                        }
+                    }
                 }
             } catch (const std::exception& error) {
-                LOG_WARN << "outbox coordinator lease error: " << error.what();
+                if (!lifetime.token().stop_requested()) {
+                    LOG_WARN << "outbox coordinator lease error: " << error.what();
+                }
             }
-            if (held != schedule.coordinator) {
-                schedule.coordinator = held;
-                observability_.setGauge("iot_engine_outbox_coordinator_active", held ? 1 : 0);
+            listener.request_stop();
+            if (schedule.coordinator && !lifetime.token().stop_requested()) {
+                schedule.coordinator = false;
+                observability_.setGauge("iot_engine_outbox_coordinator_active", 0);
                 schedule.notify();
             }
-            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(2), lifetime.token());
+            co_await listener.join();
+            (void)co_await ruvia::sleep_for(context.worker(), renewalDelay, lifetime.token());
         }
         co_await tasks.join();
         if (schedule.coordinator) {
@@ -252,7 +272,7 @@ class OutboxRuntime final : private OutboxService {
         }
     }
 
-    std::shared_ptr<service::common::LiveHub> hub_;
+    ruvia::db_config database_;
     std::unique_ptr<ruvia::stop_source> stopSource_;
     std::optional<ruvia::root_task<void>> stopped_;
     std::atomic_bool running_{ false };

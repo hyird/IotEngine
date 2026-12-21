@@ -25,6 +25,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/device.entity.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
@@ -32,7 +33,6 @@
 #include "service/common/worker.h"
 #include "service/features/command/command.service.h"
 #include "service/features/command/command.types.h"
-#include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.service.h"
 #include "service/features/live/live.service.h"
 #include "service/features/sync/sync.entity.h"
@@ -61,7 +61,7 @@ template <typename Context>
 ruvia::task<void> refresh(Context& context) {
     using Type = ruvia::db_data_type;
     using Rule = persistence::DataSyncRuleEntity;
-    using Device = service::configuration::persistence::DeviceEntity;
+    using Device = service::common::entities::DeviceEntity;
     co_await db(context, "background").in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kDataSyncProjection);
         auto builder = transaction.template repository<Rule>().query_builder("r");
@@ -167,7 +167,7 @@ class SynchronizationService final {
         }
         std::unordered_map<std::string, service::configuration::DeviceModel> modelsByTarget;
         if (!targetDeviceIds.empty()) {
-            using Device = service::configuration::persistence::DeviceEntity;
+            using Device = service::common::entities::DeviceEntity;
             auto executor = db(context, "background");
             auto builder = service::configuration::deviceModelsQuery(executor);
             builder.and_where(Device::column<"id">("d").in(targetDeviceIds));
@@ -197,7 +197,7 @@ class SynchronizationService final {
 
     template <typename Context>
     static ruvia::task<std::map<std::string, std::vector<Rule>, std::less<>>> enabledRules(Context& context, const std::set<std::string, std::less<>>& sourceIds) {
-        using Device = service::configuration::persistence::DeviceEntity;
+        using Device = service::common::entities::DeviceEntity;
         const std::vector<std::string_view> ids(sourceIds.begin(), sourceIds.end());
         auto builder = db(context, "background").template repository<RuleEntity>().query_builder("r");
         builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"source_point_id">("r").select(), { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"target_point_id">("r").select() })
@@ -358,7 +358,7 @@ class SynchronizationService final {
             }
             co_return targetElementFromModel(found->second, rule.targetPointId);
         }
-        using Device = service::configuration::persistence::DeviceEntity;
+        using Device = service::common::entities::DeviceEntity;
         auto builder = service::configuration::deviceModelsQuery(transaction);
         builder.and_where(Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(rule.targetDeviceId)).cast(Type::uuid));
         const auto models = co_await service::configuration::loadDeviceModels(transaction, builder);

@@ -840,13 +840,90 @@ std::string_view featureOwner(std::string_view key) {
     return key.substr(0, end);
 }
 
+// A feature owns its components. system/ groups distinct management modules.
+std::string_view businessOwner(std::string_view key) {
+    if (isModulePath(key)) {
+        return key.substr(0, key.find_last_of('/'));
+    }
+    return featureOwner(key);
+}
+
+using Dependencies = std::unordered_map<std::string, std::vector<std::string>>;
+
+void requireAcyclic(const Dependencies& edges) {
+    std::unordered_map<std::string, unsigned char> state;
+    std::vector<std::string_view> path;
+    const auto visit = [&](auto& self, const std::string& current) -> void {
+        auto& mark = state[current];
+        if (mark == 2) {
+            return;
+        }
+        if (mark == 1) {
+            std::string message = "dependency cycle: ";
+            for (auto it = std::find(path.begin(), path.end(), current); it != path.end(); ++it) {
+                message.append(*it).append(" -> ");
+            }
+            throw std::runtime_error(message + current);
+        }
+        mark = 1;
+        path.emplace_back(current);
+        if (const auto found = edges.find(current); found != edges.end()) {
+            for (const auto& target : found->second) {
+                self(self, target);
+            }
+        }
+        path.pop_back();
+        mark = 2;
+    };
+    for (const auto& [owner, imports] : edges) {
+        visit(visit, owner);
+    }
+}
+
+Dependencies businessDependencies(const Dependencies& includes) {
+    Dependencies edges;
+    for (const auto& [file, imports] : includes) {
+        const auto owner = businessOwner(file);
+        if (owner.empty()) {
+            continue;
+        }
+        auto& targets = edges[std::string(owner)];
+        for (const auto& path : imports) {
+            const auto target = businessOwner(path);
+            if (!target.empty() && target != owner && std::find(targets.begin(), targets.end(), target) == targets.end()) {
+                targets.emplace_back(target);
+            }
+        }
+    }
+    return edges;
+}
+
+void testBusinessDependencies() {
+    const Dependencies includes{
+        { "service/modules/system/a/a.service.cpp", { "service/modules/system/b/b.service.h" } },
+        { "service/modules/system/b/b.service.cpp", { "service/modules/system/a/a.types.h" } },
+        { "service/features/a/component/component.service.h", { "service/features/a/a.types.h" } }
+    };
+    requireAcyclic(includes);
+    try {
+        requireAcyclic(businessDependencies(includes));
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).find("service/modules/system/b") != std::string_view::npos, "incorrect business cycle");
+        return;
+    }
+    throw std::runtime_error("acyclic headers concealed a business dependency cycle");
+}
+
 std::optional<std::string_view> directIncludeViolation(std::string_view owner, std::string_view target) {
     const auto directory = [](std::string_view key) {
         return key.substr(0, key.find_last_of('/'));
     };
-    if (isModulePath(owner) && owner.ends_with(".controller.h") &&
-        isModulePath(target) && target.ends_with(".entity.h")) {
-        return "module controller directly includes an entity header";
+    if (target.ends_with(".entity.h") && !businessOwner(target).empty() &&
+        !businessOwner(owner).empty() && businessOwner(owner) != businessOwner(target)) {
+        return "business domain includes another owner's private storage";
+    }
+    if (owner.ends_with(".controller.h") && target.ends_with(".entity.h")) {
+        return "controller directly includes storage";
     }
     if (isModulePath(owner) && owner.ends_with(".controller.h") &&
         isModulePath(target) && directory(owner) != directory(target) &&
@@ -869,6 +946,9 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
 
 void testDirectIncludeBoundaryDetection() {
     for (const auto& [owner, target] : {
+             std::pair{ "service/modules/alpha/alpha.service.cpp", "service/modules/beta/beta.entity.h" },
+             std::pair{ "service/features/a/a.service.h", "service/features/b/b.entity.h" },
+             std::pair{ "service/modules/alpha/alpha.controller.h", "service/common/device.entity.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.service.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.types.h" },
              std::pair{ "service/modules/system/alpha/alpha.controller.h", "service/modules/system/beta/beta.entity.h" },
@@ -971,27 +1051,8 @@ void testIncludeGraphBoundaries() {
         }
     }
 
-    for (const auto& path : graph.files) {
-        const auto start = pathKey(path);
-        std::unordered_map<std::string, unsigned char> state;
-        std::function<void(const std::string&)> visit = [&](const std::string& current) {
-            state[current] = 1;
-            const auto edge = graph.includes.find(current);
-            if (edge != graph.includes.end()) {
-                for (const auto& target : edge->second) {
-                    const auto targetState = state.contains(target) ? state.at(target) : 0;
-                    if (targetState == 1) {
-                        throw std::runtime_error("service include cycle: " + current + " -> " + target);
-                    }
-                    if (targetState == 0) {
-                        visit(target);
-                    }
-                }
-            }
-            state[current] = 2;
-        };
-        visit(start);
-    }
+    requireAcyclic(graph.includes);
+    requireAcyclic(businessDependencies(graph.includes));
 }
 
 std::string withoutEntityScriptDefinitions(const std::string& content) {
@@ -1307,11 +1368,27 @@ void testStorageOwnership() {
     }
     for (const auto& path : serviceSourceFiles()) {
         const auto key = pathKey(path);
-        const bool isCommonEntity = key.starts_with("service/common/") && key.ends_with(".entity.h");
-        if (!isModulePath(key) && !isFeaturePath(key) && !isCommonEntity) {
+        const bool common = key.starts_with("service/common/");
+        if (!isModulePath(key) && !isFeaturePath(key) && !common && !key.starts_with("service/middleware/")) {
             continue;
         }
         const auto content = source(key);
+        if (common) {
+            for (const auto name : { "co_await", "task_group", "enable_shared_from_this", "worker_pool", "worker_timer", "stop_source" }) {
+                requireFeatureRule(!containsWord(content, name), path, "common contract owns runtime state or executes I/O");
+            }
+        }
+        if (isModulePath(key)) {
+            for (std::size_t i = 0; i < content.size(); ++i) {
+                if (content[i] == '.' || content[i] == '-') {
+                    if (matchMemberCall(content, i, { "post" })) {
+                        const auto start = content.rfind(';', i);
+                        const auto statement = std::string_view(content).substr(start + 1, i - start - 1);
+                        requireFeatureRule(statement.find('=') != std::string_view::npos, path, "module discards Worker admission result");
+                    }
+                }
+            }
+        }
         const bool isEntity = key.ends_with(".entity.h");
         const bool isPureDefinition = isEntity || key.ends_with(".types.h") ||
             key.ends_with(".config.h") ||
@@ -1448,6 +1525,7 @@ int main() {
         testSourceStructureDetection();
         testIncludeResolution();
         testDirectIncludeBoundaryDetection();
+        testBusinessDependencies();
         testIncludeGraphBoundaries();
         testFeatureDomainBoundaries();
         testStorageOwnership();

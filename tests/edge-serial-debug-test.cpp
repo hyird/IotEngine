@@ -1,6 +1,8 @@
 #include <cstdlib>
 #include <iostream>
 
+#include <ruvia/json_value.h>
+
 #include "service/features/edge/serial_debug/serial_debug.entity.h"
 #include "service/features/edge/serial_debug/serial_debug.protocol.h"
 

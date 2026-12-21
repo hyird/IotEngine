@@ -23,6 +23,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/device.entity.h"
 #include "service/common/http.h"
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
@@ -31,7 +32,6 @@
 #include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/access/access.service.h"
-#include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.service.h"
 #include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.transport.h"
@@ -310,7 +310,7 @@ class TelemetryService {
             incoming.values({ ruvia::db_expr::value(static_cast<std::int64_t>(index)).cast(Type::big_int), timestamp(parsed.observedAtMs), ruvia::db_expr::value(parsed.messageId).cast(Type::uuid), ruvia::db_expr::value(parsed.deviceId).cast(Type::uuid), ruvia::db_expr::value(parsed.linkId).cast(Type::uuid), ruvia::db_expr::value(parsed.connectionId).cast(Type::uuid), ruvia::db_expr::value(parsed.protocol).cast(Type::text), ruvia::db_expr::value(parsed.source).cast(Type::text), timestamp(parsed.occurredAtMs), ruvia::db_expr::value(parsed.valuesJson).cast(Type::jsonb), ruvia::db_expr::value(message::rawPayloadsJson(parsed.rawPayloads)).cast(Type::jsonb), ruvia::db_expr::value(parsed.storagePolicy).cast(Type::text), ruvia::db_expr::value(parsed.historyOnly).cast(Type::boolean), parsed.configurationDigest.empty() ? ruvia::db_expr::null().cast(Type::text) : ruvia::db_expr::value(parsed.configurationDigest).cast(Type::text), ruvia::db_expr::value(!authoritativeDerivedHistory && parsed.source == "derived" && !parsed.configurationDigest.empty()).cast(Type::boolean), ruvia::db_expr::value(parsed.storageIntervalSeconds).cast(Type::big_int), ruvia::db_expr::value(parsed.sequence).cast(Type::text) });
         }
         ruvia::db_query valid;
-        valid.select(ruvia::db_expr::star("incoming")).from("incoming").join(ruvia::db_join_type::inner, service::configuration::persistence::DeviceEntity::table_name(), "current_device", (service::configuration::persistence::DeviceEntity::column<"id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "device_id")) && ((service::configuration::persistence::DeviceEntity::column<"link_id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "link_id")) || ruvia::db_expr::table_column("incoming", "history_only").is_true()));
+        valid.select(ruvia::db_expr::star("incoming")).from("incoming").join(ruvia::db_join_type::inner, service::common::entities::DeviceEntity::table_name(), "current_device", (service::common::entities::DeviceEntity::column<"id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "device_id")) && ((service::common::entities::DeviceEntity::column<"link_id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "link_id")) || ruvia::db_expr::table_column("incoming", "history_only").is_true()));
         ruvia::db_query requested;
         requested.select(ruvia::db_expr::column("device_id")).distinct().from("valid_incoming");
         ruvia::db_query states;

@@ -17,10 +17,10 @@
 #include <ruvia/test_app.h>
 
 #include "service/common/http.h"
-#include "service/common/live_hub.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_live.h"
 #include "service/config/process.h"
+#include "service/features/live/hub/hub.service.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -175,6 +175,17 @@ void requireRolePermissionValidation() {
     requirePermissionRejected({ "" }, "权限编码不能为空且不能超过 128 个字符");
     requirePermissionRejected({ std::string(129, 'p') }, "权限编码不能为空且不能超过 128 个字符");
     requirePermissionRejected({ "iot:device:query", "bad,permission" }, "权限编码不能包含逗号");
+    const auto parsed = service::role::parsePermissions(R"(["iot:device:query","*"])");
+    require(parsed.size() == 2 && parsed[1].view() == "*", "valid stored permissions were lost");
+    for (const auto* corrupt : { "{", R"({"*":true})", R"(["*",2])", R"(["read",""])", R"(["read,write"])" }) {
+        try {
+            (void)service::role::parsePermissions(corrupt);
+        } catch (const service::common::HttpError& error) {
+            require(error.view().status().value() == 403, "invalid permissions must fail closed");
+            continue;
+        }
+        throw std::runtime_error("malformed stored permissions were accepted");
+    }
 }
 
 void requireWorkerMetricSnapshotContract() {
@@ -378,6 +389,9 @@ void requireJwtSessionRoundtrip() {
     require(rejectedTampered, "tampered JWT signature must fail verification");
 
     const auto refreshToken = service::auth::AuthTokenService::signRefreshToken(ctx, payload);
+    const auto rotated = service::auth::AuthTokenService::signRefreshToken(ctx, payload);
+    require(rotated != refreshToken, "refresh rotation must not reissue the same credential");
+    require(service::auth::AuthTokenService::verifyRefreshToken(ctx, rotated).sessionId == payload.sessionId, "rotation changed the session identity");
     bool rejectedWrongType = false;
     try {
         (void)service::auth::AuthTokenService::verifyAccessToken(ctx, refreshToken);
@@ -417,15 +431,19 @@ void requireAuthSessionCacheAndLiveHub() {
     const std::string sessionA2 = "01950000-0000-7000-8000-000000000102";
     const std::string sessionB1 = "01950000-0000-7000-8000-000000000201";
 
-    cache.storeVerified(sessionA1, userA, 1);
-    cache.storeVerified(sessionA2, userA, 1);
-    cache.storeVerified(sessionB1, userB, 1);
+    constexpr auto lifetime = std::chrono::minutes(1);
+    const auto verificationA = cache.beginVerification(userA);
+    const auto verificationB = cache.beginVerification(userB);
+    require(cache.storeVerified(verificationA, sessionA1, userA, 1, lifetime), "session A1 not verified");
+    require(cache.storeVerified(verificationA, sessionA2, userA, 1, lifetime), "session A2 not verified");
+    require(cache.storeVerified(verificationB, sessionB1, userB, 1, lifetime), "session B1 not verified");
     const auto epochA1 = cache.lookupVerified(sessionA1, userA, 1);
     const auto epochB1 = cache.lookupVerified(sessionB1, userB, 1);
     require(epochA1.has_value() && epochB1.has_value(), "stored sessions should hit session cache");
     require(!cache.lookupVerified(sessionA1, userA, 2).has_value(), "mismatched tokenVersion must miss cache");
 
     cache.applyRevocation("session", sessionA1);
+    require(!cache.storeVerified(verificationA, sessionA1, userA, 1, lifetime), "a late database result resurrected a logged-out session");
     require(!cache.lookupVerified(sessionA1, userA, 1).has_value(), "revoked session must be evicted");
     require(cache.isKnownRevoked(userA, sessionA1, *epochA1), "revoked session must remain in tombstone");
     require(cache.lookupVerified(sessionA2, userA, 1).has_value(), "sibling session should survive single-session revocation");
@@ -433,31 +451,45 @@ void requireAuthSessionCacheAndLiveHub() {
     const auto epochA2 = cache.lookupVerified(sessionA2, userA, 1);
     require(epochA2.has_value(), "sessionA2 must exist before user revocation");
     cache.applyRevocation("user", userA);
+    require(!cache.storeVerified(verificationA, sessionA2, userA, 1, lifetime), "a late database result bypassed user revocation");
+    require(cache.lookupVerified(sessionB1, userB, 1) == epochB1 && !cache.isKnownRevoked(userB, sessionB1, *epochB1), "another user's revocation invalidated a live principal");
+    require(cache.storeVerified(verificationB, sessionB1, userB, 1, lifetime), "another user's revocation rejected a pending verification");
     require(!cache.lookupVerified(sessionA2, userA, 1).has_value(), "user revocation must evict user sessions");
     require(cache.isKnownRevoked(userA, sessionA2, *epochA2), "user revocation must bump user epoch");
     const auto epochBeforeInvalidate = cache.lookupVerified(sessionB1, userB, 1);
     require(epochBeforeInvalidate.has_value(), "unrelated user session must remain cached");
 
     cache.applyRevocation("invalidate", {});
+    require(!cache.storeVerified(verificationB, sessionB1, userB, 1, lifetime), "reconnect admitted a pre-disconnect verification");
+    const auto recovered = cache.beginVerification(userB);
+    require(!cache.storeVerified(recovered, sessionB1, userB, 1, std::chrono::seconds::zero()), "expired database session entered the cache");
     require(!cache.lookupVerified(sessionB1, userB, 1).has_value(), "cache invalidation must clear verified session cache");
     require(!cache.isKnownRevoked(userB, sessionB1, *epochBeforeInvalidate), "cache invalidation must not bump global revocation epoch");
+    const auto nextA = cache.beginVerification(userA);
+    require(cache.storeVerified(nextA, sessionA2, userA, 2, lifetime), "fresh verification must be accepted after a user version change");
+    cache.applyRevocation("all", {});
+    require(cache.isKnownRevoked(userA, sessionA2, nextA.userEpoch) && cache.isKnownRevoked(userB, sessionB1, recovered.userEpoch), "global revocation did not reach all users");
+    require(!cache.storeVerified(recovered, sessionB1, userB, 1, lifetime), "global revocation admitted a stale result");
 
-    auto hub = std::make_shared<service::common::LiveHub>();
-    hub->configureChannels("outbox:notify", "auth:revoke");
+    auto hub = std::make_shared<service::live::LiveHub>();
+    service::common::LivePort& port = *hub;
+    hub->configureChannels("auth:revoke", { "outbox:notify" });
     int outboxNotifications = 0;
     std::string lastRevokeKind;
     std::string lastRevokeTarget;
-    hub->setOutboxNotify([&] {
-        ++outboxNotifications;
+    const auto outbox = port.watch({ "outbox:notify" }, {}, [&outboxNotifications](bool ready) {
+        if (ready) {
+            ++outboxNotifications;
+        }
     });
+    hub->onChannelConfirmed("outbox:notify");
     hub->setAuthRevoke([&](std::string_view kind, std::string_view targetId) {
         lastRevokeKind = kind;
         lastRevokeTarget = targetId;
     });
 
     int wakes = 0;
-    service::common::LiveHub::Subscriber subA(
-        hub,
+    const auto subA = port.subscribe(
         { "topic:device" },
         std::optional<std::string>{ "live:session:" + sessionA1 },
         userA,
@@ -466,8 +498,7 @@ void requireAuthSessionCacheAndLiveHub() {
             ++wakes;
         }
     );
-    service::common::LiveHub::Subscriber subB(
-        hub,
+    const auto subB = port.subscribe(
         { "topic:device" },
         std::nullopt,
         userB,
@@ -477,26 +508,26 @@ void requireAuthSessionCacheAndLiveHub() {
     );
 
     hub->dispatch("topic:device", "dev-1");
-    require(wakes == 1 && subA.hasPending(), "LiveHub dispatch must queue matching channel and wake subscriber");
-    const auto drained = subA.drain();
+    require(wakes == 1, "LiveHub dispatch must wake the matching subscriber");
+    const auto drained = subA->drain();
     require(drained.size() == 1 && drained.front().first == "topic:device" && drained.front().second == "dev-1", "drained message mismatch");
-    require(!subA.consumeOverflow(), "normal delivery must not set overflow");
+    require(!subA->consumeOverflow(), "normal delivery must not set overflow");
 
-    for (std::size_t i = 0; i <= service::common::LiveHub::kMaxQueueDepth; ++i) {
+    for (std::size_t i = 0; i <= service::live::LiveHub::kMaxQueueDepth; ++i) {
         hub->dispatch("topic:device", "flood");
     }
-    require(subA.consumeOverflow() && subA.drain().empty(), "overflow beyond kMaxQueueDepth must collapse queue to overflow");
+    require(subA->consumeOverflow() && subA->drain().empty(), "overflow beyond kMaxQueueDepth must collapse queue to overflow");
 
     hub->dispatch("live:session:" + sessionA1, "scope");
-    require(subA.consumeScopeChanged() && !subB.consumeScopeChanged(), "session channel must toggle scopeChanged only for matching subscriber");
+    require(subA->consumeScopeChanged() && !subB->consumeScopeChanged(), "session channel must toggle scopeChanged only for matching subscriber");
 
     hub->onSubscriptionReady(true);
-    require(outboxNotifications == 1 && lastRevokeKind == "invalidate" && subA.consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
+    require(outbox->confirmed() && outboxNotifications == 1 && lastRevokeKind == "invalidate" && subA->consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
 
     hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("session", sessionA1));
-    require(subA.revoked() && !subB.revoked(), "session revocation must revoke only matching subscriber");
+    require(subA->revoked() && !subB->revoked(), "session revocation must revoke only matching subscriber");
     hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("user", userB));
-    require(subB.revoked() && lastRevokeKind == "user" && lastRevokeTarget == userB, "user revocation must revoke user subscriber and invoke callback");
+    require(subB->revoked() && lastRevokeKind == "user" && lastRevokeTarget == userB, "user revocation must revoke user subscriber and invoke callback");
 }
 
 void requireResourceAclContracts() {

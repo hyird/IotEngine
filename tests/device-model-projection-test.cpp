@@ -16,6 +16,7 @@
 #include "service/common/message_envelope.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
+#include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/edge/edge.service.h"
 
@@ -1067,7 +1068,7 @@ void testElementFieldRoundtrip() {
     for (std::size_t index = 0; index < names.size(); ++index) {
         fields.push_back({ std::string(names[index]), expected[index] });
     }
-    require(service::collector::config::detail::element(fields) == element, "element snapshot field mapping failed complete roundtrip");
+    require(service::collector::config::SnapshotCodec::element(fields) == element, "element snapshot field mapping failed complete roundtrip");
     element.configKey.clear();
     require(element.fieldValues()[0] == element.id, "empty element configKey no longer serializes external ID");
     element.writable = false;

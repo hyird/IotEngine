@@ -25,17 +25,19 @@
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
 #include "service/common/message_envelope.h"
 #include "service/common/worker.h"
-#include "service/features/collector/collector.service.h"
+#include "service/features/collector/command/command.service.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/engine/engine.runtime.h"
 #include "service/features/collector/fins/fins.protocol.h"
 #include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/collector/modbus/modbus.protocol.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
+#include "service/features/collector/packet/packet.service.h"
 #include "service/features/collector/s7/s7.protocol.h"
+#include "service/features/collector/sample/sample.service.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
 #include "service/features/collector/tcp/tcp.transport.h"
@@ -58,7 +60,7 @@ inline void logShutdownFailure(std::string_view step) noexcept {
 
 class CollectorWorker final {
   public:
-    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LiveHub> hub)
+    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub)
         : identity_(std::move(identity)),
           workerInstanceId_(service::utils::nextUuid(uuidState_)),
           consumer_("collector-" + std::to_string(identity_.index)),
@@ -347,8 +349,8 @@ class CollectorWorker final {
                         break;
                     }
                     packets_.parsed(action.parsed);
-                    if (!co_await calculateDerived(action.parsed, action.connectionId)) {
-                        co_await CollectorTelemetryService::publishParsed(redis_, identity_.channels, action.parsed);
+                    if (const auto outcome = co_await derived_.append(action.parsed); outcome.revision != 0) {
+                        scheduleDerivedExpiry(action.parsed.deviceId, action.connectionId, outcome.revision, outcome.nextDeadline);
                     }
                     co_await applyActions(action.connectionId, engine_.parsedPublished(action.connectionId, action.publicationToken), false, {}, action.parsed.rawPacketIds.empty() ? std::string{} : action.parsed.rawPacketIds.front(), action.parsed.acquisitionId);
                     break;
@@ -382,8 +384,6 @@ class CollectorWorker final {
     }
 
     ruvia::task<void> restoreDerived(const ProtocolAction& action);
-
-    ruvia::task<bool> calculateDerived(message::ParsedDeviceMessage& parsed, const std::string& connectionId);
 
     // 到期任务只保存设备、连接与配置版本；派生样本由派生服务按当前快照生成。
     void scheduleDerivedExpiry(std::string deviceId, std::string connectionId, std::uint64_t revision, std::optional<std::int64_t> at);
@@ -455,9 +455,9 @@ class CollectorWorker final {
     ruvia::worker_ref workerHandle_;
     std::unique_ptr<ruvia::redis_client> redisClient_;
     ruvia::redis_executor redis_;
-    std::shared_ptr<service::common::LiveHub> hub_;
+    std::shared_ptr<service::common::LivePort> hub_;
     service::utils::WorkerWake workWake_;
-    std::optional<service::common::LiveHub::ChannelWatcher> workWatcher_;
+    std::shared_ptr<service::common::LivePort::Watcher> workWatcher_;
     CollectorCommandService commands_;
     CollectorDerivedService derived_;
     std::map<std::pair<std::string, std::uint64_t>, DeadlineScheduler::Token> protocolDeadlines_;

@@ -3,6 +3,12 @@
 #include <ruvia/operation_options.h>
 #include <ruvia/timeout_duration.h>
 
+#include "service/features/collector/collector.service.h"
+#include "service/features/collector/ownership/ownership.service.h"
+#include "service/features/collector/snapshot/snapshot.protocol.h"
+#include "service/features/collector/state/state.service.h"
+#include "service/utils/redis.h"
+
 namespace service::collector {
 
 auto CollectorWorker::initialize() -> ruvia::task<void> {
@@ -17,8 +23,7 @@ auto CollectorWorker::initialize() -> ruvia::task<void> {
             message::consumer::inputChannel(identity_.channels, commandStream(true)),
             message::consumer::inputChannel(identity_.channels, commandStream(false)),
         };
-        workWatcher_.emplace(
-            hub_,
+        workWatcher_ = hub_->watch(
             std::move(channels),
             [this](std::string_view, std::string_view) {
                 workWake_.notify();
@@ -451,7 +456,7 @@ auto CollectorWorker::consumeCommand(bool high) -> ruvia::task<bool> {
             parseError = error.what();
         }
         if (!parseError.empty()) {
-            co_await CollectorCommandService::rejectMessage(redis_, identity_.channels, identity_.index, identity_.instanceId, consumer_, message, "protocol_task_invalid", parseError, stream, commandGroup());
+            co_await commands_.rejectMessage(message, "protocol_task_invalid", parseError, stream);
             continue;
         }
         const auto makeCommand = [&](std::string id) {
@@ -775,15 +780,6 @@ auto CollectorWorker::restoreDerived(const ProtocolAction& action) -> ruvia::tas
     if (outcome.revision != 0) {
         scheduleDerivedExpiry(action.deviceId, action.connectionId, outcome.revision, outcome.nextDeadline);
     }
-}
-
-auto CollectorWorker::calculateDerived(message::ParsedDeviceMessage& parsed, const std::string& connectionId) -> ruvia::task<bool> {
-    const auto outcome = co_await derived_.append(parsed);
-    if (outcome.revision == 0) {
-        co_return false;
-    }
-    scheduleDerivedExpiry(parsed.deviceId, connectionId, outcome.revision, outcome.nextDeadline);
-    co_return outcome.published;
 }
 
 auto CollectorWorker::scheduleDerivedExpiry(std::string deviceId, std::string connectionId, std::uint64_t revision, std::optional<std::int64_t> at) -> void {

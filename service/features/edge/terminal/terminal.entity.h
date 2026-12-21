@@ -8,6 +8,139 @@
 
 namespace service::edge::terminal_state {
 
+// Directed Pub/Sub only wakes browser waiters; frames and acknowledgements
+// remain in the session's Redis state.
+
+// KEYS: node session, owner, browser binding, closed marker.
+// ARGV: node session, encoded binding.
+inline constexpr std::string_view kOpenTerminalScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('EXISTS',KEYS[4]) == 1 or redis.call('EXISTS',KEYS[2]) == 1 then return 0 end
+redis.call('SET',KEYS[2],ARGV[1],'EX',120)
+redis.call('SET',KEYS[3],ARGV[2],'EX',120)
+return 1
+)lua";
+
+// KEYS: node session, owner, browser binding, closed marker, node input queue,
+// input sequence, input ACK, output ACK, output sequence, ready marker, output.
+// ARGV: node session, encoded binding, envelope, kind, sequence, acknowledged frame.
+inline constexpr std::string_view kEnqueueBrowserInputScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('GET',KEYS[2]) ~= ARGV[1] or redis.call('GET',KEYS[3]) ~= ARGV[2] then return 0 end
+if ARGV[4] ~= 'close' and redis.call('EXISTS',KEYS[4]) == 1 then return 0 end
+if redis.call('LLEN',KEYS[5]) >= 4096 then return 0 end
+local sequence=tonumber(ARGV[5])
+if ARGV[4] == 'input' then
+ if redis.call('EXISTS',KEYS[10]) == 0 or sequence <= 0 then return 0 end
+ local previous=tonumber(redis.call('GET',KEYS[6]) or '0')
+ if sequence ~= previous + 1 or tonumber(redis.call('GET',KEYS[7]) or '0') ~= previous then return 0 end
+ redis.call('SET',KEYS[6],ARGV[5],'EX',120)
+elseif ARGV[4] == 'ack' then
+ local previous=tonumber(redis.call('GET',KEYS[8]) or '0')
+ if sequence <= previous then return 1 end
+ if sequence ~= previous + 1 or sequence > tonumber(redis.call('GET',KEYS[9]) or '0') then return 0 end
+ if ARGV[6] == '' or redis.call('LREM',KEYS[11],1,ARGV[6]) ~= 1 then return 0 end
+ redis.call('SET',KEYS[8],ARGV[5],'EX',120)
+end
+redis.call('RPUSH',KEYS[5],ARGV[3])
+redis.call('EXPIRE',KEYS[5],120)
+return 1
+)lua";
+
+// ARGV: lifetime in seconds of every key.
+inline constexpr std::string_view kExpireKeysScript = R"lua(
+for _,key in ipairs(KEYS) do redis.call('EXPIRE',key,ARGV[1]) end
+return 1
+)lua";
+
+// KEYS: node input queue. ARGV: envelope, queue limit, lifetime.
+inline constexpr std::string_view kEnqueueInputScript = R"lua(
+if redis.call('LLEN', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+local length = redis.call('RPUSH', KEYS[1], ARGV[1])
+if length == 1 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+return length
+)lua";
+
+// KEYS: owner, output, input ACK, output sequence. ARGV: node session.
+inline constexpr std::string_view kReleaseTerminalSessionScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+return 1
+)lua";
+
+// Close only this terminal. Retain its final browser frame for the output pump.
+// KEYS: owner, output, input ACK, output sequence.
+// ARGV: node session, close frame, event topic, ACK topic.
+inline constexpr std::string_view kFailScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+redis.call('RPUSH', KEYS[2], ARGV[2])
+redis.call('EXPIRE', KEYS[2], 120)
+redis.call('PUBLISH', ARGV[3], '')
+redis.call('PUBLISH', ARGV[4], '')
+return 1
+)lua";
+
+// KEYS: node session, terminal owner, output queue, input ACK, output sequence.
+// Sequence state must live as long as the idle terminal, not just its last I/O.
+// Check both owners atomically so an old browser cannot extend a replaced session.
+inline constexpr std::string_view kRefreshScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return -1 end
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+for i = 2, 5 do
+    redis.call('EXPIRE', KEYS[i], ARGV[2])
+end
+return 1
+)lua";
+
+// Ready, close and legacy data frames.
+// KEYS: owner, output, ready marker, remote-closed marker.
+// ARGV: node session, frame, lifetime, kind (ready|close|data), event topic, ACK topic.
+inline constexpr std::string_view kSaveTerminalFrameScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('LLEN',KEYS[2]) >= 64 then return -1 end
+redis.call('RPUSH', KEYS[2], ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+if ARGV[4] == 'ready' then redis.call('SET',KEYS[3],'1','EX',ARGV[3]) end
+if ARGV[4] == 'close' then
+ redis.call('SET',KEYS[4],'1','EX',ARGV[3])
+ redis.call('PUBLISH', ARGV[6], '')
+end
+redis.call('PUBLISH', ARGV[5], '')
+return 1
+)lua";
+
+// Sequenced output (protocol 5+). Returns 2 for a duplicate, -1 for a gap or a
+// full backlog. KEYS: owner, output, output sequence.
+// ARGV: node session, frame, sequence, lifetime, event topic.
+inline constexpr std::string_view kSaveTerminalDataScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+local previous = tonumber(redis.call('GET', KEYS[3]) or '0')
+local sequence = tonumber(ARGV[3])
+if sequence == previous then return 2 end
+if sequence ~= previous + 1 then return -1 end
+if redis.call('LLEN',KEYS[2]) >= 64 then return -1 end
+redis.call('RPUSH', KEYS[2], ARGV[2])
+redis.call('SET', KEYS[3], ARGV[3], 'EX', ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+redis.call('EXPIRE', KEYS[2], ARGV[4])
+redis.call('PUBLISH', ARGV[5], '')
+return 1
+)lua";
+
+// Input acknowledgement (protocol 5+). KEYS: owner, input ACK.
+// ARGV: node session, sequence, lifetime, ACK topic.
+inline constexpr std::string_view kSaveTerminalAckScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+local previous = tonumber(redis.call('GET', KEYS[2]) or '0')
+local sequence = tonumber(ARGV[2])
+if sequence == previous then return 1 end
+if sequence ~= previous + 1 then return -1 end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('PUBLISH', ARGV[4], '')
+return 1
+)lua";
+
 // 所有者保存完整节点会话标识，必须逐字比较，不能只比较 epoch。
 // 关联的确认和序号键由 service 与所有者原子更新；队列仍属于消息契约。
 struct TerminalSessionRecord final {

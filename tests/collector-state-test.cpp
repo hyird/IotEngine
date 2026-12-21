@@ -4,8 +4,8 @@
 #include <string>
 
 #include "service/common/message_envelope.h"
-#include "service/features/collector/collector.service.h"
 #include "service/features/collector/engine/engine.runtime.h"
+#include "service/features/collector/state/state.entity.h"
 
 namespace {
 void require(bool condition, const char* message) {

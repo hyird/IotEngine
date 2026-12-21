@@ -23,22 +23,29 @@ namespace service::edge::persistence {
 
 using service::common::entities::EdgeDtuEntity;
 using service::common::entities::EdgeNodeEntity;
-using service::common::entities::IoStateEntity;
+using service::common::entities::EdgeTaskEntity;
 
-inline constexpr std::string_view kSaveIoStateScript = R"lua(
-if redis.call('GET',KEYS[2]) ~= ARGV[2] then return 0 end
-local previous=redis.call('GET',KEYS[1])
-if previous then
- local old=cjson.decode(previous)
- if old.session == ARGV[2] then
-  local sequence=old.sequence
-  if sequence and (#sequence > #ARGV[6] or (#sequence == #ARGV[6] and sequence >= ARGV[6])) then return 0 end
-  if old.snapshot == ARGV[4] then redis.call('SET',KEYS[1],ARGV[5]); return 0 end
- end
+// Compare canonical decimal strings: Lua numbers lose precision above 2^53.
+// Only a new reconnect request may replace an already queued revision.
+inline constexpr std::string_view kReplaceQueueScript = R"lua(
+local incoming, event, replay = ARGV[1], ARGV[2], ARGV[3]
+if #ARGV < 5 or #ARGV > 517 or not incoming:match('^[1-9]%d*$') or #event ~= 36
+   or (replay ~= '0' and replay ~= '1') then return redis.error_reply('invalid edge configuration') end
+local current = redis.call('GET', KEYS[2]) or ''
+if not current:match('^[1-9]%d*$') then current = '' end
+if #current > #incoming or (#current == #incoming and current > incoming) then return -1 end
+local delivered = redis.call('GET', KEYS[3])
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind ~= 'none' and kind ~= 'list' then return redis.error_reply('invalid edge configuration queue') end
+if current == incoming and (replay == '0' or delivered == event) then
+    return redis.call('LLEN', KEYS[1])
 end
-redis.call('SET',KEYS[1],ARGV[5])
-redis.call('PUBLISH',KEYS[3],ARGV[1])
-return 1
+redis.call('DEL', KEYS[1])
+local count = redis.call('RPUSH', KEYS[1], unpack(ARGV, 4))
+redis.call('EXPIRE', KEYS[1], 604800)
+redis.call('SETEX', KEYS[2], 604800, incoming)
+redis.call('SETEX', KEYS[3], 604800, event)
+return count
 )lua";
 
 RUVIA_DB_ENTITY(EdgeConfigRevisionEntity, "edge_config_revision", RUVIA_DB_COLUMN(node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(revision, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .primary_key_ = true }), RUVIA_DB_COLUMN(sha256, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }), RUVIA_DB_COLUMN(item_count, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer }), RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 20, .default_expression_ = ruvia::fixed_string{ "'pending'::character varying" } }), RUVIA_DB_COLUMN(message, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 256, .default_expression_ = ruvia::fixed_string{ "''::character varying" } }), RUVIA_DB_COLUMN(created_by, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(completed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }));

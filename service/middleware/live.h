@@ -20,21 +20,21 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/model_json.h>
 #include <ruvia/operation_options.h>
-#include <ruvia/redis_executor.h>
+#include <ruvia/redis_value.h>
 #include <ruvia/streaming.h>
 #include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
+#include "service/common/live_session_port.h"
 #include "service/common/message_live.h"
 #include "service/common/worker.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
-#include "service/utils/redis.h"
 #include "service/utils/worker_task.h"
 
 namespace service::middleware {
@@ -189,7 +189,7 @@ enum class LiveWait {
     Stopped,
 };
 
-// Request-owned SSE transport backed by the Worker's single LiveHub Pub/Sub
+// Request-owned SSE transport backed by the Worker's single Pub/Sub
 // multiplexer. Modules retain all query and authorization snapshot decisions.
 class LiveSubscription final {
   public:
@@ -198,7 +198,7 @@ class LiveSubscription final {
         std::vector<std::string> topics,
         ruvia::stop_token cancellation,
         std::optional<std::string> sessionChannel = std::nullopt
-    ) : hub_(context.template worker_state<std::shared_ptr<service::common::LiveHub>>()),
+    ) : hub_(context.template worker_state<std::shared_ptr<service::common::LivePort>>()),
         topics_(std::move(topics)),
         sessionChannel_(std::move(sessionChannel)),
         combinedStop_({ std::move(cancellation), revokedStop_.token() }),
@@ -222,8 +222,7 @@ class LiveSubscription final {
             userId = auth->userId;
             sessionId = auth->sessionId;
         }
-        subscriber_ = std::make_unique<service::common::LiveHub::Subscriber>(
-            hub_,
+        subscriber_ = hub_->subscribe(
             channels_,
             sessionChannel_,
             std::move(userId),
@@ -330,7 +329,7 @@ class LiveSubscription final {
         pending_.add(topic, payload);
     }
 
-    std::shared_ptr<service::common::LiveHub> hub_;
+    std::shared_ptr<service::common::LivePort> hub_;
     std::vector<std::string> topics_;
     std::optional<std::string> sessionChannel_;
     std::vector<std::string> channels_;
@@ -338,14 +337,14 @@ class LiveSubscription final {
     ruvia::stop_group combinedStop_;
     ruvia::stop_token stopToken_;
     service::utils::WorkerWake wake_;
-    std::unique_ptr<service::common::LiveHub::Subscriber> subscriber_;
+    std::shared_ptr<service::common::LivePort::Subscription> subscriber_;
     service::message::live::ChangeSet pending_;
     bool scopeChanged_ = false;
     bool ready_ = false;
     bool connectedOnce_ = false;
 };
 
-// Wait for the Worker's multiplexed LiveHub to be ready, then run the SSE loop.
+// Wait for the Worker's live port to be ready, then run the SSE loop.
 template <typename Serve>
 ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve, std::optional<std::string> sessionChannel = std::nullopt) {
     LiveSubscription subscription(context, std::move(topics), std::move(cancellation), std::move(sessionChannel));
@@ -379,58 +378,22 @@ inline service::message::live::ChangeSet relevant(const service::message::live::
     return result;
 }
 
-inline ruvia::task<void> deleteSessionOnWorker(ruvia::context& context, std::string sessionKey) {
-    // Request-bound executors retain the cancelled HTTP stop token even after
-    // with_options(). Clean up the session key on an independent job on the same Worker.
-    auto [complete, done] = service::utils::makeWorkerCompletion<void>(context.worker());
-    const auto posted = context.template worker_state<ruvia::web_worker_ref>().post(
-        [complete = std::move(complete), key = std::move(sessionKey)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
-            try {
-                (void)co_await ruvia::redis(worker).with_options({ .timeout_ = std::chrono::seconds(1) }).del(key);
-            } catch (const std::exception&) {
-            }
-            (void)complete.complete();
-        }
-    );
-    if (!posted.accepted()) {
-        co_return;
+inline const service::common::LiveSessionPort& sessionPort(ruvia::context& context) {
+    const auto& port = context.worker_state<service::common::LiveSessionPort>();
+    if (!port.initialize || !port.loadScope || !port.renew || !port.close || !port.publishScope) {
+        service::common::fail(service::common::kServiceUnavailableErrorCode, "实时订阅会话服务未装配", 503);
     }
-    (void)co_await done.wait({ .timeout_ = std::chrono::seconds(2) });
+    return port;
 }
 
 } // namespace live_detail
 
-template <typename Redis>
-ruvia::task<bool> publishLiveScope(
-    const Redis& redis,
-    const service::message::RedisChannelScope& scope,
-    std::string_view sessionId,
-    std::string_view userId,
-    std::string_view endpointName,
-    std::string_view scopeJson,
-    std::chrono::seconds ttl = std::chrono::hours(24)
-) {
-    static constexpr std::string_view kPublishScopeScript = R"lua(
-local owner = redis.call('HGET', KEYS[1], 'owner')
-local endpoint = redis.call('HGET', KEYS[1], 'endpoint')
-if owner ~= ARGV[1] or endpoint ~= ARGV[2] then
-    return 0
-end
-redis.call('HSET', KEYS[1], 'scope', ARGV[3])
-redis.call('EXPIRE', KEYS[1], ARGV[4])
-return redis.call('PUBLISH', KEYS[2], '')
-)lua";
-    const auto key = service::message::live::sessionKey(sessionId);
-    const auto channel = service::message::live::sessionChannel(scope, sessionId);
-    const auto ttlText = std::to_string((std::max)(std::int64_t{ 1 }, static_cast<std::int64_t>(ttl.count())));
-    const std::string_view keys[]{ key, channel };
-    const std::string_view args[]{ userId, endpointName, scopeJson, ttlText };
-    static const ruvia::redis_script script{ kPublishScopeScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
-    if (!reply.is_integer()) {
-        service::utils::redis::throwValue("publish live scope", reply);
+template <typename Model>
+ruvia::task<void> updateLiveScope(ruvia::context& context, service::common::LiveSessionRef session, const Model& scope) {
+    const auto& port = live_detail::sessionPort(context);
+    if (!co_await port.publishScope(context, session, ruvia::to_json(scope))) {
+        service::common::fail(service::common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
     }
-    co_return reply.integer() >= 1;
 }
 
 // Serves the page SSE connection. Each channel sends one snapshot on subscription
@@ -477,7 +440,7 @@ ruvia::task<void> serveLiveImpl(
         const auto& scope = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
         sessionChannel = service::message::live::sessionChannel(scope, *sessionId);
     }
-    bool sessionInitialized = false;
+    const service::common::LiveSessionPort* sessions = nullptr;
     std::exception_ptr failure;
     try {
         co_await withLiveSubscription(context, std::move(topics), context.stop_token(), [&](LiveSubscription& subscription) -> ruvia::task<void> {
@@ -557,20 +520,9 @@ ruvia::task<void> serveLiveImpl(
             };
             checkToken();
             if (sessionId) {
-                static constexpr std::string_view kInitSessionScript = R"lua(
-redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'endpoint', ARGV[2], 'scope', '{}')
-return redis.call('EXPIRE', KEYS[1], ARGV[3])
-)lua";
-                const auto key = service::message::live::sessionKey(*sessionId);
-                const auto ttlText = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::hours(24)).count());
-                const std::string_view keys[]{ key };
-                const std::string_view args[]{ userId, endpointName, ttlText };
-                static const ruvia::redis_script script{ kInitSessionScript };
-                const auto initialized = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).eval_script(script, keys, args);
-                if (!initialized.is_integer() || initialized.integer() != 1) {
-                    service::utils::redis::throwValue("initialize live session", initialized);
-                }
-                sessionInitialized = true;
+                const auto& port = live_detail::sessionPort(context);
+                co_await port.initialize(context, { *sessionId, userId, endpointName }, subscription.stop_token());
+                sessions = &port;
             }
             std::vector<ruvia::http_header_view> headers(std::begin(kSseHeaders), std::end(kSseHeaders));
             if (sessionId) {
@@ -612,8 +564,8 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                     }
                     continue;
                 }
-                if (sessionId && scopeUpdated) {
-                    const auto scope = co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).hget(service::message::live::sessionKey(*sessionId), "scope");
+                if (sessions && scopeUpdated) {
+                    const auto scope = co_await sessions->loadScope(context, *sessionId, subscription.stop_token());
                     if (scope) {
                         channels = co_await resolveChannels(context, *scope);
                         appendUserChannel(channels);
@@ -753,8 +705,8 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
                     co_return;
                 }
                 if ((woke == LiveWait::TimedOut || Clock::now() >= nextKeepalive) && subscription.ready()) {
-                    if (sessionId) {
-                        (void)co_await ruvia::redis(context).with_options({ .stop_token_ = subscription.stop_token() }).expire(service::message::live::sessionKey(*sessionId), std::chrono::hours(24));
+                    if (sessions) {
+                        (void)co_await sessions->renew(context, *sessionId, subscription.stop_token());
                     }
                     if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive>) {
                         co_await onKeepalive();
@@ -770,10 +722,11 @@ return redis.call('EXPIRE', KEYS[1], ARGV[3])
     } catch (...) {
         failure = std::current_exception();
     }
-    if (sessionId && sessionInitialized) {
+    if (sessions) {
         try {
-            co_await live_detail::deleteSessionOnWorker(context, service::message::live::sessionKey(*sessionId));
-        } catch (const std::exception&) {
+            co_await sessions->close(context, *sessionId);
+        } catch (const std::exception& error) {
+            LOG_WARN << "Live session cleanup failed: " << error.what();
         }
     }
     if (failure) {

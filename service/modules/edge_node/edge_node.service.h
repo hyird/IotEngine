@@ -32,7 +32,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
 #include "service/common/message_live.h"
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
@@ -514,7 +514,7 @@ class DebugConnection final {
     ruvia::task<void> watchResourceAuthorization(
         service::utils::WorkerWake& wake,
         service::utils::WorkerWake& confirmWake,
-        const service::common::LiveHub::ChannelWatcher& watcher
+        const service::common::LivePort::Watcher& watcher
     );
 
     ruvia::task<void> watchTokenExpiry();

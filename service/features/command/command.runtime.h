@@ -65,8 +65,8 @@ class CommandProcessingRuntime final {
         };
         co_await utils::redis::ensureGroup(redis, results, kGroup);
         bool checkDispatch = true;
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await utils::redis::withConsumerNotifications(
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(
             redis,
             identity.channels,
             context.worker(),

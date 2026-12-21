@@ -17,8 +17,8 @@
 #include "service/common/uuid.h"
 #include "service/modules/system/dept/dept.entity.h"
 #include "service/modules/system/dept/dept.error.h"
+#include "service/modules/system/identity/identity.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/modules/system/user/user.entity.h"
 #include "service/utils/uuid.h"
 
 namespace service::dept {
@@ -30,9 +30,9 @@ namespace sql = service::common::database;
 ruvia::db_query_builder<entities::DeptEntity> departmentSelect(ruvia::context& c) {
     using entities::DeptEntity;
     auto query = ruvia::db(c).repository<DeptEntity>().query_builder("d");
-    query.select({ { "id", DeptEntity::column<"id">("d").to_expr().cast(ruvia::db_data_type::text) }, DeptEntity::column<"name">("d").select(), DeptEntity::column<"code">("d").coalesce_text(), DeptEntity::column<"parent_id">("d").coalesce_text(), DeptEntity::column<"name">("parent").coalesce_text("", "parent_name"), DeptEntity::column<"leader_id">("d").coalesce_text(), { "leader_name", ruvia::db_expr::coalesce({ service::user::entities::UserEntity::column<"nickname">("u").to_expr(), service::user::entities::UserEntity::column<"username">("u").to_expr(), ruvia::db_expr::value("") }) }, DeptEntity::column<"sort_order">("d").select(), DeptEntity::column<"status">("d").select(), { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"created_at">("d").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"updated_at">("d").to_expr() }) } });
+    query.select({ { "id", DeptEntity::column<"id">("d").to_expr().cast(ruvia::db_data_type::text) }, DeptEntity::column<"name">("d").select(), DeptEntity::column<"code">("d").coalesce_text(), DeptEntity::column<"parent_id">("d").coalesce_text(), DeptEntity::column<"name">("parent").coalesce_text("", "parent_name"), DeptEntity::column<"leader_id">("d").coalesce_text(), { "leader_name", ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("u", "nickname"), ruvia::db_expr::table_column("u", "username"), ruvia::db_expr::value("") }) }, DeptEntity::column<"sort_order">("d").select(), DeptEntity::column<"status">("d").select(), { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"created_at">("d").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { DeptEntity::column<"updated_at">("d").to_expr() }) } });
     query.join<DeptEntity>(ruvia::db_join_type::left, "parent", DeptEntity::column<"id">("parent") == DeptEntity::column<"parent_id">("d"))
-        .join<service::user::entities::UserEntity>(ruvia::db_join_type::left, "u", service::user::entities::UserEntity::column<"id">("u") == DeptEntity::column<"leader_id">("d") && service::user::entities::UserEntity::column<"deleted_at">("u").is_null());
+        .left_join(identity::userNamesQuery(false), "u", ruvia::db_expr::table_column("u", "id") == DeptEntity::column<"leader_id">("d").to_expr());
     return query;
 }
 
@@ -73,10 +73,7 @@ ruvia::task<std::string> validateRelations(
         }
     }
     if (!leaderId.empty()) {
-        ruvia::db_find_options leader;
-        leader.where_ = sql::activeId<service::user::entities::UserEntity>(leaderId) &&
-            service::user::entities::UserEntity::column<"status">() == "enabled";
-        if (!co_await tx.repository<service::user::entities::UserEntity>().exists(leader)) {
+        if (!co_await identity::enabledUserExists(tx, leaderId)) {
             service::common::fail(14004, "负责人不存在或已禁用", 400);
         }
     }
@@ -102,6 +99,36 @@ ruvia::task<void> ensureCodeAvailable(
 }
 
 } // namespace
+
+ruvia::db_query DeptService::directoryQuery(Directory scope) {
+    using Dept = entities::DeptEntity;
+    ruvia::db_query query;
+    query.select({ Dept::column<"id">().to_expr(), Dept::column<"name">().to_expr(), Dept::column<"materialized_path">().to_expr() })
+        .from(Dept::table_name());
+    if (scope != Directory::All) {
+        query.where(Dept::column<"deleted_at">().is_null());
+    }
+    if (scope == Directory::Enabled) {
+        query.and_where(Dept::column<"status">() == "enabled");
+    }
+    return query;
+}
+
+ruvia::db_query DeptService::shareDepartmentsQuery() {
+    using Dept = entities::DeptEntity;
+    auto query = directoryQuery(Directory::Enabled);
+    query.select({ sql::text("department"), sql::text(Dept::column<"id">().to_expr()), Dept::column<"name">().to_expr() });
+    return query;
+}
+
+ruvia::task<bool> DeptService::exists(ruvia::db_executor database, std::string_view id) {
+    co_return co_await database.repository<entities::DeptEntity>().exists({ .where_ = sql::activeId<entities::DeptEntity>(id) });
+}
+
+ruvia::task<bool> DeptService::enabled(ruvia::db_transaction& tx, std::string_view id) {
+    using Dept = entities::DeptEntity;
+    co_return co_await tx.repository<Dept>().exists({ .where_ = sql::activeId<Dept>(id) && Dept::column<"status">() == "enabled" });
+}
 
 ruvia::task<DeptPageDataDto> DeptService::list(
     ruvia::context& c,

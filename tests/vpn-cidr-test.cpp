@@ -10,8 +10,10 @@
 #endif
 
 #include "service/common/message_vpn.h"
+#include "service/common/wireguard.h"
 #include "service/features/vpn/firewall/firewall.transport.h"
-#include "service/features/vpn/vpn.service.h"
+#include "service/features/vpn/identity/identity.service.h"
+#include "service/features/vpn/routes/routes.protocol.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
 #include "service/modules/vpn/vpn.types.h"
 #include "service/utils/network.h"
@@ -62,8 +64,8 @@ int main() {
     const auto moduleReal = service::utils::network::parseCidr("192.168.1.0/24", 1, 30);
     const auto moduleVirtual = service::utils::network::parseCidr("172.31.1.0/24", 1, 30);
     const auto otherVirtual = service::utils::network::parseCidr("172.31.2.0/24", 1, 30);
-    require(moduleReal && !service::vpn::VpnEdgeService::realTargetConflictsVirtual(*moduleReal, std::nullopt), "duplicate real LANs remain independent across Edge peers");
-    require(moduleVirtual && moduleReal && service::vpn::VpnEdgeService::virtualMappingConflicts(*moduleVirtual, moduleReal, moduleVirtual) && !service::vpn::VpnEdgeService::virtualMappingConflicts(*moduleVirtual, moduleReal, otherVirtual), "virtual mapping conflicts are checked independently");
+    require(moduleReal && !service::vpn::routes::realTargetConflictsVirtual(*moduleReal, std::nullopt), "duplicate real LANs remain independent across Edge peers");
+    require(moduleVirtual && moduleReal && service::vpn::routes::virtualMappingConflicts(*moduleVirtual, moduleReal, moduleVirtual) && !service::vpn::routes::virtualMappingConflicts(*moduleVirtual, moduleReal, otherVirtual), "virtual mapping conflicts are checked independently");
 
     namespace wg = service::common::wireguard;
     constexpr std::string_view key = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopo=";

@@ -27,6 +27,8 @@
 #include "service/common/advisory_lock.h"
 #include "service/common/database.h"
 #include "service/common/derived_point.h"
+#include "service/common/device.entity.h"
+#include "service/common/edge.entity.h"
 #include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
@@ -34,16 +36,14 @@
 #include "service/common/message_envelope.h"
 #include "service/common/mqtt_report.h"
 #include "service/common/uuid.h"
-#include "service/modules/device/device.entity.h"
-#include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/link/link.entity.h"
 #include "service/modules/protocol/protocol.entity.h"
 #include "service/modules/protocol/protocol.error.h"
-#include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
+#include "service/modules/system/role/role.service.h"
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
+#include "service/utils/mqtt.h"
 #include "service/utils/payload.h"
 #include "service/utils/uuid.h"
 
@@ -168,7 +168,8 @@ void validateMqttTopicProperties(std::string_view topic, const ruvia::model_arra
 void validateProtocol(std::string_view protocol);
 void validateExternalIo(const ruvia::json_value& config, bool complete);
 void validateName(std::string_view name);
-void validateMqtt(const ruvia::json_value& config);
+std::optional<MqttConfig> validateMqtt(const ruvia::json_value& config, const MqttPreviewBody* preview = nullptr);
+void validateMqttMessage(const MqttConfig& typed);
 void validateSl651(const ruvia::json_value& config, bool complete);
 bool sl651ElementValid(const Sl651Element& element);
 std::int64_t industrialWidth(std::string_view type);
@@ -189,9 +190,9 @@ std::string itemJson(const entities::ProtocolConfigEntity& row);
 template <typename Database>
 auto edgeNodeReferences(Database&& database, std::string_view configId) {
     const auto edgeNodeId =
-        service::link::entities::LinkEntity::column<"edge_node_id">("l").to_expr().cast(ruvia::db_data_type::text);
-    auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
-    queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", service::link::entities::LinkEntity::column<"id">("l") == service::device::entities::DeviceEntity::column<"link_id">("d")).template join<service::device::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::device::entities::ExternalIoSourceEntity::column<"device_id">("io") == service::device::entities::DeviceEntity::column<"id">("d")).where((service::device::entities::DeviceEntity::column<"protocol_config_id">("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::device::entities::ExternalIoSourceEntity::column<"protocol_config_id">("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(service::device::entities::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(service::link::entities::LinkEntity::column<"execution">("l").to_expr() == "edge").and_where(service::link::entities::LinkEntity::column<"deleted_at">("l").is_null()).and_where(service::link::entities::LinkEntity::column<"edge_node_id">("l").is_not_null()).distinct().order_by(edgeNodeId);
+        service::common::entities::LinkEntity::column<"edge_node_id">("l").to_expr().cast(ruvia::db_data_type::text);
+    auto queryBuilder = database.template repository<service::common::entities::DeviceEntity>().query_builder("d");
+    queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::common::entities::LinkEntity>(ruvia::db_join_type::inner, "l", service::common::entities::LinkEntity::column<"id">("l") == service::common::entities::DeviceEntity::column<"link_id">("d")).template join<service::common::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::common::entities::ExternalIoSourceEntity::column<"device_id">("io") == service::common::entities::DeviceEntity::column<"id">("d")).where((service::common::entities::DeviceEntity::column<"protocol_config_id">("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::common::entities::ExternalIoSourceEntity::column<"protocol_config_id">("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(service::common::entities::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(service::common::entities::LinkEntity::column<"execution">("l").to_expr() == "edge").and_where(service::common::entities::LinkEntity::column<"deleted_at">("l").is_null()).and_where(service::common::entities::LinkEntity::column<"edge_node_id">("l").is_not_null()).distinct().order_by(edgeNodeId);
     return queryBuilder;
 }
 
@@ -203,13 +204,19 @@ auto protocolSelect(Database&& database) {
     return queryBuilder;
 }
 
-ruvia::task<void> syncEdgeNodes(service::middleware::RequestContext& c, std::string_view configId) {
-    const auto nodeIds = co_await edgeNodeReferences(db(c), configId).get_scalars<std::string>();
-    for (const auto& nodeId : nodeIds) {
+ruvia::task<std::vector<std::string>> stageEdgeNodes(service::middleware::RequestContext& c, ruvia::db_transaction& transaction, std::vector<std::string> nodeIds) {
+    for (auto& nodeId : nodeIds) {
+        nodeId = co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
+    }
+    co_return nodeIds;
+}
+
+ruvia::task<void> syncEdgeNodes(service::middleware::RequestContext& c, std::string_view configId, const std::vector<std::string>& events) {
+    for (const auto& eventId : events) {
         try {
-            (void)co_await service::common::queueEdgeSnapshot(c, nodeId, c.userId);
+            (void)co_await service::common::queueEdgeSnapshot(c, eventId);
         } catch (const std::exception& error) {
-            LOG_WARN << "protocol edge config sync failed: node=" << nodeId
+            LOG_WARN << "protocol edge config sync failed: event=" << eventId
                      << " config=" << configId << " error=" << error.what();
         }
     }
@@ -228,11 +235,11 @@ ruvia::task<void> ensureNameAvailable(service::middleware::RequestContext& c, st
 }
 
 template <typename Database>
-ruvia::task<void> requireOwner(Database& database, std::string_view userId, std::string_view ownerId) {
+ruvia::task<void> requireOwner(Database&& database, std::string_view userId, std::string_view ownerId) {
     if (userId == ownerId) {
         co_return;
     }
-    if (!co_await service::auth::AuthService::isSuperAdmin(database, userId)) {
+    if (!(co_await service::role::RoleService::authority(database, userId)).superadmin) {
         service::common::fail(16007, "只能修改或删除自己创建的协议配置", 403);
     }
 }
@@ -250,10 +257,19 @@ void ProtocolService::validateMqttDeviceValues(const ruvia::json_value& config, 
             }
         }
     }
-    for (const auto& report : service::common::mqttReportConfigurations(config)) {
-        const auto parsed = std::move(ruvia::json_value::parse(std::string_view(report))).value();
-        if (const auto topic = parsed.get<ruvia::model_string>("topic").take_value()) {
+    const auto reports = service::common::decodeMqttReports(config);
+    if (reports.empty()) {
+        if (const auto& topic = typed.get<"topic">()) {
             (void)service::common::mqttPropertyTopic(topic->view(), values);
+        }
+    } else {
+        std::set<std::string, std::less<>> pointIds;
+        for (const auto& point : *typed.get<"points">()) {
+            pointIds.emplace(point.get<"id">().view());
+        }
+        for (const auto& report : reports) {
+            (void)service::common::mqttReportFields(report, pointIds);
+            (void)service::common::mqttPropertyTopic(report.get<"topic">().view(), values);
         }
     }
     if (const auto& topic = typed.get<"commandTopic">(); topic && !topic->view().empty()) {
@@ -269,7 +285,9 @@ void ProtocolService::validateMqttDeviceValues(const ruvia::json_value& config, 
     }
 }
 
-void ProtocolService::validateConfig(std::string_view protocol, const ruvia::json_value& config, bool complete) {
+namespace {
+
+void validateCommonFields(const ruvia::json_value& config, bool complete) {
     if (!config.is_object()) {
         service::common::fail(16004, "config 必须是对象", 400);
     }
@@ -278,9 +296,9 @@ void ProtocolService::validateConfig(std::string_view protocol, const ruvia::jso
             service::common::fail(16004, "原生点位不支持倍率和偏移，请使用派生值表达式", 400);
         }
     }
-    const auto common = parseConfig<ProtocolConfigCommon>(config, { { "storageInterval", kStorageIntervalRetired }, { "storagePolicy", kStoragePolicyInvalid.view() }, { "deviceParameters", "固有属性请在设备管理中配置" } }, "config 必须是对象");
+    const auto common = parseConfig<ProtocolConfigCommon>(config, { { "storageInterval", ProtocolService::kStorageIntervalRetired }, { "storagePolicy", kStoragePolicyInvalid.view() }, { "deviceParameters", "固有属性请在设备管理中配置" } }, "config 必须是对象");
     if (common.is_present<"storageInterval">()) {
-        service::common::fail(16004, kStorageIntervalRetired, 400);
+        service::common::fail(16004, ProtocolService::kStorageIntervalRetired, 400);
     }
     if (complete && !common.get<"storagePolicy">()) {
         service::common::fail(16004, "配置的 storagePolicy 不能为空", 400);
@@ -288,7 +306,7 @@ void ProtocolService::validateConfig(std::string_view protocol, const ruvia::jso
     if (common.is_present<"deviceParameters">()) {
         service::common::fail(16004, "固有属性请在设备管理中配置", 400);
     }
-    validateTiming(config);
+    ProtocolService::validateTiming(config);
     const auto parameters = parseConfig<service::common::DeviceParameterConfiguration>(config, {}, "固有属性定义须为数组", false);
 
     if (const auto& definitions = parameters.get<"parameters">()) {
@@ -298,9 +316,15 @@ void ProtocolService::validateConfig(std::string_view protocol, const ruvia::jso
             service::common::fail(16004, error.what(), 400);
         }
     }
+}
+
+} // namespace
+
+void ProtocolService::validateConfig(std::string_view protocol, const ruvia::json_value& config, bool complete) {
+    validateCommonFields(config, complete);
     if (protocol == "MQTT") {
         if (complete) {
-            validateMqtt(config);
+            (void)validateMqtt(config);
         }
     } else if (protocol == "SL651") {
         validateSl651(config, complete);
@@ -558,22 +582,112 @@ void validateName(std::string_view name) {
     }
 }
 
-void validateMqtt(const ruvia::json_value& config) {
-    if (config.get<ruvia::json_value>("reports").take_value()) {
-        std::vector<std::string> reports;
-        try {
-            reports = service::common::mqttReportConfigurations(config);
-        } catch (const std::invalid_argument& error) {
-            service::common::fail(16004, error.what(), 400);
+// 预览只知道示例设备标识，其余固有属性占位符匹配任意单层。
+bool matchesMqttExample(const MqttConfig& config, const MqttPreviewBody& example) {
+    const auto filter = config.get<"topic">()->view();
+    const auto& code = example.get<"deviceCode">();
+    const auto identity = config.get<"identityProperty">().view();
+    std::string expanded;
+    expanded.reserve(filter.size());
+    bool first = true;
+    for (const auto level : utils::splitPayload(filter, "/")) {
+        if (!first) {
+            expanded += '/';
         }
-        for (const auto& wire : reports) {
-            const auto single = std::move(ruvia::json_value::parse(std::string_view(wire))).value();
-
-            ProtocolService::validateConfig("MQTT", single, true);
+        first = false;
+        if (level.starts_with("{param:") && level.ends_with('}')) {
+            expanded += code && !code->view().empty() && level.substr(7, level.size() - 8) == identity ? code->view() : "+";
+        } else {
+            expanded += level;
         }
-        return;
     }
-    const auto typed = parseConfig<MqttConfig>(config, {}, "MQTT 配置字段类型无效", false);
+    return utils::mqtt::topicMatches(expanded, example.get<"topic">().view());
+}
+
+// 管理层将多消息逐条映射到与单消息相同的字段约束。只保留预览命中的模型，仍须校验其余消息。
+std::optional<MqttConfig> validateMqtt(const ruvia::json_value& config, const MqttPreviewBody* preview) {
+    std::optional<MqttConfig> selected;
+    const auto validate = [&](std::string_view message) {
+        try {
+            auto typed = configurationModel<MqttConfig>(message);
+            validateMqttMessage(typed);
+            if (preview && !selected && matchesMqttExample(typed, *preview)) {
+                selected.emplace(std::move(typed));
+            }
+        } catch (const std::invalid_argument&) {
+            fail("MQTT 配置字段类型无效");
+        }
+    };
+    try {
+        const auto reports = common::decodeMqttReports(config);
+        if (reports.empty()) {
+            validate(config.view());
+            return selected;
+        }
+        std::string base = "{";
+        (void)config.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
+            if (name == "identityProperty" || name == "parameters" || name == "storagePolicy" ||
+                name == "commandTopic" || name == "commandTemplate" || name == "commands") {
+                base += utils::jsonQuoted(name) + ':';
+                base.append(value.view());
+                base += ',';
+            }
+            return true;
+        });
+        std::set<std::string, std::less<>> pointIds;
+        std::vector<std::pair<std::string_view, std::string>> points;
+        const auto rawPoints = config.get<ruvia::json_value>("points").take_value();
+        (void)rawPoints->for_each_element([&](const ruvia::json_value& point) {
+            const auto id = point.get<ruvia::model_string>("id").take_value();
+            if (!id) {
+                throw std::invalid_argument("设备属性标识无效");
+            }
+            const auto entry = pointIds.emplace(id->view()).first;
+            auto& prefix = points.emplace_back(*entry, "{").second;
+            (void)point.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
+                if (name != "field") {
+                    prefix += utils::jsonQuoted(name) + ':';
+                    prefix.append(value.view());
+                    prefix += ',';
+                }
+                return true;
+            });
+            prefix += "\"field\":";
+            return true;
+        });
+        std::string wire;
+        for (const auto& report : reports) {
+            const auto fields = common::mqttReportFields(report, pointIds);
+            wire = base;
+            const ruvia::json_value header(report);
+            (void)header.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
+                if (name != "id" && name != "name" && name != "pointFields") {
+                    wire += utils::jsonQuoted(name) + ':';
+                    wire.append(value.view());
+                    wire += ',';
+                }
+                return true;
+            });
+            wire += "\"payloadFormat\":\"json\",\"points\":[";
+            for (const auto& [id, prefix] : points) {
+                if (wire.back() != '[') {
+                    wire += ',';
+                }
+                wire += prefix;
+                const auto field = fields.find(id);
+                wire += field == fields.end() ? "\"\"" : utils::jsonQuoted(field->second);
+                wire += '}';
+            }
+            wire += "]}";
+            validate(wire);
+        }
+    } catch (const std::invalid_argument& error) {
+        fail(error.what());
+    }
+    return selected;
+}
+
+void validateMqttMessage(const MqttConfig& typed) {
     const auto& definitions = typed.get<"parameters">();
     const auto identityProperty = typed.get<"identityProperty">().view();
     if (!definitions || std::none_of(definitions->begin(), definitions->end(), [&](const auto& property) {
@@ -1060,7 +1174,7 @@ void validateDerivedPoint(const DerivedPointDefinition& point, std::set<std::str
         service::common::fail(16004, "派生点字段无效: valueType", 400);
     }
     const auto& dataType = point.get<"dataType">();
-    const auto type = dataType ? dataType->view() : (valueType->view() == "boolean" ? std::string_view("BOOL") : std::string_view("FLOAT64"));
+    const auto type = dataType ? dataType->view() : service::common::defaultDerivedDataType(valueType->view());
     if ((type == "BOOL") != (valueType->view() == "boolean")) {
         service::common::fail(16004, "派生点数据类型与结果类型不一致", 400);
     }
@@ -1217,22 +1331,13 @@ ExpressionValidateResult ProtocolService::validateExpression(const ExpressionVal
 MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
     try {
         const auto& rawConfig = body.get<"config">();
-        validateConfig("MQTT", rawConfig, true);
+        validateCommonFields(rawConfig, true);
+        const auto selected = validateMqtt(rawConfig, &body);
         (void)validateDerivedPoints(rawConfig);
-        const auto reports = service::common::mqttReportConfigurations(rawConfig);
-        const auto requestedTopic = body.get<"topic">().view();
-        const auto& requestedCode = body.get<"deviceCode">();
-        const auto selected = std::find_if(reports.begin(), reports.end(), [&](const std::string& wire) {
-            const auto report = std::move(ruvia::json_value::parse(std::string_view(wire))).value();
-            const auto topic = report.get<ruvia::model_string>("topic").take_value();
-            return topic && service::common::mqttReportTopicMatches(topic->view(), requestedTopic, requestedCode ? requestedCode->view() : std::string_view{}, rawConfig.get<ruvia::model_string>("identityProperty").take_value()->view());
-        });
-        if (selected == reports.end()) {
+        if (!selected) {
             throw std::invalid_argument("示例 Topic 未匹配上报消息");
         }
-        const auto decodedConfig = std::move(ruvia::parse_json<MqttConfig>(*selected)).value();
-
-        const auto& config = decodedConfig;
+        const auto& config = *selected;
         const auto topic = body.get<"topic">().view();
         if (topic.empty() || topic.find_first_of("+#") != std::string_view::npos || topic.find('\0') != std::string_view::npos) {
             throw std::invalid_argument("示例 Topic 须为不含通配符的具体 Topic");
@@ -1240,7 +1345,7 @@ MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
         const auto option = [](const auto& value, std::string_view fallback) {
             return value ? value->view() : fallback;
         };
-        const auto layout = service::common::mqttReportLayout(config);
+        const auto layout = service::common::mqttReportLayout(config, *config.get<"points">());
         const auto deviceCode = option(body.get<"deviceCode">(), "");
         auto payload = std::string(body.get<"payload">().view());
         if (layout.format == "binary") {
@@ -1306,7 +1411,7 @@ MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
 namespace {
 
 ruvia::task<void> validateMqttDeviceProperties(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& config) {
-    using Device = service::device::entities::DeviceEntity;
+    using Device = service::common::entities::DeviceEntity;
     auto builder = transaction.template repository<Device>().query_builder();
     builder.select({ Device::column<"protocol_params">().as("parameters") })
         .where(ruvia::db_expr::column(Device::column_name<"protocol_config_id">()) == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))
@@ -1327,8 +1432,8 @@ ruvia::task<void> validateMqttDeviceProperties(ruvia::db_transaction& transactio
 }
 
 ruvia::task<void> validateDeviceDerivedConfigurations(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& replacement) {
-    using Device = service::device::entities::DeviceEntity;
-    using Source = service::device::entities::ExternalIoSourceEntity;
+    using Device = service::common::entities::DeviceEntity;
+    using Source = service::common::entities::ExternalIoSourceEntity;
     using Model = entities::ProtocolConfigEntity;
     auto builder = transaction.template repository<Device>().query_builder("d");
     builder.select({ { "primary_id", Device::column<"protocol_config_id">("d").to_expr().cast(ruvia::db_data_type::text) }, Model::column<"config">("p").as("primary_config"), Model::column<"config">("i").as("io_config"), Source::column<"derived_config">("s").as("derived"), { "device", Device::column<"id">("d").to_expr().cast(ruvia::db_data_type::text) }, { "node", Source::column<"node_id">("s").to_expr().cast(ruvia::db_data_type::text) }, { "io_id", Source::column<"protocol_config_id">("s").to_expr().cast(ruvia::db_data_type::text) } })
@@ -1355,10 +1460,10 @@ ruvia::task<void> validateDeviceDerivedConfigurations(ruvia::db_transaction& tra
 }
 
 ruvia::task<ruvia::entity_rows<entities::EdgeDerivedDevice>> edgeDerivedDevices(ruvia::db_transaction& transaction, std::string_view deviceId, std::string_view configId) {
-    using Device = service::device::entities::DeviceEntity;
-    using Source = service::device::entities::ExternalIoSourceEntity;
-    using Link = service::link::entities::LinkEntity;
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Device = service::common::entities::DeviceEntity;
+    using Source = service::common::entities::ExternalIoSourceEntity;
+    using Link = service::common::entities::LinkEntity;
+    using Node = service::common::entities::EdgeNodeEntity;
     using Model = entities::ProtocolConfigEntity;
     const auto text = [&](const ruvia::db_expr& value) {
         return ruvia::db_expr(value).cast(ruvia::db_data_type::text);
@@ -1384,12 +1489,19 @@ std::optional<ProtocolService::EdgeDerivedGap> edgeDerivedGap(const entities::Ed
     const auto capability = std::move(ruvia::json_value::parse(row.get<"capability">())).value();
     const auto level = service::common::derivedFunctionLevel(capability);
     const bool outputTypes = static_cast<bool>(capability.get<bool>("derivedOutputTypes").take_value().value_or(false));
+    const auto gap = [&](const std::string& reason) {
+        return ProtocolService::EdgeDerivedGap{ level, "设备「" + row.get<"device">() + "」所在边缘节点「" + row.get<"node">() + "」" + reason };
+    };
     for (const auto& point : points) {
-        if (const auto gap = service::common::derivedOutputGap(point, outputTypes)) {
-            return ProtocolService::EdgeDerivedGap{ level, "设备「" + row.get<"device">() + "」所在边缘节点「" + row.get<"node">() + "」" + *gap };
+        if (!outputTypes && service::common::hasExtendedDerivedOutput(point)) {
+            return gap("派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本");
         }
-        if (const auto gap = service::common::derivedFunctionGap(point, level)) {
-            return ProtocolService::EdgeDerivedGap{ level, "设备「" + row.get<"device">() + "」所在边缘节点「" + row.get<"node">() + "」" + *gap + "，请升级该节点固件" };
+        if (level == 0) {
+            return gap("固件尚不支持派生点，请升级该节点固件");
+        }
+        const auto required = service::common::derivedFunctionRequirements(point, level);
+        if (required.level > level) {
+            return gap("派生点「" + point.name + "」使用的 " + required.names + " 需要公式函数级别 " + std::to_string(required.level) + "，固件仅支持级别 " + std::to_string(level) + "，请升级该节点固件");
         }
     }
     return std::nullopt;
@@ -1443,12 +1555,12 @@ ruvia::task<void> ProtocolService::requireExternalIoOutputs(
     std::string_view schemeId,
     const ExternalIoConfig& model
 ) {
-    using Binding = service::device::entities::ExternalIoBindingEntity;
-    using Source = service::device::entities::ExternalIoSourceEntity;
+    using Binding = service::common::entities::ExternalIoBindingEntity;
+    using Source = service::common::entities::ExternalIoSourceEntity;
     if (!model.get<"points">()) {
         co_return;
     }
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::common::entities::EdgeTaskEntity;
     const auto pending = co_await transaction.repository<Task>().find({ .where_ = Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed") });
     for (const auto& task : pending) {
         const auto request = std::move(ruvia::parse_json<service::message::edge::IoTaskRequest>(task.get<"request">())).value();
@@ -1598,7 +1710,7 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
     if (!existing) {
         service::common::fail(16001, "协议配置不存在", 404);
     }
-    co_await requireOwner(c, c.userId, existing->get<"created_by">());
+    co_await requireOwner(db(c), c.userId, existing->get<"created_by">());
     const std::string protocol(existing->get<"protocol">());
     if (const auto& requested = body.get<"protocol">()) {
         if (requested->view().empty()) {
@@ -1612,7 +1724,7 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
         validateName(name->view());
         co_await ensureNameAvailable(c, name->view(), id);
     }
-    co_await db(c).in_transaction([&c, id, &body, &options, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const auto events = co_await db(c).in_transaction([&c, id, &body, &options, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         options.lock_ = ruvia::db_lock_options{};
         const auto locked = co_await transaction.repository<entities::ProtocolConfigEntity>().find_first(options);
@@ -1622,6 +1734,7 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
         if (body.is_null<"config">()) {
             service::common::fail(16004, "config 必须是对象", 400);
         }
+        auto nodeIds = co_await edgeNodeReferences(transaction, id).get_scalars<std::string>();
         if (body.get<"config">()) {
             validateConfig(protocol, *body.get<"config">(), false);
             const auto previous = std::move(ruvia::json_value::parse(locked->get<"config">())).value();
@@ -1656,9 +1769,8 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
             if (protocol == "ExternalIO") {
                 validateConfig(protocol, mergedConfig, true);
                 const auto io = std::move(ruvia::parse_json<ExternalIoConfig>(mergedConfig.view())).value();
-                const auto nodeIds = co_await edgeNodeReferences(transaction, id).get_scalars<std::string>();
                 if (!nodeIds.empty()) {
-                    using Node = service::edge_node::entities::EdgeNodeEntity;
+                    using Node = service::common::entities::EdgeNodeEntity;
                     auto query = transaction.repository<Node>().query_builder();
                     query.select({ Node::column<"model">().select(), Node::column<"capability">().select() })
                         .where(Node::column<"id">().in(nodeIds));
@@ -1696,6 +1808,7 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
             changes
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_return co_await stageEdgeNodes(c, transaction, std::move(nodeIds));
     });
     co_await service::system::OutboxService::notifyCommitted(c);
     try {
@@ -1704,11 +1817,7 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
     } catch (const std::exception& error) {
         logPostUpdateFailure("telemetry-projection", id, error.what());
     }
-    try {
-        co_await syncEdgeNodes(c, id);
-    } catch (const std::exception& error) {
-        logPostUpdateFailure("edge-sync", id, error.what());
-    }
+    co_await syncEdgeNodes(c, id, events);
 }
 
 ruvia::task<void> ProtocolService::createDlt645Point(service::middleware::RequestContext& c, std::string_view id, const CreateDlt645PointBody& body) {
@@ -1718,8 +1827,8 @@ ruvia::task<void> ProtocolService::createDlt645Point(service::middleware::Reques
     if (!existing) {
         service::common::fail(16001, "协议配置不存在", 404);
     }
-    co_await requireOwner(c, c.userId, existing->get<"created_by">());
-    co_await db(c).in_transaction([&c, id, &body, &options](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await requireOwner(db(c), c.userId, existing->get<"created_by">());
+    const auto events = co_await db(c).in_transaction([&c, id, &body, &options](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         options.lock_ = ruvia::db_lock_options{};
         const auto configuration = co_await transaction.repository<entities::ProtocolConfigEntity>().find_first(options);
@@ -1807,6 +1916,8 @@ ruvia::task<void> ProtocolService::createDlt645Point(service::middleware::Reques
             configurationChanges
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        auto nodeIds = co_await edgeNodeReferences(transaction, id).get_scalars<std::string>();
+        co_return co_await stageEdgeNodes(c, transaction, std::move(nodeIds));
     });
     co_await service::system::OutboxService::notifyCommitted(c);
     try {
@@ -1815,11 +1926,7 @@ ruvia::task<void> ProtocolService::createDlt645Point(service::middleware::Reques
     } catch (const std::exception& error) {
         logPostUpdateFailure("telemetry-projection", id, error.what());
     }
-    try {
-        co_await syncEdgeNodes(c, id);
-    } catch (const std::exception& error) {
-        logPostUpdateFailure("edge-sync", id, error.what());
-    }
+    co_await syncEdgeNodes(c, id, events);
 }
 
 ruvia::task<void> ProtocolService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -1833,9 +1940,9 @@ ruvia::task<void> ProtocolService::remove(service::middleware::RequestContext& c
         }
         co_await requireOwner(transaction, c.userId, existing->get<"created_by">());
         ruvia::db_find_options used;
-        used.where_ = service::device::entities::DeviceEntity::column<"protocol_config_id">() == id &&
-            service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
-        if (co_await transaction.repository<service::device::entities::DeviceEntity>().exists(used)) {
+        used.where_ = service::common::entities::DeviceEntity::column<"protocol_config_id">() == id &&
+            service::common::entities::DeviceEntity::column<"deleted_at">().is_null();
+        if (co_await transaction.repository<service::common::entities::DeviceEntity>().exists(used)) {
             service::common::fail(16008, "协议配置已被设备使用，请先删除关联设备", 409);
         }
         const ruvia::db_assignment deletionChanges[]{

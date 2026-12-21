@@ -23,6 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "service/common/device.entity.h"
+#include "service/common/vpn.entity.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -55,10 +58,8 @@
 #include "service/common/message_vpn.h"
 #include "service/common/timestamp.h"
 #include "service/middleware/auth.h"
-#include "service/modules/device/device.entity.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.service.h"
 #include "service/utils/base64.h"
 #include "service/utils/json.h"
@@ -542,15 +543,14 @@ ruvia::task<void> queueControl(service::middleware::RequestContext& context, std
 // issuing the control request twice.
 template <typename Request>
 ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, service::message::edge::NodeOperation operation, const Request& request, const std::string& key) {
-    const auto hub = c.worker_state<std::shared_ptr<service::common::LiveHub>>();
+    const auto hub = c.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
-        throw std::runtime_error("edge node result watcher requires LiveHub");
+        throw std::runtime_error("edge node result watcher requires the Worker live port");
     }
     const ruvia::operation_deadline deadline{ std::chrono::seconds(10) };
     service::utils::WorkerWake wake(c.worker());
     service::utils::WorkerWake confirmWake(c.worker());
-    service::common::LiveHub::ChannelWatcher watcher(
-        hub,
+    const auto watcher = hub->watch(
         std::vector<std::string>{ key },
         [&wake](std::string_view, std::string_view) {
             wake.notify();
@@ -563,20 +563,20 @@ ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(service
     bool requested = false;
     std::optional<entities::NodeResultRecord> result;
     while (!c.stop_token().stop_requested() && !deadline.expired()) {
-        while (!watcher.confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
+        while (!watcher->confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
             const auto status = co_await confirmWake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
             if (status != ruvia::wait_status::value) {
                 break;
             }
         }
-        if (!watcher.confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
+        if (!watcher->confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
             break;
         }
         if (!requested) {
             co_await queueControl(c, nodeId, operation, request);
             requested = true;
         }
-        while (!c.stop_token().stop_requested() && !deadline.expired() && watcher.confirmed()) {
+        while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {
             bool transientError = false;
             try {
                 if (auto payload = co_await redis(c).get(key)) {
@@ -675,8 +675,8 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
 template <typename Database>
 ruvia::task<IoStateDto> loadIoState(Database& database, std::string_view nodeId, const std::optional<std::string>& session, const std::optional<std::string>& storedJson) {
     using Node = entities::EdgeNodeEntity;
-    using Binding = service::device::entities::ExternalIoBindingEntity;
-    using Device = service::device::entities::DeviceEntity;
+    using Binding = service::common::entities::ExternalIoBindingEntity;
+    using Device = service::common::entities::DeviceEntity;
     using Task = entities::EdgeTaskEntity;
     using State = entities::IoStateEntity;
     ruvia::db_find_options nodeOptions;
@@ -852,15 +852,15 @@ auto nodeSelect(ruvia::db_executor database) {
 
     ruvia::db_query vpn;
     const auto vpnNodeId = nodeId;
-    const auto virtualCidr = service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">("route").to_expr();
+    const auto virtualCidr = service::common::entities::VpnRouteEntity::column<"virtual_cidr">("route").to_expr();
     const std::array<ruvia::db_order_term, 1> vpnOrder{ { { virtualCidr, ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
     vpn.select(ruvia::pg_expr::ordered_aggregate("string_agg", { virtualCidr, ruvia::db_expr::value(",").cast(Type::text) }, vpnOrder))
-        .from(service::vpn::entities::VpnRouteEntity::table_name(), "route")
-        .join(ruvia::db_join_type::inner, service::vpn::entities::VpnPeerEntity::table_name(), "peer", service::vpn::entities::VpnPeerEntity::column<"id">("peer") == service::vpn::entities::VpnRouteEntity::column<"edge_peer_id">("route"))
-        .where(service::vpn::entities::VpnPeerEntity::column<"edge_node_id">("peer").to_expr() == vpnNodeId)
-        .and_where(service::vpn::entities::VpnPeerEntity::column<"status">("peer").to_expr() == "active")
-        .and_where(service::vpn::entities::VpnRouteEntity::column<"enabled">("route").is_true())
-        .and_where(service::vpn::entities::VpnRouteEntity::column<"status">("route").to_expr() == "active");
+        .from(service::common::entities::VpnRouteEntity::table_name(), "route")
+        .join(ruvia::db_join_type::inner, service::common::entities::VpnPeerEntity::table_name(), "peer", service::common::entities::VpnPeerEntity::column<"id">("peer") == service::common::entities::VpnRouteEntity::column<"edge_peer_id">("route"))
+        .where(service::common::entities::VpnPeerEntity::column<"edge_node_id">("peer").to_expr() == vpnNodeId)
+        .and_where(service::common::entities::VpnPeerEntity::column<"status">("peer").to_expr() == "active")
+        .and_where(service::common::entities::VpnRouteEntity::column<"enabled">("route").is_true())
+        .and_where(service::common::entities::VpnRouteEntity::column<"status">("route").to_expr() == "active");
 
     const auto nodeColumn = [](std::string_view name) {
         return ruvia::db_expr::table_column("node", name);
@@ -1501,16 +1501,15 @@ ruvia::task<bool> terminalInputAcknowledged(debug::EventContext& c, const debug:
 }
 
 ruvia::task<void> writeTerminalChunk(debug::EventContext& c, debug::TerminalSession& session, const std::string& content, std::uint64_t next) {
-    const auto hub = c.worker_state<std::shared_ptr<service::common::LiveHub>>();
+    const auto hub = c.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
-        throw std::runtime_error("edge terminal input ack watcher requires LiveHub");
+        throw std::runtime_error("edge terminal input ack watcher requires the Worker live port");
     }
     const auto topic = service::message::terminal::terminalAckTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session.node, session.id);
     const ruvia::operation_deadline deadline{ std::chrono::seconds(15) };
     service::utils::WorkerWake wake(c.worker());
     service::utils::WorkerWake confirmWake(c.worker());
-    service::common::LiveHub::ChannelWatcher watcher(
-        hub,
+    const auto watcher = hub->watch(
         std::vector<std::string>{ topic },
         [&wake](std::string_view, std::string_view) {
             wake.notify();
@@ -1522,13 +1521,13 @@ ruvia::task<void> writeTerminalChunk(debug::EventContext& c, debug::TerminalSess
     );
     bool sent = false;
     while (!c.stop_token().stop_requested() && !deadline.expired()) {
-        while (!watcher.confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
+        while (!watcher->confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
             const auto status = co_await confirmWake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
             if (status != ruvia::wait_status::value) {
                 break;
             }
         }
-        if (!watcher.confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
+        if (!watcher->confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
             break;
         }
         if (!sent) {
@@ -1537,7 +1536,7 @@ ruvia::task<void> writeTerminalChunk(debug::EventContext& c, debug::TerminalSess
             });
             sent = true;
         }
-        while (!c.stop_token().stop_requested() && !deadline.expired() && watcher.confirmed()) {
+        while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {
             bool transientError = false;
             try {
                 if (co_await terminalInputAcknowledged(c, session, next)) {
@@ -1809,7 +1808,8 @@ ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContex
         service::common::fail(17010, "透传配置编码失败", 500);
     }
     const auto encoded = ruvia::encode_lower_hex(wire);
-    co_await db(c).in_transaction([nodeId, channelId, &config, mode, &body, &encoded](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const auto eventId = co_await db(c).in_transaction([&c, nodeId, channelId, &config, mode, &body, &encoded](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto lockBuilder = transaction.repository<entities::EdgeNodeEntity>().query_builder();
         lockBuilder.select({ entities::EdgeNodeEntity::column<"id">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).lock({ .mode_ = ruvia::db_row_lock::update });
         (void)co_await lockBuilder.get_scalar<std::string>();
@@ -1858,10 +1858,11 @@ ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContex
 
         saveBuilder.insert_from(saveColumns, saveValues.query()).on_conflict(conflict);
         (void)co_await saveBuilder.execute();
+        co_return co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
     });
     co_await service::system::OutboxService::notifyCommitted(c);
     try {
-        (void)co_await service::common::queueEdgeSnapshot(c, nodeId, c.userId);
+        (void)co_await service::common::queueEdgeSnapshot(c, eventId);
     } catch (...) {
         service::common::fail(17005, "配置已保存，下发未成功，请点击同步配置重试", 502);
     }
@@ -1869,13 +1870,20 @@ ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContex
 
 ruvia::task<void> EdgeService::deleteDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view channelId) {
     co_await requireNodeAccess(c, nodeId, "write");
-    auto queryBuilder = db(c).repository<entities::EdgeDtuEntity>().delete_builder();
-    queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));
-    if ((co_await queryBuilder.execute()).affected_rows() > 0) {
-        co_await service::system::OutboxService::notifyCommitted(c);
+    const auto eventId = co_await db(c).in_transaction([&c, nodeId, channelId](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        auto queryBuilder = transaction.repository<entities::EdgeDtuEntity>().delete_builder();
+        queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));
+        if ((co_await queryBuilder.execute()).affected_rows() == 0) {
+            co_return std::string{};
+        }
+        co_return co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
+    });
+    if (eventId.empty()) {
+        co_return;
     }
+    co_await service::system::OutboxService::notifyCommitted(c);
     try {
-        (void)co_await service::common::queueEdgeSnapshot(c, nodeId, c.userId);
+        (void)co_await service::common::queueEdgeSnapshot(c, eventId);
     } catch (...) {
         service::common::fail(17005, "配置已删除，下发未成功，请点击同步配置重试", 502);
     }
@@ -1883,7 +1891,11 @@ ruvia::task<void> EdgeService::deleteDtuChannel(service::middleware::RequestCont
 
 ruvia::task<void> EdgeService::syncNode(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await requireNodeAccess(c, nodeId, "control");
-    (void)co_await service::common::queueEdgeSnapshot(c, nodeId, c.userId);
+    const auto eventId = co_await db(c).in_transaction([&c, nodeId](ruvia::db_transaction& transaction) {
+        return service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId, true);
+    });
+    co_await service::system::OutboxService::notifyCommitted(c);
+    (void)co_await service::common::queueEdgeSnapshot(c, eventId);
 }
 
 ruvia::task<void> EdgeService::reorderNodes(service::middleware::RequestContext& c, const ReorderNodesBody& body) {
@@ -2028,9 +2040,9 @@ ruvia::task<service::message::live::ChangeSet::Ids> EdgeService::networkNodes(
     if (values.empty()) {
         co_return result;
     }
-    const auto node = ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">());
-    auto queryBuilder = db(c).repository<service::vpn::entities::VpnPeerEntity>().query_builder();
-    queryBuilder.select({ { "edge_node_id", ruvia::db_expr(node).cast(Type::text) } }).where(service::vpn::entities::VpnPeerEntity::column<"network_id">().in(values)).and_where(node.is_not_null());
+    const auto node = ruvia::db_expr::column(service::common::entities::VpnPeerEntity::column_name<"edge_node_id">());
+    auto queryBuilder = db(c).repository<service::common::entities::VpnPeerEntity>().query_builder();
+    queryBuilder.select({ { "edge_node_id", ruvia::db_expr(node).cast(Type::text) } }).where(service::common::entities::VpnPeerEntity::column<"network_id">().in(values)).and_where(node.is_not_null());
     for (auto& id : co_await queryBuilder.get_scalars<std::string>()) {
         result.emplace(std::move(id));
     }
@@ -2042,8 +2054,8 @@ ruvia::task<service::message::live::ChangeSet::Ids> EdgeService::nodeNetworks(
     std::string_view nodeId
 ) {
     service::message::live::ChangeSet::Ids result;
-    auto queryBuilder = db(c).repository<service::vpn::entities::VpnPeerEntity>().query_builder();
-    queryBuilder.select({ { "network_id", ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"network_id">()).cast(Type::text) } }).where(ruvia::db_expr::column(service::vpn::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
+    auto queryBuilder = db(c).repository<service::common::entities::VpnPeerEntity>().query_builder();
+    queryBuilder.select({ { "network_id", ruvia::db_expr::column(service::common::entities::VpnPeerEntity::column_name<"network_id">()).cast(Type::text) } }).where(ruvia::db_expr::column(service::common::entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
     for (auto& id : co_await queryBuilder.get_scalars<std::string>()) {
         result.emplace(std::move(id));
     }
@@ -2236,7 +2248,7 @@ ruvia::task<void> EdgeService::setEnrollment(service::middleware::RequestContext
     const std::string name = body.get<"name">() ? std::string(body.get<"name">()->view()) : std::string{};
     std::string_view stage = "database";
     try {
-        const auto key = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        const auto [key, eventId] = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
             auto updateBuilder = transaction.repository<entities::EdgeNodeEntity>().update_builder();
             updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set(nullableText(name))).set(entities::EdgeNodeEntity::column<"approved_by">().set(ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid))).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).returning({ entities::EdgeNodeEntity::column<"imei">().select() });
             const auto imei = co_await updateBuilder.get_scalar<std::string>();
@@ -2250,7 +2262,8 @@ ruvia::task<void> EdgeService::setEnrollment(service::middleware::RequestContext
                 "edge_node",
                 id
             );
-            co_return service::message::edge::authKey(*imei);
+            auto eventId = co_await service::common::stageEdgeSnapshot(c, transaction, id, c.userId);
+            co_return std::pair{ service::message::edge::authKey(*imei), std::move(eventId) };
         });
         co_await service::system::OutboxService::notifyCommitted(c);
         const auto value = std::string(id) + "|" + status;
@@ -2261,7 +2274,7 @@ ruvia::task<void> EdgeService::setEnrollment(service::middleware::RequestContext
                 // Approval must be useful without a second manual click. Queue the
                 // current device snapshot immediately; the gateway will deliver it
                 // as soon as the pending WebSocket becomes an enrolled session.
-                (void)co_await service::common::queueEdgeSnapshot(c, id, c.userId);
+                (void)co_await service::common::queueEdgeSnapshot(c, eventId);
             } catch (const std::exception& error) {
                 // A node may be approved before its first capability projection or
                 // before it has any configurable devices. Approval itself must not
@@ -3235,16 +3248,15 @@ DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websoc
       identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
 
 ruvia::task<void> DebugConnection::run() {
-    // Authorization loss fails closed; watch the Worker's LiveHub static auth channel.
-    const auto hub = context_.worker_state<std::shared_ptr<service::common::LiveHub>>();
+    // Authorization loss fails closed; watch the Worker's static auth channel.
+    const auto hub = context_.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
-        throw std::runtime_error("edge debug authorization watcher requires LiveHub");
+        throw std::runtime_error("edge debug authorization watcher requires the Worker live port");
     }
     const auto authTopic = service::message::live::channel(context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAuth);
     service::utils::WorkerWake authWake(context_.worker());
     service::utils::WorkerWake authConfirm(context_.worker());
-    service::common::LiveHub::ChannelWatcher authWatcher(
-        hub,
+    const auto authWatcher = hub->watch(
         std::vector<std::string>{ authTopic },
         [&authWake](std::string_view, std::string_view) {
             authWake.notify();
@@ -3254,7 +3266,7 @@ ruvia::task<void> DebugConnection::run() {
             authWake.notify();
         }
     );
-    while (!authWatcher.confirmed()) {
+    while (!authWatcher->confirmed()) {
         if (stop_.token().stop_requested()) {
             co_return;
         }
@@ -3265,7 +3277,7 @@ ruvia::task<void> DebugConnection::run() {
     }
     bool malformed = false;
     try {
-        tasks_.spawn(watchResourceAuthorization(authWake, authConfirm, authWatcher));
+        tasks_.spawn(watchResourceAuthorization(authWake, authConfirm, *authWatcher));
         tasks_.spawn(watchTokenExpiry());
         while (!closing_) {
             auto frame = co_await socket_.read();
@@ -3419,14 +3431,13 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
         service::utils::WorkerWake topicWake(context_.worker());
         service::utils::WorkerWake confirmWake(context_.worker());
         bool topicLost = false;
-        std::optional<service::common::LiveHub::ChannelWatcher> watcher;
+        std::shared_ptr<service::common::LivePort::Watcher> watcher;
         if (subscription) {
-            const auto hub = context_.worker_state<std::shared_ptr<service::common::LiveHub>>();
+            const auto hub = context_.worker_state<std::shared_ptr<service::common::LivePort>>();
             if (!hub) {
-                throw std::runtime_error("edge debug subscription requires LiveHub");
+                throw std::runtime_error("edge debug subscription requires the Worker live port");
             }
-            watcher.emplace(
-                hub,
+            watcher = hub->watch(
                 std::vector<std::string>{ topic },
                 [&topicWake](std::string_view, std::string_view) {
                     topicWake.notify();
@@ -3599,7 +3610,7 @@ ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner
 ruvia::task<void> DebugConnection::watchResourceAuthorization(
     service::utils::WorkerWake& wake,
     service::utils::WorkerWake& confirmWake,
-    const service::common::LiveHub::ChannelWatcher& watcher
+    const service::common::LivePort::Watcher& watcher
 ) {
     const auto stop = tasks_.token();
     try {

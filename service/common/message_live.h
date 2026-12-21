@@ -18,6 +18,7 @@ namespace service::message::live {
 inline constexpr std::string_view kChanges{ "iot:live:changes" };
 inline constexpr std::string_view kChangesCapacity{ "100000" };
 inline constexpr std::string_view kTopicField{ "topic" };
+inline constexpr std::string_view kAuthRevoked{ "auth.revoked" };
 // Larger batches are published scope-wide instead of carrying every id.
 inline constexpr std::size_t kMaximumIds = 1000;
 

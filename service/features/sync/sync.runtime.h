@@ -78,8 +78,8 @@ class SyncRuntime final {
             }
         );
         bool recovering = true;
-        const auto hub = context.template worker_state<std::shared_ptr<service::common::LiveHub>>();
-        co_await service::utils::redis::withConsumerNotifications(
+        const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+        co_await service::live::withConsumerNotifications(
             redis,
             identity.channels,
             context.worker(),

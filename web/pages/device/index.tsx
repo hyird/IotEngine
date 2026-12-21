@@ -164,8 +164,18 @@ const DevicePage = () => {
     const [searchText, setSearchText] = useState('');
     const [keyword, setKeyword] = useState('');
     const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
-    const [formOpen, setFormOpen] = useState(false);
-    const [editing, setEditing] = useState<Device.Overview | null>(null);
+    const formVersion = useRef(0);
+    const [form, setForm] = useState<{
+        version: number;
+        open: boolean;
+        editing: Device.Overview | null;
+    } | null>(null);
+    useLayoutEffect(() => {
+        if (!canQuery) setForm(null);
+        return () => {
+            formVersion.current++;
+        };
+    }, [canQuery]);
     const [sharing, setSharing] = useState<{
         kind: 'device' | 'group';
         id: string;
@@ -430,16 +440,21 @@ const DevicePage = () => {
         setKeyword(value.trim());
     }, []);
     const openCreate = () => {
-        setEditing(null);
-        setFormOpen(true);
+        setForm({ version: ++formVersion.current, open: true, editing: null });
     };
     const openEdit = useCallback(
         async (device: Device.Overview) => {
+            const version = ++formVersion.current;
             try {
                 const detail = await loadDeviceDetail(device.id);
-                setEditing({ ...device, ...detail });
-                setFormOpen(true);
+                if (version !== formVersion.current) return;
+                if (detail.id !== device.id || detail.can_edit === false) {
+                    message.error('设备信息或编辑权限已变更，请刷新后重试');
+                    return;
+                }
+                setForm({ version, open: true, editing: { ...device, ...detail } });
             } catch (error) {
+                if (version !== formVersion.current) return;
                 message.error((error as Error).message || '加载设备配置失败');
             }
         },
@@ -461,16 +476,19 @@ const DevicePage = () => {
         setDebugDeviceId((current) => (current === deviceId ? undefined : current));
     }, []);
     const closeForm = () => {
-        setFormOpen(false);
+        if (!form || form.version !== formVersion.current) return;
+        formVersion.current++;
+        setForm({ ...form, open: false });
     };
     const save = (values: DeviceFormValues) => {
+        if (!form?.open || form.version !== formVersion.current) return;
         const parsed = saveDeviceSchema.safeParse(values);
         if (!parsed.success) {
             message.error(parsed.error.issues[0]?.message ?? '固有属性无效');
             return;
         }
         saveMutation.mutate(
-            { ...values, parameters: parsed.data.parameters, id: editing?.id },
+            { ...values, parameters: parsed.data.parameters, id: form.editing?.id },
             { onSuccess: closeForm }
         );
     };
@@ -860,16 +878,19 @@ const DevicePage = () => {
                 )}
             </div>
 
-            <DeviceFormModal
-                open={formOpen}
-                editing={editing}
-                loading={saveMutation.isPending}
-                linkOptions={linkOptions}
-                groups={groupTree}
-                onCancel={closeForm}
-                afterClose={() => setEditing(null)}
-                onFinish={save}
-            />
+            {form && (
+                <DeviceFormModal
+                    key={form.version}
+                    open={form.open}
+                    editing={form.editing}
+                    loading={saveMutation.isPending}
+                    linkOptions={linkOptions}
+                    groups={groupTree}
+                    onCancel={closeForm}
+                    afterClose={() => setForm((current) => (current === form ? null : current))}
+                    onFinish={save}
+                />
+            )}
             <DeviceShareDrawer resource={sharing} onClose={() => setSharing(null)} />
             {historyDevice && (
                 <DeviceHistoryModal

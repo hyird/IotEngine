@@ -1,8 +1,45 @@
 #include "service/features/edge/gateway/gateway.runtime.h"
 
+#include <algorithm>
+#include <exception>
+#include <stdexcept>
+#include <utility>
+
+#include <ruvia/redis_executor.h>
 #include <ruvia/timeout_duration.h>
+#include <ruvia/worker_timer.h>
+
+#include "service/common/message_edge.h"
+#include "service/common/message_envelope.h"
+#include "service/common/uuid.h"
+#include "service/common/worker.h"
+#include "service/features/edge/gateway/gateway.service.h"
+#include "service/features/edge/gateway/gateway.transport.h"
+#include "service/utils/log.h"
+#include "service/utils/uuid.h"
 
 namespace service::edge::gateway {
+
+void GatewayRuntime::InFlight::clear() {
+    id.clear();
+    if (stop) {
+        std::exchange(stop, nullptr)->request_stop();
+    }
+}
+
+ruvia::task<void> GatewayRuntime::sendEnrollment(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session) {
+    auto reply = makeEnvelope(c, session);
+    GatewayProtocol::enrollmentPending(reply);
+    co_await send(socket, reply);
+}
+
+ruvia::task<void> GatewayRuntime::send(ruvia::websocket& socket, const pb::Envelope& envelope) {
+    return socket.binary(GatewayProtocol::serialize(envelope));
+}
+
+gateway::ConnectionIdentity GatewayRuntime::connectionIdentity(const GatewayProtocol::Session& session) {
+    return { session.nodeId, session.epoch, session.workerIndex };
+}
 
 auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket) -> ruvia::task<void> {
     const auto workerIndex = c.worker_state<std::optional<service::common::WorkerIdentity>>().value().index;
@@ -555,6 +592,13 @@ auto GatewayRuntime::sendFirmwareChunk(
     auto reply = makeEnvelope(c, session);
     *reply.mutable_firmware_chunk() = std::move(chunk);
     GatewayProtocol::enqueue(session, reply);
+}
+
+FirmwareCleanupRuntime::FirmwareCleanupRuntime(std::filesystem::path directory)
+    : directory_(std::filesystem::absolute(std::move(directory)).lexically_normal()) {}
+
+FirmwareCleanupRuntime::~FirmwareCleanupRuntime() {
+    stop();
 }
 
 auto FirmwareCleanupRuntime::start(ruvia::web_worker_ref worker) -> void {

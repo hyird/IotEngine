@@ -2,6 +2,14 @@
 
 namespace service::collector::mqtt {
 
+namespace {
+
+// 多消息配置的根只描述设备和控制能力，忽略遗留的根 Topic、载荷设置及点位 field。
+RUVIA_MODEL(ReportPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(writable, bool), RUVIA_OPTIONAL_FIELD(enumValues, ruvia::model_array<ValueMapping>));
+RUVIA_MODEL(ReportDevice, RUVIA_REQUIRED_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTopic, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTemplate, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commands, ruvia::model_array<CommandMessage>), RUVIA_REQUIRED_FIELD(points, ruvia::model_array<ReportPoint>));
+
+} // namespace
+
 Session::Session(const LinkDefinition& link, std::string connectionId, std::string_view targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
     : linkId_(link.id), connectionId_(std::move(connectionId)), snapshot_(std::move(snapshot)) {
     const auto target = std::find_if(link.targets.begin(), link.targets.end(), [&](const auto& item) {
@@ -27,25 +35,13 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
         }
         const auto& configuration = parsedConfiguration.value();
 
-        const auto reports = service::common::mqttReportConfigurations(configuration);
-        const auto parsed = ruvia::parse_json<Config>(reports.front());
-        if (!parsed.has_value()) {
+        const auto reports = service::common::decodeMqttReports(configuration);
+        const auto legacy = reports.empty() ? configuration.get<Config>() : std::nullopt;
+        const auto multi = reports.empty() ? std::nullopt : configuration.get<ReportDevice>();
+        if (!legacy && !multi) {
             throw std::invalid_argument("invalid MQTT report configuration");
         }
-        const auto& config = parsed.value();
-        const auto qos = config.get<"qos">().value_or(1);
-        if (qos < 0 || qos > 2) {
-            throw std::invalid_argument("invalid MQTT QoS");
-        }
-        const auto& codeField = config.get<"deviceCodeField">();
-        Subscription subscription{ .device = device, .deviceCodeField = codeField ? std::string(codeField->view()) : "", .qos = static_cast<std::uint8_t>(qos) };
-        const auto stringOption = [](const auto& value, std::string fallback) {
-            return value ? std::string(value->view()) : fallback;
-        };
-        subscription.identitySource = stringOption(config.get<"identitySource">(), subscription.deviceCodeField.empty() ? "bound" : "payload");
-        subscription.format = stringOption(config.get<"payloadFormat">(), "json");
-        subscription.delimiter = stringOption(config.get<"delimiter">(), ",");
-        subscription.recordDelimiter = stringOption(config.get<"recordDelimiter">(), "\n");
+        Subscription subscription{ .device = device };
         const auto parsedParameters = ruvia::json_value::parse(device->parameters);
         if (!parsedParameters.has_value()) {
             throw std::invalid_argument("固有属性必须是 JSON 对象");
@@ -58,22 +54,32 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
             subscription.parameters.emplace("$param:" + std::string(name), value.view());
             return true;
         });
-        subscription.recordLength = static_cast<std::size_t>(config.get<"recordLength">().value_or(0));
-        if (const auto& topic = config.get<"commandTopic">(); topic && !topic->view().empty()) {
-            subscription.commandTopic = deviceTopic(topic->view(), parameters);
+        const auto& controlTopic = legacy ? legacy->get<"commandTopic">() : multi->get<"commandTopic">();
+        if (controlTopic && !controlTopic->view().empty()) {
+            subscription.commandTopic = deviceTopic(controlTopic->view(), parameters);
         }
         std::map<std::string, bool, std::less<>> templatePoints;
-        for (const auto& point : config.get<"points">()) {
-            const auto& unit = point.get<"unit">();
-            if (!templatePoints.emplace(std::string(point.get<"name">().view()), point.get<"writable">().value_or(false)).second) {
-                throw std::invalid_argument("MQTT 点位名称重复");
-            }
-            subscription.points.push_back({ std::string(point.get<"id">().view()), std::string(point.get<"name">().view()), std::string(point.get<"field">().view()), std::string(point.get<"dataType">().view()), unit ? std::string(unit->view()) : "" });
-            if (const auto& values = point.get<"enumValues">(); values) {
-                for (const auto& value : *values) {
-                    subscription.points.back().enums.emplace_back(value.get<"input">().view(), value.get<"output">().view());
+        const auto collectPoints = [&](const auto& points) {
+            subscription.points.reserve(points.size());
+            for (const auto& point : points) {
+                const auto name = point.template get<"name">().view();
+                if (!templatePoints.emplace(name, point.template get<"writable">().value_or(false)).second) {
+                    throw std::invalid_argument("MQTT 点位名称重复");
+                }
+                auto& mapping = subscription.points.emplace_back();
+                mapping.id = point.template get<"id">().view();
+                mapping.name = name;
+                if (const auto& values = point.template get<"enumValues">(); values) {
+                    for (const auto& value : *values) {
+                        mapping.enums.emplace_back(value.template get<"input">().view(), value.template get<"output">().view());
+                    }
                 }
             }
+        };
+        if (legacy) {
+            collectPoints(legacy->get<"points">());
+        } else {
+            collectPoints(multi->get<"points">());
         }
         const auto compileTemplate = [&](std::string_view input, bool report = false, const std::set<std::string, std::less<>>& required = {}) {
             service::utils::JsonValueTemplate::Tokens allowed, sparse;
@@ -101,14 +107,57 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
             }
             return result;
         };
-        if (const auto& value = config.get<"commandTemplate">(); value && !value->view().empty()) {
-            if (subscription.format != "json") {
+        const auto& identity = legacy ? legacy->get<"identityProperty">() : multi->get<"identityProperty">();
+        const auto identifier = service::common::mqttDeviceIdentifier(identity.view(), parameters);
+        const auto addReport = [&](const auto& source, service::common::MqttReportLayout layout) {
+            const auto qos = source.template get<"qos">().value_or(1);
+            const auto& filter = source.template optional<"topic">();
+            if (!filter || qos < 0 || qos > 2) {
+                throw std::invalid_argument("invalid MQTT report Topic or QoS");
+            }
+            Report report{ .device = device, .topic = deviceTopic(filter->view(), parameters, true), .identifier = identifier, .qos = static_cast<std::uint8_t>(qos), .layout = std::move(layout) };
+            for (const auto& previous : subscriptions_) {
+                for (const auto& existing : previous.reports) {
+                    if (existing.topic == report.topic && existing.layout.recordsPath == report.layout.recordsPath &&
+                        (report.layout.identitySource == "bound" || existing.layout.identitySource == "bound" ||
+                         (existing.layout.deviceCodeField == report.layout.deviceCodeField && existing.identifier == report.identifier))) {
+                        throw std::invalid_argument("shared MQTT topic requires a consistent device code field and unique device codes");
+                    }
+                }
+            }
+            if (const auto& value = source.template optional<"reportTemplate">(); value) {
+                if (report.layout.format != "json") {
+                    throw std::invalid_argument("上报模板仅用于 JSON");
+                }
+                (void)compileTemplate(value->view(), true);
+            }
+            topics_[report.topic] = std::max(topics_[report.topic], report.qos);
+            subscription.reports.push_back(std::move(report));
+        };
+        if (legacy) {
+            addReport(*legacy, service::common::mqttReportLayout(*legacy, legacy->get<"points">()));
+        } else {
+            std::set<std::string, std::less<>> pointIds;
+            for (const auto& point : subscription.points) {
+                pointIds.emplace(point.id);
+            }
+            subscription.reports.reserve(reports.size());
+            for (const auto& report : reports) {
+                const auto fields = service::common::mqttReportFields(report, pointIds);
+                addReport(report, service::common::mqttReportLayout(report, multi->get<"points">(), fields));
+            }
+        }
+        const auto& format = subscription.reports.front().layout.format;
+        const auto& commandTemplate = legacy ? legacy->get<"commandTemplate">() : multi->get<"commandTemplate">();
+        if (commandTemplate && !commandTemplate->view().empty()) {
+            if (format != "json") {
                 throw std::invalid_argument("指令模板仅用于 JSON");
             }
-            subscription.commandTemplate = compileTemplate(value->view());
+            subscription.commandTemplate = compileTemplate(commandTemplate->view());
         }
-        if (const auto& commands = config.get<"commands">(); commands) {
-            if (subscription.format != "json" || commands->size() > 32 || !subscription.commandTopic.empty() || subscription.commandTemplate) {
+        const auto& commands = legacy ? legacy->get<"commands">() : multi->get<"commands">();
+        if (commands) {
+            if (format != "json" || commands->size() > 32 || !subscription.commandTopic.empty() || subscription.commandTemplate) {
                 throw std::invalid_argument("MQTT 控制消息配置冲突或格式无效");
             }
             for (const auto& message : *commands) {
@@ -166,35 +215,6 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
                     throw std::invalid_argument("控制消息标识重复");
                 }
             }
-        }
-        if (const auto& value = config.get<"reportTemplate">(); value) {
-            if (subscription.format != "json") {
-                throw std::invalid_argument("上报模板仅用于 JSON");
-            }
-            (void)compileTemplate(value->view(), true);
-        }
-        for (const auto& wire : reports) {
-            const auto parsedReportConfig = ruvia::parse_json<Config>(wire);
-            if (!parsedReportConfig.has_value()) {
-                throw std::invalid_argument("invalid MQTT report configuration");
-            }
-            const auto& reportConfig = parsedReportConfig.value();
-
-            auto report = reportFor(reportConfig, device, parameters);
-            for (const auto& previous : subscriptions_) {
-                for (const auto& existing : previous.reports) {
-                    if (existing.topic == report.topic && existing.layout.recordsPath == report.layout.recordsPath &&
-                        (report.layout.identitySource == "bound" || existing.layout.identitySource == "bound" ||
-                         (existing.layout.deviceCodeField == report.layout.deviceCodeField && existing.identifier == report.identifier))) {
-                        throw std::invalid_argument("shared MQTT topic requires a consistent device code field and unique device codes");
-                    }
-                }
-            }
-            if (const auto& value = reportConfig.get<"reportTemplate">(); value) {
-                (void)compileTemplate(value->view(), true);
-            }
-            topics_[report.topic] = std::max(topics_[report.topic], report.qos);
-            subscription.reports.push_back(std::move(report));
         }
         subscriptions_.push_back(std::move(subscription));
     }
@@ -344,15 +364,18 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         }
         std::map<std::string, std::string, std::less<>> topicValues;
         const bool fieldPayload = !commandTemplate;
+        // 与旧单消息控制编码一致，使用第一条上报消息的载荷约定和 QoS。
+        const auto& primary = subscription->reports.front();
+        const auto& layout = primary.layout;
         std::map<std::size_t, std::string> columns;
         std::string payload;
         std::vector<bool> occupied;
         const auto assign = [&](std::string_view field, const service::utils::PayloadScalar& value) {
-            if (subscription->format == "json") {
+            if (layout.format == "json") {
                 payloadObject.assign(field, service::utils::payloadScalarJson(value));
-            } else if (subscription->format == "text") {
+            } else if (layout.format == "text") {
                 const auto text = service::utils::payloadScalarText(value);
-                if (text.find(subscription->delimiter) != std::string::npos || text.find(subscription->recordDelimiter) != std::string::npos) {
+                if (text.find(layout.delimiter) != std::string::npos || text.find(layout.recordDelimiter) != std::string::npos) {
                     throw std::invalid_argument("指令文本包含分隔符");
                 }
                 if (!columns.emplace(service::utils::payloadIndex(field), text).second) {
@@ -406,32 +429,32 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
                 assign(point.mqttField, *value);
             }
         }
-        if (fieldPayload && subscription->identitySource == "payload") {
-            assign(subscription->deviceCodeField, service::utils::PayloadScalar{ subscription->reports.front().identifier });
+        if (fieldPayload && layout.identitySource == "payload") {
+            assign(layout.deviceCodeField, service::utils::PayloadScalar{ primary.identifier });
         }
-        if (subscription->format == "json") {
+        if (layout.format == "json") {
             if (commandTemplate) {
                 payload = commandTemplate->render(namedValues);
             } else {
                 payload = payloadObject.json(true);
             }
-        } else if (subscription->format == "text" && !columns.empty()) {
+        } else if (layout.format == "text" && !columns.empty()) {
             if (columns.rbegin()->first > 4096) {
                 throw std::invalid_argument("指令文本列超出范围");
             }
             for (std::size_t i = 0; i <= columns.rbegin()->first; ++i) {
                 if (i) {
-                    payload += subscription->delimiter;
+                    payload += layout.delimiter;
                 }
                 if (columns.contains(i)) {
                     payload += columns.at(i);
                 }
             }
-        } else if (subscription->format == "binary" && subscription->recordLength) {
-            if (payload.size() > subscription->recordLength) {
+        } else if (layout.format == "binary" && layout.recordLength) {
+            if (payload.size() > layout.recordLength) {
                 throw std::invalid_argument("指令字段超出记录长度");
             }
-            payload.resize(subscription->recordLength, '\0');
+            payload.resize(layout.recordLength, '\0');
         }
         const auto id = nextId();
         std::string body;
@@ -456,7 +479,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         text(body, topic);
         word(body, id);
         body.append(payload);
-        const auto qos = std::max<std::uint8_t>(1, subscription->qos);
+        const auto qos = std::max<std::uint8_t>(1, primary.qos);
         auto publication = send(packet(0x30 | (qos << 1), body));
         Outbound pending{ request.id, request.deviceId, qos, false };
         if (selected && selected->response) {
@@ -532,14 +555,6 @@ auto Session::disconnected(std::string_view reason) -> std::vector<ProtocolActio
     }
     outbound_.clear();
     return actions;
-}
-
-auto Session::reportFor(const Config& config, const DeviceDefinition* device, const ruvia::json_value& properties) -> Report {
-    const auto qos = config.get<"qos">().value_or(1);
-    if (!config.get<"topic">() || qos < 0 || qos > 2) {
-        throw std::invalid_argument("invalid MQTT report Topic or QoS");
-    }
-    return { .device = device, .topic = deviceTopic(config.get<"topic">()->view(), properties, true), .identifier = service::common::mqttDeviceIdentifier(config.get<"identityProperty">().view(), properties), .qos = static_cast<std::uint8_t>(qos), .layout = service::common::mqttReportLayout(config) };
 }
 
 auto Session::nextId() -> std::uint16_t {
@@ -741,7 +756,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
     }
     for (const auto& subscription : subscriptions_) {
         for (const auto& item : subscription.reports) {
-            if (!service::common::mqttTopicMatches(item.topic, message.topic)) {
+            if (!service::utils::mqtt::topicMatches(item.topic, message.topic)) {
                 continue;
             }
             // Topic 身份不符时不解析载荷。

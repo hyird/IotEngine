@@ -29,19 +29,6 @@ struct LinkRuntimeRecord {
     }
 };
 
-// 链路调试空闲租约与看守认领的 Redis 键，值为 "1"，过期由 DebugIdle 管理。
-inline std::string debugLeaseKey(std::string_view linkId) {
-    std::string key = "iot:debug:lease:link:";
-    key.append(linkId);
-    return key;
-}
-
-inline std::string debugWatchKey(std::string_view linkId) {
-    std::string key = "iot:debug:watch:link:";
-    key.append(linkId);
-    return key;
-}
-
 using service::common::entities::LinkEntity;
 
 RUVIA_DB_PROJECTION(LinkDetails, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(mode, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(ip, std::string), RUVIA_DB_COLUMN(port, std::int64_t), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(created_by, std::string), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string), RUVIA_DB_COLUMN(execution, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string), RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(endpoint, std::string));
@@ -69,29 +56,6 @@ for i = 1, #KEYS do
     end
 end
 return res
-)lua";
-
-inline constexpr std::string_view kReadDebugPacketsScript = R"lua(
-local result={}
-local count=0
-for _,acquisition in ipairs(redis.call('ZREVRANGE',KEYS[1],0,99)) do
-    local round=ARGV[1]..acquisition
-    local metadata=redis.call('HGETALL',round)
-    if #metadata==0 then
-        redis.call('ZREM',KEYS[1],acquisition)
-    else
-        local ids=redis.call('ZRANGE',round..':packets',0,-1)
-        if count+#ids>4096 then break end
-        local packets={}
-        for _,id in ipairs(ids) do
-            local fields=redis.call('HGETALL',ARGV[2]..id)
-            if #fields>0 then packets[#packets+1]={id,fields} end
-        end
-        result[#result+1]={acquisition,metadata,packets}
-        count=count+#packets
-    end
-end
-return result
 )lua";
 
 } // namespace service::link::entities

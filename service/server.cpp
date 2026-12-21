@@ -24,10 +24,9 @@
 #include <ruvia/worker_pool.h>
 #include <ruvia/worker_ref.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/feature_ports.h"
 #include "service/common/http.h"
-#include "service/common/live_hub.h"
+#include "service/common/live_port.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_edge.h"
 #include "service/common/message_vpn.h"
@@ -58,7 +57,9 @@
 #include "service/features/gb28181/gb28181.runtime.h"
 #include "service/features/gb28181/gb28181.service.h"
 #include "service/features/gb28181/media/media.transport.h"
+#include "service/features/live/hub/hub.service.h"
 #include "service/features/live/live.runtime.h"
+#include "service/features/live/session/session.service.h"
 #include "service/features/messaging/messaging.runtime.h"
 #include "service/features/observability/observability.runtime.h"
 #include "service/features/packet_log/packet_log.transport.h"
@@ -75,10 +76,10 @@
 #include "service/modules/device/device.service.h"
 #include "service/modules/edge_node/edge_node.service.h"
 #include "service/modules/edge_node/edge_node.types.h"
+#include "service/modules/link/link.service.h"
 #include "service/modules/system/auth/auth.controller.h"
-#include "service/modules/system/user/user.entity.h"
+#include "service/modules/system/identity/identity.service.h"
 #include "service/utils/log.h"
-#include "service/utils/password.h"
 #include "service/utils/uuid.h"
 
 namespace {
@@ -112,89 +113,12 @@ struct DatabaseMigrationReport final {
     bool storagePolicyChanged{};
 };
 
-std::string generateInitialAdminPassword() {
-    static constexpr std::string_view kAlphabet =
-        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    std::array<std::byte, 20> entropy{};
-    if (!ruvia::fill_random_bytes(entropy)) {
-        throw std::runtime_error("failed to generate initial admin password");
-    }
-    std::string password;
-    password.reserve(entropy.size());
-    for (const auto byte : entropy) {
-        password.push_back(kAlphabet[static_cast<std::size_t>(std::to_integer<unsigned char>(byte)) % kAlphabet.size()]);
-    }
-    return password;
-}
-
-ruvia::task<void> bootstrapInitialAdminInClient(
-    ruvia::db_client& client,
-    const std::string& password,
-    bool generated
-) {
-    const bool created = co_await client.executor().in_transaction([&password](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAdminBootstrap);
-
-        using User = service::user::entities::UserEntity;
-        using UserRole = service::user::entities::UserRoleEntity;
-        using Type = ruvia::db_data_type;
-        auto users = transaction.repository<User>();
-        if (co_await users.exists({ .where_ = User::column<"deleted_at">().to_expr().is_null() })) {
-            co_return false;
-        }
-        service::common::UuidV7State uuidState;
-        const auto userId = service::utils::nextUuid(uuidState);
-        const auto passwordHash = service::utils::hashPassword(password);
-
-        const std::array<std::string_view, 5> userCols{
-            User::column_name<"id">(),
-            User::column_name<"username">(),
-            User::column_name<"password_hash">(),
-            User::column_name<"nickname">(),
-            User::column_name<"status">(),
-        };
-        ruvia::db_values_builder userVals(userCols);
-        userVals.row({
-            ruvia::db_expr::value(userId).cast(Type::uuid),
-            ruvia::db_expr::value("admin"),
-            ruvia::db_expr::value(passwordHash),
-            ruvia::db_expr::value("系统管理员"),
-            ruvia::db_expr::value("enabled").cast({ .custom_name_ = "status_enum" }),
-        });
-        auto userInsert = users.insert_builder();
-        userInsert.insert_from(userCols, userVals.query());
-        (void)co_await userInsert.execute();
-
-        const auto userRoleId = service::utils::nextUuid(uuidState);
-        const std::array<std::string_view, 3> roleCols{
-            UserRole::column_name<"id">(),
-            UserRole::column_name<"user_id">(),
-            UserRole::column_name<"role_id">(),
-        };
-        ruvia::db_values_builder roleVals(roleCols);
-        roleVals.row({
-            ruvia::db_expr::value(userRoleId).cast(Type::uuid),
-            ruvia::db_expr::value(userId).cast(Type::uuid),
-            ruvia::db_expr::value("00000000-0000-7000-8000-000000000001").cast(Type::uuid),
-        });
-        auto roleInsert = transaction.template repository<UserRole>().insert_builder();
-        roleInsert.insert_from(roleCols, roleVals.query());
-        (void)co_await roleInsert.execute();
-
-        co_return true;
-    });
-    if (created && generated) {
-        LOG_WARN << "Initial superadmin account 'admin' bootstrapped with one-time password: " << password;
-    }
-}
-
 ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
     ruvia::db_client& client,
     const ruvia::db_migrator& migrator,
     const service::config::DeviceDataStoragePolicy& storagePolicy,
     bool runAdminBootstrap,
-    std::string initialAdminPassword,
-    bool generatedAdminPassword
+    const std::string& initialAdminPassword
 ) {
     std::optional<DatabaseMigrationReport> report;
     std::exception_ptr failure;
@@ -204,7 +128,7 @@ ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
         auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
         const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
         if (runAdminBootstrap) {
-            co_await bootstrapInitialAdminInClient(client, initialAdminPassword, generatedAdminPassword);
+            (void)co_await service::identity::bootstrapInitialAdmin(database, initialAdminPassword);
         }
         report.emplace(DatabaseMigrationReport{ std::move(schema), storagePolicyChanged });
     } catch (...) {
@@ -224,10 +148,7 @@ ruvia::db_config prepareDatabase(
     const std::optional<std::string>& configuredAdminPassword
 ) {
     const auto storagePolicy = service::config::deviceDataStoragePolicy(env);
-    const bool generatedAdminPassword = runAdminBootstrap && !configuredAdminPassword.has_value();
-    const std::string initialAdminPassword = runAdminBootstrap
-        ? (configuredAdminPassword ? *configuredAdminPassword : generateInitialAdminPassword())
-        : std::string{};
+    const auto initialAdminPassword = configuredAdminPassword.value_or("");
     // One loop whose blocking pool resolves a DNS database host and runs
     // schema migrations, storage policy reconciliation, and admin bootstrap.
     ruvia::worker_pool loops({ .loop_count_ = 1 });
@@ -238,8 +159,7 @@ ruvia::db_config prepareDatabase(
         migrator,
         storagePolicy,
         runAdminBootstrap,
-        initialAdminPassword,
-        generatedAdminPassword
+        initialAdminPassword
     );
     loops.start();
     auto root = loops.loop(0).submit(std::move(preparation)).take_value();
@@ -270,7 +190,7 @@ struct ServiceWorkerComponents {
     std::shared_ptr<service::observability::RuntimeDiagnostics> observability;
     std::shared_ptr<service::observability::ComponentLifecycle> componentLifecycle;
     std::shared_ptr<service::telemetry::PersistenceRuntime> telemetry;
-    std::shared_ptr<service::common::LiveHub> liveHub;
+    std::shared_ptr<service::live::LiveHub> liveHub;
     std::shared_ptr<service::auth::AuthSessionCache> authSessionCache;
     std::shared_ptr<service::live::LiveChangeRuntime> liveChanges;
     std::shared_ptr<service::command::CommandProcessingRuntime> commandProcessing;
@@ -377,7 +297,7 @@ class CollectorWorkers final {
     struct Owner {
         std::unique_ptr<service::collector::CollectorWorker> collector;
         std::unique_ptr<service::gb28181::CollectorRuntime> gb28181;
-        std::shared_ptr<service::common::LiveHub> pubSubHub;
+        std::shared_ptr<service::live::LiveHub> pubSubHub;
         std::unique_ptr<ruvia::task_group> pubSubScope;
     };
 
@@ -432,24 +352,24 @@ class CollectorWorkers final {
         try {
             redis = std::make_unique<ruvia::redis_client>(loop, redisConfig);
             co_await redis->connect();
-            owner.pubSubHub = std::make_shared<service::common::LiveHub>();
+            owner.pubSubHub = std::make_shared<service::live::LiveHub>();
             std::vector<std::string> collectorChannels{
                 service::message::consumer::inputChannel(identity.channels, service::message::configStream(identity.index, identity.instanceId)),
                 service::message::consumer::inputChannel(identity.channels, service::message::controlStream(identity.index, identity.instanceId)),
                 service::message::consumer::inputChannel(identity.channels, service::message::commandStream(identity.index, true, identity.instanceId)),
                 service::message::consumer::inputChannel(identity.channels, service::message::commandStream(identity.index, false, identity.instanceId)),
             };
-            owner.pubSubHub->configureChannels({}, {}, collectorChannels);
+            owner.pubSubHub->configureChannels({}, collectorChannels);
             owner.pubSubScope = std::make_unique<ruvia::task_group>(loop.worker());
             auto [pubSubReadySender, pubSubReady] = service::utils::makeWorkerCompletion<void>(loop.worker());
             auto readySender = std::make_shared<std::optional<service::utils::WorkerCompletionSender<void>>>(std::move(pubSubReadySender));
-            owner.pubSubScope->spawn(service::utils::redis::runPubSubMux(redis->executor(), loop.worker(), owner.pubSubHub, std::move(collectorChannels), std::nullopt, [readySender] {
+            owner.pubSubScope->spawn(service::live::runPubSubMux(redis->executor(), loop.worker(), owner.pubSubHub, std::move(collectorChannels), std::nullopt, [readySender] {
                 if (*readySender) {
                     (void)(*readySender)->complete();
                     readySender->reset();
                 }
             },
-                                                                         owner.pubSubScope->token()));
+                                                                 owner.pubSubScope->token()));
             const auto readyWait = co_await pubSubReady.wait({ .stop_token_ = stopped });
             if (!readyWait.has_value()) {
                 throw std::runtime_error("Collector Pub/Sub multiplexer startup interrupted");
@@ -561,7 +481,7 @@ ApplicationComponents createComponents(
         workerComponents.componentLifecycle = std::make_shared<service::observability::ComponentLifecycle>(*workerComponents.observability);
         workerComponents.sessionDispatcherRuntime = std::make_shared<service::edge::DispatcherRuntime>();
         workerComponents.telemetry = std::make_shared<service::telemetry::PersistenceRuntime>();
-        workerComponents.liveHub = std::make_shared<service::common::LiveHub>();
+        workerComponents.liveHub = std::make_shared<service::live::LiveHub>();
         workerComponents.authSessionCache = std::make_shared<service::auth::AuthSessionCache>();
         workerComponents.liveHub->setAuthRevoke(
             [cache = workerComponents.authSessionCache](std::string_view kind, std::string_view targetId) {
@@ -601,8 +521,8 @@ ApplicationComponents createComponents(
             *workerComponents.observability,
             budget.collector,
             budget.service,
-            policy,
-            workerComponents.liveHub
+            components.database,
+            policy
         );
         components.workers.push_back(std::move(owner));
     }
@@ -691,7 +611,7 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                                             context.worker_state<ruvia::stop_token>() = owner->backgroundStop.token();
                                             context.worker_state<ruvia::web_worker_ref>() = worker;
                                             context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
-                                            context.worker_state<std::shared_ptr<service::common::LiveHub>>() = owner->liveHub;
+                                            context.worker_state<std::shared_ptr<service::common::LivePort>>() = owner->liveHub;
                                             context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
                                             context.worker_state<std::shared_ptr<service::vpn::VpnHubService>>() = owner->vpnHubService;
                                             (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
@@ -769,13 +689,19 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                             }
                             std::vector<std::future<void>> pending;
                             pending.reserve(workerOwners.size());
-                            for (const auto& owner : workerOwners) {
-                                pending.push_back(std::async(std::launch::async, [owner] {
-                                    owner->componentLifecycle->start();
-                                }));
-                            }
-                            std::exception_ptr failure;
                             std::vector<std::shared_ptr<ServiceWorkerComponents>> started;
+                            started.reserve(workerOwners.size());
+                            std::exception_ptr failure;
+                            try {
+                                for (const auto& owner : workerOwners) {
+                                    pending.push_back(std::async(std::launch::async, [owner] {
+                                        owner->componentLifecycle->start();
+                                    }));
+                                }
+                            } catch (...) {
+                                // Even partial admission must join and roll back every started owner.
+                                failure = std::current_exception();
+                            }
                             for (std::size_t index = 0; index < pending.size(); ++index) {
                                 try {
                                     pending[index].get();
@@ -794,19 +720,8 @@ auto makeApplicationStart(ruvia::application& app, ApplicationComponents& compon
                             }
                         },
                          .stop = [workerOwners] {
-                             if (workerOwners.size() == 1) {
-                                 workerOwners.front()->componentLifecycle->stop();
-                                 return;
-                             }
-                             std::vector<std::future<void>> stopping;
-                             stopping.reserve(workerOwners.size());
-                             for (const auto& owner : workerOwners) {
-                                 stopping.push_back(std::async(std::launch::async, [owner] {
-                                     owner->componentLifecycle->stop();
-                                 }));
-                             }
-                             for (auto& task : stopping) {
-                                 task.wait();
+                             for (auto it = workerOwners.rbegin(); it != workerOwners.rend(); ++it) {
+                                 (*it)->componentLifecycle->stop();
                              }
                          } });
         supervisor.start();
@@ -845,7 +760,7 @@ void configureServer(
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>()
         .use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
-        .use_worker_state<std::shared_ptr<service::common::LiveHub>>()
+        .use_worker_state<std::shared_ptr<service::common::LivePort>>()
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubService>>()
         .use_worker_state<service::common::TelemetryPort>([] {
@@ -883,6 +798,7 @@ void configureServer(
         })
         .use_worker_state<service::common::EdgeControlPort>([] {
             return service::common::EdgeControlPort{
+                .stageSnapshot = &service::edge::ConfigService::stageSnapshot,
                 .queueSnapshot = &service::edge::ConfigService::queueSnapshot<ruvia::context>,
                 .queueSnapshotFromWorker = &service::edge::ConfigService::queueSnapshot<ruvia::web_worker_context>,
                 .executeNodeOperation = [](ruvia::context& c, service::message::edge::NodeOperation op, std::string_view nodeId, std::string_view payload) {
@@ -972,6 +888,7 @@ void configureServer(
         .use_worker_state<service::common::InternalMetricsConfig>([token = components.internalMetricsToken] {
             return service::common::InternalMetricsConfig{ .token = token };
         })
+        .use_worker_state<service::common::LiveSessionPort>(&service::live::session::port)
         .use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
         .install(ruvia::use_db(std::move(components.database)))
         .install(ruvia::use_redis(std::move(components.serviceRedis)));

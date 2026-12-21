@@ -6,8 +6,8 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
+#include "service/common/device.entity.h"
 #include "service/common/ops.entity.h"
-#include "service/features/configuration/configuration.entity.h"
 
 namespace service::alert::persistence {
 
