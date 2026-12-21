@@ -55,6 +55,7 @@
 #include "service/features/telemetry/derived/derived.service.h"
 #include "service/features/telemetry/latest/latest.service.h"
 #include "service/features/telemetry/telemetry.service.h"
+#include "service/features/vpn/vpn.entity.h"
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
@@ -1219,6 +1220,64 @@ class ProjectionService final {
         return capability;
     }
 
+    // The node lock covers all three inventories. Only missing keys are removed;
+    // the ORM compares inserted fields with IS DISTINCT FROM before stamping updated_at.
+    template <typename Entity, ruvia::fixed_string Key, typename Items, typename Append>
+    static ruvia::task<bool> syncInventory(ruvia::db_transaction& transaction, std::string_view nodeId, const Items& items, std::span<const std::string_view> columns, Append append) {
+        const auto key = Entity::template column<Key>();
+        const auto node = Entity::template column<"node_id">();
+        auto remove = transaction.repository<Entity>().delete_builder();
+        remove.where(node == nodeId);
+        if (items.empty()) {
+            co_return (co_await remove.execute()).affected_rows() != 0;
+        }
+        std::vector<std::string_view> keys;
+        keys.reserve(items.size());
+        ruvia::db_values_builder values(columns);
+        for (const auto& item : items) {
+            keys.push_back(append(values, item));
+        }
+        remove.and_where(key.not_in(keys));
+        const auto removed = (co_await remove.execute()).affected_rows();
+        const std::array<ruvia::borrowed_text, 2> target{ node.name(), key.name() };
+        auto insert = transaction.repository<Entity>().insert_builder();
+        insert.insert_from(columns, values.query()).on_conflict({ .conflict_target_ = target, .skip_update_if_no_values_changed_ = true });
+        const auto written = (co_await insert.execute()).affected_rows();
+        co_return removed != 0 || written != 0;
+    }
+
+    static ruvia::task<bool> vpnNeedsRetry(ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view epoch, std::string_view publicKey) {
+        using Peer = service::vpn::persistence::VpnPeerEntity;
+        using Task = persistence::EdgeTaskEntity;
+        using Event = service::messaging::persistence::OutboxEventEntity;
+        using service::common::database::text;
+        // An old failure is not a reason to replay the peer's newer configuration.
+        const auto request = Task::column<"request">("task").to_expr();
+        const auto status = Task::column<"status">("task");
+        const auto expired = Task::column<"updated_at">("task").to_expr() <= ruvia::pg_expr::clock_timestamp() - ruvia::pg_expr::interval("60 seconds");
+        auto tasks = transaction.repository<Task>().query_builder("task");
+        tasks.join<Peer>(ruvia::db_join_type::inner, "peer", Peer::column<"edge_node_id">("peer") == Task::column<"node_id">("task"))
+            .where(Task::column<"node_id">("task") == nodeId)
+            .and_where(Task::column<"task_type">("task") == "vpn")
+            .and_where(Peer::column<"status">("peer") != "revoked")
+            .and_where(ruvia::pg_expr::json_get_text(request, "peerId") == text(Peer::column<"id">("peer").to_expr()))
+            .and_where(ruvia::pg_expr::json_get_text(request, "configVersion") == text(Peer::column<"config_revision">("peer").to_expr()))
+            .and_where((status == "failed") || (status.in({ "pending", "running" }) && expired));
+        if (!co_await tasks.get_exists()) {
+            co_return false;
+        }
+        // A committed retry already owns delivery even while its next attempt is delayed.
+        auto pending = transaction.repository<Event>().query_builder();
+        const auto payload = Event::column<"payload">().to_expr();
+        pending.where(Event::column<"event_type">() == service::message::vpn::kEdgeCapabilityOperation)
+            .and_where(Event::column<"aggregate_id">() == nodeId)
+            .and_where(Event::column<"published_at">().is_null())
+            .and_where(Event::column<"dead_lettered_at">().is_null())
+            .and_where(ruvia::pg_expr::json_path_text_equals(payload, { "data", "sessionEpoch" }, epoch))
+            .and_where(ruvia::pg_expr::json_path_text_equals(payload, { "data", "publicKey" }, publicKey));
+        co_return !co_await pending.get_exists();
+    }
+
     static ruvia::task<void> saveCapabilities(
         ruvia::web_worker_context& context,
         std::string_view nodeId,
@@ -1233,103 +1292,17 @@ class ProjectionService final {
         const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
             ? std::string_view(report.vpn().public_key())
             : std::string_view{};
-        const bool saved = co_await ruvia::db(context).in_transaction([&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            // Serialize inventory replacements before deleting any child rows.
-            // Within a session two different snapshots can arrive in the same ms.
+        enum class Result { Stale,
+                            Unchanged,
+                            Changed };
+        const auto saved = co_await ruvia::db(context).in_transaction([&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey](ruvia::db_transaction& transaction) -> ruvia::task<Result> {
+            using ruvia::db_expr;
+            using ruvia::db_data_type;
+            using service::common::database::boolean;
+            using service::common::database::uuid;
             const auto capabilityColumn = Node::column<"capability">().to_expr();
-            const auto lastReport = ruvia::pg_expr::json_get_text(capabilityColumn, "reportReceivedAtMs").cast(ruvia::db_data_type::big_int);
             const auto epoch = std::to_string(envelope.session_epoch());
             const auto sequence = std::to_string(envelope.sequence());
-            const auto sameSession = ruvia::pg_expr::json_text_equals(capabilityColumn, "reportEpoch", epoch);
-            const auto lastSequence = ruvia::pg_expr::json_get_text(capabilityColumn, "reportSequence").cast(ruvia::db_data_type::numeric);
-            auto current = transaction.repository<Node>().query_builder();
-            current.select({ Node::column<"id">().select() })
-                .where(Node::column<"id">() == nodeId)
-                .and_where(Node::column<"last_seen_at">().is_null() || Node::column<"last_seen_at">().to_expr() <= receivedTimestamp(receivedAtMs))
-                .and_where(lastReport.is_null() || lastReport < receivedAtMs || (lastReport == receivedAtMs && (!sameSession || lastSequence <= ruvia::db_expr::value(sequence).cast(ruvia::db_data_type::numeric))))
-                .lock({ .mode_ = ruvia::db_row_lock::update });
-            if (!(co_await current.get_scalar<std::string>())) {
-                co_return false;
-            }
-            auto deleteInterfacesBuilder = transaction.template repository<service::edge::persistence::EdgeNodeInterfaceEntity>().delete_builder();
-            deleteInterfacesBuilder.where(ruvia::db_expr::column(service::edge::persistence::EdgeNodeInterfaceEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-            (void)co_await deleteInterfacesBuilder.execute();
-            if (!report.interfaces().empty()) {
-                std::vector<std::pair<std::string, std::string>> serializedInterfaces;
-                serializedInterfaces.reserve(report.interfaces().size());
-                const std::array<std::string_view, 10> insertColumns{ Interface::column<"node_id">().name(), Interface::column<"name">().name(), Interface::column<"display_name">().name(), Interface::column<"mac">().name(), Interface::column<"is_up">().name(), Interface::column<"is_bridge">().name(), Interface::column<"ipv4">().name(), Interface::column<"prefix_length">().name(), Interface::column<"gateway">().name(), Interface::column<"bridge_ports">().name() };
-                auto insertBuilder = transaction.template repository<Interface>().insert_builder();
-                ruvia::db_values_builder insertValues(insertColumns);
-                for (const auto& item : report.interfaces()) {
-                    serializedInterfaces.emplace_back(mac(item), jsonArray(item.bridge_ports()));
-                    const auto& [macAddress, ports] = serializedInterfaces.back();
-                    insertValues.row({
-                        (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid),
-                        ruvia::db_expr::value(std::string_view(item.name())),
-                        ruvia::db_expr::value(std::string_view(item.display_name())),
-                        ruvia::db_expr::null_if(ruvia::db_expr::value(std::string_view(macAddress)), ruvia::db_expr::value(std::string_view{})),
-                        (ruvia::db_expr::value(item.up())).cast(ruvia::db_data_type::boolean),
-                        (ruvia::db_expr::value(item.bridge())).cast(ruvia::db_data_type::boolean),
-                        ruvia::db_expr::null_if(ruvia::db_expr::value(std::string_view(item.ipv4())), ruvia::db_expr::value(std::string_view{})),
-                        reportedPrefix(item.prefix_length()),
-                        ruvia::db_expr::null_if(ruvia::db_expr::value(std::string_view(item.gateway())), ruvia::db_expr::value(std::string_view{})),
-                        (ruvia::db_expr::value(std::string_view(ports))).cast(ruvia::db_data_type::jsonb),
-                    });
-                }
-                insertBuilder.insert_from(insertColumns, insertValues.query());
-                (void)co_await insertBuilder.execute();
-            }
-            auto deleteNetworksBuilder = transaction.template repository<service::edge::persistence::EdgeNodeNetworkEntity>().delete_builder();
-            deleteNetworksBuilder.where(ruvia::db_expr::column(service::edge::persistence::EdgeNodeNetworkEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-            (void)co_await deleteNetworksBuilder.execute();
-            if (!report.networks().empty()) {
-                std::vector<std::pair<std::string, std::string_view>> serializedNetworks;
-                serializedNetworks.reserve(report.networks().size());
-                const std::array<std::string_view, 11> insertColumns{ Network::column<"node_id">().name(), Network::column<"name">().name(), Network::column<"address_mode">().name(), Network::column<"device">().name(), Network::column<"is_up">().name(), Network::column<"is_bridge">().name(), Network::column<"ipv4">().name(), Network::column<"prefix_length">().name(), Network::column<"gateway">().name(), Network::column<"bridge_ports">().name(), Network::column<"dhcp_server">().name() };
-                auto insertBuilder = transaction.template repository<Network>().insert_builder();
-                ruvia::db_values_builder insertValues(insertColumns);
-                for (const auto& item : report.networks()) {
-                    if (item.mode() == pb::NETWORK_ADDRESS_STATIC && !service::utils::network::networkCidr(item.ipv4(), item.prefix_length())) {
-                        LOG_WARN << "invalid static IPv4 report from EdgeNode " << nodeId << " on " << item.name();
-                    }
-                    serializedNetworks.emplace_back(jsonArray(item.bridge_ports()), addressMode(item.mode()));
-                    const auto& [ports, mode] = serializedNetworks.back();
-                    insertValues.row({
-                        (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid),
-                        ruvia::db_expr::value(std::string_view(item.name())),
-                        ruvia::db_expr::value(mode),
-                        ruvia::db_expr::value(std::string_view(item.device())),
-                        (ruvia::db_expr::value(item.up())).cast(ruvia::db_data_type::boolean),
-                        (ruvia::db_expr::value(item.bridge())).cast(ruvia::db_data_type::boolean),
-                        ruvia::db_expr::null_if(ruvia::db_expr::value(std::string_view(item.ipv4())), ruvia::db_expr::value(std::string_view{})),
-                        reportedPrefix(item.prefix_length()),
-                        ruvia::db_expr::null_if(ruvia::db_expr::value(std::string_view(item.gateway())), ruvia::db_expr::value(std::string_view{})),
-                        (ruvia::db_expr::value(std::string_view(ports))).cast(ruvia::db_data_type::jsonb),
-                        (item.has_dhcp_server() ? ruvia::db_expr::value(item.dhcp_server()) : ruvia::db_expr::null()).cast(ruvia::db_data_type::boolean),
-                    });
-                }
-                insertBuilder.insert_from(insertColumns, insertValues.query());
-                (void)co_await insertBuilder.execute();
-            }
-            auto deleteSerialBuilder = transaction.template repository<service::edge::persistence::EdgeNodeSerialEntity>().delete_builder();
-            deleteSerialBuilder.where(ruvia::db_expr::column(service::edge::persistence::EdgeNodeSerialEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-            (void)co_await deleteSerialBuilder.execute();
-            if (!report.serial_ports().empty()) {
-                const std::array<std::string_view, 5> insertColumns{ Serial::column<"node_id">().name(), Serial::column<"path">().name(), Serial::column<"display_name">().name(), Serial::column<"available">().name(), Serial::column<"rs485">().name() };
-                auto insertBuilder = transaction.template repository<Serial>().insert_builder();
-                ruvia::db_values_builder insertValues(insertColumns);
-                for (const auto& item : report.serial_ports()) {
-                    insertValues.row({
-                        (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid),
-                        ruvia::db_expr::value(std::string_view(item.path())),
-                        ruvia::db_expr::value(std::string_view(item.display_name())),
-                        (ruvia::db_expr::value(item.available())).cast(ruvia::db_data_type::boolean),
-                        (ruvia::db_expr::value(item.rs485())).cast(ruvia::db_data_type::boolean),
-                    });
-                }
-                insertBuilder.insert_from(insertColumns, insertValues.query());
-                (void)co_await insertBuilder.execute();
-            }
             std::vector<std::string> supported;
             for (const auto protocol : report.supported_protocols()) {
                 const auto name = protocol::TelemetryValues::protocolName(static_cast<pb::Protocol>(protocol));
@@ -1368,12 +1341,6 @@ class ProjectionService final {
             const auto negotiated = ruvia::pg_expr::json_text_equals(capabilityColumn, "supportsExternalIo", "true");
             const auto ioValue = ruvia::db_expr::case_when({ { negotiated, (ruvia::db_expr::value(std::string_view(ioJson.data(), ioJson.size()))).cast(ruvia::db_data_type::jsonb) } }, (ruvia::db_expr::value("{\"supported\":false,\"channels\":[]}")).cast(ruvia::db_data_type::jsonb));
             std::vector<ruvia::db_expr> capabilityFields{
-                text("reportReceivedAtMs"),
-                ruvia::db_expr::value(receivedAtMs).cast(ruvia::db_data_type::big_int),
-                text("reportEpoch"),
-                text(epoch),
-                text("reportSequence"),
-                text(sequence),
                 text("protocols"),
                 (ruvia::db_expr::value(std::string_view(protocols))).cast(ruvia::db_data_type::jsonb),
                 text("terminal"),
@@ -1411,20 +1378,110 @@ class ProjectionService final {
                     withoutManagedNetwork
                 );
             }
-            auto capabilityBuilder = transaction.template repository<persistence::EdgeNodeEntity>().update_builder();
-            capabilityBuilder.set(persistence::EdgeNodeEntity::column<"capability">().set(ruvia::pg_expr::json_concat(updatedCapability, ruvia::pg_expr::jsonb_build_object(capabilityFields))))
-                .set(persistence::EdgeNodeEntity::column<"updated_at">().set_now())
-                .where((persistence::EdgeNodeEntity::column<"id">() == nodeId));
+            const auto proposed = ruvia::pg_expr::json_concat(updatedCapability, ruvia::pg_expr::jsonb_build_object(capabilityFields));
+            const auto lastReport = ruvia::pg_expr::json_get_text(capabilityColumn, "reportReceivedAtMs").cast(db_data_type::big_int);
+            const auto newSession = ruvia::pg_expr::json_get_text(capabilityColumn, "reportEpoch").is_distinct_from(text(epoch));
+            const auto lastSequence = ruvia::pg_expr::json_get_text(capabilityColumn, "reportSequence").cast(db_data_type::numeric);
+            const auto incoming = db_expr::value(sequence).cast(db_data_type::numeric);
+            const auto vpnChanged = newSession || ruvia::pg_expr::json_path_text(capabilityColumn, { "vpn", "supportsVpn" }).is_distinct_from(text("true")) ||
+                ruvia::pg_expr::json_path_text(capabilityColumn, { "vpn", "publicKey" }).is_distinct_from(text(vpnPublicKey));
+            // A later receive timestamp cannot supersede a higher sequence from
+            // the same session. Compare the business fields before merging the cursor.
+            auto current = transaction.repository<Node>().query_builder();
+            current.select({
+                               { "replay", !newSession && lastSequence.is_not_distinct_from(incoming) },
+                               { "changed", capabilityColumn.is_distinct_from(proposed) },
+                               { "vpn_changed", vpnChanged },
+                           })
+                .where(Node::column<"id">() == nodeId)
+                .and_where(Node::column<"last_seen_at">().is_null() || Node::column<"last_seen_at">().to_expr() <= receivedTimestamp(receivedAtMs))
+                .and_where(lastReport.is_null() || lastReport <= receivedAtMs)
+                .and_where(newSession || lastSequence.is_null() || lastSequence <= incoming)
+                .lock({ .mode_ = ruvia::db_row_lock::update });
+            const auto delta = co_await current.get_first<persistence::CapabilityDelta>();
+            if (!delta) {
+                co_return Result::Stale;
+            }
+            if (delta->get<"replay">()) {
+                // A crash after commit may still have interrupted config restoration.
+                co_return Result::Unchanged;
+            }
+
+            const auto node = uuid(nodeId);
+            const auto nullable = [](std::string_view value) {
+                return db_expr::null_if(db_expr::value(value), db_expr::value(""));
+            };
+            const std::array interfaceColumns{ Interface::column<"node_id">().name(), Interface::column<"name">().name(), Interface::column<"display_name">().name(), Interface::column<"mac">().name(), Interface::column<"is_up">().name(), Interface::column<"is_bridge">().name(), Interface::column<"ipv4">().name(), Interface::column<"prefix_length">().name(), Interface::column<"gateway">().name(), Interface::column<"bridge_ports">().name() };
+            const bool interfacesChanged = co_await syncInventory<Interface, "name">(transaction, nodeId, report.interfaces(), interfaceColumns, [&node, nullable](ruvia::db_values_builder& values, const pb::InterfaceCapability& item) -> std::string_view {
+                values.row({
+                    node,
+                    db_expr::value(item.name()),
+                    db_expr::value(item.display_name()),
+                    db_expr::null_if(db_expr::value(mac(item)), db_expr::value("")),
+                    boolean(item.up()),
+                    boolean(item.bridge()),
+                    nullable(item.ipv4()),
+                    reportedPrefix(item.prefix_length()),
+                    nullable(item.gateway()),
+                    db_expr::value(jsonArray(item.bridge_ports())).cast(db_data_type::jsonb),
+                });
+                return item.name();
+            });
+            const std::array networkColumns{ Network::column<"node_id">().name(), Network::column<"name">().name(), Network::column<"address_mode">().name(), Network::column<"device">().name(), Network::column<"is_up">().name(), Network::column<"is_bridge">().name(), Network::column<"ipv4">().name(), Network::column<"prefix_length">().name(), Network::column<"gateway">().name(), Network::column<"bridge_ports">().name(), Network::column<"dhcp_server">().name() };
+            const bool networksChanged = co_await syncInventory<Network, "name">(transaction, nodeId, report.networks(), networkColumns, [&node, nodeId, nullable](ruvia::db_values_builder& values, const pb::NetworkCapability& item) -> std::string_view {
+                if (item.mode() == pb::NETWORK_ADDRESS_STATIC && !service::utils::network::networkCidr(item.ipv4(), item.prefix_length())) {
+                    LOG_WARN << "invalid static IPv4 report from EdgeNode " << nodeId << " on " << item.name();
+                }
+                values.row({
+                    node,
+                    db_expr::value(item.name()),
+                    db_expr::value(addressMode(item.mode())),
+                    db_expr::value(item.device()),
+                    boolean(item.up()),
+                    boolean(item.bridge()),
+                    nullable(item.ipv4()),
+                    reportedPrefix(item.prefix_length()),
+                    nullable(item.gateway()),
+                    db_expr::value(jsonArray(item.bridge_ports())).cast(db_data_type::jsonb),
+                    (item.has_dhcp_server() ? db_expr::value(item.dhcp_server()) : db_expr::null()).cast(db_data_type::boolean),
+                });
+                return item.name();
+            });
+            const std::array serialColumns{ Serial::column<"node_id">().name(), Serial::column<"path">().name(), Serial::column<"display_name">().name(), Serial::column<"available">().name(), Serial::column<"rs485">().name() };
+            const bool serialChanged = co_await syncInventory<Serial, "path">(transaction, nodeId, report.serial_ports(), serialColumns, [&node](ruvia::db_values_builder& values, const pb::SerialCapability& item) -> std::string_view {
+                values.row({ node, db_expr::value(item.path()), db_expr::value(item.display_name()), boolean(item.available()), boolean(item.rs485()) });
+                return item.path();
+            });
+
+            const auto cursor = ruvia::pg_expr::jsonb_build_object({
+                text("reportReceivedAtMs"),
+                db_expr::value(receivedAtMs).cast(db_data_type::big_int),
+                text("reportEpoch"),
+                text(epoch),
+                text("reportSequence"),
+                text(sequence),
+            });
+            const bool changed = delta->get<"changed">();
+            auto capabilityBuilder = transaction.repository<Node>().update_builder();
+            capabilityBuilder.set(Node::column<"capability">().set(ruvia::pg_expr::json_concat(changed ? proposed : capabilityColumn, cursor)))
+                .where(Node::column<"id">() == nodeId);
+            if (changed) {
+                capabilityBuilder.set(Node::column<"updated_at">().set_now());
+            }
             (void)co_await capabilityBuilder.execute();
-            if (report.has_vpn() && report.vpn().supports_vpn() && !vpnPublicKey.empty()) {
+            const bool notifyVpn = report.has_vpn() && report.vpn().supports_vpn() && !vpnPublicKey.empty() &&
+                (networksChanged || delta->get<"vpn_changed">() || co_await vpnNeedsRetry(transaction, nodeId, epoch, vpnPublicKey));
+            if (notifyVpn) {
                 service::message::vpn::EdgeCapability capability;
                 capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
                 co_await enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, service::message::rpc::encode(capability));
             }
-            co_return true;
+            co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn ? Result::Changed : Result::Unchanged;
         });
-        if (saved) {
+        if (saved == Result::Changed) {
             co_await service::live::notifyOutboxIfWorker(context);
+        }
+        if (saved != Result::Stale) {
             (void)co_await ConfigService::requeueIfStale(context, nodeId);
         }
     }

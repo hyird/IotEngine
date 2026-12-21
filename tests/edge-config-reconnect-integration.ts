@@ -535,7 +535,10 @@ async function replayBacklog() {
     assert(stream);
     const [instance, worker] = stream.split(':').slice(-2);
     const received = Date.UTC(2024, 0, 31, 23, 59, 59);
-    const report = Buffer.concat([
+    const vpn = field(6, Buffer.concat([field(1, 1), field(4, key)]));
+    const stable = [
+        field(1, Buffer.concat([field(1, 'eth0'), field(4, 1)])),
+        field(2, Buffer.concat([field(1, '/dev/ttyS0'), field(4, 1)])),
         field(
             5,
             Buffer.concat([
@@ -546,8 +549,42 @@ async function replayBacklog() {
                 field(5, 1),
             ])
         ),
-        field(6, Buffer.concat([field(1, 1), field(4, key)])),
-    ]);
+        vpn,
+    ];
+    const changing = [
+        field(
+            1,
+            Buffer.concat([
+                field(1, 'eth1'),
+                field(2, 'LAN'),
+                field(3, Buffer.from('0123456789ab', 'hex')),
+                field(6, '192.168.3.1'),
+                field(7, 24),
+                field(8, '192.168.3.2'),
+                field(9, 'port1'),
+                field(9, 'port2'),
+            ])
+        ),
+        field(2, Buffer.concat([field(1, '/dev/ttyS1'), field(3, 1)])),
+        field(
+            5,
+            Buffer.concat([
+                field(1, 'wan'),
+                field(2, 1),
+                field(6, 'eth1'),
+                field(7, '10.0.0.2'),
+                field(8, 24),
+                field(9, '10.0.0.1'),
+                field(10, 0),
+            ])
+        ),
+    ];
+    const obsolete = [
+        field(1, field(1, 'eth2')),
+        field(2, field(1, '/dev/ttyS2')),
+        field(5, field(1, 'guest')),
+    ];
+    const report = Buffer.concat([...stable, ...changing, ...obsolete]);
     const heartbeat = Buffer.concat([
         field(5, 42),
         field(24, Buffer.concat([field(1, 200), field(2, 300), field(3, 1000), field(4, 1)])),
@@ -573,6 +610,54 @@ async function replayBacklog() {
         ]);
         entries.push(wire.toString('hex'), String(ms));
     }
+    async function flush() {
+        const last = String(
+            await redis.send('EVAL', [
+                `local id
+            for i=1,#ARGV,2 do
+                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+                id=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[i+1])
+            end
+            redis.call('PUBLISH',KEYS[2],id)
+            return id`,
+                '2',
+                stream,
+                sharedChannel(redisUrl, `consumer:input:${stream}`),
+                ...entries,
+            ])
+        );
+        entries.length = 0;
+        await until(
+            async () =>
+                Number(
+                    await redis.send('EVAL', [
+                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
+                        '1',
+                        stream,
+                        last,
+                    ])
+                ) === 0,
+            'projector did not acknowledge the ingress batch'
+        );
+    }
+    async function inventory() {
+        const [row] = await db`SELECT capability,updated_at::text AS updated,
+            (SELECT jsonb_object_agg(i.name,to_jsonb(i) || jsonb_build_object('version',i.xmin::text))
+             FROM edge_node_interface i WHERE i.node_id=n.id) AS interfaces,
+            (SELECT jsonb_object_agg(b.name,to_jsonb(b) || jsonb_build_object('version',b.xmin::text))
+             FROM edge_node_network b WHERE b.node_id=n.id) AS networks,
+            (SELECT jsonb_object_agg(s.path,to_jsonb(s) || jsonb_build_object('version',s.xmin::text))
+             FROM edge_node_serial s WHERE s.node_id=n.id) AS serials
+            FROM edge_node n WHERE n.id=${node}`;
+        return row;
+    }
+    async function events() {
+        const [row] = await db`SELECT
+            count(*) FILTER (WHERE event_type='edge-capability')::int AS vpn,
+            count(*) FILTER (WHERE event_type='query.changed' AND aggregate_type='edge')::int AS refresh
+            FROM outbox_event WHERE aggregate_id=${node}`;
+        return row;
+    }
     try {
         await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES
             (${node},${platform},${serial},'approved'),(${other},${platform},${second},'approved')`;
@@ -597,21 +682,7 @@ async function replayBacklog() {
             20,
             Buffer.concat([field(1, second), field(2, 'following')])
         );
-        const last = String(
-            await redis.send('EVAL', [
-                `local id
-            for i=1,#ARGV,2 do
-                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
-                id=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[i+1])
-            end
-            redis.call('PUBLISH',KEYS[2],id)
-            return id`,
-                '2',
-                stream,
-                sharedChannel(redisUrl, `consumer:input:${stream}`),
-                ...entries,
-            ])
-        );
+        await flush();
         await until(
             async () =>
                 (
@@ -620,20 +691,8 @@ async function replayBacklog() {
                 ).length > 0,
             'VPN failure did not reach independent retry'
         );
-        await until(
-            async () =>
-                Number(
-                    await redis.send('EVAL', [
-                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
-                        '1',
-                        stream,
-                        last,
-                    ])
-                ) === 0,
-            'VPN failure blocked the ingress batch'
-        );
         const [snapshot] = await db`SELECT n.model,n.last_seen_at,n.status,b.address_mode,b.ipv4
-            FROM edge_node n JOIN edge_node_network b ON b.node_id=n.id WHERE n.id=${node}`;
+            FROM edge_node n JOIN edge_node_network b ON b.node_id=n.id WHERE n.id=${node} AND b.name='lan'`;
         assert.equal(snapshot.model, 'current');
         assert.equal(snapshot.last_seen_at.getTime(), received + 1);
         assert.equal(snapshot.status.outbox.records, 42);
@@ -643,6 +702,38 @@ async function replayBacklog() {
         assert.equal(snapshot.ipv4, null);
         const [following] = await db`SELECT last_seen_at FROM edge_node WHERE id=${other}`;
         assert.equal(following.last_seen_at.getTime(), received + 4);
+        await until(
+            async () =>
+                (
+                    await db`SELECT 1 FROM outbox_event WHERE aggregate_id=${node}
+            AND event_type='query.changed' AND aggregate_type='edge' AND published_at IS NULL`
+                ).length === 0,
+            'initial inventory refresh was not published'
+        );
+        const initial = await inventory();
+        const initialEvents = await events();
+        assert.equal(initialEvents.vpn, 1);
+        assert(initialEvents.refresh > 0);
+        assert.equal(initial.interfaces.eth1.mac, '01:23:45:67:89:ab');
+        assert.deepEqual(initial.interfaces.eth1.bridge_ports, ['port1', 'port2']);
+        assert.equal(initial.networks.wan.dhcp_server, false);
+        // New sequence, same keys in a different order. Neither an equal sequence
+        // nor a lower one with a newer receive time can replace the new cursor.
+        add(node, 22, 6, received + 5, 26, Buffer.concat([...obsolete, ...changing, ...stable]));
+        add(node, 22, 6, received + 5, 26, Buffer.alloc(0));
+        add(node, 22, 5, received + 6, 26, Buffer.alloc(0));
+        await flush();
+        const repeated = await inventory();
+        assert.deepEqual(repeated.capability, {
+            ...initial.capability,
+            reportReceivedAtMs: received + 5,
+            reportSequence: '6',
+        });
+        assert.equal(repeated.updated, initial.updated);
+        assert.deepEqual(repeated.interfaces, initial.interfaces);
+        assert.deepEqual(repeated.networks, initial.networks);
+        assert.deepEqual(repeated.serials, initial.serials);
+        assert.deepEqual(await events(), initialEvents, 'cursor-only replay generated events');
         await db`DELETE FROM vpn_peer WHERE id=${other}`;
         await until(
             async () =>
@@ -653,8 +744,53 @@ async function replayBacklog() {
                 ).length > 0,
             'VPN did not recover independently after the conflicting key was released'
         );
+        const revised = Buffer.concat([
+            ...stable,
+            field(1, Buffer.concat([field(1, 'eth1'), field(7, 33)])),
+            field(2, Buffer.concat([field(1, '/dev/ttyS1'), field(4, 1)])),
+            field(5, Buffer.concat([field(1, 'wan'), field(2, 1), field(8, 33)])),
+        ]);
+        add(node, 22, 7, received + 5, 26, revised);
+        await flush();
+        const delta = await inventory();
+        assert.equal(delta.capability.reportSequence, '7');
+        assert.deepEqual(delta.interfaces.eth0, initial.interfaces.eth0);
+        assert.deepEqual(delta.networks.lan, initial.networks.lan);
+        assert.deepEqual(delta.serials['/dev/ttyS0'], initial.serials['/dev/ttyS0']);
+        assert.equal(delta.interfaces.eth2, undefined);
+        assert.equal(delta.networks.guest, undefined);
+        assert.equal(delta.serials['/dev/ttyS2'], undefined);
+        assert.equal(delta.interfaces.eth1.mac, null);
+        assert.equal(delta.networks.wan.dhcp_server, null);
+        for (const row of [delta.interfaces.eth1, delta.networks.wan]) {
+            assert.equal(row.ipv4, null);
+            assert.equal(row.prefix_length, null);
+            assert.equal(row.gateway, null);
+            assert.deepEqual(row.bridge_ports, []);
+        }
+        assert.equal(delta.serials['/dev/ttyS1'].available, false);
+        assert.equal(delta.serials['/dev/ttyS1'].rs485, true);
+        assert.equal((await events()).vpn, 2, 'a network change must reconcile VPN routes');
+        add(node, 22, 8, received + 7, 26, Buffer.concat([revised, field(4, 1)]));
+        await flush();
+        assert.equal((await inventory()).capability.terminal, true);
+        assert.equal((await events()).vpn, 2, 'terminal capability does not change VPN routes');
+
+        await redis.send('SET', [session, `23|${worker}|${instance}`, 'EX', '60']);
+        add(node, 23, 1, received + 8, 26, Buffer.concat([revised, field(4, 1)]));
+        await flush();
+        assert.equal((await inventory()).capability.reportEpoch, '23');
+        assert.equal((await events()).vpn, 3, 'reconnect must reissue unchanged VPN capability');
+        add(node, 23, 2, received + 9, 26, vpn);
+        add(node, 23, 3, received + 10, 26, vpn);
+        await flush();
+        const cleared = await inventory();
+        assert.equal(cleared.interfaces, null);
+        assert.equal(cleared.networks, null);
+        assert.equal(cleared.serials, null);
+        assert.equal((await events()).vpn, 4, 'network removal must reconcile VPN exactly once');
         console.log(
-            'PASS delayed reports, snapshot ordering, independent VPN retry and ingress ACK'
+            'PASS delayed and repeated snapshots, inventory deltas, independent VPN retry and reconnect'
         );
     } finally {
         await redis.send('DEL', [session, `iot:edge:auth:${serial}`, `iot:edge:auth:${second}`]);

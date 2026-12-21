@@ -152,7 +152,7 @@ async function expectSuspended(reason: RegExp, manualCode: number) {
     assert.equal(peer.virtual_cidr, virtualCidr);
     assert.equal((await apiCall('POST', `/vpn/peers/${node}/sync`)).code, manualCode);
 }
-// VpnConfigResult{request_id, config_version: 1, applied: true}, sent twice unchanged.
+// VpnConfigResult{request_id, config_version: 1, applied: true}.
 const vpnResult = Buffer.concat([field(1, bytes(task)), field(2, 1), field(3, 1)]);
 try {
     await ensureAuthSession(db, admin);
@@ -228,6 +228,25 @@ try {
     assert.equal(untouched.last_error, 'DHCP');
     console.log('PASS re-projected VPN result is delivered again from the persisted terminal task');
 
+    const [settled] = await db`SELECT xmin::text AS written FROM vpn_route WHERE id=${route}`;
+    socket.send(envelope(85, vpnResult));
+    await until(async () => {
+        const [row] = await db`SELECT count(*)::int AS delivered FROM outbox_event
+            WHERE aggregate_id=${node} AND event_type='edge-config-result' AND published_at IS NOT NULL`;
+        return row.delivered >= 3;
+    }, 'Duplicate VPN result was not delivered');
+    assert.deepEqual(
+        (await db`SELECT xmin::text AS written FROM vpn_route WHERE id=${route}`)[0],
+        settled,
+        'an already applied result must not rewrite the route'
+    );
+    await db`UPDATE vpn_route SET last_error='stale error' WHERE id=${route}`;
+    socket.send(envelope(85, vpnResult));
+    await until(async () => {
+        const [row] = await db`SELECT status,last_error FROM vpn_route WHERE id=${route}`;
+        return row.status === 'active' && row.last_error === '';
+    }, 'A success with unchanged status must still clear an old error');
+
     reportBridge('192.168.77.1', { up: false });
     await expectSuspended(/链路/, 21008);
     const invalidGrant = await apiCall('POST', '/vpn/peers', {
@@ -298,6 +317,19 @@ try {
     console.log(
         'PASS automatic overlap suspends the old route and manual sync still returns 21002'
     );
+    async function manualSync() {
+        assert.equal((await apiCall('POST', `/vpn/peers/${node}/sync`)).code, 0);
+        return (
+            await db`SELECT p.config_revision::text AS version,r.xmin::text AS route_write
+            FROM vpn_peer p JOIN vpn_route r ON r.edge_peer_id=p.id WHERE r.id=${route}`
+        )[0];
+    }
+    const previous = await manualSync();
+    const forced = await manualSync();
+    assert.equal(BigInt(forced.version), BigInt(previous.version) + 1n);
+    assert.equal(forced.route_write, previous.route_write);
+    console.log('PASS manual sync resends an unchanged configuration without rewriting its LAN');
+
     assert.equal((await apiCall('POST', `/vpn/peers/${created.id}/revoke`)).code, 0);
     assert.equal((await peerRow()).status, 'revoked');
     const reactivated = await apiCall('POST', '/vpn/peers', {

@@ -201,7 +201,7 @@ async function connectEdge() {
         sequence = 1n;
     const configurations: { version: bigint; target: string }[] = [];
     let targets: string[] = [];
-    let release: (() => void) | undefined;
+    let release: ((error?: string) => void) | undefined;
     let hold = false;
     const envelope = (tag: number, payload: Buffer) =>
         Buffer.concat([
@@ -246,14 +246,14 @@ async function connectEdge() {
                 });
                 const version = request.get(2) as bigint;
                 configurations.push({ version, target: targets.at(-1) ?? '' });
-                const acknowledge = () =>
+                const acknowledge = (error?: string) =>
                     socket.send(
                         envelope(
                             85,
                             Buffer.concat([
                                 wireField(1, request.get(1) as Buffer),
                                 wireField(2, version),
-                                wireField(3, 1),
+                                error ? wireField(5, error) : wireField(3, 1),
                             ])
                         )
                     );
@@ -268,12 +268,13 @@ async function connectEdge() {
     });
     return {
         configurations,
+        epoch: String(epoch),
         holdNext() {
             hold = true;
         },
-        acknowledge() {
+        acknowledge(error?: string) {
             assert.ok(release);
-            release();
+            release(error);
             release = undefined;
         },
         get targets() {
@@ -657,6 +658,68 @@ try {
     console.log(
         'PASS one missing bridge is withdrawn independently and admin disable survives reports'
     );
+    async function replayCapability(sessionEpoch: string, key = edgeKey) {
+        const id = randomUUID();
+        const payload = { data: { nodeId: edgeA, publicKey: key, sessionEpoch } };
+        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
+            VALUES(${id},'edge-capability','vpn',${edgeA},'notify',1,${payload}::jsonb)`;
+        await notifyOutbox();
+        await waitForConfig(async () =>
+            Boolean(
+                (await db`SELECT published_at FROM outbox_event WHERE id=${id}`)[0]?.published_at
+            )
+        );
+    }
+    const appliedRows = async () =>
+        (
+            await db`SELECT p.xmin::text AS peer_write,r.xmin::text AS route_write,
+            p.config_revision,p.public_key FROM vpn_peer p JOIN vpn_route r ON r.edge_peer_id=p.id
+            WHERE r.id=${routeA}`
+        )[0];
+    const applied = await appliedRows();
+    await replayCapability(edge.epoch);
+    assert.deepEqual(await appliedRows(), applied, 'late delivery from the previous session');
+    await replayCapability(reconnected.epoch, publicKey());
+    assert.deepEqual(await appliedRows(), applied, 'delivery for a superseded public key');
+    await replayCapability(reconnected.epoch);
+    assert.deepEqual(
+        await appliedRows(),
+        applied,
+        'duplicate delivery must not rewrite peer or LAN'
+    );
+
+    // A crash between the SQL commit and Redis enqueue leaves a pending task
+    // with no queue entry. Redelivery must repair it without a new revision.
+    const pending = randomUUID();
+    await db`WITH advanced AS (
+        UPDATE vpn_peer SET config_revision=config_revision+1 WHERE id=${edgeA} RETURNING config_revision
+    ) INSERT INTO edge_task(id,node_id,task_type,request,created_by)
+        SELECT ${pending},t.node_id,'vpn',
+            jsonb_set(t.request-'sessionEpoch','{configVersion}',to_jsonb(a.config_revision)),t.created_by
+        FROM edge_task t CROSS JOIN advanced a
+        WHERE t.node_id=${edgeA} AND t.task_type='vpn' AND t.request->>'peerId'=${edgeA}
+            AND t.request->>'configVersion'=(a.config_revision-1)::text`;
+    reconnected.holdNext();
+    await replayCapability(reconnected.epoch);
+    const retriedVersion = ++version;
+    await waitForConfig(() => reconnected.configurations.at(-1)!.version === retriedVersion);
+    assert.equal((await db`SELECT status FROM edge_task WHERE id=${pending}`)[0].status, 'running');
+    reconnected.acknowledge('apply rejected');
+    await waitForConfig(async () => {
+        const [, lan] = await routesA();
+        return lan.status === 'error' && lan.last_error === 'apply rejected';
+    });
+    reconnected.report('192.168.1.1', { extra });
+    await nextTargets(['192.168.1.0/24']);
+    await waitForConfig(async () => {
+        const [, lan] = await routesA();
+        return lan.status === 'active' && lan.last_error === '';
+    });
+    assert.equal((await routesA())[0].enabled, false);
+    console.log(
+        'PASS fenced replay, lost dispatch recovery and unchanged report after apply failure'
+    );
+
     const demandB = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await demandB.next();
     demandA.close();

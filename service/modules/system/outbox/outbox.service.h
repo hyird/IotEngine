@@ -33,24 +33,6 @@ class OutboxService final {
     }
 
     template <typename Database>
-    static ruvia::task<void> enqueueQueryChange(Database& database, std::string_view topic, std::string_view aggregateId, std::string_view eventId) {
-        using entities::OutboxEventEntity;
-        OutboxEventEntity event;
-        event.set<"id">(eventId);
-        event.set<"event_type">("query.changed");
-        event.set<"aggregate_type">(topic);
-        event.set<"aggregate_id">(topic == "link" ? std::string_view{} : aggregateId);
-        event.set<"action">("UPDATE");
-        event.set<"schema_version">(2);
-        (void)co_await database.template repository<OutboxEventEntity>().insert(event);
-    }
-
-    template <typename Database>
-    static ruvia::task<void> enqueueQueryChange(Database& database, std::string_view topic, std::string_view eventId) {
-        co_await enqueueQueryChange(database, topic, std::string_view{}, eventId);
-    }
-
-    template <typename Database>
     static ruvia::task<void> enqueueConfigEvent(Database& database, std::string_view aggregate, std::string_view action, std::string_view aggregateId, std::string_view eventId) {
         if (aggregate != "link" && aggregate != "device" && aggregate != "protocol" &&
             aggregate != "access_key" && aggregate != "webhook" && aggregate != "mqtt") {

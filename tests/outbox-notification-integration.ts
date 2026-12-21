@@ -98,6 +98,36 @@ try {
     await until(() => published(immediate), 'committed event was not dispatched');
     console.log('PASS commit wakes dispatch; rollback does not publish');
 
+    const topic = `coalesce-${crypto.randomUUID()}`;
+    const oldClaim = crypto.randomUUID();
+    const dirty = await db.begin(async (tx) => {
+        await tx`SELECT enqueue_query_change(${topic}, ARRAY['a','b'], 'INSERT')`;
+        await tx`SELECT enqueue_query_change(${topic}, ARRAY['b','c'], 'UPDATE') FROM generate_series(1,1000)`;
+        const rows = await tx`SELECT id,aggregate_id FROM outbox_event
+            WHERE aggregate_type=${topic} ORDER BY aggregate_id`;
+        assert.deepEqual(
+            rows.map((row) => row.aggregate_id),
+            ['a', 'b', 'c']
+        );
+        await tx`UPDATE outbox_event SET claim_id=${oldClaim},available_at=now()+interval '60 seconds'
+            WHERE aggregate_type=${topic}`;
+        await tx`SELECT enqueue_query_change(${topic}, ARRAY['b'], 'DELETE')`;
+        const stale = await tx`UPDATE outbox_event SET published_at=now()
+            WHERE aggregate_type=${topic} AND claim_id=${oldClaim} RETURNING aggregate_id`;
+        assert.deepEqual(stale.map((row) => row.aggregate_id).sort(), ['a', 'c']);
+        return rows;
+    });
+    ids.push(...dirty.map((row) => row.id));
+    await notifyOutbox();
+    await until(() => published(dirty[1].id), 'new change was lost to a stale claim');
+    const abandoned = crypto.randomUUID();
+    ids.push(abandoned);
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,claim_id,available_at)
+        VALUES(${abandoned},'query.changed',${topic},'d','test',2,${oldClaim},now()+interval '1 second')`;
+    await notifyOutbox();
+    await until(() => published(abandoned), 'abandoned claim was not recovered at expiry');
+    console.log('PASS overlapping invalidations, stale claim and worker crash recovery');
+
     // Schema 2 query changes carry entity ids into the live change; schema 1
     // rows (table names in aggregate_id) publish the whole topic.
     const entityTopic = `test-${crypto.randomUUID()}`,
@@ -217,6 +247,37 @@ try {
     assert(retried[0].attempts >= 2);
     assert.equal(retried[0].last_error, null);
     assert.equal(await published(exhaustedId), false);
+    await db.begin(async (tx) => {
+        await tx`UPDATE outbox_event SET published_at=now()-interval '40 days' WHERE id=${immediate}`;
+        await tx`UPDATE outbox_event SET dead_lettered_at=now()-interval '40 days' WHERE id=${exhaustedId}`;
+        const pendingId = crypto.randomUUID();
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,occurred_at,available_at,attempts)
+            VALUES(${pendingId},'config.changed','device',${pendingId},'test',1,now()-interval '40 days',now()+interval '1 day',4)`;
+        await tx`INSERT INTO outbox_consumer_receipt(consumer_name,event_id,processed_at)
+            VALUES('test',${immediate},now()-interval '40 days'),('test',${retryId},now())`;
+        await tx`SELECT prune_outbox(30)`;
+        const retained =
+            await tx`SELECT id FROM outbox_event WHERE id IN (${immediate},${retryId},${exhaustedId},${pendingId})`;
+        assert.deepEqual(
+            retained.map((row) => row.id).sort(),
+            [retryId, exhaustedId, pendingId].sort()
+        );
+        const receipts =
+            await tx`SELECT event_id FROM outbox_consumer_receipt WHERE consumer_name='test'`;
+        assert.deepEqual(
+            receipts.map((row) => row.event_id),
+            [retryId]
+        );
+        const [counts] = await tx`SELECT
+            (SELECT sum(pending) FROM outbox_count) = count(*) FILTER(WHERE dead_lettered_at IS NULL) AS pending,
+            (SELECT sum(dead) FROM outbox_count) = count(*) FILTER(WHERE dead_lettered_at IS NOT NULL) AS dead
+            FROM outbox_event WHERE published_at IS NULL`;
+        assert.equal(counts.pending, true);
+        assert.equal(counts.dead, true);
+        await tx`DELETE FROM outbox_consumer_receipt WHERE consumer_name='test' AND event_id=${retryId}`;
+        await tx`DELETE FROM outbox_event WHERE id=${pendingId}`;
+    });
+    console.log('PASS retention protects retries and dead letters; counters reconcile');
     console.log('PASS publish retry, exponential backoff, recovery and dead-letter boundary');
 } finally {
     await restoreSessionStream();
