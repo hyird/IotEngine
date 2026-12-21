@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from './architecture-fixture';
 import { ADMIN_USER_ID, until } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 // 只连接本地隔离服务。模拟节点 Hello、能力上报、配置应用和心跳，不发送写入指令。
 const db = new Bun.SQL(databaseUrl);
@@ -519,6 +520,148 @@ async function repairSnapshots(initial: bigint) {
     }
 }
 
+// Replay an old batch on one live projector. A conflicting Peer prevents the
+// VPN write until released, without breaking the node or the next report.
+async function replayBacklog() {
+    const node = uuid(),
+        other = uuid(),
+        serial = imei(),
+        second = imei();
+    const network = '00000000-0000-7000-8000-000000000004';
+    const key = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
+    const session = `iot:edge:session:${node}`;
+    const streams = (await redis.send('SMEMBERS', ['iot:v3:edge:projector:streams'])) as string[];
+    const stream = streams.find((name) => /^iot:v3:edge:projector:[\da-f-]{36}:\d+$/.test(name));
+    assert(stream);
+    const [instance, worker] = stream.split(':').slice(-2);
+    const received = Date.UTC(2024, 0, 31, 23, 59, 59);
+    const report = Buffer.concat([
+        field(
+            5,
+            Buffer.concat([
+                field(1, 'lan'),
+                field(2, 1),
+                field(3, 'br-lan'),
+                field(4, 1),
+                field(5, 1),
+            ])
+        ),
+        field(6, Buffer.concat([field(1, 1), field(4, key)])),
+    ]);
+    const heartbeat = Buffer.concat([
+        field(5, 42),
+        field(24, Buffer.concat([field(1, 200), field(2, 300), field(3, 1000), field(4, 1)])),
+    ]);
+    const entries: string[] = [];
+    function add(
+        id: string,
+        epoch: number,
+        sequence: number,
+        ms: number,
+        tag: number,
+        payload: Buffer
+    ) {
+        const wire = Buffer.concat([
+            field(1, 6),
+            field(2, bytes(uuid())),
+            field(3, bytes(id)),
+            field(4, bytes(platform)),
+            field(5, epoch),
+            field(6, Date.now()),
+            field(8, sequence),
+            field(tag, payload),
+        ]);
+        entries.push(wire.toString('hex'), String(ms));
+    }
+    try {
+        await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES
+            (${node},${platform},${serial},'approved'),(${other},${platform},${second},'approved')`;
+        const subnet = 100 + Math.floor(Math.random() * 150);
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,public_key,assigned_ipv4,status) VALUES
+            (${node},${network},'edge',${node},'retry target','',${`100.96.${subnet}.240`}::inet,'pending'),
+            (${other},${network},'edge',${other},'key holder',${key},${`100.96.${subnet}.241`}::inet,'revoked')`;
+        await redis.send('SET', [session, `22|${worker}|${instance}`, 'EX', '60']);
+        add(node, 0, 1, received - 10, 20, Buffer.concat([field(1, serial), field(2, 'current')]));
+        add(node, 22, 3, received, 26, report);
+        add(node, 22, 2, received, 26, Buffer.alloc(0));
+        add(node, 22, 4, received + 1, 24, heartbeat);
+        add(node, 22, 1, received - 1, 24, field(5, 1));
+        add(node, 0, 1, received - 20, 20, Buffer.concat([field(1, serial), field(2, 'obsolete')]));
+        add(node, 21, 5, received + 2, 26, Buffer.alloc(0));
+        add(node, 21, 6, received + 3, 24, field(5, 2));
+        add(
+            other,
+            0,
+            1,
+            received + 4,
+            20,
+            Buffer.concat([field(1, second), field(2, 'following')])
+        );
+        const last = String(
+            await redis.send('EVAL', [
+                `local id
+            for i=1,#ARGV,2 do
+                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+                id=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[i+1])
+            end
+            redis.call('PUBLISH',KEYS[2],id)
+            return id`,
+                '2',
+                stream,
+                sharedChannel(redisUrl, `consumer:input:${stream}`),
+                ...entries,
+            ])
+        );
+        await until(
+            async () =>
+                (
+                    await db`SELECT 1 FROM outbox_event WHERE aggregate_id=${node}
+            AND event_type='edge-capability' AND attempts>0 AND published_at IS NULL AND last_error IS NOT NULL`
+                ).length > 0,
+            'VPN failure did not reach independent retry'
+        );
+        await until(
+            async () =>
+                Number(
+                    await redis.send('EVAL', [
+                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
+                        '1',
+                        stream,
+                        last,
+                    ])
+                ) === 0,
+            'VPN failure blocked the ingress batch'
+        );
+        const [snapshot] = await db`SELECT n.model,n.last_seen_at,n.status,b.address_mode,b.ipv4
+            FROM edge_node n JOIN edge_node_network b ON b.node_id=n.id WHERE n.id=${node}`;
+        assert.equal(snapshot.model, 'current');
+        assert.equal(snapshot.last_seen_at.getTime(), received + 1);
+        assert.equal(snapshot.status.outbox.records, 42);
+        assert.equal(snapshot.status.tcpTraffic.day, '2024-01-31');
+        assert.equal(snapshot.status.tcpTraffic.month, '2024-01');
+        assert.equal(snapshot.address_mode, 'dhcp');
+        assert.equal(snapshot.ipv4, null);
+        const [following] = await db`SELECT last_seen_at FROM edge_node WHERE id=${other}`;
+        assert.equal(following.last_seen_at.getTime(), received + 4);
+        await db`DELETE FROM vpn_peer WHERE id=${other}`;
+        await until(
+            async () =>
+                (
+                    await db`SELECT 1 FROM vpn_peer p JOIN outbox_event e ON e.aggregate_id=p.id::text
+            WHERE p.id=${node} AND p.public_key=${key} AND p.status='active'
+            AND e.event_type='edge-capability' AND e.published_at IS NOT NULL AND e.attempts>=2`
+                ).length > 0,
+            'VPN did not recover independently after the conflicting key was released'
+        );
+        console.log(
+            'PASS delayed reports, snapshot ordering, independent VPN retry and ingress ACK'
+        );
+    } finally {
+        await redis.send('DEL', [session, `iot:edge:auth:${serial}`, `iot:edge:auth:${second}`]);
+        await db`DELETE FROM edge_node WHERE id IN (${node},${other})`;
+    }
+}
+
 try {
     const revision = BigInt(Date.now());
     await reconnect(0n, revision, true);
@@ -526,6 +669,7 @@ try {
     await reconnect(revision + 1n, revision, false);
     await reconnect(0n, revision, false, false);
     await repairSnapshots(revision);
+    await replayBacklog();
     console.log(
         'PASS configuration receipts, heartbeat fallback and epoch repair for applied and rejected snapshots'
     );

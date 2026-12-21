@@ -164,7 +164,7 @@ function wireField(tag: number, value: number | bigint | Buffer | string) {
     const data = typeof value === 'string' ? Buffer.from(value) : value;
     return Buffer.concat([integer(tag * 8 + 2), integer(data.length), data]);
 }
-function wireFields(data: Buffer) {
+function wireFields(data: Buffer, visitBytes?: (tag: number, value: Buffer) => void) {
     const result = new Map<number, bigint | Buffer>();
     let position = 0;
     const integer = () => {
@@ -184,7 +184,9 @@ function wireFields(data: Buffer) {
         else {
             assert.equal(tag & 7, 2);
             const size = Number(integer());
-            result.set(tag >> 3, data.subarray(position, position + size));
+            const value = data.subarray(position, position + size);
+            visitBytes?.(tag >> 3, value);
+            result.set(tag >> 3, value);
             position += size;
         }
     }
@@ -198,6 +200,7 @@ async function connectEdge() {
     let epoch = 0n,
         sequence = 1n;
     const configurations: { version: bigint; target: string }[] = [];
+    let targets: string[] = [];
     let release: (() => void) | undefined;
     let hold = false;
     const envelope = (tag: number, payload: Buffer) =>
@@ -237,13 +240,12 @@ async function connectEdge() {
                 resolve();
             }
             if (incoming.has(84)) {
-                const request = wireFields(incoming.get(84) as Buffer);
-                const version = request.get(2) as bigint;
-                const route = request.get(7) as Buffer | undefined;
-                configurations.push({
-                    version,
-                    target: route ? String(wireFields(route).get(3)) : '',
+                targets = [];
+                const request = wireFields(incoming.get(84) as Buffer, (tag, value) => {
+                    if (tag === 7) targets.push(String(wireFields(value).get(3)));
                 });
+                const version = request.get(2) as bigint;
+                configurations.push({ version, target: targets.at(-1) ?? '' });
                 const acknowledge = () =>
                     socket.send(
                         envelope(
@@ -274,18 +276,26 @@ async function connectEdge() {
             release();
             release = undefined;
         },
-        report(address: string) {
-            const bridge = Buffer.concat([
-                wireField(1, 'lan'),
-                wireField(2, 2),
-                wireField(3, 'lan'),
-                wireField(4, 1),
-                wireField(5, 1),
-                wireField(7, address),
-                wireField(8, 24),
-            ]);
+        get targets() {
+            return targets;
+        },
+        report(address: string, options: { dhcp?: boolean; extra?: string } = {}) {
+            const bridge = (name: string, ip: string, dhcp = false) =>
+                wireField(
+                    5,
+                    Buffer.concat([
+                        wireField(1, name),
+                        wireField(2, dhcp ? 1 : 2),
+                        wireField(3, name),
+                        wireField(4, 1),
+                        wireField(5, 1),
+                        ...(ip ? [wireField(7, ip), wireField(8, 24)] : []),
+                    ])
+                );
+            const networks = [bridge('lan', address, options.dhcp)];
+            if (options.extra !== undefined) networks.push(bridge('br-extra', options.extra, true));
             const vpn = Buffer.concat([wireField(1, 1), wireField(4, edgeKey)]);
-            socket.send(envelope(26, Buffer.concat([wireField(5, bridge), wireField(6, vpn)])));
+            socket.send(envelope(26, Buffer.concat([...networks, wireField(6, vpn)])));
         },
         close: () => socket.close(),
     };
@@ -571,6 +581,82 @@ try {
         { version: restored.version + 1n, target: enabling.target },
     ]);
     console.log('PASS duplicate capabilities, single-flight remapping and real Edge reconnect');
+
+    const lanCidr = '172.31.10.0/24';
+    const overlays = ['100.96.0.1/32', '100.96.0.20/32'];
+    const deviceA = async () =>
+        check(await request('GET', '/v1/vpn/desktop/devices')).find(
+            (d: DesktopDevice) => d.id === edgeA
+        );
+    const routesA = async () =>
+        db`SELECT id,lan_interface,target_cidr,virtual_cidr,enabled,status,last_error
+           FROM vpn_route WHERE edge_peer_id=${edgeA} ORDER BY lan_interface`;
+    let version = reconnected.configurations.at(-1)!.version;
+    async function nextTargets(expected: string[]) {
+        const next = ++version;
+        await waitForConfig(() => reconnected.configurations.at(-1)!.version >= next);
+        await requestedState(true);
+        assert.equal(reconnected.configurations.at(-1)!.version, next);
+        assert.deepEqual([...reconnected.targets].sort(), expected);
+    }
+
+    reconnected.report('', { dhcp: true, extra: '' });
+    await nextTargets([]);
+    const withdrawn = await demandA.next((x) => x.data?.allowedRoutes.length === 2);
+    assert.deepEqual(withdrawn.data.allowedRoutes.sort(), overlays);
+    const waiting = await deviceA();
+    assert.equal(waiting.online, true, 'DHCP wait does not close the node session');
+    assert.deepEqual(waiting.virtualCidrs, []);
+    const [reserved, ...unassigned] = await routesA();
+    assert.equal(unassigned.length, 0, 'a DHCP bridge without a lease cannot allocate a new route');
+    assert.equal(reserved.id, routeA);
+    assert.equal(reserved.virtual_cidr, lanCidr);
+    assert.equal(reserved.status, 'disabled');
+    assert.match(reserved.last_error, /DHCP/);
+    reconnected.report('', { dhcp: true });
+    reconnected.report('192.168.1.117', { dhcp: true });
+    await nextTargets(['192.168.1.0/24']);
+    const resumed = await demandA.next((x) => x.data?.allowedRoutes.includes(lanCidr));
+    assert.deepEqual(resumed.data.allowedRoutes.sort(), [...overlays, lanCidr]);
+    assert.deepEqual(
+        (await routesA()).map((row) => row.id),
+        [routeA]
+    );
+    console.log('PASS DHCP lease loss withdraws only the LAN and recovery reuses the mapping');
+
+    const extra = '192.168.9.1';
+    const both = ['192.168.1.0/24', '192.168.9.0/24'];
+    reconnected.report('192.168.1.117', { dhcp: true });
+    reconnected.report('192.168.1.117', { dhcp: true, extra });
+    await nextTargets(both);
+    const [second, primary] = await routesA();
+    assert.equal(second.lan_interface, 'br-extra');
+    assert.equal(primary.id, routeA);
+    assert.notEqual(second.virtual_cidr, lanCidr);
+    await demandA.next((x) => x.data?.allowedRoutes.includes(second.virtual_cidr));
+    reconnected.report('192.168.1.117', { dhcp: true });
+    await nextTargets(['192.168.1.0/24']);
+    const partial = await demandA.next((x) => x.data?.allowedRoutes.length === 3);
+    assert.deepEqual(partial.data.allowedRoutes.sort(), [...overlays, lanCidr]);
+    assert.deepEqual((await deviceA()).virtualCidrs, [lanCidr]);
+    const [missing] = await routesA();
+    assert.equal(missing.id, second.id);
+    assert.equal(missing.status, 'disabled');
+    assert.equal(missing.virtual_cidr, second.virtual_cidr);
+    reconnected.report('192.168.1.117', { dhcp: true, extra });
+    await nextTargets(both);
+    assert.deepEqual([...(await routesA())], [second, primary]);
+
+    await db`UPDATE vpn_route SET enabled=false,status='disabled' WHERE id=${second.id}`;
+    reconnected.report('192.168.1.1', { extra });
+    await nextTargets(['192.168.1.0/24']);
+    const [manual] = await routesA();
+    assert.equal(manual.enabled, false);
+    assert.equal(manual.status, 'disabled');
+    assert.deepEqual((await deviceA()).virtualCidrs, [lanCidr]);
+    console.log(
+        'PASS one missing bridge is withdrawn independently and admin disable survives reports'
+    );
     const demandB = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await demandB.next();
     demandA.close();

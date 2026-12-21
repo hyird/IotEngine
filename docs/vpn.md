@@ -6,7 +6,8 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 - `vpn.service.h` 中的 `VpnHubService` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的 service/runtime，runtime 借用 service，同进程 `VpnControlPort` 直接调用该 service，不通过 runtime 转发。
 - `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享任何内核句柄或可变对象。
-- 模块（`modules/vpn`）不直接触碰内核，而是通过同进程契约端口 `VpnControlPort`（`executeOperation`）请求修改：`reconcile`、`wireguard-remove-peer`、`sync-edge-routes`、`queue-edge-config`。Edge 投影提交自身变更后，通过 `VpnControlPort::notifyFromWorker` 发出 `edge-capability` 和 `edge-config-result` 通知；投递失败时投影条目不确认，重试会按已持久化的状态再次发送（`edge-config-result` 取已终态的 `edge_task`），所以两个处理器都是幂等的。操作名和载荷定义在 `common/message_vpn.h` 的 `service::message::vpn` 段。
+- 模块（`modules/vpn`）不直接触碰内核，而是通过同进程契约端口 `VpnControlPort`（`executeOperation`）请求修改：`reconcile`、`wireguard-remove-peer`、`sync-edge-routes`、`queue-edge-config`。
+- 节点网络快照、VPN 配置结果分别与 `edge-capability`、`edge-config-result` 待办在同一事务提交。Outbox 释放行锁后通过 `VpnControlPort::notifyFromWorker` 投递，失败按单条事件退避重试，不阻塞节点心跳和遥测。能力通知只对当前会话和当前公钥生效，配置结果只更新匹配版本。
 
 ## 如何串行
 
@@ -26,6 +27,8 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 - `VPN_HUB_ENABLED=false` 只关闭上述后台调度。`VpnControlPort` 控制操作仍然可用。
 
 ## Edge 配置下发
+
+静态配置必须有有效 IPv4 和前缀；DHCP 客户端在取得租约前可以没有地址。自动同步遇到断链、地址丢失或不可映射的网段时暂停对应路由，保留虚拟网段分配。网络变化上报后重新核对映射，不自动启用管理员停用的路由。手动创建或同步时若没有可映射的桥接 LAN，仍返回 `21008`。
 
 同一连接重复上报能力时，未变化的 VPN 配置不会打断正在执行的任务，也不会重复下发已成功的版本。切换启停状态、桥接网段变化或密钥轮换时，节点逐个执行新配置，排队期间已被取代的版本不再发送。新连接上报能力后恢复当前配置；管理员仍可手动重新下发。
 

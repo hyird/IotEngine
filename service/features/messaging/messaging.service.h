@@ -7,9 +7,11 @@
 #include <exception>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ruvia/context.h>
@@ -23,11 +25,13 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/feature_ports.h"
 #include "service/common/http.h"
 #include "service/common/message_access.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/message_live.h"
+#include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
 #include "service/common/worker.h"
 #include "service/features/access/access.entity.h"
@@ -226,42 +230,56 @@ class OutboxService {
         return retryBuilder;
     }
 
+    template <typename Database>
+    static ruvia::task<void> markPublished(Database& database, std::span<const std::string_view> publishedIds) {
+        if (publishedIds.empty()) {
+            co_return;
+        }
+        using Outbox = persistence::OutboxEventEntity;
+        auto update = database.template repository<Outbox>().update_builder();
+        update.set(Outbox::column<"published_at">().set_now())
+            .set(Outbox::column<"attempts">().increment(1))
+            .set(Outbox::column<"last_error">().set_null())
+            .and_where(Outbox::column<"id">().in(publishedIds))
+            .and_where(Outbox::column<"published_at">().is_null());
+        (void)co_await update.execute();
+    }
+
     ruvia::task<bool> dispatch(ruvia::web_worker_context& context) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
 
         struct DispatchResult {
             std::size_t published{};
             bool retry{};
+            std::optional<persistence::PendingEvent> vpn{};
         };
 
-        // Keep the SKIP LOCKED claim through publication and the corresponding receipt update.
-        const auto result = co_await ruvia::db(context).in_transaction([this, &context, &identity](ruvia::db_transaction& transaction) -> ruvia::task<DispatchResult> {
+        auto database = ruvia::db(context);
+        auto result = co_await database.in_transaction([this, &context, &identity](ruvia::db_transaction& transaction) -> ruvia::task<DispatchResult> {
             auto pendingBuilder = pendingOutboxQuery(transaction);
-            const auto rows = co_await pendingBuilder.get_many<persistence::PendingEvent>();
+            auto rows = co_await pendingBuilder.get_many<persistence::PendingEvent>();
             if (rows.empty()) {
                 co_return DispatchResult{};
             }
 
-            auto markPublished = [&transaction](const std::vector<std::string_view>& publishedIds) -> ruvia::task<void> {
-                if (publishedIds.empty()) {
-                    co_return;
-                }
-                using Outbox = service::messaging::persistence::OutboxEventEntity;
-                auto publishedBuilder = transaction.template repository<Outbox>().update_builder();
-                publishedBuilder
-                    .set(Outbox::column<"published_at">().set_now())
-                    .set(Outbox::column<"attempts">().increment(1))
-                    .set(Outbox::column<"last_error">().set_null())
-                    .and_where(Outbox::column<"id">().in(publishedIds));
-                (void)co_await publishedBuilder.execute();
-            };
-
             std::vector<std::string_view> publishedIds;
             publishedIds.reserve(rows.size());
-            for (const auto& row : rows) {
+            for (auto& row : rows) {
                 const auto& eventId = row.get<"id">();
                 const auto& eventType = row.get<"event_type">();
                 const auto& aggregate = row.get<"aggregate_type">();
+                if (aggregate == message::vpn::kRpcComponent && (eventType == message::vpn::kEdgeCapabilityOperation || eventType == message::vpn::kEdgeConfigResultOperation)) {
+                    // VPN needs its own transactions. Convert the row lock to a
+                    // recoverable lease before invoking the port, one event at a time.
+                    using Outbox = persistence::OutboxEventEntity;
+                    const std::array<ruvia::pg_named_argument, 1> interval{ { { "secs", ruvia::db_expr::value(60) } } };
+                    auto claim = transaction.repository<Outbox>().update_builder();
+                    claim.set(Outbox::column<"available_at">().set(ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, interval)))
+                        .where(Outbox::column<"id">() == eventId);
+                    (void)co_await claim.execute();
+                    co_await markPublished(transaction, publishedIds);
+                    co_return DispatchResult{ .published = publishedIds.size(), .vpn = std::move(row) };
+                }
                 const auto& aggregateId = row.get<"aggregate_id">();
                 const auto schemaVersion = row.get<"schema_version">();
                 const auto occurredAtMs = row.get<"occurred_at_ms">();
@@ -309,7 +327,7 @@ class OutboxService {
                     publishError = "unknown publish failure";
                 }
                 if (!publishError.empty()) {
-                    co_await markPublished(publishedIds);
+                    co_await markPublished(transaction, publishedIds);
                     if (publishError.size() > 2000) {
                         publishError.resize(2000);
                     }
@@ -319,9 +337,30 @@ class OutboxService {
                 }
                 publishedIds.push_back(eventId);
             }
-            co_await markPublished(publishedIds);
+            co_await markPublished(transaction, publishedIds);
             co_return DispatchResult{ .published = rows.size() };
         });
+        if (result.vpn) {
+            const auto& event = *result.vpn;
+            const auto& id = event.get<"id">();
+            std::string failure;
+            try {
+                const auto& vpn = service::common::requirePort<service::common::VpnControlPort>(context, "VPN control port is not registered");
+                (void)co_await vpn.notifyFromWorker(context, event.get<"event_type">(), event.get<"data">());
+            } catch (const std::exception& error) {
+                failure = error.what();
+                result.retry = true;
+            }
+            if (result.retry) {
+                auto retry = retryOutboxUpdate(database, id, failure);
+                retry.and_where(persistence::OutboxEventEntity::column<"published_at">().is_null());
+                (void)co_await retry.execute();
+            } else {
+                const std::array<std::string_view, 1> ids{ id };
+                co_await markPublished(database, ids);
+                ++result.published;
+            }
+        }
         if (result.retry) {
             observability_.incrementCounter("iot_engine_outbox_publish_retries_total");
             co_return true;

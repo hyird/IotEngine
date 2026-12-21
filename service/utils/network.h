@@ -75,16 +75,22 @@ inline std::optional<Ipv4Cidr> parseCidr(std::string_view input, std::uint8_t mi
     return Ipv4Cidr{ *address, *prefix };
 }
 
-inline std::optional<Ipv4Cidr> networkCidr(std::string_view address, std::uint8_t prefix) noexcept {
-    if (prefix == 0 || prefix > 30) {
+// A LAN interface must identify a host, not the subnet or broadcast address.
+inline std::optional<Ipv4Cidr> networkCidr(std::string_view address, std::int64_t prefix) noexcept {
+    if (prefix < 1 || prefix > 30) {
         return std::nullopt;
     }
     const auto parsed = parseIpv4(address);
     if (!parsed) {
         return std::nullopt;
     }
-    const auto mask = 0xffffffffU << (32U - prefix);
-    return Ipv4Cidr{ *parsed & mask, prefix };
+    const auto bits = static_cast<std::uint8_t>(prefix);
+    const auto mask = 0xffffffffU << (32U - bits);
+    const auto network = *parsed & mask;
+    if (*parsed == network || *parsed == (network | ~mask)) {
+        return std::nullopt;
+    }
+    return Ipv4Cidr{ network, bits };
 }
 
 inline std::optional<std::uint32_t> hostAddress(const Ipv4Cidr& network, std::uint32_t offset) noexcept {

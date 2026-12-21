@@ -125,6 +125,33 @@ const envelope = (tag: number, payload: Buffer) =>
     ]);
 const routeStatus = async () =>
     (await db`SELECT status FROM vpn_route WHERE id=${route}`)[0].status as string;
+const reportedKey = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
+function reportBridge(ip: string, { up = true, prefix = 24, mode = 2 } = {}) {
+    const bridge = Buffer.concat([
+        field(1, 'lan'),
+        ...(mode ? [field(2, mode)] : []),
+        field(3, 'lan'),
+        ...(up ? [field(4, 1)] : []),
+        field(5, 1),
+        ...(ip ? [field(7, ip), field(8, prefix)] : []),
+    ]);
+    const vpn = Buffer.concat([field(1, 1), field(4, reportedKey)]);
+    socket!.send(envelope(26, Buffer.concat([field(5, bridge), field(6, vpn)])));
+}
+async function expectSuspended(reason: RegExp, manualCode: number) {
+    await until(async () => {
+        const [row] = await db`SELECT status,last_error FROM vpn_route WHERE id=${route}`;
+        return row.status === 'disabled' && reason.test(row.last_error);
+    }, `LAN did not suspend: ${reason}`);
+    const [peer] =
+        await db`SELECT p.status,p.public_key,host(p.assigned_ipv4) AS address,r.virtual_cidr
+        FROM vpn_peer p JOIN vpn_route r ON p.id=r.edge_peer_id WHERE r.id=${route}`;
+    assert.equal(peer.status, 'active');
+    assert.equal(peer.public_key, reportedKey);
+    assert.equal(peer.address, address);
+    assert.equal(peer.virtual_cidr, virtualCidr);
+    assert.equal((await apiCall('POST', `/vpn/peers/${node}/sync`)).code, manualCode);
+}
 // VpnConfigResult{request_id, config_version: 1, applied: true}, sent twice unchanged.
 const vpnResult = Buffer.concat([field(1, bytes(task)), field(2, 1), field(3, 1)]);
 try {
@@ -179,6 +206,11 @@ try {
 
     // Simulates the event lost after edge_task moved, then the same entry projected again.
     await db`UPDATE vpn_route SET status='error' WHERE id=${route}`;
+    // Before a replacement revision is queued, a current ACK must still skip
+    // a LAN which has already lost its lease.
+    const suspended = crypto.randomUUID();
+    await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr,status,last_error)
+        VALUES(${suspended},${network},${node},'guest','192.168.76.0/24',${virtualCidr.replace('172.29.', '172.30.')},'disabled','DHCP')`;
     socket.send(envelope(85, vpnResult));
     await until(
         async () => (await routeStatus()) === 'active',
@@ -191,11 +223,40 @@ try {
         completed.completed_at.getTime(),
         'a re-projected result must not move the task again'
     );
+    const [untouched] = await db`SELECT status,last_error FROM vpn_route WHERE id=${suspended}`;
+    assert.equal(untouched.status, 'disabled');
+    assert.equal(untouched.last_error, 'DHCP');
     console.log('PASS re-projected VPN result is delivered again from the persisted terminal task');
 
-    const reportedKey = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
+    reportBridge('192.168.77.1', { up: false });
+    await expectSuspended(/链路/, 21008);
+    const invalidGrant = await apiCall('POST', '/vpn/peers', {
+        name: 'Suspended LAN',
+        peerType: 'windows',
+        publicKey: crypto.getRandomValues(Buffer.alloc(32)).toString('base64'),
+        allowedRoutes: [virtualCidr],
+    });
+    assert.equal(invalidGrant.code, 21011);
+    reportBridge('');
+    await expectSuspended(/静态/, 21008);
+    reportBridge('10.0.0.1', { prefix: 8 });
+    await expectSuspended(/没有可用/, 21010);
+    reportBridge('192.168.77.255');
+    await expectSuspended(/静态/, 21008);
+    reportBridge('192.168.77.1', { mode: 0 });
+    await until(async () => (await routeStatus()) === 'active', 'legacy LAN did not recover');
+    const [restored] =
+        await db`SELECT id,virtual_cidr,last_error FROM vpn_route WHERE edge_peer_id=${node} AND status='active'`;
+    assert.equal(restored.id, route);
+    assert.equal(restored.virtual_cidr, virtualCidr);
+    assert.equal(restored.last_error, '');
+    console.log(
+        'PASS link loss, invalid static IP and exhausted pool suspend without revoking the peer'
+    );
+
+    const registrationKey = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability) VALUES
-        (${peerNode},${platform},${imei()},'approved',jsonb_build_object('vpn',jsonb_build_object('supportsVpn',true,'publicKey',${reportedKey}::text)))`;
+        (${peerNode},${platform},${imei()},'approved',jsonb_build_object('vpn',jsonb_build_object('supportsVpn',true,'publicKey',${registrationKey}::text)))`;
     const createBody = { name: 'Created edge', peerType: 'edge', edgeNodeId: peerNode };
     const unmapped = await apiCall('POST', '/vpn/peers', createBody);
     assert.equal(unmapped.code, 21008, 'an EdgeNode without a bridge LAN cannot be mapped');
@@ -213,7 +274,7 @@ try {
         (await db`SELECT status,public_key,revoked_at FROM vpn_peer WHERE id=${created.id}`)[0];
     let peer = await peerRow();
     assert.equal(peer.status, 'active');
-    assert.equal(peer.public_key, reportedKey);
+    assert.equal(peer.public_key, registrationKey);
     assert.equal(peer.revoked_at, null);
     assert.equal(
         (await db`SELECT count(*)::int AS count FROM vpn_peer WHERE edge_node_id=${peerNode}`)[0]
@@ -224,6 +285,18 @@ try {
         (await db`SELECT count(*)::int AS count FROM vpn_route WHERE edge_peer_id=${created.id}`)[0]
             .count,
         1
+    );
+    const [otherMapping] =
+        await db`SELECT virtual_cidr FROM vpn_route WHERE edge_peer_id=${created.id}`;
+    reportBridge(otherMapping.virtual_cidr.replace('.0/24', '.1'));
+    await expectSuspended(/重叠/, 21002);
+    reportBridge('192.168.77.1');
+    await until(
+        async () => (await routeStatus()) === 'active',
+        'LAN did not recover after conflict'
+    );
+    console.log(
+        'PASS automatic overlap suspends the old route and manual sync still returns 21002'
     );
     assert.equal((await apiCall('POST', `/vpn/peers/${created.id}/revoke`)).code, 0);
     assert.equal((await peerRow()).status, 'revoked');

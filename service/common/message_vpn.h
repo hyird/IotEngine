@@ -84,11 +84,8 @@ inline constexpr std::string_view kSyncEdgeRoutesOperation{ "sync-edge-routes" }
 // actorId becomes vpn_route.created_by of newly mapped routes.
 RUVIA_MODEL(EdgeRouteSync, RUVIA_REQUIRED_FIELD(peerId, ruvia::string), RUVIA_REQUIRED_FIELD(networkId, ruvia::string), RUVIA_REQUIRED_FIELD(edgeNodeId, ruvia::string), RUVIA_REQUIRED_FIELD(actorId, ruvia::string));
 
-// Edge projection -> VPN feature notifications. The Edge projector appends them
-// to its own Worker's RPC request stream after committing the source change and
-// does not wait for the reply. A failed append leaves the projector entry
-// unacknowledged; its retry sends the event again, so handlers are idempotent.
-// The VPN handler logs failures itself because nobody reads the stored reply.
+// The Edge projector commits these operations with the source change.
+// Outbox delivery through the local VPN port is at least once.
 inline constexpr std::string_view kEdgeCapabilityOperation{ "edge-capability" };
 inline constexpr std::string_view kEdgeConfigResultOperation{ "edge-config-result" };
 
@@ -98,8 +95,7 @@ inline constexpr std::string_view kEdgeConfigResultOperation{ "edge-config-resul
 RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::string), RUVIA_REQUIRED_FIELD(publicKey, ruvia::string), RUVIA_REQUIRED_FIELD(sessionEpoch, ruvia::string));
 
 // A VPN config task reached a terminal state on the Edge side. edge_task has
-// already been transitioned by the Edge projector (a retried projection resends
-// the event for the persisted terminal state); the VPN feature projects the
+// already been transitioned by the Edge projector; the VPN feature projects the
 // result onto vpn_route when configVersion still equals vpn_peer.config_revision.
 RUVIA_MODEL(EdgeConfigResult, RUVIA_REQUIRED_FIELD(peerId, ruvia::string), RUVIA_REQUIRED_FIELD(configVersion, std::int64_t), RUVIA_REQUIRED_FIELD(enabled, bool), RUVIA_REQUIRED_FIELD(applied, bool), RUVIA_REQUIRED_FIELD(errorMessage, ruvia::string));
 

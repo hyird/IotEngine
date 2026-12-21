@@ -136,7 +136,8 @@ class VpnService final {
         routeCount.select(ruvia::db_expr::count())
             .from(service::vpn::entities::VpnRouteEntity::table_name(), "r")
             .where(service::vpn::entities::VpnRouteEntity::column<"network_id">("r") == service::vpn::entities::VpnNetworkEntity::column<"id">("n"))
-            .and_where(service::vpn::entities::VpnRouteEntity::column<"enabled">("r").to_expr() == true);
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"enabled">("r").is_true())
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"status">("r") == "active");
         listQueryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ detail::jsonKey("id"), service::vpn::entities::VpnNetworkEntity::column<"id">("n").to_expr(), detail::jsonKey("name"), service::vpn::entities::VpnNetworkEntity::column<"name">("n").to_expr(), detail::jsonKey("overlayCidr"), service::vpn::entities::VpnNetworkEntity::column<"overlay_cidr">("n").to_expr(), detail::jsonKey("hubPublicKey"), service::vpn::entities::VpnNetworkEntity::column<"hub_public_key">("n").to_expr(), detail::jsonKey("hubEndpoint"), service::vpn::entities::VpnNetworkEntity::column<"hub_endpoint">("n").to_expr(), detail::jsonKey("hubListenPort"), service::vpn::entities::VpnNetworkEntity::column<"hub_listen_port">("n").to_expr(), detail::jsonKey("status"), service::vpn::entities::VpnNetworkEntity::column<"status">("n").to_expr(), detail::jsonKey("peerCount"), ruvia::db_expr::subquery(peerCount), detail::jsonKey("routeCount"), ruvia::db_expr::subquery(routeCount), detail::jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnNetworkEntity::column<"created_at">("n").to_expr() }), detail::jsonKey("updatedAt"), ruvia::db_expr::call("iot_utc_timestamp", { service::vpn::entities::VpnNetworkEntity::column<"updated_at">("n").to_expr() }) }) } });
         listQueryBuilder.order_by(service::vpn::entities::VpnNetworkEntity::column<"created_at">("n").desc()).add_order_by(service::vpn::entities::VpnNetworkEntity::column<"id">("n").desc()).limit(static_cast<std::uint64_t>(pageSize)).offset(static_cast<std::uint64_t>((page - 1) * pageSize));
         const auto [rows, total] = co_await listQueryBuilder.template get_many_and_count<entities::NetworkListItem>();
@@ -240,7 +241,7 @@ class VpnService final {
             }
             const auto virtualCidr = virtualNetwork->text();
             auto updateBuilder = transaction.template repository<service::vpn::entities::VpnRouteEntity>().update_builder();
-            updateBuilder.set(service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">().set(virtualCidr)).set(service::vpn::entities::VpnRouteEntity::column<"last_error">().set("")).set(service::vpn::entities::VpnRouteEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
+            updateBuilder.set(service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">().set(virtualCidr)).set(service::vpn::entities::VpnRouteEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
             const auto updated = co_await updateBuilder.execute();
             if (updated.affected_rows() == 0) {
                 service::common::fail(21004, "VPN 路由不存在", 404);
@@ -1197,7 +1198,10 @@ return 1
             }
         }
         auto queryBuilder = db(c).template repository<service::vpn::entities::VpnRouteEntity>().query_builder();
-        queryBuilder.select({ service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">().select() }).where(ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::vpn::entities::VpnRouteEntity::column_name<"enabled">()) == true);
+        queryBuilder.select({ service::vpn::entities::VpnRouteEntity::column<"virtual_cidr">().select() })
+            .where(service::vpn::entities::VpnRouteEntity::column<"network_id">() == networkId)
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"enabled">().is_true())
+            .and_where(service::vpn::entities::VpnRouteEntity::column<"status">() == "active");
         auto permittedRoutes = co_await queryBuilder.template get_scalars<std::string>();
         std::unordered_set<std::string> allowed;
         allowed.reserve(permittedRoutes.size());
