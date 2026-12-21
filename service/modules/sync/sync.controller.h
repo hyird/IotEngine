@@ -1,7 +1,8 @@
 #pragma once
-#include <ruvia/model_binding.h>
-#include <ruvia/controller.h>
 #include <string>
+
+#include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 
 #include "service/common/http.h"
 #include "service/middleware/auth.h"
@@ -25,29 +26,29 @@ class SyncController final {
   private:
     ruvia::task<ruvia::http_response> rules(ruvia::context& c, const SyncListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<SyncRulePageResponse>(co_await SyncRuleService::instance().list(request, query)));
+        co_return c.json(service::common::ok<SyncRulePageResponse>(co_await SyncRuleService::list(request, query)));
     }
 
     ruvia::task<ruvia::http_response> points(ruvia::context& c, const SyncPointQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<SyncPointsResponse>(co_await SyncRuleService::instance().points(request, query.get<"deviceId">().view())));
+        co_return c.json(service::common::ok<SyncPointsResponse>(co_await SyncRuleService::points(request, query.get<"deviceId">().view())));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c, const SyncRuleInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await SyncRuleService::instance().create(request, body);
+        co_await SyncRuleService::create(request, body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::context& c, const SyncIdParams& params, const SyncRuleInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await SyncRuleService::instance().update(request, params.get<"id">().view(), body);
+        co_await SyncRuleService::update(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::context& c, const SyncIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await SyncRuleService::instance().remove(request, params.get<"id">().view());
+        co_await SyncRuleService::remove(request, params.get<"id">().view());
         co_return c.json(service::common::operation("操作成功"));
     }
 };

@@ -143,10 +143,10 @@ class PublicIpTestController final {
         const auto owner = std::this_thread::get_id();
         service::middleware::RequestContext request(context, "public-ip-test");
         require(request.worker().is_current(), "public IP request started outside its Worker");
-        service::link::LinkService service;
-        const auto first = co_await service.publicIp(request);
+        context.worker_state<service::link::PublicIpCache>() = {};
+        const auto first = co_await service::link::LinkService::publicIp(request);
         if (!first.empty()) {
-            require(co_await service.publicIp(request) == first, "cached IP changed");
+            require(co_await service::link::LinkService::publicIp(request) == first, "cached IP changed");
         }
         require(owner == std::this_thread::get_id() && request.worker().is_current(), "public IP query left its Worker");
         co_return context.text(std::string_view(first));
@@ -200,7 +200,10 @@ int main(int argc, char** argv) {
         reservation.close();
         std::promise<void> ready;
         auto started = ready.get_future();
-        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .http_ = port }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
+        app.disable_blocking_pool()
+            .use_worker_state<service::link::PublicIpCache>()
+            .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+            .set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
         if (origin) {
             const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin->port());
             app.register_http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" });

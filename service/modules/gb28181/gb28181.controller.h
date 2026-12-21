@@ -1,7 +1,7 @@
 #pragma once
 
-#include <ruvia/model_binding.h>
 #include <ruvia/controller.h>
+#include <ruvia/model_binding.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/http.h"
@@ -35,7 +35,7 @@ class Gb28181Controller final {
   private:
     ruvia::task<ruvia::http_response> health(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await gb28181Service().health(request);
+        auto result = co_await Gb28181Service::health(request);
         co_return c.json(service::common::ok<GbHealthResponse>(std::move(result)));
     }
 
@@ -44,7 +44,7 @@ class Gb28181Controller final {
         channels.push_back({ "snapshot", { std::string(service::message::live::topic::kGb28181) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                                 // 连接建立后权限仍可能被撤销，每次事件查询前重新校验。
                                 co_await service::middleware::requirePermission(request, "iot:gb28181:query");
-                                auto result = co_await gb28181Service().devices(request);
+                                auto result = co_await Gb28181Service::devices(request);
                                 co_return service::middleware::modelJson(service::common::ok<GbDeviceListResponse>(std::move(result)));
                             },
                              {} });
@@ -56,13 +56,13 @@ class Gb28181Controller final {
     ruvia::task<ruvia::http_response> recording(ruvia::context& c, const GbStreamParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         GbActionDto result;
-        result.set<"recording">(co_await gb28181Service().recording(request, params.get<"streamId">().view()));
+        result.set<"recording">(co_await Gb28181Service::recording(request, params.get<"streamId">().view()));
         co_return c.json(service::common::ok<GbActionResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> catalog(ruvia::context& c, const GbDeviceParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().queryCatalog(request, params.get<"deviceId">().view());
+        co_await Gb28181Service::queryCatalog(request, params.get<"deviceId">().view());
         GbActionDto result;
         result.set<"sent">(true);
         result.set<"deviceId">(params.get<"deviceId">().view());
@@ -71,31 +71,31 @@ class Gb28181Controller final {
 
     ruvia::task<ruvia::http_response> renameDevice(ruvia::context& c, const GbDeviceParams& params, const GbNameBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().renameDevice(request, params.get<"deviceId">().view(), service::utils::trim(body.get<"name">().view()));
+        co_await Gb28181Service::renameDevice(request, params.get<"deviceId">().view(), service::utils::trim(body.get<"name">().view()));
         co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> renameChannel(ruvia::context& c, const GbChannelParams& params, const GbNameBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().renameChannel(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), service::utils::trim(body.get<"name">().view()));
+        co_await Gb28181Service::renameChannel(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), service::utils::trim(body.get<"name">().view()));
         co_return c.json(service::common::operation("操作成功"));
     }
 
     ruvia::task<ruvia::http_response> startPreview(ruvia::context& c, const GbChannelParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await gb28181Service().startPreview(request, params.get<"deviceId">().view(), params.get<"channelId">().view());
+        auto result = co_await Gb28181Service::startPreview(request, params.get<"deviceId">().view(), params.get<"channelId">().view());
         co_return c.json(service::common::ok<GbPreviewStartResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> stopPreview(ruvia::context& c, const GbSessionParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await gb28181Service().stopPreview(request, params.get<"sessionId">().view());
+        auto result = co_await Gb28181Service::stopPreview(request, params.get<"sessionId">().view());
         co_return c.json(service::common::ok<GbPreviewStopResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> heartbeatPreview(ruvia::context& c, const GbSessionParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().renewPreview(request, params.get<"sessionId">().view());
+        co_await Gb28181Service::renewPreview(request, params.get<"sessionId">().view());
         GbActionDto result;
         result.set<"sent">(true);
         result.set<"action">("heartbeat");
@@ -104,7 +104,7 @@ class Gb28181Controller final {
 
     ruvia::task<ruvia::http_response> ptzPosition(ruvia::context& c, const GbChannelParams& params, const GbPositionBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().ptzPosition(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), body.get<"pan">(), body.get<"tilt">(), body.get<"zoom">());
+        co_await Gb28181Service::ptzPosition(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), body.get<"pan">(), body.get<"tilt">(), body.get<"zoom">());
         GbActionDto result;
         result.set<"pan">(body.get<"pan">());
         result.set<"tilt">(body.get<"tilt">());
@@ -116,7 +116,7 @@ class Gb28181Controller final {
     ruvia::task<ruvia::http_response> ptz(ruvia::context& c, const GbPtzParams& params, const GbPtzBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto speed = static_cast<std::uint8_t>(body.get<"speed">().value_or(80));
-        co_await gb28181Service().ptz(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), params.get<"action">().view(), speed);
+        co_await Gb28181Service::ptz(request, params.get<"deviceId">().view(), params.get<"channelId">().view(), params.get<"action">().view(), speed);
         GbActionDto result;
         result.set<"deviceId">(params.get<"deviceId">().view());
         result.set<"channelId">(params.get<"channelId">().view());
@@ -128,7 +128,7 @@ class Gb28181Controller final {
 
     ruvia::task<ruvia::http_response> startRecording(ruvia::context& c, const GbStreamParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().startRecording(request, params.get<"streamId">().view());
+        co_await Gb28181Service::startRecording(request, params.get<"streamId">().view());
         GbActionDto result;
         result.set<"recording">(true);
         co_return c.json(service::common::ok<GbActionResponse>(std::move(result)));
@@ -136,7 +136,7 @@ class Gb28181Controller final {
 
     ruvia::task<ruvia::http_response> stopRecording(ruvia::context& c, const GbStreamParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await gb28181Service().stopRecording(request, params.get<"streamId">().view());
+        co_await Gb28181Service::stopRecording(request, params.get<"streamId">().view());
         GbActionDto result;
         result.set<"recording">(false);
         co_return c.json(service::common::ok<GbActionResponse>(std::move(result)));

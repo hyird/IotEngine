@@ -99,6 +99,23 @@ struct EdgeControlPort final {
     }
 };
 
+template <typename Context>
+[[nodiscard]] inline ruvia::task<std::uint64_t> queueEdgeSnapshot(
+    Context& context,
+    std::string_view nodeId,
+    std::string_view userId
+) {
+    if (!ruvia::uuid::try_parse(nodeId)) {
+        fail(17001, "边缘节点不存在", 404);
+    }
+    const auto& port = requirePort<EdgeControlPort>(context, "Edge control port is not registered");
+    if constexpr (std::is_same_v<std::remove_cvref_t<Context>, ruvia::web_worker_context>) {
+        return port.queueSnapshotFromWorker(context, nodeId, userId);
+    } else {
+        return port.queueSnapshot(connectionContext(context), nodeId, userId);
+    }
+}
+
 struct VpnControlPort final {
     ruvia::task<void> (*queueEdgeConfig)(ruvia::context&, std::string_view, std::string_view){};
     ruvia::task<void> (*syncEdgeRoutes)(ruvia::context&, const service::message::vpn::EdgeRouteSync&){};

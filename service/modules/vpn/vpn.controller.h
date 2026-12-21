@@ -40,51 +40,51 @@ class VpnController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto keyword = body.get<"keyword">() ? std::optional<std::string_view>(body.get<"keyword">()->view()) : std::nullopt;
         const auto status = body.get<"status">() ? std::optional<std::string_view>(body.get<"status">()->view()) : std::nullopt;
-        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::instance().networks(request, body.get<"page">(), body.get<"pageSize">(), keyword, status)));
+        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::networks(request, body.get<"page">(), body.get<"pageSize">(), keyword, status)));
     }
 
     ruvia::task<ruvia::http_response> updateRoute(ruvia::context& c, const VpnIdParams& params, const VpnRoutePatchBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await VpnService::instance().updateRoute(request, params.get<"id">().view(), body);
+        co_await VpnService::updateRoute(request, params.get<"id">().view(), body);
         co_return c.json_raw(service::middleware::dataJson("null"));
     }
 
     ruvia::task<ruvia::http_response> createPeer(ruvia::context& c, const VpnPeerBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto id = co_await VpnService::instance().createPeer(request, body);
+        const auto id = co_await VpnService::createPeer(request, body);
         co_return c.json_raw(service::middleware::dataJson("{\"id\":" + service::utils::jsonQuoted(id) + "}"));
     }
 
     ruvia::task<ruvia::http_response> revokePeer(ruvia::context& c, const VpnIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await VpnService::instance().revokePeer(request, params.get<"id">().view());
+        co_await VpnService::revokePeer(request, params.get<"id">().view());
         co_return c.json_raw(service::middleware::dataJson("null"));
     }
 
     ruvia::task<ruvia::http_response> syncPeer(ruvia::context& c, const VpnIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await VpnService::instance().syncPeer(request, params.get<"id">().view());
+        co_await VpnService::syncPeer(request, params.get<"id">().view());
         co_return c.json_raw(service::middleware::dataJson("null"));
     }
 
     ruvia::task<ruvia::http_response> desktopDevices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::instance().desktopDevices(request)));
+        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::desktopDevices(request)));
     }
 
     ruvia::task<ruvia::http_response> desktopCreatePeer(ruvia::context& c, const VpnDesktopPeerBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::instance().desktopCreatePeer(request, body)));
+        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::desktopCreatePeer(request, body)));
     }
 
     ruvia::task<ruvia::http_response> desktopUpdatePeer(ruvia::context& c, const VpnIdParams& params, const VpnDesktopSelectionBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::instance().desktopUpdatePeer(request, params.get<"id">().view(), body)));
+        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::desktopUpdatePeer(request, params.get<"id">().view(), body)));
     }
 
     ruvia::task<ruvia::http_response> desktopPeerConfig(ruvia::context& c, const VpnIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::instance().desktopPeerConfig(request, params.get<"id">().view())));
+        co_return c.json_raw(service::middleware::dataJson(co_await VpnService::desktopPeerConfig(request, params.get<"id">().view())));
     }
 
     ruvia::task<void> desktopPeerConfigEvents(ruvia::context& c, const VpnIdParams& params) {
@@ -94,7 +94,7 @@ class VpnController final {
         service::middleware::RequestContext request(c, userId);
         co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
         co_await service::middleware::requirePermission(request, "iot:edge:query");
-        const auto connectionId = co_await VpnService::instance().openDesktopSession(request, peerId);
+        const auto connectionId = co_await VpnService::openDesktopSession(request, peerId);
         ruvia::task_group leases(c.worker());
         // Handle options replace tokens, so renewal keeps the request's cancellation.
         const ruvia::stop_group renewalStop({ c.stop_token(), leases.token() });
@@ -109,7 +109,7 @@ class VpnController final {
                     }
                     service::middleware::RequestContext renewal(c, userId, renewalStop.token());
                     // Redis resource maintenance only: no business query or edge traffic.
-                    co_await VpnService::instance().renewDesktopSession(renewal, peerId, connectionId);
+                    co_await VpnService::renewDesktopSession(renewal, peerId, connectionId);
                 }
             } catch (...) {
                 leaseFailure = std::current_exception();
@@ -129,8 +129,8 @@ class VpnController final {
             co_await service::middleware::requirePermission(request, "iot:vpn:query");
             co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
             co_await service::middleware::requirePermission(request, "iot:edge:query");
-            auto config = co_await VpnService::instance().desktopPeerConfig(request, peerId);
-            scope->networkId = co_await VpnService::instance().desktopPeerNetworkId(request, peerId);
+            auto config = co_await VpnService::desktopPeerConfig(request, peerId);
+            scope->networkId = co_await VpnService::desktopPeerNetworkId(request, peerId);
             scope->edgeNodeIds.clear();
             const auto parsed = ruvia::json_value::parse(config).value();
             if (const auto ids = parsed.get<ruvia::model_array<ruvia::model_string>>("edgeNodeIds").take_value()) {
@@ -183,7 +183,7 @@ class VpnController final {
         co_await leases.join();
         // Expiry is the fallback if the Worker or Redis is unavailable.
         try {
-            co_await VpnService::instance().closeDesktopSession(request, peerId, connectionId);
+            co_await VpnService::closeDesktopSession(request, peerId, connectionId);
         } catch (...) {
             if (!failure) {
                 failure = std::current_exception();
@@ -196,7 +196,7 @@ class VpnController final {
 
     ruvia::task<ruvia::http_response> desktopDeletePeer(ruvia::context& c, const VpnIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await VpnService::instance().desktopDeletePeer(request, params.get<"id">().view());
+        co_await VpnService::desktopDeletePeer(request, params.get<"id">().view());
         co_return c.json_raw(service::middleware::dataJson("null"));
     }
 };

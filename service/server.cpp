@@ -940,6 +940,7 @@ void configureServer(
         })
         .use_worker_state<ruvia::stop_token>()
         .use_worker_state<service::common::UuidV7State>()
+        .use_worker_state<service::link::PublicIpCache>()
         .use_worker_state<service::common::MasterSecretKey>(
             [secret = components.secretKey] {
                 return service::common::MasterSecretKey{ secret };
@@ -964,8 +965,8 @@ void configureServer(
         .use_worker_state<service::edge::gateway::FirmwareCleanupSignal>()
         .use_worker_state<service::device::DeviceCommandPort>([] {
             return service::device::DeviceCommandPort{
-                &service::command::CommandService::statuses<service::middleware::RequestContext>,
-                &service::command::CommandService::fillOperations<service::middleware::RequestContext>,
+                &service::command::CommandService::statuses,
+                &service::command::CommandService::fillOperations,
             };
         })
         .use_worker_state<service::common::InternalMetricsConfig>([token = components.internalMetricsToken] {

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <limits>
+#include <mk_mediakit.h>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -478,11 +479,19 @@ ZlmSdk::~ZlmSdk() {
     stop();
 }
 
-void ZlmSdk::RtpServerDeleter::operator()(
-    std::remove_pointer_t<mk_rtp_server>* server
-) const noexcept {
+struct ZlmSdk::NativeCallbacks final {
+    static void API_CALL handleMediaChanged(int registered, const mk_media_source source);
+    static void API_CALL handleMediaPlay(const mk_media_info media, const mk_auth_invoker invoker, const mk_sock_info sender);
+    static void API_CALL handleHttpRequest(const mk_parser parser, const mk_http_response_invoker invoker, int* consumed, const mk_sock_info sender);
+    static void API_CALL handleWebRtcAnswer(void* userData, const char* answer, const char* error);
+    static void API_CALL releaseHttpInvoker(void* userData);
+    static void API_CALL handleRtpDetached(void* userData);
+    static void API_CALL releaseRtpCallback(void* userData);
+};
+
+void ZlmSdk::RtpServerDeleter::operator()(void* server) const noexcept {
     if (server != nullptr) {
-        mk_rtp_server_release(server);
+        mk_rtp_server_release(static_cast<mk_rtp_server>(server));
     }
 }
 
@@ -552,9 +561,9 @@ void ZlmSdk::start() {
         mk_env_init(&sdkConfig);
 
         mk_events events{};
-        events.on_mk_media_changed = &ZlmSdk::handleMediaChanged;
-        events.on_mk_media_play = &ZlmSdk::handleMediaPlay;
-        events.on_mk_http_request = &ZlmSdk::handleHttpRequest;
+        events.on_mk_media_changed = &ZlmSdk::NativeCallbacks::handleMediaChanged;
+        events.on_mk_media_play = &ZlmSdk::NativeCallbacks::handleMediaPlay;
+        events.on_mk_http_request = &ZlmSdk::NativeCallbacks::handleHttpRequest;
         mk_events_listen(&events);
 
         ports_.http = mk_http_server_start(config_.httpPort, 0);
@@ -671,17 +680,17 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
             RtpServerPtr server(raw);
             const auto parsedSsrc = ruvia::parse_integer<std::uint32_t>(ssrc).value_or(0);
             if (parsedSsrc != 0) {
-                mk_rtp_server_update_ssrc(server.get(), parsedSsrc);
+                mk_rtp_server_update_ssrc(static_cast<mk_rtp_server>(server.get()), parsedSsrc);
             }
 
             auto detachState = std::make_unique<RtpCallbackState>(RtpCallbackState{
                 .callbacks = callbacks_,
                 .stream = streamId,
                 .owner = owner });
-            mk_rtp_server_set_on_detach2(server.get(), &ZlmSdk::handleRtpDetached, detachState.get(), &ZlmSdk::releaseRtpCallback);
+            mk_rtp_server_set_on_detach2(static_cast<mk_rtp_server>(server.get()), &ZlmSdk::NativeCallbacks::handleRtpDetached, detachState.get(), &ZlmSdk::NativeCallbacks::releaseRtpCallback);
             detachState.release();
 
-            const auto actualPort = mk_rtp_server_port(server.get());
+            const auto actualPort = mk_rtp_server_port(static_cast<mk_rtp_server>(server.get()));
             bool inserted = false;
             {
                 std::lock_guard lock(rtpMutex_);
@@ -885,9 +894,9 @@ std::string ZlmSdk::sdkIni() const {
     return ini.str();
 }
 
-void API_CALL ZlmSdk::handleMediaPlay(const mk_media_info media, const mk_auth_invoker invoker, const mk_sock_info) {
+void API_CALL ZlmSdk::NativeCallbacks::handleMediaPlay(const mk_media_info media, const mk_auth_invoker invoker, const mk_sock_info) {
     try {
-        const auto state = activeCallbacks();
+        const auto state = ZlmSdk::activeCallbacks();
         if (!state) {
             mk_auth_invoker_do(invoker, "media service unavailable");
             return;
@@ -899,7 +908,7 @@ void API_CALL ZlmSdk::handleMediaPlay(const mk_media_info media, const mk_auth_i
         const auto token = queryParameter(query, "token");
         const auto allowed =
             app == kRtpApp && expires &&
-            authorizePlay(*state, stream, token, *expires);
+            ZlmSdk::authorizePlay(*state, stream, token, *expires);
         mk_auth_invoker_do(invoker, allowed ? nullptr : "invalid or expired play token");
     } catch (const std::exception& error) {
         LOG_ERROR << "[GB28181][ZLM SDK] handleMediaPlay exception: " << error.what();
@@ -916,9 +925,9 @@ std::shared_ptr<ZlmSdk::CallbackState> ZlmSdk::activeCallbacks() {
     return state && state->active.load() ? state : nullptr;
 }
 
-void API_CALL ZlmSdk::handleMediaChanged(int registered, const mk_media_source source) {
+void API_CALL ZlmSdk::NativeCallbacks::handleMediaChanged(int registered, const mk_media_source source) {
     try {
-        const auto state = activeCallbacks();
+        const auto state = ZlmSdk::activeCallbacks();
         if (!state) {
             return;
         }
@@ -946,19 +955,19 @@ void API_CALL ZlmSdk::handleMediaChanged(int registered, const mk_media_source s
     }
 }
 
-void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_response_invoker invoker, int* consumed, const mk_sock_info) {
+void API_CALL ZlmSdk::NativeCallbacks::handleHttpRequest(const mk_parser parser, const mk_http_response_invoker invoker, int* consumed, const mk_sock_info) {
     if (consumed == nullptr) {
         return;
     }
     *consumed = 0;
     try {
-        if (!activeCallbacks() ||
+        if (!ZlmSdk::activeCallbacks() ||
             std::string_view(safe(mk_parser_get_url(parser))) != kWebRtcPath) {
             return;
         }
 
         *consumed = 1;
-        const auto state = activeCallbacks();
+        const auto state = ZlmSdk::activeCallbacks();
         const auto app = std::string(safe(mk_parser_get_url_param(parser, "app")));
         const auto stream = std::string(safe(mk_parser_get_url_param(parser, "stream")));
         const auto type = std::string(safe(mk_parser_get_url_param(parser, "type")));
@@ -967,7 +976,7 @@ void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_re
         std::size_t contentLength = 0;
         const auto* offer = mk_parser_get_content(parser, &contentLength);
         if (!state || app != kRtpApp || type != "play" || !expires ||
-            !authorizePlay(*state, stream, token, *expires) || offer == nullptr ||
+            !ZlmSdk::authorizePlay(*state, stream, token, *expires) || offer == nullptr ||
             contentLength == 0) {
             const char* headers[] = { "Content-Type", "application/json", nullptr };
             WebRtcResponseModel body;
@@ -980,7 +989,7 @@ void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_re
         const auto rtcUrl =
             "rtc://" + std::string(kDefaultVhost) + "/" + app + "/" + stream;
         auto* cloned = mk_http_response_invoker_clone(invoker);
-        mk_webrtc_get_answer_sdp2(cloned, &ZlmSdk::releaseHttpInvoker, &ZlmSdk::handleWebRtcAnswer, type.c_str(), offer, rtcUrl.c_str());
+        mk_webrtc_get_answer_sdp2(cloned, &ZlmSdk::NativeCallbacks::releaseHttpInvoker, &ZlmSdk::NativeCallbacks::handleWebRtcAnswer, type.c_str(), offer, rtcUrl.c_str());
     } catch (const std::exception& error) {
         LOG_ERROR << "[GB28181][ZLM SDK] handleHttpRequest exception: " << error.what();
         if (*consumed != 0) {
@@ -996,10 +1005,10 @@ void API_CALL ZlmSdk::handleHttpRequest(const mk_parser parser, const mk_http_re
     }
 }
 
-void API_CALL ZlmSdk::handleWebRtcAnswer(void* userData, const char* answer, const char* error) {
+void API_CALL ZlmSdk::NativeCallbacks::handleWebRtcAnswer(void* userData, const char* answer, const char* error) {
     const auto invoker = static_cast<mk_http_response_invoker>(userData);
     try {
-        const auto state = activeCallbacks();
+        const auto state = ZlmSdk::activeCallbacks();
         const char* headers[5] = { "Content-Type", "application/json", nullptr, nullptr, nullptr };
         if (state && !state->corsOrigin.empty()) {
             headers[2] = "Access-Control-Allow-Origin";
@@ -1024,7 +1033,7 @@ void API_CALL ZlmSdk::handleWebRtcAnswer(void* userData, const char* answer, con
     }
 }
 
-void API_CALL ZlmSdk::releaseHttpInvoker(void* userData) {
+void API_CALL ZlmSdk::NativeCallbacks::releaseHttpInvoker(void* userData) {
     if (userData != nullptr) {
         mk_http_response_invoker_clone_release(
             static_cast<mk_http_response_invoker>(userData)
@@ -1032,7 +1041,7 @@ void API_CALL ZlmSdk::releaseHttpInvoker(void* userData) {
     }
 }
 
-void API_CALL ZlmSdk::handleRtpDetached(void* userData) {
+void API_CALL ZlmSdk::NativeCallbacks::handleRtpDetached(void* userData) {
     try {
         const auto* detached = static_cast<RtpCallbackState*>(userData);
         if (detached == nullptr) {
@@ -1058,7 +1067,7 @@ void API_CALL ZlmSdk::handleRtpDetached(void* userData) {
     }
 }
 
-void API_CALL ZlmSdk::releaseRtpCallback(void* userData) {
+void API_CALL ZlmSdk::NativeCallbacks::releaseRtpCallback(void* userData) {
     delete static_cast<RtpCallbackState*>(userData);
 }
 

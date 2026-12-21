@@ -41,20 +41,19 @@ class EdgeController final {
     using Registry = service::edge_node::debug::EventRegistry<service::edge_node::debug::EventContext>;
 
     static void registerDebugOperations(Registry& registry) {
-        using service::edge_node::debug::invokeEvent;
-        auto* handlers = &EdgeService::instance();
-        registry.add("edge.debug.authenticate", handlers, &invokeEvent<EdgeService, &EdgeService::authenticateDebugConnection, DebugAuthenticationBody>, { .authenticated = false });
-        registry.add("edge.serial.open", handlers, &invokeEvent<EdgeService, &EdgeService::openSerial, NodeSerialOpenInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.serial.command", handlers, &invokeEvent<EdgeService, &EdgeService::sendSerialCommand, NodeSerialCommandInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.serial.events.subscribe", handlers, &invokeEvent<EdgeService, &EdgeService::serialEvents, NodeSerialSessionInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.serial.close", handlers, &invokeEvent<EdgeService, &EdgeService::closeSerial, NodeSerialSessionInput>);
-        registry.add("edge.terminal.open", handlers, &invokeEvent<EdgeService, &EdgeService::openTerminal, TerminalOpenInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.terminal.events.subscribe", handlers, &invokeEvent<EdgeService, &EdgeService::terminalEvents, TerminalSessionInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.terminal.write", handlers, &invokeEvent<EdgeService, &EdgeService::writeTerminal, TerminalWriteInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.terminal.resize", handlers, &invokeEvent<EdgeService, &EdgeService::resizeTerminal, TerminalResizeInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.terminal.keepalive", handlers, &invokeEvent<EdgeService, &EdgeService::keepTerminalAlive, TerminalSessionInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.terminal.output.ack", handlers, &invokeEvent<EdgeService, &EdgeService::acknowledgeTerminalOutput, TerminalAckInput>, { .permission = "iot:edge:terminal" });
-        registry.add("edge.terminal.close", handlers, &invokeEvent<EdgeService, &EdgeService::closeTerminal, TerminalSessionInput>);
+        using service::edge_node::debug::invokeStaticEvent;
+        registry.add("edge.debug.authenticate", nullptr, &invokeStaticEvent<&EdgeService::authenticateDebugConnection, DebugAuthenticationBody>, { .authenticated = false });
+        registry.add("edge.serial.open", nullptr, &invokeStaticEvent<&EdgeService::openSerial, NodeSerialOpenInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.serial.command", nullptr, &invokeStaticEvent<&EdgeService::sendSerialCommand, NodeSerialCommandInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.serial.events.subscribe", nullptr, &invokeStaticEvent<&EdgeService::serialEvents, NodeSerialSessionInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.serial.close", nullptr, &invokeStaticEvent<&EdgeService::closeSerial, NodeSerialSessionInput>);
+        registry.add("edge.terminal.open", nullptr, &invokeStaticEvent<&EdgeService::openTerminal, TerminalOpenInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.terminal.events.subscribe", nullptr, &invokeStaticEvent<&EdgeService::terminalEvents, TerminalSessionInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.terminal.write", nullptr, &invokeStaticEvent<&EdgeService::writeTerminal, TerminalWriteInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.terminal.resize", nullptr, &invokeStaticEvent<&EdgeService::resizeTerminal, TerminalResizeInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.terminal.keepalive", nullptr, &invokeStaticEvent<&EdgeService::keepTerminalAlive, TerminalSessionInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.terminal.output.ack", nullptr, &invokeStaticEvent<&EdgeService::acknowledgeTerminalOutput, TerminalAckInput>, { .permission = "iot:edge:terminal" });
+        registry.add("edge.terminal.close", nullptr, &invokeStaticEvent<&EdgeService::closeTerminal, TerminalSessionInput>);
     }
 
     ruvia::task<void> debugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket) {
@@ -137,37 +136,37 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> ioState(ruvia::context& c, const EdgeIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().ioState(request, params.get<"id">().view());
+        auto result = co_await EdgeService::ioState(request, params.get<"id">().view());
         co_return c.json(service::common::ok<IoStateResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> controlIo(ruvia::context& c, const EdgeIdParams& params, const IoControlBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().controlIo(request, params.get<"id">().view(), body);
+        auto result = co_await EdgeService::controlIo(request, params.get<"id">().view(), body);
         co_return c.json(service::common::ok<IoControlResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> modbusGatewayPoints(ruvia::context& c, const EdgeIdParams& params, const ModbusGatewayPointsQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().modbusGatewayPoints(request, params.get<"id">().view(), query);
+        auto result = co_await EdgeService::modbusGatewayPoints(request, params.get<"id">().view(), query);
         co_return c.json(service::common::ok<ModbusGatewayPointsResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> modbusGateway(ruvia::context& c, const EdgeIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().modbusGateway(request, params.get<"id">().view());
+        auto result = co_await EdgeService::modbusGateway(request, params.get<"id">().view());
         co_return c.json(service::common::ok<ModbusGatewayResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> configureModbusGateway(ruvia::context& c, const EdgeIdParams& params, const ModbusGatewayBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().modbusGateway(request, params.get<"id">().view(), &body);
+        auto result = co_await EdgeService::modbusGateway(request, params.get<"id">().view(), &body);
         co_return c.json(service::common::ok<ModbusGatewayResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> reorderModbusGateway(ruvia::context& c, const EdgeIdParams& params, const ModbusGatewayOrderBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().reorderModbusGateway(request, params.get<"id">().view(), body);
+        co_await EdgeService::reorderModbusGateway(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
@@ -194,7 +193,7 @@ class EdgeManagementController final {
         namespace topic = service::message::live::topic;
         auto nodes = [inventory](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
             co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-            const auto all = co_await EdgeService::instance().inventory(request);
+            const auto all = co_await EdgeService::inventory(request);
             inventory->vpnNodes.clear();
             const auto rows = nodeRows(all, inventory->vpnNodes);
             inventory->collection.assign(rows);
@@ -210,14 +209,14 @@ class EdgeManagementController final {
         std::vector<service::middleware::LiveChannel> channels;
         channels.push_back({ "nodes", { std::string(topic::kEdge), std::string(topic::kEdgeGroup), std::string(topic::kVpn) }, nodes, [nodes, inventory](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                                 co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-                                const auto ids = co_await EdgeService::instance().changedNodeIds(request, changes, inventory->vpnNodes);
+                                const auto ids = co_await EdgeService::changedNodeIds(request, changes, inventory->vpnNodes);
                                 if (!ids) {
                                     co_return co_await nodes(request);
                                 }
                                 if (ids->empty()) {
                                     co_return std::nullopt;
                                 }
-                                const auto changed = co_await EdgeService::instance().inventory(request, *ids);
+                                const auto changed = co_await EdgeService::inventory(request, *ids);
                                 auto vpnNodes = inventory->vpnNodes;
                                 for (const auto& id : *ids) {
                                     vpnNodes.erase(id);
@@ -243,7 +242,7 @@ class EdgeManagementController final {
             const auto id = *nodeId;
             auto detail = [id](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                 co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-                co_return service::middleware::dataJson(service::middleware::modelJson(co_await EdgeService::instance().detail(request, id)));
+                co_return service::middleware::dataJson(service::middleware::modelJson(co_await EdgeService::detail(request, id)));
             };
             channels.push_back({ "detail", { std::string(topic::kEdge) }, detail, [detail, id](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                                     if (!touches(changes, topic::kEdge, id)) {
@@ -263,7 +262,7 @@ class EdgeManagementController final {
                 const auto view = std::make_shared<IoView>();
                 auto io = [id, view](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                     co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-                    const auto state = co_await EdgeService::instance().ioState(request, id);
+                    const auto state = co_await EdgeService::ioState(request, id);
                     view->devices.clear();
                     for (const auto& channel : state.get<"channels">()) {
                         for (const auto& binding : channel.get<"bindings">()) {
@@ -293,7 +292,7 @@ class EdgeManagementController final {
             if (dtuEnabled) {
                 auto dtu = [id](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                     co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-                    co_return service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, id));
+                    co_return service::middleware::dataJson(co_await EdgeService::dtuChannels(request, id));
                 };
                 channels.push_back({ "dtu", { std::string(topic::kEdgeDtu) }, dtu, [dtu, id](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                                         if (!touches(changes, topic::kEdgeDtu, id)) {
@@ -319,7 +318,7 @@ class EdgeManagementController final {
                     if (logsScope.source) {
                         query.set<"source">(*logsScope.source);
                     }
-                    co_return service::middleware::dataJson(service::middleware::modelJson(co_await EdgeService::instance().logSnapshot(request, id, query)));
+                    co_return service::middleware::dataJson(service::middleware::modelJson(co_await EdgeService::logSnapshot(request, id, query)));
                 };
                 channels.push_back({ "logs", { std::string(topic::kEdgeLogs) }, logs, [logs, id](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                                         if (!touches(changes, topic::kEdgeLogs, id)) {
@@ -337,14 +336,14 @@ class EdgeManagementController final {
                 const auto networks = std::make_shared<service::message::live::ChangeSet::Ids>();
                 auto vpn = [id, networks](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
                     co_await service::middleware::authPort(request).requirePermission(request, request.userId, "iot:edge:query");
-                    *networks = co_await EdgeService::instance().nodeNetworks(request, id);
-                    co_return service::middleware::dataJson(co_await EdgeService::instance().vpnState(request, id));
+                    *networks = co_await EdgeService::nodeNetworks(request, id);
+                    co_return service::middleware::dataJson(co_await EdgeService::vpnState(request, id));
                 };
                 channels.push_back({ "vpn", { std::string(topic::kVpn), std::string(topic::kEdge) }, vpn, [vpn, id, networks](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
                                         bool changed = touches(changes, topic::kEdge, id);
                                         if (const auto* ids = changes.find(topic::kVpn); !changed && ids) {
                                             changed = !*ids || touchesAny(**ids, *networks) ||
-                                                touchesAny(**ids, co_await EdgeService::instance().nodeNetworks(request, id));
+                                                touchesAny(**ids, co_await EdgeService::nodeNetworks(request, id));
                                         }
                                         if (!changed) {
                                             co_return std::nullopt;
@@ -460,95 +459,95 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> list(ruvia::context& c, const EdgeListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().list(request, query.get<"page">(), query.get<"pageSize">(), text(query.get<"keyword">()), text(query.get<"status">()), text(query.get<"groupId">()));
+        auto result = co_await EdgeService::list(request, query.get<"page">(), query.get<"pageSize">(), text(query.get<"keyword">()), text(query.get<"status">()), text(query.get<"groupId">()));
         co_return c.json(service::common::ok<EdgePageResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> detail(ruvia::context& c, const EdgeIdParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto result = co_await EdgeService::instance().detail(request, body.get<"id">().view());
+        auto result = co_await EdgeService::detail(request, body.get<"id">().view());
         co_return c.json(service::common::ok<EdgeNodeResponse>(std::move(result)));
     }
 
     ruvia::task<ruvia::http_response> groups(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<EdgeGroupsResponse>(co_await EdgeService::instance().groups(request)));
+        co_return c.json(service::common::ok<EdgeGroupsResponse>(co_await EdgeService::groups(request)));
     }
 
     ruvia::task<ruvia::http_response> createGroup(ruvia::context& c, const EdgeGroupBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().createGroup(request, body);
+        co_await EdgeService::createGroup(request, body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> updateGroup(ruvia::context& c, const EdgeIdParams& params, const EdgeGroupBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().updateGroup(request, params.get<"id">().view(), body);
+        co_await EdgeService::updateGroup(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> removeGroup(ruvia::context& c, const EdgeIdParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().removeGroup(request, body.get<"id">().view());
+        co_await EdgeService::removeGroup(request, body.get<"id">().view());
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> enrollment(ruvia::context& c, const EdgeIdParams& params, const EnrollmentBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().setEnrollment(request, params.get<"id">().view(), body);
+        co_await EdgeService::setEnrollment(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> removeEnrollment(ruvia::context& c, const EdgeIdParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().removeEnrollment(request, body.get<"id">().view());
+        co_await EdgeService::removeEnrollment(request, body.get<"id">().view());
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> reorderNodes(ruvia::context& c, const ReorderNodesBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().reorderNodes(request, body);
+        co_await EdgeService::reorderNodes(request, body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> renameNode(ruvia::context& c, const EdgeIdParams& params, const NodeNameBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().renameNode(request, params.get<"id">().view(), body);
+        co_await EdgeService::renameNode(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> setNodeGroup(ruvia::context& c, const EdgeIdParams& params, const NodeGroupBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().setNodeGroup(request, params.get<"id">().view(), body);
+        co_await EdgeService::setNodeGroup(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> network(ruvia::context& c, const EdgeIdParams& params, const NetworkBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().queueNetwork(request, params.get<"id">().view(), body);
+        co_await EdgeService::queueNetwork(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> dtuChannels(ruvia::context& c, const EdgeIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await EdgeService::instance().dtuChannels(request, params.get<"id">().view())));
+        co_return c.json_raw(service::middleware::dataJson(co_await EdgeService::dtuChannels(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> saveDtuChannel(ruvia::context& c, const EdgeIdParams& params, const DtuChannelBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().saveDtuChannel(request, params.get<"id">().view(), body);
+        co_await EdgeService::saveDtuChannel(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> deleteDtuChannel(ruvia::context& c, const DtuChannelParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().deleteDtuChannel(request, body.get<"id">().view(), body.get<"channelId">().view());
+        co_await EdgeService::deleteDtuChannel(request, body.get<"id">().view(), body.get<"channelId">().view());
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> sync(ruvia::context& c, const EdgeIdParams& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().syncNode(request, body.get<"id">().view());
+        co_await EdgeService::syncNode(request, body.get<"id">().view());
         co_return c.json(service::common::operation("ok"));
     }
 
@@ -557,7 +556,7 @@ class EdgeManagementController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto id = params.get<"id">().view();
         FirmwareReuseResult result{};
-        result.set<"reused">(co_await EdgeService::instance().reuseFirmware(request, id, body));
+        result.set<"reused">(co_await EdgeService::reuseFirmware(request, id, body));
         co_return c.json(result);
     }
 
@@ -568,7 +567,7 @@ class EdgeManagementController final {
         }
         const auto id = params.get<"id">().view();
         try {
-            co_await EdgeService::instance().uploadFirmware(
+            co_await EdgeService::uploadFirmware(
                 request,
                 id,
                 configuration,
@@ -592,13 +591,13 @@ class EdgeManagementController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         LogsQuery query;
         query.set<"limit">(kDefaultLogsLimit);
-        (void)co_await EdgeService::instance().logs(request, body.get<"id">().view(), query);
+        (void)co_await EdgeService::logs(request, body.get<"id">().view(), query);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<ruvia::http_response> logLevel(ruvia::context& c, const EdgeIdParams& params, const LogLevelBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await EdgeService::instance().setLogLevel(request, params.get<"id">().view(), body);
+        co_await EdgeService::setLogLevel(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 };

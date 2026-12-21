@@ -32,7 +32,7 @@ class AuthController final {
     static service::middleware::AuthPort port() {
         return service::middleware::AuthPort{
             .verifyAccessToken = &verifyAccessToken<ruvia::context>,
-            .requirePermission = &AuthService::requirePermission<service::middleware::RequestContext>,
+            .requirePermission = &AuthService::requirePermission,
             .currentUserSnapshot = &currentUserSnapshot,
             .verifySession = &verifySession<ruvia::context>,
             .isRevoked = &isRevoked,
@@ -63,7 +63,7 @@ class AuthController final {
 
     template <typename Context>
     static ruvia::task<void> verifySession(Context& c, service::middleware::AccessTokenCheck& check) {
-        return AuthService::instance().verifyActiveSession(c, check);
+        return AuthService::verifyActiveSession(c, check);
     }
 
     static bool isRevoked(ruvia::context& c, const service::middleware::AuthenticatedUser& user) {
@@ -71,26 +71,26 @@ class AuthController final {
     }
 
     static ruvia::task<std::string> currentUserSnapshot(service::middleware::RequestContext& request) {
-        const auto response = service::common::ok<CurrentUserResponse>(co_await AuthService::instance().current(request, request.userId));
+        const auto response = service::common::ok<CurrentUserResponse>(co_await AuthService::current(request, request.userId));
         co_return ruvia::to_json(response);
     }
 
     ruvia::task<ruvia::http_response> login(ruvia::context& c, const LoginBody& body) {
-        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::instance().login(c, body)));
+        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::login(c, body)));
     }
 
     ruvia::task<ruvia::http_response> refresh(ruvia::context& c, const RefreshBody& body) {
-        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::instance().refresh(c, body)));
+        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::refresh(c, body)));
     }
 
     ruvia::task<ruvia::http_response> logout(ruvia::context& c) {
-        co_await AuthService::instance().logout(c);
+        co_await AuthService::logout(c);
         co_return c.json(service::common::operation("退出成功"));
     }
 
     ruvia::task<ruvia::http_response> me(ruvia::context& c) {
         const auto principal = service::middleware::requireAuth(c);
-        co_return c.json(service::common::ok<CurrentUserResponse>(co_await AuthService::instance().current(c, principal.userId)));
+        co_return c.json(service::common::ok<CurrentUserResponse>(co_await AuthService::current(c, principal.userId)));
     }
 
     ruvia::task<ruvia::http_response> listGrants(ruvia::context& c) {

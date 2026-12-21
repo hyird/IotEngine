@@ -10,6 +10,8 @@
 
 #include <ruvia/worker_pool.h>
 
+#include "service/common/http.h"
+#include "service/common/secret_key.h"
 #include "service/modules/link/link.service.h"
 
 namespace {

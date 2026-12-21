@@ -6,7 +6,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <mk_mediakit.h>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -91,11 +90,13 @@ class ZlmSdk final {
     };
 
     struct RtpServerDeleter {
-        void operator()(std::remove_pointer_t<mk_rtp_server>* server) const noexcept;
+        void operator()(void* server) const noexcept;
     };
 
-    using RtpServerPtr =
-        std::unique_ptr<std::remove_pointer_t<mk_rtp_server>, RtpServerDeleter>;
+    using RtpServerPtr = std::unique_ptr<void, RtpServerDeleter>;
+
+    struct NativeCallbacks;
+    friend struct NativeCallbacks;
 
     MediaConfig config_;
     MediaServerPorts ports_;
@@ -118,13 +119,6 @@ class ZlmSdk final {
 
     static std::shared_ptr<CallbackState> activeCallbacks();
     static bool authorizePlay(const CallbackState& state, std::string_view stream, std::string_view token, std::int64_t expires);
-    static void API_CALL handleMediaChanged(int registered, const mk_media_source source);
-    static void API_CALL handleMediaPlay(const mk_media_info media, const mk_auth_invoker invoker, const mk_sock_info sender);
-    static void API_CALL handleHttpRequest(const mk_parser parser, const mk_http_response_invoker invoker, int* consumed, const mk_sock_info sender);
-    static void API_CALL handleWebRtcAnswer(void* userData, const char* answer, const char* error);
-    static void API_CALL releaseHttpInvoker(void* userData);
-    static void API_CALL handleRtpDetached(void* userData);
-    static void API_CALL releaseRtpCallback(void* userData);
 };
 
 // ZLMediaKit owns a process-global callback table and its own worker threads.

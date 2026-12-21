@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mk_mediakit.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
