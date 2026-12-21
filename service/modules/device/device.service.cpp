@@ -2370,6 +2370,49 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> DeviceShareService::
     co_return co_await loadShareTargets(c, owner);
 }
 
+ruvia::task<void> replaceResourceShares(
+    ruvia::db_transaction& transaction,
+    service::common::UuidV7State& uuidState,
+    std::string_view resourceType,
+    std::string_view resourceId,
+    std::string_view actorUserId,
+    std::string_view auditAction,
+    const std::vector<NormalizedShare>& shares
+) {
+    using Grant = service::auth::entities::ResourceGrantEntity;
+    auto removeBuilder = transaction.repository<Grant>().delete_builder();
+    removeBuilder.where(Grant::column<"resource_type">() == resourceType)
+        .and_where(Grant::column<"resource_id">() == resourceId)
+        .and_where(ruvia::db_expr(ruvia::pg_column<Grant, "actions">().json_has_key("manage")).is_false());
+    (void)co_await removeBuilder.execute();
+    for (const auto& share : shares) {
+        const std::string subjectType = share.subjectType == "user" ? "user" : "dept";
+        const std::string actionsJson =
+            share.accessLevel == "operate" ? R"(["read","control"])" : R"(["read"])";
+        const auto grantId = service::utils::nextUuid(uuidState);
+        const std::array<std::string_view, 7> insertColumns{ Grant::column_name<"id">(), Grant::column_name<"subject_type">(), Grant::column_name<"subject_id">(), Grant::column_name<"resource_type">(), Grant::column_name<"resource_id">(), Grant::column_name<"actions">(), Grant::column_name<"created_by">() };
+        auto insertBuilder = transaction.repository<Grant>().insert_builder();
+        ruvia::db_values_builder insertValues(insertColumns);
+        insertValues.row({ sql::uuid(grantId), ruvia::db_expr::value(subjectType), sql::uuid(share.subjectId), ruvia::db_expr::value(resourceType), ruvia::db_expr::value(resourceId), ruvia::db_expr::value(actionsJson).cast(ruvia::db_data_type::jsonb), sql::uuid(actorUserId) });
+        const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
+        const std::array<ruvia::db_assignment, 2> updateCols{ {
+            Grant::column<"actions">().set(ruvia::db_expr::value(actionsJson).cast(ruvia::db_data_type::jsonb)),
+            Grant::column<"updated_at">().set_now(),
+        } };
+        insertBuilder.insert_from(insertColumns, insertValues.query())
+            .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
+        (void)co_await insertBuilder.execute();
+    }
+    const auto auditId = service::utils::nextUuid(uuidState);
+    const auto shareCount = static_cast<std::int64_t>(shares.size());
+    const std::array<std::string_view, 7> auditColumns{ entities::SecurityAuditLogEntity::column_name<"id">(), entities::SecurityAuditLogEntity::column_name<"actor_user_id">(), entities::SecurityAuditLogEntity::column_name<"action">(), entities::SecurityAuditLogEntity::column_name<"resource_type">(), entities::SecurityAuditLogEntity::column_name<"resource_id">(), entities::SecurityAuditLogEntity::column_name<"outcome">(), entities::SecurityAuditLogEntity::column_name<"details">() };
+    auto auditBuilder = transaction.repository<entities::SecurityAuditLogEntity>().insert_builder();
+    ruvia::db_values_builder auditValues(auditColumns);
+    auditValues.row({ sql::uuid(auditId), sql::uuid(actorUserId), ruvia::db_expr::value(auditAction), ruvia::db_expr::value(resourceType), sql::uuid(resourceId), ruvia::db_expr::value("success"), ruvia::pg_expr::jsonb_build_object({ sql::text("share_count"), ruvia::db_expr::value(shareCount).cast(ruvia::db_data_type::integer) }) });
+    auditBuilder.insert_from(auditColumns, auditValues.query());
+    (void)co_await auditBuilder.execute();
+}
+
 ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContext& c, std::string_view deviceId, const ReplaceDeviceSharesBody& body) {
     auto decision =
         co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner, c.userId);
@@ -2384,39 +2427,15 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
             service::common::fail(18001, "设备不存在", 404);
         }
         co_await validateShareTargets(transaction, shares, *ownerId);
-
-        using Grant = service::auth::entities::ResourceGrantEntity;
-        auto removeBuilder = transaction.repository<Grant>().delete_builder();
-        removeBuilder.where(Grant::column<"resource_type">() == "device")
-            .and_where(Grant::column<"resource_id">() == deviceId)
-            .and_where(ruvia::db_expr(ruvia::pg_column<Grant, "actions">().json_has_key("manage")).is_false());
-        (void)co_await removeBuilder.execute();
-        for (const auto& share : shares) {
-            const std::string subjectType = share.subjectType == "user" ? "user" : "dept";
-            const std::string actionsJson =
-                share.accessLevel == "operate" ? R"(["read","control"])" : R"(["read"])";
-            const auto grantId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
-            const std::array<std::string_view, 7> insertColumns{ Grant::column_name<"id">(), Grant::column_name<"subject_type">(), Grant::column_name<"subject_id">(), Grant::column_name<"resource_type">(), Grant::column_name<"resource_id">(), Grant::column_name<"actions">(), Grant::column_name<"created_by">() };
-            auto insertBuilder = transaction.repository<Grant>().insert_builder();
-            ruvia::db_values_builder insertValues(insertColumns);
-            insertValues.row({ sql::uuid(grantId), ruvia::db_expr::value(subjectType), sql::uuid(share.subjectId), ruvia::db_expr::value("device"), ruvia::db_expr::value(deviceId), ruvia::db_expr::value(actionsJson).cast(ruvia::db_data_type::jsonb), sql::uuid(decision.actor.userId) });
-            const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
-            const std::array<ruvia::db_assignment, 2> updateCols{ {
-                Grant::column<"actions">().set(ruvia::db_expr::value(actionsJson).cast(ruvia::db_data_type::jsonb)),
-                Grant::column<"updated_at">().set_now(),
-            } };
-            insertBuilder.insert_from(insertColumns, insertValues.query())
-                .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
-            (void)co_await insertBuilder.execute();
-        }
-        const auto auditId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
-        const auto shareCount = static_cast<std::int64_t>(shares.size());
-        const std::array<std::string_view, 7> auditColumns{ entities::SecurityAuditLogEntity::column_name<"id">(), entities::SecurityAuditLogEntity::column_name<"actor_user_id">(), entities::SecurityAuditLogEntity::column_name<"action">(), entities::SecurityAuditLogEntity::column_name<"resource_type">(), entities::SecurityAuditLogEntity::column_name<"resource_id">(), entities::SecurityAuditLogEntity::column_name<"outcome">(), entities::SecurityAuditLogEntity::column_name<"details">() };
-        auto auditBuilder = transaction.repository<entities::SecurityAuditLogEntity>().insert_builder();
-        ruvia::db_values_builder auditValues(auditColumns);
-        auditValues.row({ sql::uuid(auditId), sql::uuid(decision.actor.userId), ruvia::db_expr::value("device.share.replace"), ruvia::db_expr::value("device"), sql::uuid(deviceId), ruvia::db_expr::value("success"), ruvia::pg_expr::jsonb_build_object({ sql::text("share_count"), ruvia::db_expr::value(shareCount).cast(ruvia::db_data_type::integer) }) });
-        auditBuilder.insert_from(auditColumns, auditValues.query());
-        (void)co_await auditBuilder.execute();
+        co_await replaceResourceShares(
+            transaction,
+            c.worker_state<service::common::UuidV7State>(),
+            "device",
+            deviceId,
+            decision.actor.userId,
+            "device.share.replace",
+            shares
+        );
     });
     co_await service::system::OutboxService::notifyCommitted(c);
 }
@@ -2468,39 +2487,15 @@ ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestC
             service::common::fail(18007, "设备分组不存在", 404);
         }
         co_await validateShareTargets(transaction, shares, *ownerId);
-
-        using Grant = service::auth::entities::ResourceGrantEntity;
-        auto removeBuilder = transaction.repository<Grant>().delete_builder();
-        removeBuilder.where(Grant::column<"resource_type">() == "device_group")
-            .and_where(Grant::column<"resource_id">() == groupId)
-            .and_where(ruvia::db_expr(ruvia::pg_column<Grant, "actions">().json_has_key("manage")).is_false());
-        (void)co_await removeBuilder.execute();
-        for (const auto& share : shares) {
-            const std::string subjectType = share.subjectType == "user" ? "user" : "dept";
-            const std::string actionsJson =
-                share.accessLevel == "operate" ? R"(["read","control"])" : R"(["read"])";
-            const auto grantId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
-            const std::array<std::string_view, 7> insertColumns{ Grant::column_name<"id">(), Grant::column_name<"subject_type">(), Grant::column_name<"subject_id">(), Grant::column_name<"resource_type">(), Grant::column_name<"resource_id">(), Grant::column_name<"actions">(), Grant::column_name<"created_by">() };
-            auto insertBuilder = transaction.repository<Grant>().insert_builder();
-            ruvia::db_values_builder insertValues(insertColumns);
-            insertValues.row({ sql::uuid(grantId), ruvia::db_expr::value(subjectType), sql::uuid(share.subjectId), ruvia::db_expr::value("device_group"), ruvia::db_expr::value(groupId), ruvia::db_expr::value(actionsJson).cast(ruvia::db_data_type::jsonb), sql::uuid(actor.userId) });
-            const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
-            const std::array<ruvia::db_assignment, 2> updateCols{ {
-                Grant::column<"actions">().set(ruvia::db_expr::value(actionsJson).cast(ruvia::db_data_type::jsonb)),
-                Grant::column<"updated_at">().set_now(),
-            } };
-            insertBuilder.insert_from(insertColumns, insertValues.query())
-                .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
-            (void)co_await insertBuilder.execute();
-        }
-        const auto auditId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
-        const auto shareCount = static_cast<std::int64_t>(shares.size());
-        const std::array<std::string_view, 7> auditColumns{ entities::SecurityAuditLogEntity::column_name<"id">(), entities::SecurityAuditLogEntity::column_name<"actor_user_id">(), entities::SecurityAuditLogEntity::column_name<"action">(), entities::SecurityAuditLogEntity::column_name<"resource_type">(), entities::SecurityAuditLogEntity::column_name<"resource_id">(), entities::SecurityAuditLogEntity::column_name<"outcome">(), entities::SecurityAuditLogEntity::column_name<"details">() };
-        auto auditBuilder = transaction.repository<entities::SecurityAuditLogEntity>().insert_builder();
-        ruvia::db_values_builder auditValues(auditColumns);
-        auditValues.row({ sql::uuid(auditId), sql::uuid(actor.userId), ruvia::db_expr::value("device_group.share.replace"), ruvia::db_expr::value("device_group"), sql::uuid(groupId), ruvia::db_expr::value("success"), ruvia::pg_expr::jsonb_build_object({ sql::text("share_count"), ruvia::db_expr::value(shareCount).cast(ruvia::db_data_type::integer) }) });
-        auditBuilder.insert_from(auditColumns, auditValues.query());
-        (void)co_await auditBuilder.execute();
+        co_await replaceResourceShares(
+            transaction,
+            c.worker_state<service::common::UuidV7State>(),
+            "device_group",
+            groupId,
+            actor.userId,
+            "device_group.share.replace",
+            shares
+        );
     });
     co_await service::system::OutboxService::notifyCommitted(c);
 }

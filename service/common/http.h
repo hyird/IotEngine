@@ -96,18 +96,22 @@ class HttpError final : public std::exception {
     throw HttpError(code, message, status);
 }
 
-inline Page page(const ruvia::context_request& request) {
-    const auto integer = [&request](std::string_view name, std::int64_t fallback) {
-        return service::utils::parseInt64(request.query(name)).value_or(fallback);
-    };
+inline Page normalizePage(std::int64_t page, std::int64_t pageSize, std::int64_t maxPageSize = 100) {
     Page result;
-    result.page = (std::max)(std::int64_t{ 1 }, integer("page", 1));
-    result.pageSize = std::clamp<std::int64_t>(integer("pageSize", 20), 1, 100);
+    result.page = (std::max)(std::int64_t{ 1 }, page);
+    result.pageSize = std::clamp<std::int64_t>(pageSize, 1, maxPageSize);
     if (result.page - 1 > (std::numeric_limits<std::int64_t>::max)() / result.pageSize) {
         fail(kBadRequestErrorCode, "分页超出允许范围", 400);
     }
     result.offset = (result.page - 1) * result.pageSize;
     return result;
+}
+
+inline Page page(const ruvia::context_request& request) {
+    const auto integer = [&request](std::string_view name, std::int64_t fallback) {
+        return service::utils::parseInt64(request.query(name)).value_or(fallback);
+    };
+    return normalizePage(integer("page", 1), integer("pageSize", 20));
 }
 
 inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {

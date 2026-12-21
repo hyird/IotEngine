@@ -86,11 +86,7 @@ ruvia::task<std::optional<service::message::access::session::Entry>> loadSession
     ruvia::context& c,
     std::string_view rawKey
 ) {
-    static const ruvia::redis_script script(R"lua(
-local version = redis.call('GET', KEYS[1])
-if not version then return nil end
-return redis.call('HGET', ARGV[2] .. version, ARGV[1])
-)lua");
+    static const ruvia::redis_script script{ entities::kLoadSessionScript };
     const auto keyHash = service::utils::sha256Hex(rawKey);
     const std::string_view keys[]{ service::message::access::session::kActiveVersionKey };
     const std::string_view args[]{ keyHash, service::message::access::session::kVersionPrefix };

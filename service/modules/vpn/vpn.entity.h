@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include <ruvia/db_entity.h>
 
@@ -24,5 +25,14 @@ RUVIA_DB_PROJECTION(NetworkListItem, RUVIA_DB_COLUMN(document, std::string));
 RUVIA_DB_PROJECTION(DesktopDevice, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string));
 
 RUVIA_DB_PROJECTION(DesktopPeerConfig, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(hub_public_key, std::string), RUVIA_DB_COLUMN(hub_endpoint, std::string));
+
+inline constexpr std::string_view kRenewDesktopSessionScript = R"lua(
+local time=redis.call('TIME')
+local now=time[1]*1000+math.floor(time[2]/1000)
+redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)
+redis.call('ZADD',KEYS[1],now+tonumber(ARGV[2]),ARGV[1])
+redis.call('PEXPIRE',KEYS[1],ARGV[2])
+return 1
+)lua";
 
 } // namespace service::vpn::entities

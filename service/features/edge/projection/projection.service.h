@@ -689,10 +689,8 @@ class ProjectionService final {
                 co_await saveFirmwareResult(context, nodeId, envelope.firmware_update_result());
                 break;
             case pb::Envelope::kModemControlResult:
-                co_await saveModemResult(context, nodeId, envelope.modem_control_result());
-                break;
             case pb::Envelope::kPlatformConfigResult:
-                co_await savePlatformResult(context, nodeId, envelope.platform_config_result());
+                // Legacy wire tags kept parsed for EdgeNode compatibility; tasks removed.
                 break;
             case pb::Envelope::kConfigApplied:
                 co_await saveConfigApplied(context, nodeId, envelope.config_applied());
@@ -1603,76 +1601,6 @@ class ProjectionService final {
                 scheduleFirmwareCleanup(context);
             }
         }
-    }
-
-    static ruvia::task<void> saveModemResult(
-        ruvia::web_worker_context& context,
-        std::string_view nodeId,
-        const pb::ModemControlResult& result
-    ) {
-        if (result.request_id().size() != 16) {
-            co_return;
-        }
-        const auto id = service::common::uuidText(result.request_id());
-        std::string status = "running";
-        bool completed = false;
-        if (result.state() == pb::MODEM_CONTROL_ACCEPTED) {
-            status = "accepted";
-        } else if (result.state() == pb::MODEM_CONTROL_SUCCEEDED) {
-            status = "succeeded";
-            completed = true;
-        } else if (result.state() == pb::MODEM_CONTROL_FAILED) {
-            status = "failed";
-            completed = true;
-        }
-        const std::string json = "{\"message\":" + service::utils::jsonQuoted(result.message()) +
-            ",\"apn\":" + service::utils::jsonQuoted(result.apn()) + "}";
-        auto queryBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeTaskEntity>().update_builder();
-        queryBuilder.set(service::edge::persistence::EdgeTaskEntity::column<"status">().set(std::string_view(status))).set(service::edge::persistence::EdgeTaskEntity::column<"result">().set((ruvia::db_expr::value(std::string_view(json))).cast(ruvia::db_data_type::jsonb))).set(service::edge::persistence::EdgeTaskEntity::column<"updated_at">().set_now()).set(service::edge::persistence::EdgeTaskEntity::column<"completed_at">().set(ruvia::db_expr::case_when({ { (ruvia::db_expr::value(completed)).cast(ruvia::db_data_type::boolean), ruvia::db_expr::now() } }, ruvia::db_expr::null()))).where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"task_type">().name()) == ruvia::db_expr::value(std::string_view{ "modem" })).and_where(service::edge::persistence::EdgeTaskEntity::column<"status">().not_in({ "succeeded", "failed" }));
-        if ((co_await queryBuilder.execute()).affected_rows() > 0) {
-            co_await service::live::notifyOutboxIfWorker(context);
-        }
-    }
-
-    static ruvia::task<void> savePlatformResult(
-        ruvia::web_worker_context& context,
-        std::string_view nodeId,
-        const pb::PlatformConfigResult& result
-    ) {
-        if (result.request_id().size() != 16) {
-            co_return;
-        }
-        const auto id = service::common::uuidText(result.request_id());
-        const std::string status = result.success() ? "succeeded" : "failed";
-        const std::string json = "{\"message\":" + service::utils::jsonQuoted(result.message()) + "}";
-        ruvia::db_query transitioned;
-        transitioned.update(service::edge::persistence::EdgeTaskEntity::table_name())
-            .set(service::edge::persistence::EdgeTaskEntity::column<"status">().set(std::string_view(status)))
-            .set(service::edge::persistence::EdgeTaskEntity::column<"result">().set((ruvia::db_expr::value(std::string_view(json))).cast(ruvia::db_data_type::jsonb)))
-            .set(service::edge::persistence::EdgeTaskEntity::column<"updated_at">().set_now())
-            .set(service::edge::persistence::EdgeTaskEntity::column<"completed_at">().set_now())
-            .where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
-            .and_where(ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
-            .and_where(service::edge::persistence::EdgeTaskEntity::column<"task_type">().in({ "platform_upsert", "platform_delete" }))
-            .and_where(service::edge::persistence::EdgeTaskEntity::column<"status">().not_in({ "succeeded", "failed" }))
-            .returning({ ruvia::pg_expr::json_get_text(service::edge::persistence::EdgeTaskEntity::column<"request">().to_expr(), "platform_id").cast(ruvia::db_data_type::uuid).as("platform_id"), ruvia::db_expr::column(service::edge::persistence::EdgeTaskEntity::column<"task_type">().name()) });
-
-        ruvia::pg_query updated;
-        const auto removePlatform = ruvia::db_expr::value(result.success()).cast(ruvia::db_data_type::boolean).is_true() &&
-            (ruvia::db_expr::table_column("task", "task_type") == ruvia::db_expr::value("platform_delete"));
-        updated.update(service::edge::persistence::EdgeNodePlatformEntity::table_name(), "target")
-            .set(service::edge::persistence::EdgeNodePlatformEntity::column<"status">().set(ruvia::pg_expr::jsonb_build_object({ service::common::database::text("state"), service::common::database::text(result.success() ? "applied" : "failed"), service::common::database::text("message"), service::common::database::text(result.message()) })))
-            .set(service::edge::persistence::EdgeNodePlatformEntity::column<"updated_at">().set_now())
-            .update_from("transitioned", "task")
-            .where(service::edge::persistence::EdgeNodePlatformEntity::column<"node_id">("target").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
-            .and_where(service::edge::persistence::EdgeNodePlatformEntity::column<"platform_id">("target").to_expr() == ruvia::db_expr::table_column("task", "platform_id"))
-            .and_where(!removePlatform)
-            .returning({ service::edge::persistence::EdgeNodePlatformEntity::column<"platform_id">("target").to_expr() });
-
-        auto cleanupBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeNodePlatformEntity>().delete_builder("target");
-        ruvia::pg_write_query_builder(cleanupBuilder.with("transitioned", transitioned).with("updated", updated.query())).delete_using_cte("transitioned", "task").builder().where(removePlatform).and_where(service::edge::persistence::EdgeNodePlatformEntity::column<"node_id">("target").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(service::edge::persistence::EdgeNodePlatformEntity::column<"platform_id">("target").to_expr() == ruvia::db_expr::table_column("task", "platform_id"));
-        (void)co_await cleanupBuilder.execute();
-        co_await service::live::notifyOutboxIfWorker(context);
     }
 
     static ruvia::task<void> saveConfigApplied(ruvia::web_worker_context& context, std::string_view nodeId, const pb::ConfigApplied& result) {

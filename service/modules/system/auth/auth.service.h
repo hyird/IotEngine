@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -459,6 +460,14 @@ class AuthService final {
         requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor> && !std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_transaction>)
     static ruvia::task<bool> isSuperAdmin(Source& source, std::string_view userId) {
         return isSuperAdmin(db(source), userId);
+    }
+
+    static ruvia::task<std::set<std::string, std::less<>>> loadUserPermissions(ruvia::db_executor database, std::string_view userId);
+
+    template <typename Source>
+        requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor>)
+    static ruvia::task<std::set<std::string, std::less<>>> loadUserPermissions(Source& source, std::string_view userId) {
+        return loadUserPermissions(db(source), userId);
     }
 };
 

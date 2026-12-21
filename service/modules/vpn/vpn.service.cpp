@@ -1178,14 +1178,7 @@ ruvia::task<void> VpnService::renewDesktopSession(service::middleware::RequestCo
     const auto duration = std::to_string(service::message::vpn::kDesktopSessionLeaseMs);
     const std::string_view keys[]{ key };
     const std::string_view arguments[]{ connectionId, duration };
-    static const ruvia::redis_script script{ R"lua(
-local time=redis.call('TIME')
-local now=time[1]*1000+math.floor(time[2]/1000)
-redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)
-redis.call('ZADD',KEYS[1],now+tonumber(ARGV[2]),ARGV[1])
-redis.call('PEXPIRE',KEYS[1],ARGV[2])
-return 1
-)lua" };
+    static const ruvia::redis_script script{ entities::kRenewDesktopSessionScript };
     const auto reply = co_await redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
         service::utils::redis::throwValue("renew desktop VPN session", reply);

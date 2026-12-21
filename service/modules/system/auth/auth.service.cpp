@@ -55,14 +55,9 @@ class LoginRateLimiter final {
     }
 
     static ruvia::task<int> incrementKey(ruvia::context& context, std::string_view redisKey, std::string_view windowMs) {
-        static constexpr std::string_view script = R"lua(
-local failures = redis.call('INCR', KEYS[1])
-if failures == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
-return failures
-)lua";
         const std::array<std::string_view, 1> keys{ redisKey };
         const std::array<std::string_view, 1> args{ windowMs };
-        static const ruvia::redis_script increment{ script };
+        static const ruvia::redis_script increment{ entities::kIncrementRateLimitScript };
         const auto reply = co_await ruvia::redis(context).eval_script(increment, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             throw std::runtime_error("invalid rate limit increment");
@@ -380,16 +375,17 @@ ruvia::task<void> ResourceAcl::requireAccess(
     }
 }
 
-ruvia::task<void> ResourceAcl::grantCreatorManage(
-    ruvia::db_transaction& tx,
+template <typename Database>
+ruvia::task<void> upsertGrantRow(
+    Database database,
     service::common::UuidV7State& uuidState,
-    std::string_view actorUserId,
+    std::string_view subjectType,
+    std::string_view subjectId,
     std::string_view resourceType,
-    std::string_view resourceId
+    std::string_view resourceId,
+    std::string_view actionsJson,
+    std::string_view createdBy
 ) {
-    if (!ruvia::uuid::try_parse(actorUserId) || resourceId.empty() || !isSupportedResourceType(resourceType)) {
-        co_return;
-    }
     using Grant = entities::ResourceGrantEntity;
     using Type = ruvia::db_data_type;
     const auto grantId = service::utils::nextUuid(uuidState);
@@ -405,22 +401,44 @@ ruvia::task<void> ResourceAcl::grantCreatorManage(
     ruvia::db_values_builder values(cols);
     values.row({
         ruvia::db_expr::value(grantId).cast(Type::uuid),
-        ruvia::db_expr::value("user"),
-        ruvia::db_expr::value(actorUserId).cast(Type::uuid),
+        ruvia::db_expr::value(subjectType),
+        ruvia::db_expr::value(subjectId).cast(Type::uuid),
         ruvia::db_expr::value(resourceType),
         ruvia::db_expr::value(resourceId),
-        ruvia::db_expr::value("[\"read\",\"write\",\"control\",\"share\",\"manage\"]").cast(Type::jsonb),
-        ruvia::db_expr::value(actorUserId).cast(Type::uuid),
+        ruvia::db_expr::value(actionsJson).cast(Type::jsonb),
+        ruvia::db_expr::value(createdBy).cast(Type::uuid),
     });
     const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
     const std::array<ruvia::db_assignment, 2> updateCols{ {
-        Grant::column<"actions">().set(ruvia::db_expr::value("[\"read\",\"write\",\"control\",\"share\",\"manage\"]").cast(Type::jsonb)),
+        Grant::column<"actions">().set(ruvia::db_expr::value(actionsJson).cast(Type::jsonb)),
         Grant::column<"updated_at">().set_now(),
     } };
-    auto builder = tx.repository<Grant>().insert_builder();
+    auto builder = database.template repository<Grant>().insert_builder();
     builder.insert_from(cols, values.query())
         .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
     (void)co_await builder.execute();
+}
+
+ruvia::task<void> ResourceAcl::grantCreatorManage(
+    ruvia::db_transaction& tx,
+    service::common::UuidV7State& uuidState,
+    std::string_view actorUserId,
+    std::string_view resourceType,
+    std::string_view resourceId
+) {
+    if (!ruvia::uuid::try_parse(actorUserId) || resourceId.empty() || !isSupportedResourceType(resourceType)) {
+        co_return;
+    }
+    co_await upsertGrantRow<ruvia::db_transaction&>(
+        tx,
+        uuidState,
+        "user",
+        actorUserId,
+        resourceType,
+        resourceId,
+        R"(["read","write","control","share","manage"])",
+        actorUserId
+    );
 }
 
 ruvia::task<ruvia::model_array<ResourceGrantItemDto>> ResourceAcl::listGrants(
@@ -507,37 +525,16 @@ ruvia::task<void> ResourceAcl::upsertGrant(
         }
     }
 
-    using Grant = entities::ResourceGrantEntity;
-    using Type = ruvia::db_data_type;
-    const auto grantId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
-    const std::array<std::string_view, 7> cols{
-        Grant::column_name<"id">(),
-        Grant::column_name<"subject_type">(),
-        Grant::column_name<"subject_id">(),
-        Grant::column_name<"resource_type">(),
-        Grant::column_name<"resource_id">(),
-        Grant::column_name<"actions">(),
-        Grant::column_name<"created_by">(),
-    };
-    ruvia::db_values_builder values(cols);
-    values.row({
-        ruvia::db_expr::value(grantId).cast(Type::uuid),
-        ruvia::db_expr::value(subjectType),
-        ruvia::db_expr::value(subjectId).cast(Type::uuid),
-        ruvia::db_expr::value(resourceType),
-        ruvia::db_expr::value(resourceId),
-        ruvia::db_expr::value(actionsJson).cast(Type::jsonb),
-        ruvia::db_expr::value(actorUserId).cast(Type::uuid),
-    });
-    const std::array<ruvia::borrowed_text, 4> conflictCols{ { "subject_type", "subject_id", "resource_type", "resource_id" } };
-    const std::array<ruvia::db_assignment, 2> updateCols{ {
-        Grant::column<"actions">().set(ruvia::db_expr::value(actionsJson).cast(Type::jsonb)),
-        Grant::column<"updated_at">().set_now(),
-    } };
-    auto builder = ruvia::db(c).repository<Grant>().insert_builder();
-    builder.insert_from(cols, values.query())
-        .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
-    (void)co_await builder.execute();
+    co_await upsertGrantRow<ruvia::db_executor>(
+        ruvia::db(c),
+        c.worker_state<service::common::UuidV7State>(),
+        subjectType,
+        subjectId,
+        resourceType,
+        resourceId,
+        actionsJson,
+        actorUserId
+    );
     co_await service::system::OutboxService::notifyCommitted(c);
 }
 
@@ -867,6 +864,40 @@ ruvia::task<bool> AuthService::isSuperAdmin(ruvia::db_executor database, std::st
 
 ruvia::task<bool> AuthService::isSuperAdmin(ruvia::db_transaction& transaction, std::string_view userId) {
     return isSuperAdminImpl<ruvia::db_transaction&>(transaction, userId);
+}
+
+ruvia::task<std::set<std::string, std::less<>>> AuthService::loadUserPermissions(ruvia::db_executor database, std::string_view userId) {
+    std::set<std::string, std::less<>> permissions;
+    if (userId.empty()) {
+        co_return permissions;
+    }
+    constexpr char kPermissionColumn[] = "permission";
+    const std::array<ruvia::pg_source_column, 1> sourceColumns{ { { .name_ = kPermissionColumn } } };
+    auto query = database.repository<service::role::entities::RoleEntity>().query_builder("r");
+    ruvia::pg_query_builder(query.select({ { kPermissionColumn, ruvia::db_expr::table_column("p", kPermissionColumn) } })
+                                .distinct()
+                                .join<service::user::entities::UserRoleEntity>(
+                                    ruvia::db_join_type::inner,
+                                    "ur",
+                                    service::user::entities::UserRoleEntity::column<"role_id">("ur").to_expr() ==
+                                        service::role::entities::RoleEntity::column<"id">("r").to_expr()
+                                ))
+        .join_function(
+            ruvia::pg_join_type::cross,
+            ruvia::db_expr::call("jsonb_array_elements_text", { service::role::entities::RoleEntity::column<"permissions">("r").to_expr() }),
+            "p",
+            {},
+            { .lateral_ = true, .columns_ = sourceColumns }
+        )
+        .builder()
+        .where(service::user::entities::UserRoleEntity::column<"user_id">("ur").to_expr() == userId)
+        .and_where(service::role::entities::RoleEntity::column<"status">("r") == "enabled")
+        .and_where(service::role::entities::RoleEntity::column<"deleted_at">("r").is_null());
+    auto rows = co_await query.get_scalars<std::string>();
+    for (auto& permission : rows) {
+        permissions.emplace(std::move(permission));
+    }
+    co_return permissions;
 }
 
 } // namespace service::auth

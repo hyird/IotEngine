@@ -2706,10 +2706,10 @@ ruvia::task<void> EdgeService::finishFirmwareUpload(
                 co_await lockFirmwareStorage(transaction);
                 const auto fileName = std::filesystem::path(std::string(body.get<"fileName">().view())).filename().string();
                 const auto storagePath = destination.string();
-                const std::array<std::string_view, 8> queryColumns{ entities::EdgeFirmwareEntity::column_name<"id">(), entities::EdgeFirmwareEntity::column_name<"version">(), entities::EdgeFirmwareEntity::column_name<"file_name">(), entities::EdgeFirmwareEntity::column_name<"storage_path">(), entities::EdgeFirmwareEntity::column_name<"sha256">(), entities::EdgeFirmwareEntity::column_name<"size_bytes">(), entities::EdgeFirmwareEntity::column_name<"download_token">(), entities::EdgeFirmwareEntity::column_name<"created_by">() };
+                const std::array<std::string_view, 7> queryColumns{ entities::EdgeFirmwareEntity::column_name<"id">(), entities::EdgeFirmwareEntity::column_name<"version">(), entities::EdgeFirmwareEntity::column_name<"file_name">(), entities::EdgeFirmwareEntity::column_name<"storage_path">(), entities::EdgeFirmwareEntity::column_name<"sha256">(), entities::EdgeFirmwareEntity::column_name<"size_bytes">(), entities::EdgeFirmwareEntity::column_name<"created_by">() };
                 auto queryBuilder = transaction.repository<entities::EdgeFirmwareEntity>().insert_builder();
                 ruvia::db_values_builder queryValues(queryColumns);
-                queryValues.row({ ruvia::db_expr::value(newStorageId).cast(Type::uuid), ruvia::db_expr::value(""), ruvia::db_expr::value(fileName), ruvia::db_expr::value(storagePath), ruvia::db_expr::value(hash), ruvia::db_expr::value(bytes).cast(Type::big_int), ruvia::db_expr::value(""), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
+                queryValues.row({ ruvia::db_expr::value(newStorageId).cast(Type::uuid), ruvia::db_expr::value(""), ruvia::db_expr::value(fileName), ruvia::db_expr::value(storagePath), ruvia::db_expr::value(hash), ruvia::db_expr::value(bytes).cast(Type::big_int), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
                 queryBuilder.insert_from(queryColumns, queryValues.query());
                 (void)co_await queryBuilder.execute();
                 co_return co_await createFirmwareTask(c, transaction, nodeId, newStorageId, body.get<"keepSettings">());
